@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A proxied npm packument no longer advertises versions with missing or unusable
   `dist.integrity`; their downloads were already refused, breaking installs that resolved to them (#383).
 
+### Security
+
+- An OCI request whose `Authorization` header cannot be used — invalid base64, a
+  Basic payload that is not `username:password`, an unsupported scheme — is now
+  refused with `401` and the usual challenge instead of being served as
+  anonymous, and `/v2/auth` no longer mints an anonymous token for one (#383).
+
 ## [0.18.1] - 2026-11-27
 
 ### Breaking changes

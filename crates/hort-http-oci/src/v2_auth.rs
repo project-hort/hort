@@ -31,8 +31,10 @@
 //!
 //! Failure shapes:
 //!
-//! - **No `Authorization` header / non-Basic**: 401 with the Bearer
-//!   challenge re-emitted (so the client knows to retry with creds).
+//! - **No credential material**: anonymous token mint, limited to public
+//!   repository pulls.
+//! - **Malformed or unsupported presented credential**: 401 with the
+//!   Bearer challenge re-emitted (so the client can retry with credentials).
 //! - **Invalid PAT**: 401 with the Bearer challenge re-emitted.
 //! - **Malformed scope**: 400 with `{"errors":[{"code":"UNSUPPORTED",
 //!   "message":"invalid scope: <raw>"}]}`.
@@ -59,13 +61,14 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum_extra::extract::Query;
+#[cfg(test)]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use hort_app::use_cases::oci_token_exchange_use_case::{
     OciAnonymousTokenRequest, OciTokenExchangeError, OciTokenExchangeRequest,
 };
-use hort_http_core::auth_scheme::{strip_auth_scheme, AuthScheme};
+use hort_http_core::auth_scheme::{classify_authorization, BasicCredentialsResult};
 use hort_http_core::context::AppContext;
 use hort_http_core::middleware::credential_transport::{
     credential_transport_verdict, record_credential_transport, record_credential_transport_verdict,
@@ -234,26 +237,44 @@ pub async fn handle_v2_auth(
     // anonymous mint grants `pull` ONLY on public repos in the requested
     // scope — private repos, push/delete, and `registry:catalog` are
     // never anonymously granted (see
-    // `OciTokenExchangeUseCase::exchange_anonymous`). A malformed / empty
-    // `Basic` header is treated as absent → anonymous, exactly as before.
+    // `OciTokenExchangeUseCase::exchange_anonymous`). A broken presented
+    // credential is refused before either exchange can mint a token.
     let client_ip = trust.map(|Extension(t)| t.client_ip);
 
-    let result = match extract_basic_password(&headers) {
-        Some(plaintext) => {
+    let result = match classify_authorization(&headers) {
+        BasicCredentialsResult::Ok {
+            password: plaintext,
+            ..
+        } => {
             let request = OciTokenExchangeRequest {
-                plaintext_pat: plaintext,
+                plaintext_pat: plaintext.trim().to_string(),
                 service: query.service.clone(),
                 scopes: query.scope.clone(),
                 client_ip,
             };
             exchange.exchange(request).await
         }
-        None => {
+        BasicCredentialsResult::Absent => {
             let request = OciAnonymousTokenRequest {
                 service: query.service.clone(),
                 scopes: query.scope.clone(),
             };
             exchange.exchange_anonymous(request).await
+        }
+        rejected => {
+            // Material this surface cannot exchange: a broken Basic
+            // payload, a non-visible-ASCII header value, an unknown
+            // scheme — and `Bearer`, which carries no Basic password to
+            // exchange and is not accepted as one here. Minting for any
+            // of them is the worst answer available: the caller asked
+            // for a token, presented a credential, and would receive a
+            // token whose authority is public-`pull` only, while
+            // believing everything it then does carries the authority
+            // its credential earned. 401 + the challenge instead, which
+            // in this handshake is a step a conformant client retries
+            // from rather than a dead end.
+            tracing::warn!(reason = rejected.reason(), "authorization header rejected");
+            return unauthorized_with_challenge(&ctx, &query, "invalid credential");
         }
     };
     match result {
@@ -309,26 +330,18 @@ pub async fn handle_v2_auth(
     }
 }
 
-/// Pull the password slot out of `Authorization: Basic <b64>`.
-/// Returns `None` for missing header, non-Basic schemes, malformed
-/// base64, missing `:`, or empty password.
+/// The Basic password the shared classifier accepts, as this surface's
+/// own question: "is there a PAT to exchange?".
 ///
-/// The `Basic` scheme token is matched by
-/// [`hort_http_core::auth_scheme::strip_auth_scheme`], which folds ASCII
-/// case and the `1*SP` separator per RFC 7235 §2.1.
+/// Not a production path — [`handle_v2_auth`] matches the classification
+/// itself, because the answer it needs is three-way and this is two-way.
+/// It keeps the per-spelling pins below (case folding, the `1*SP` run,
+/// an empty credential) stated against the question this handler asks.
+#[cfg(test)]
 fn extract_basic_password(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = strip_auth_scheme(raw, AuthScheme::Basic)?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (_user, pw) = decoded.split_once(':')?;
-    let pw = pw.trim();
-    if pw.is_empty() {
-        None
-    } else {
-        Some(pw.to_string())
+    match classify_authorization(headers) {
+        BasicCredentialsResult::Ok { password, .. } => Some(password.trim().to_string()),
+        _ => None,
     }
 }
 
@@ -780,5 +793,72 @@ mod tests {
         let (status, upgrade) = mint_status(None);
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
         assert_eq!(upgrade.as_deref(), Some("TLS/1.2, HTTP/1.1"));
+    }
+
+    /// Evidence of TLS in hand, so the transport refusal above is out of
+    /// the way and the credential is what is being decided: material
+    /// this surface cannot exchange is answered with the challenge and
+    /// **no token**. The consume middleware skips `/v2/auth`, so this
+    /// handler's own refusal is the only thing between broken material
+    /// and a minted bearer — and a minted one would carry
+    /// public-`pull`-only authority to a caller that believes its
+    /// credential was accepted.
+    #[test]
+    fn unusable_credential_material_mints_nothing() {
+        use base64::Engine as _;
+        use tower::ServiceExt as _;
+
+        let colonless = base64::engine::general_purpose::STANDARD.encode("useronly");
+        for value in [
+            "Basic !!!not-base64!!!".to_string(),
+            format!("Basic {colonless}"),
+            "Digest secret".to_string(),
+            "Bearer some.jwt.value".to_string(),
+        ] {
+            let trust = RequestTrust {
+                client_ip: "203.0.113.7".parse().expect("test address parses"),
+                public_url: "https://hort.example.com/"
+                    .parse()
+                    .expect("test URL parses"),
+                transport: hort_http_core::middleware::trust::TransportSecurity::Tls,
+                peer_trusted: true,
+                tls_requirement_waived: false,
+            };
+            let (status, challenge, body) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime builds")
+                .block_on(async {
+                    let resp = mint_router(Some(trust))
+                        .oneshot(
+                            axum::http::Request::get("/v2/auth?service=hort.example.com")
+                                .header(header::AUTHORIZATION, value.clone())
+                                .body(axum::body::Body::empty())
+                                .expect("request builds"),
+                        )
+                        .await
+                        .expect("router answers");
+                    let status = resp.status();
+                    let challenge = resp
+                        .headers()
+                        .get(header::WWW_AUTHENTICATE)
+                        .map(|v| v.to_str().expect("ASCII").to_string());
+                    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                        .await
+                        .expect("body reads");
+                    (status, challenge, body)
+                });
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{value} was not refused");
+            let challenge = challenge.unwrap_or_else(|| panic!("{value}: no challenge"));
+            assert!(
+                challenge.starts_with("Bearer "),
+                "{value}: native tokens are wired, so the challenge is Bearer: {challenge}"
+            );
+            assert!(
+                !body.windows(7).any(|chunk| chunk == b"\"token\""),
+                "{value} was handed a token: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
     }
 }
