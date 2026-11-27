@@ -180,16 +180,14 @@ impl StoragePort for ObjectStoreStorage {
         let backend = self.backend;
         let put_timeout = self.put_timeout;
         Box::pin(async move {
-            // #53 fail-fast guard: bound the WHOLE multipart sequence
-            // (init + every part + complete + copy + staging delete), not
-            // just each individual HTTP call — see `DEFAULT_PUT_TIMEOUT_SECS`'s
-            // doc comment for why a per-request timeout alone does not cap
-            // the aggregate. `tokio::time::timeout` drops (cancels) the
-            // inner future on elapse; any in-flight multipart upload is
-            // abandoned server-side rather than explicitly aborted — an
-            // accepted, minor limitation (orphaned staging objects are the
-            // same class of cleanup the existing "orphaned content" story
-            // already covers, not a new failure mode this introduces).
+            // Bound the whole multipart sequence (init, parts, complete, copy,
+            // staging delete), not just each HTTP call: per-request timeouts
+            // do not cap the aggregate (see `DEFAULT_PUT_TIMEOUT_SECS`).
+            // `tokio::time::timeout` drops the inner future on elapse. This
+            // may leave a `.staging/` object or incomplete multipart parts.
+            // The CAS scrub lists only `cas/` and cannot clean either; the
+            // operator's bucket lifecycle must expire staging objects and
+            // abort incomplete multipart uploads.
             // #53 phase diagnostics (directive 009): declared BEFORE the
             // timeout wrapper, and cloned into `inner`, so the `Err(Elapsed)`
             // arm below can still read the last-observed phase/progress

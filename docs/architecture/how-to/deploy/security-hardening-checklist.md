@@ -957,6 +957,36 @@ Several are in-binary correctness gates with no operator-tunable surface.
   # no-WORM case above.
   ```
 
+### Expire orphaned staging data in the storage bucket
+
+- **Control:** an object-store `put()` uses a temporary `.staging/` key.
+  If the whole-operation timeout drops an upload, it can leave a completed
+  staging object or incomplete multipart parts. The CAS scrub lists only
+  `cas/`; incomplete multipart parts are not objects it could list.
+- **Operator action required:** for `storage.backend: s3`, configure an
+  enabled lifecycle rule on `storage.s3.bucket` with a `.staging/` prefix
+  filter, an object expiry (`Expiration.Days`), and an incomplete-upload
+  abort (`AbortIncompleteMultipartUpload.DaysAfterInitiation`). Choose
+  positive day counts for your storage-cost policy and preserve any
+  existing lifecycle rules. If bucket versioning is enabled, also expire
+  noncurrent `.staging/` versions; current-version expiry alone leaves
+  those bytes stored.
+- **Without both actions**, a timed-out upload can leave billable staging
+  data indefinitely. If this is also the Object-Lock anchor bucket above,
+  a locked object version cannot be removed by lifecycle expiry until its
+  retention period ends.
+- **The application cannot enforce or verify this.** The timed-out future
+  has been dropped, the scrub deliberately excludes `.staging/`, and
+  incomplete multipart parts do not appear in object listings. There is
+  no boot check or metric for the bucket's lifecycle rules. Verify them
+  out of band:
+  ```bash
+  aws s3api get-bucket-lifecycle-configuration --bucket <storage-bucket>
+  # Expect an Enabled rule filtered to .staging/ with Expiration.Days
+  # and AbortIncompleteMultipartUpload.DaysAfterInitiation set.
+  # For a versioned bucket, also expect NoncurrentVersionExpiration.NoncurrentDays.
+  ```
+
 ## Quick verification command set
 
 Aggregated post-install block. Overlaps with `install.md` § 7 Verify
