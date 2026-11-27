@@ -79,7 +79,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures::StreamExt;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -457,15 +457,16 @@ pub enum EmitterAdapterError {
 ///
 /// ## S3 Object-Lock WORM — exact guarantee + required provisioning
 ///
-/// `object_store` 0.14 exposes **no API to set per-object S3
+/// `object_store` 0.14.2 exposes **no API to set per-object S3
 /// Object-Lock retention on `put`**: `PutOptions` carries only
 /// `mode`, a `TagSet`, a fixed `#[non_exhaustive]` `Attributes` enum
 /// (Content-*, Cache-Control, Storage-Class, user metadata) and opaque
 /// `extensions` ignored by every bundled backend — there is no
 /// `x-amz-object-lock-mode` / `x-amz-object-lock-retain-until-date`
 /// header path, and `AmazonS3Builder` has no default-retention knob.
-/// This adapter therefore performs a **plain `put`**; it does **not**
-/// fake a per-object retention it cannot set.
+/// This adapter uses `PutMode::Create` to refuse a duplicate object key;
+/// that prevents replacement independently of Object-Lock retention.
+/// It does **not** fake a per-object retention it cannot set.
 ///
 /// The WORM guarantee is consequently **operator-provisioned at the
 /// bucket level**: the anchor bucket MUST be created with **S3 Object
@@ -474,7 +475,7 @@ pub enum EmitterAdapterError {
 /// --object-lock-configuration
 /// 'ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=COMPLIANCE,Days=<≥
 /// audit-retention-floor>}}'`). With that configuration S3 stamps the
-/// bucket default retention onto **every newly `put` object
+/// bucket default retention onto **every newly created object
 /// automatically** — so each checkpoint this adapter writes is WORM
 /// (not even the account root can delete/overwrite it before expiry),
 /// satisfying the in-DB threat model. The residual
@@ -482,9 +483,9 @@ pub enum EmitterAdapterError {
 /// provisioning the *application cannot enforce or verify through
 /// `object_store`*; if the operator forgets to enable Object Lock — or
 /// enables it without a bucket **default retention**, which stamps
-/// nothing onto a plain `put` — the write still succeeds and the object
+/// nothing onto a conditional create — the write still succeeds and the object
 /// is mutable. There is no boot check and no metric that can see this,
-/// because a `put` to an unprotected bucket is indistinguishable from a
+/// because a create to an unprotected bucket is indistinguishable from a
 /// protected one. The requirement, both failure modes and the out-of-band
 /// verification command live in the deployment hardening guide, section
 /// *Provision the anchor bucket for WORM*
@@ -495,7 +496,8 @@ pub enum EmitterAdapterError {
 /// so there is no retention to pass through `PutOptions::attributes`.
 /// Should a variant for it appear, a revision can assert per-object
 /// retention defensively instead of relying on the bucket default. Until
-/// then a plain `put` is the only honest write — no faked guarantee.
+/// then conditional create protects the first signed object at each key,
+/// while bucket provisioning remains responsible for its retention.
 pub struct ObjectStoreCheckpointEmitter {
     store: Arc<dyn ObjectStore>,
     signing_key: SigningKey,
@@ -567,17 +569,24 @@ impl CheckpointEmitterPort for ObjectStoreCheckpointEmitter {
             // the anchor-store write.
             let (key, bytes) = self.sign_and_serialize(checkpoint);
             let path: object_store::path::Path = key.as_str().into();
-            // Plain `put` — see the type doc: object_store 0.13 cannot
-            // set per-object Object-Lock retention; WORM is the
-            // operator-provisioned bucket default retention.
+            // object_store 0.14.2 cannot set per-object Object-Lock retention;
+            // bucket default retention provides WORM after creation.
+            // Conditional create separately refuses to replace a signed object.
             self.store
-                .put(&path, bytes.into())
+                .put_opts(&path, bytes.into(), PutMode::Create.into())
                 .await
                 .map(|_| ())
-                .map_err(|e| {
-                    // Anchor-store write failure for this cycle — the
-                    // task maps this to `anchor_write_failed` + `error!`.
-                    DomainError::Invariant(format!("anchor checkpoint write failed ({key}): {e}"))
+                .map_err(|e| match e {
+                    object_store::Error::AlreadyExists { .. } => DomainError::Conflict(format!(
+                        "anchor checkpoint key already exists ({key}); refusing to replace signed checkpoint"
+                    )),
+                    _ => {
+                        // The task maps anchor-store failures to
+                        // `anchor_write_failed` and logs their cause.
+                        DomainError::Invariant(format!(
+                            "anchor checkpoint write failed ({key}): {e}"
+                        ))
+                    }
                 })
         })
     }
@@ -1041,6 +1050,48 @@ mod tests {
         // the reader verifies that signed list — there is no Merkle root
         // recomputation on either path. (See checkpoint_build module doc
         // for the forward-decision note on a future signed-root bump.)
+    }
+
+    #[tokio::test]
+    async fn colliding_emission_preserves_first_checkpoint_bytes() {
+        let (priv_pem, _pub_pem) = signing_keypair_pems();
+        let store = Arc::new(InMemory::new());
+        let emitter = ObjectStoreCheckpointEmitter::new(store.clone(), &priv_pem).unwrap();
+        let created_at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let first = build_checkpoint(
+            "hort-evchain/v1",
+            &[],
+            &[dh("admin-a", 1, 0xaa)],
+            &[],
+            1,
+            created_at,
+            None,
+        );
+        let second = build_checkpoint(
+            "hort-evchain/v1",
+            &[],
+            &[dh("admin-b", 2, 0xbb)],
+            &[],
+            2,
+            created_at,
+            None,
+        );
+        assert_eq!(first.checkpoint_seq, second.checkpoint_seq);
+        let (key, first_bytes) = emitter.sign_and_serialize(&first);
+        let (second_key, second_bytes) = emitter.sign_and_serialize(&second);
+        assert_eq!(key, second_key);
+        assert_ne!(first_bytes, second_bytes);
+
+        emitter.emit(&first).await.unwrap();
+        let path: object_store::path::Path = key.into();
+        let stored_first = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(stored_first.as_ref(), first_bytes);
+
+        let err = emitter.emit(&second).await.unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert!(matches!(err, DomainError::Conflict(_)));
+        let survivor = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(survivor, stored_first);
     }
 
     #[tokio::test]
