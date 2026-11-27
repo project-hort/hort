@@ -741,14 +741,8 @@ impl FormatHandler for NpmFormatHandler {
         )?;
 
         let integrity = match outcome {
-            NpmChecksumOutcome::Integrity(s) => s,
-            NpmChecksumOutcome::VersionMissingIntegrity => {
-                return Err(DomainError::Validation(format!(
-                    "upstream npm version {}@{version} publishes no dist.integrity \
-                     (legacy packument); SHA-1 dist.shasum fallback is not accepted",
-                    coords.name
-                )))
-            }
+            NpmChecksumOutcome::Integrity(s) => Some(s),
+            NpmChecksumOutcome::VersionMissingIntegrity => None,
             NpmChecksumOutcome::VersionNotFound => {
                 return Err(DomainError::Validation(format!(
                     "upstream npm packument has no version {version} for {}",
@@ -762,14 +756,20 @@ impl FormatHandler for NpmFormatHandler {
             }
         };
 
-        let hex = decode_sha512_sri(&integrity).map_err(|e| {
-            DomainError::Validation(format!(
-                "upstream npm dist.integrity for {}@{version} is malformed: {e}",
-                coords.name
-            ))
-        })?;
-
-        UpstreamPublishedChecksum::new(HashAlgorithm::Sha512, hex)
+        parse_dist_integrity(integrity.as_deref()).map_err(|e| {
+            if integrity.is_none() {
+                DomainError::Validation(format!(
+                    "upstream npm version {}@{version} publishes no dist.integrity \
+                     (legacy packument); SHA-1 dist.shasum fallback is not accepted",
+                    coords.name
+                ))
+            } else {
+                DomainError::Validation(format!(
+                    "upstream npm dist.integrity for {}@{version} is malformed: {e}",
+                    coords.name
+                ))
+            }
+        })
     }
 
     /// `Some(self)` — npm implements [`VersionDiscovery`]. See that impl
@@ -1357,6 +1357,19 @@ fn url_encode_npm_name(name: &str) -> String {
         }
     }
     out
+}
+
+/// Parse the published npm `dist.integrity` into a checksum hort can verify.
+///
+/// This is the shared acceptance decision for the pull and the proxy packument
+/// source. A missing value and an SRI without a usable SHA-512 entry cannot
+/// verify a pull (ADR 0006), so the source omits that version (ADR 0062).
+pub fn parse_dist_integrity(integrity: Option<&str>) -> DomainResult<UpstreamPublishedChecksum> {
+    let integrity = integrity.ok_or_else(|| {
+        DomainError::Validation("upstream npm version has no dist.integrity".to_string())
+    })?;
+    let hex = decode_sha512_sri(integrity).map_err(DomainError::Validation)?;
+    UpstreamPublishedChecksum::new(HashAlgorithm::Sha512, hex)
 }
 
 /// Decode an SRI string and return the lowercase hex of the sha512
@@ -2699,6 +2712,34 @@ mod tests {
     }
 
     // -- parse_upstream_checksum ---------------------------------------------
+
+    #[test]
+    fn parse_dist_integrity_accepts_sha512_alongside_weaker_sri_entries() {
+        let sha512 = base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
+        let integrity = format!("sha384-Zm9v sha512-{sha512} sha256-YmFy");
+        let checksum = parse_dist_integrity(Some(&integrity)).unwrap();
+        assert_eq!(checksum.algorithm(), HashAlgorithm::Sha512);
+        assert_eq!(checksum.hex(), "00".repeat(64));
+    }
+
+    #[test]
+    fn parse_dist_integrity_refuses_unverifiable_shapes() {
+        for integrity in [
+            None,
+            Some(""),
+            Some("sha512-!!!"),
+            Some("sha512-aGVsbG8="),
+            Some("sha384-Zm9v sha256-YmFy"),
+        ] {
+            assert!(
+                matches!(
+                    parse_dist_integrity(integrity),
+                    Err(DomainError::Validation(_))
+                ),
+                "integrity {integrity:?} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn parse_upstream_checksum_malformed_body_returns_validation_error() {
