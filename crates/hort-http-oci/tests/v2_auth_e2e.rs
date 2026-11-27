@@ -238,6 +238,11 @@ fn build_harness_with_lockout(lockout: PatLockoutConfig) -> Harness {
     repo.is_public = true;
     let repo_id = repo.id;
     mocks.repositories.insert(repo);
+    let mut private_repo = sample_repository();
+    private_repo.key = "private-repo".into();
+    private_repo.format = RepositoryFormat::Oci;
+    private_repo.is_public = false;
+    mocks.repositories.insert(private_repo);
 
     // -- 3. PAT plaintext + Argon2id hash + `token_prefix` row. ------
     //
@@ -485,6 +490,125 @@ fn step1_invalid_bearer_emits_bearer_challenge_to_v2_auth() {
         www.contains(r#"scope="repository:myrepo/library/nginx:pull""#),
         "challenge scope must reflect the requested resource: {www}"
     );
+}
+
+#[test]
+fn malformed_credential_challenge_is_identical_across_repo_visibility() {
+    run(async {
+        let h = build_harness();
+        let ctx = with_oci_signing_key(&h.ctx, None);
+        let router = router_over_tls(&ctx);
+        let mut responses = Vec::new();
+        for repo in ["private-repo", "myrepo", "nonexistent-repo"] {
+            let path = format!("/v2/{repo}/library/nginx/manifests/v1");
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::AUTHORIZATION, "Basic !!!not-base64!!!")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+            responses.push((status, headers, body));
+        }
+        assert_eq!(responses[0], responses[1]);
+        assert_eq!(responses[1], responses[2]);
+    });
+}
+
+#[test]
+fn malformed_credential_cannot_mint_an_anonymous_token() {
+    // The worst of the three sites this closes: the caller asked for a
+    // token, presented credential material, and used to receive one —
+    // carrying public-`pull`-only authority while every request it then
+    // signed believed it had authenticated. `Bearer` is in the corpus
+    // for the same reason: the mint exchanges a Basic-carried PAT, so a
+    // Bearer is material this surface cannot use, and minting
+    // anonymously for it is the same silent downgrade.
+    run(async {
+        let h = build_harness();
+        let colonless = base64::engine::general_purpose::STANDARD.encode("useronly");
+        let non_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff]);
+        for value in [
+            "Basic !!!not-base64!!!".to_string(),
+            format!("Basic {colonless}"),
+            format!("Basic {non_utf8}"),
+            "Digest secret".to_string(),
+            "Bearer some.jwt.value".to_string(),
+        ] {
+            let response = router_over_tls(&h.ctx)
+                .oneshot(
+                    Request::get("/v2/auth?service=hort.example.com&scope=repository:myrepo:pull")
+                        .header(header::AUTHORIZATION, value.clone())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{value} was not refused"
+            );
+            assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(
+                !body.windows(7).any(|chunk| chunk == b"\"token\""),
+                "{value} was handed a token: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    });
+}
+
+#[test]
+fn empty_credential_material_still_mints_an_anonymous_token() {
+    // The other half of the split, on this surface: a scheme with
+    // nothing after it and a Basic payload with an empty password carry
+    // no credential, so they keep the anonymous mint that a
+    // challenge-following `docker pull` of a public repository needs.
+    // Only *unusable material* is refused.
+    run(async {
+        let h = build_harness();
+        let empty_password = base64::engine::general_purpose::STANDARD.encode("user:");
+        for value in [
+            "Bearer   ".to_string(),
+            "Basic ".to_string(),
+            format!("Basic {empty_password}"),
+        ] {
+            let uri = format!(
+                "/v2/auth?service=hort.example.com&scope=repository:{}:pull",
+                h.repo_key
+            );
+            let response = router_over_tls(&h.ctx)
+                .oneshot(
+                    Request::get(&uri)
+                        .header(header::AUTHORIZATION, value.clone())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{value:?} should carry no credential material"
+            );
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let token = parsed["token"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{value:?} minted no token: {parsed}"));
+            assert_eq!(token.split('.').count(), 3, "anonymous token is a JWT");
+        }
+    });
 }
 
 // ===========================================================================

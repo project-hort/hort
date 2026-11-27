@@ -1,4 +1,11 @@
-//! **The** `Authorization` auth-scheme rule for every inbound surface.
+//! **The** inbound `Authorization` rules: how a scheme token is matched,
+//! and what the header turns out to carry.
+//!
+//! [`strip_auth_scheme`] answers the first and [`classify_authorization`]
+//! the second; the classifier is the only caller of the scheme rule, so
+//! every inbound surface gets both by making one call.
+//!
+//! # The scheme token
 //!
 //! RFC 7235 §2.1 defines `credentials = auth-scheme [ 1*SP ( token68 /
 //! #auth-param ) ]`, and `auth-scheme` is a **token**, which §2.1 matches
@@ -11,23 +18,27 @@
 //! - `Authorization: Bearer  <token>` — `1*SP`, one **or more** spaces —
 //!   separates the scheme from the credential just as a single space does.
 //!
-//! Getting either wrong is not a diagnosable error on the inbound path:
-//! every absence mode collapses to "no token", so an unrecognised scheme
-//! spelling makes a credentialed request take the anonymous path and
-//! receive the challenge / anti-enumeration answer for an
-//! unauthenticated one.
+//! Getting either wrong can turn a presented credential into an anonymous
+//! request. The shared classifier below keeps malformed material distinct
+//! from a genuinely absent credential.
 //!
-//! # Why this is one function rather than a convention
+//! # Why these rules are shared rather than a convention
 //!
-//! The rule has six inbound consumers — the three shared-middleware
-//! extractors in [`crate::middleware::auth`] plus the OCI middleware and
-//! `/v2/auth` handler in `hort-http-oci` — and re-typing it per consumer
-//! is how it came to be spelled case-sensitively at all six while the
-//! outbound `WWW-Authenticate` parser
-//! (`hort_adapters_upstream_http::challenge`) spelled it correctly. The
-//! case-insensitivity and the `1*SP` run are answered **together**, in
-//! one call: splitting them across two helpers lets a call site adopt one
-//! half and reintroduces the drift.
+//! The scheme rule has consumers in shared middleware and both OCI auth
+//! surfaces, and re-typing it per consumer is how it came to be spelled
+//! case-sensitively at all six, while the outbound `WWW-Authenticate`
+//! parser (`hort_adapters_upstream_http::challenge`) spelled it
+//! correctly. The case-insensitivity and the `1*SP` run are answered
+//! **together**, in one call.
+//!
+//! The same argument reaches one level up, which is why
+//! [`classify_authorization`] is here too rather than per surface: each
+//! consumer held its own base64 / colon / empty-password decisions, and
+//! two of them answered "no credential" for a broken one — on surfaces
+//! where "no credential" means *admitted*. A consumer now receives the
+//! verdict instead of deriving it, and the structural guard
+//! `authorization_scheme_is_single_sourced` holds both rules here by
+//! rejecting any other production read of the inbound header.
 //!
 //! It lives in `hort-http-core` because every consumer is an inbound-HTTP
 //! crate and this is their common ancestor (ADR 0008). The outbound
@@ -79,10 +90,9 @@ impl AuthScheme {
 /// with no parameters — it carries nothing to validate).
 ///
 /// The credential is returned verbatim otherwise: trailing whitespace,
-/// emptiness and payload syntax stay the caller's to classify, so each
-/// consumer's existing refusal shape is untouched. In particular
-/// `Some("")` is the answer for a scheme followed by nothing but spaces,
-/// which every caller already folds into its own "no credential" bucket.
+/// emptiness and payload syntax are [`classify_authorization`]'s to
+/// inspect. In particular `Some("")` is the answer for a scheme followed
+/// by nothing but spaces, which the classifier folds into `Absent`.
 pub fn strip_auth_scheme(header_value: &str, scheme: AuthScheme) -> Option<&str> {
     let token = scheme.token();
     let (candidate, rest) = header_value.split_at_checked(token.len())?;
@@ -94,9 +104,309 @@ pub fn strip_auth_scheme(header_value: &str, scheme: AuthScheme) -> Option<&str>
     Some(rest.strip_prefix(' ')?.trim_start_matches(' '))
 }
 
+/// What an inbound `Authorization` header carries, as
+/// [`classify_authorization`] decides it.
+///
+/// Three buckets: an accepted carrier ([`Self::Bearer`], [`Self::Ok`]),
+/// **no credential material** ([`Self::Absent`]), and material that was
+/// presented and cannot be used (every remaining variant). Keeping the
+/// last two apart is the whole point of the type — see
+/// [`classify_authorization`] for why one answer cannot serve both.
+///
+/// The Basic password is a token carrier, so `Debug` prints neither it
+/// nor a Bearer token.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BasicCredentialsResult {
+    /// `Bearer <credential>`, credential non-empty.
+    Bearer(String),
+    /// `Basic <b64(username:password)>`, password non-empty. The
+    /// username is carrier metadata on every hort surface, never an
+    /// identity claim — auth-catalog entry 8.
+    Ok { username: String, password: String },
+    /// No credential material: no header at all, or a scheme with an
+    /// empty/whitespace-only credential, or a Basic payload whose
+    /// decoded password is empty.
+    Absent,
+    /// `Basic` whose credential is not valid base64.
+    MalformedBase64,
+    /// `Basic` whose decoded bytes are not UTF-8, or carry no `:`. One
+    /// variant for both: neither yields a password, and the operator
+    /// signal is the same — a client sent a Basic payload that is not
+    /// `username:password`.
+    MissingColon,
+    /// The header value is not visible ASCII, so there is no scheme to
+    /// read (`HeaderValue::to_str` fails).
+    InvalidHeader,
+    /// A scheme that is neither `Bearer` nor `Basic` (`Digest`,
+    /// `Negotiate`, …), or one of those two with something other than
+    /// `1*SP` after the token.
+    UnknownScheme,
+}
+
+impl BasicCredentialsResult {
+    /// The warn-log label for this classification — total over the
+    /// enum, deliberately not an `Option` keyed on "is this a refusal".
+    ///
+    /// Every log site reaches this from a catch-all arm, because the
+    /// accepted variants carry payloads each site destructures first. An
+    /// `Option` would therefore need a fallback label chosen at each
+    /// site, and a variant added later would be logged under whichever
+    /// string that site's catch-all happened to name. Here a new variant
+    /// is a compile error at the one place its label belongs.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Bearer(_) => "bearer_credential",
+            Self::Ok { .. } => "basic_credential",
+            Self::Absent => "absent",
+            Self::MalformedBase64 => "malformed_base64",
+            Self::MissingColon => "missing_colon",
+            Self::InvalidHeader => "invalid_header",
+            Self::UnknownScheme => "unknown_scheme",
+        }
+    }
+}
+
+impl std::fmt::Debug for BasicCredentialsResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer(_) => write!(f, "Bearer(<redacted>)"),
+            Self::Ok { username, .. } => f
+                .debug_struct("Ok")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Absent => write!(f, "Absent"),
+            Self::MalformedBase64 => write!(f, "MalformedBase64"),
+            Self::MissingColon => write!(f, "MissingColon"),
+            Self::InvalidHeader => write!(f, "InvalidHeader"),
+            Self::UnknownScheme => write!(f, "UnknownScheme"),
+        }
+    }
+}
+
+/// **The** inbound credential classification, for every surface that
+/// reads `Authorization`.
+///
+/// Two answers, and which one a mode gets is decided here rather than by
+/// each consumer:
+///
+/// - **No credential material** → [`BasicCredentialsResult::Absent`]: no
+///   header, a scheme with an empty or whitespace-only credential, or a
+///   Basic payload whose decoded password is empty. A caller that admits
+///   anonymous callers may admit these.
+/// - **Material presented and unusable** → one of the refusal variants,
+///   each naming its reason. Every consumer refuses these, including the
+///   ones that admit anonymous callers.
+///
+/// That asymmetry is the reason this lives in one function. Collapsing
+/// "malformed" into "absent" is only safe where absent means refusal;
+/// where absent means *admission* — an anonymous `/v2/*` read (ADR 0021),
+/// the `/v2/auth` anonymous mint — the collapse does not degrade the
+/// decision, it inverts it, and a broken credential is served as a
+/// successful one. A consumer cannot be relied on to re-derive that: the
+/// two OCI surfaces each had their own extractor returning `None` for
+/// every mode, and `None` there meant yes.
+///
+/// `Bearer` is preferred over `Basic` when a value could satisfy both,
+/// matching the hosted-format precedence; no header carries two schemes.
+pub fn classify_authorization(headers: &axum::http::HeaderMap) -> BasicCredentialsResult {
+    use base64::Engine as _;
+    let Some(value) = headers.get(axum::http::header::AUTHORIZATION) else {
+        return BasicCredentialsResult::Absent;
+    };
+    let Ok(raw) = value.to_str() else {
+        return BasicCredentialsResult::InvalidHeader;
+    };
+    if let Some(token) = strip_auth_scheme(raw, AuthScheme::Bearer) {
+        return if token.trim().is_empty() {
+            BasicCredentialsResult::Absent
+        } else {
+            BasicCredentialsResult::Bearer(token.to_string())
+        };
+    }
+    if let Some(encoded) = strip_auth_scheme(raw, AuthScheme::Basic) {
+        let encoded = encoded.trim();
+        if encoded.is_empty() {
+            return BasicCredentialsResult::Absent;
+        }
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return BasicCredentialsResult::MalformedBase64;
+        };
+        let Ok(decoded) = String::from_utf8(decoded) else {
+            return BasicCredentialsResult::MissingColon;
+        };
+        let Some((username, password)) = decoded.split_once(':') else {
+            return BasicCredentialsResult::MissingColon;
+        };
+        return if password.trim().is_empty() {
+            BasicCredentialsResult::Absent
+        } else {
+            BasicCredentialsResult::Ok {
+                username: username.to_string(),
+                password: password.to_string(),
+            }
+        };
+    }
+    if raw.eq_ignore_ascii_case("Basic") || raw.eq_ignore_ascii_case("Bearer") {
+        BasicCredentialsResult::Absent
+    } else {
+        BasicCredentialsResult::UnknownScheme
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use base64::Engine as _;
+
+    fn classified(value: Option<HeaderValue>) -> BasicCredentialsResult {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        classify_authorization(&headers)
+    }
+
+    #[test]
+    fn no_credential_material_is_absent() {
+        assert_eq!(classified(None), BasicCredentialsResult::Absent);
+        for value in ["Bearer ", "Bearer   ", "Basic "] {
+            assert_eq!(
+                classified(Some(HeaderValue::from_str(value).unwrap())),
+                BasicCredentialsResult::Absent
+            );
+        }
+        let empty_password = base64::engine::general_purpose::STANDARD.encode("user:");
+        assert_eq!(
+            classified(Some(
+                HeaderValue::from_str(&format!("Basic {empty_password}")).unwrap()
+            )),
+            BasicCredentialsResult::Absent
+        );
+    }
+
+    #[test]
+    fn unusable_present_credentials_keep_their_reason() {
+        let no_colon = base64::engine::general_purpose::STANDARD.encode("useronly");
+        let non_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff]);
+        for (value, expected, reason) in [
+            (
+                "Basic !!!".to_string(),
+                BasicCredentialsResult::MalformedBase64,
+                "malformed_base64",
+            ),
+            (
+                format!("Basic {no_colon}"),
+                BasicCredentialsResult::MissingColon,
+                "missing_colon",
+            ),
+            (
+                format!("Basic {non_utf8}"),
+                BasicCredentialsResult::MissingColon,
+                "missing_colon",
+            ),
+            (
+                "Digest secret".to_string(),
+                BasicCredentialsResult::UnknownScheme,
+                "unknown_scheme",
+            ),
+        ] {
+            let result = classified(Some(HeaderValue::from_str(&value).unwrap()));
+            assert_eq!(result, expected);
+            assert_eq!(result.reason(), reason);
+        }
+        let result = classified(Some(HeaderValue::from_bytes(b"Basic \xff").unwrap()));
+        assert_eq!(result, BasicCredentialsResult::InvalidHeader);
+        assert_eq!(result.reason(), "invalid_header");
+    }
+
+    #[test]
+    fn debug_names_every_variant_and_redacts_the_carriers() {
+        // A `{:?}` consumer — a log line, an `assert_eq!` failure — has
+        // to be able to see which classification it holds without the
+        // carried token appearing in the output.
+        for (value, expected) in [
+            (
+                BasicCredentialsResult::Bearer("s3cret".into()),
+                "Bearer(<redacted>)",
+            ),
+            (BasicCredentialsResult::Absent, "Absent"),
+            (BasicCredentialsResult::MalformedBase64, "MalformedBase64"),
+            (BasicCredentialsResult::MissingColon, "MissingColon"),
+            (BasicCredentialsResult::InvalidHeader, "InvalidHeader"),
+            (BasicCredentialsResult::UnknownScheme, "UnknownScheme"),
+        ] {
+            let rendered = format!("{value:?}");
+            assert_eq!(rendered, expected);
+            assert!(!rendered.contains("s3cret"));
+        }
+        let rendered = format!(
+            "{:?}",
+            BasicCredentialsResult::Ok {
+                username: "__token__".into(),
+                password: "s3cret".into(),
+            }
+        );
+        assert!(rendered.contains("__token__"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("s3cret"), "{rendered}");
+    }
+
+    #[test]
+    fn every_classification_names_itself_in_a_log() {
+        // Total over the enum, which is the point: a log site reaches
+        // this from a catch-all arm, so a variant with no label of its
+        // own would be reported under a neighbour's.
+        let encoded = base64::engine::general_purpose::STANDARD.encode("user:secret");
+        for (value, expected) in [
+            (None, "absent"),
+            (Some("Bearer   ".to_string()), "absent"),
+            (Some("Bearer tok".to_string()), "bearer_credential"),
+            (Some(format!("Basic {encoded}")), "basic_credential"),
+            (Some("Basic !!!".to_string()), "malformed_base64"),
+            (Some("Digest secret".to_string()), "unknown_scheme"),
+        ] {
+            let header = value
+                .as_deref()
+                .map(|value| HeaderValue::from_str(value).unwrap());
+            assert_eq!(classified(header).reason(), expected, "{value:?}");
+        }
+        let colonless = base64::engine::general_purpose::STANDARD.encode("useronly");
+        assert_eq!(
+            classified(Some(
+                HeaderValue::from_str(&format!("Basic {colonless}")).unwrap()
+            ))
+            .reason(),
+            "missing_colon"
+        );
+        assert_eq!(
+            classified(Some(HeaderValue::from_bytes(b"Basic \xff").unwrap())).reason(),
+            "invalid_header"
+        );
+    }
+
+    #[test]
+    fn accepted_carriers_preserve_the_token_without_debug_leakage() {
+        let basic = base64::engine::general_purpose::STANDARD.encode("user:secret-token");
+        let result = classified(Some(
+            HeaderValue::from_str(&format!("bAsIc  {basic}")).unwrap(),
+        ));
+        assert_eq!(
+            result,
+            BasicCredentialsResult::Ok {
+                username: "user".into(),
+                password: "secret-token".into()
+            }
+        );
+        assert!(!format!("{result:?}").contains("secret-token"));
+        let result = classified(Some(HeaderValue::from_static("bEaReR  secret-token")));
+        assert_eq!(
+            result,
+            BasicCredentialsResult::Bearer("secret-token".into())
+        );
+        assert!(!format!("{result:?}").contains("secret-token"));
+    }
 
     #[test]
     fn canonical_case_single_space_strips_to_the_credential() {
