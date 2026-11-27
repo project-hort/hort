@@ -506,13 +506,13 @@ pub(crate) async fn try_upstream_tarball_pull(
             // Part of the refusal, not cleanup after it: the bytes just
             // disproved the `dist.integrity` this packument declared, so
             // the packument has stopped being a cache entry. Drop every
-            // evictable copy of it (projection cache row + pull-dedup
-            // window record — see `evict_packument`) so the next reader
-            // resolves this package from upstream instead of inheriting
-            // the disproved document. A reader who then gets the same
-            // document from a still-lying upstream fails again, which is
-            // correct; failing against OUR stale copy is a different
-            // thing, and the only one we can stop.
+            // evictable copy of it (projection cache row, pull-dedup
+            // window record, and raw mirror — see `evict_packument`)
+            // so the next reader resolves this package from upstream
+            // instead of inheriting the disproved document. A reader who
+            // then gets the same document from a still-lying upstream
+            // fails again, which is correct; failing against OUR stale
+            // copy is a different thing, and the only one we can stop.
             //
             // The drop is per-PACKAGE because a packument is one
             // document: a single refuted `dist.integrity` disproves the
@@ -521,6 +521,7 @@ pub(crate) async fn try_upstream_tarball_pull(
             crate::packument::evict_packument(
                 ctx.ephemeral_evictable.as_ref(),
                 ctx.pull_dedup.as_ref(),
+                ctx.metadata_mirror.as_ref(),
                 repo.id,
                 mapping.id,
                 pkg,
@@ -1294,12 +1295,9 @@ mod tests {
     /// pull and then READING the cache, not by observing that an
     /// eviction call was made.
     ///
-    /// Both evictable rows are checked, because either one left behind
-    /// keeps the disproved document answerable: the projection cache row
-    /// (`npm_packument_proj:{mapping}:{name}`) and the pull-dedup
-    /// window's terminal `SucceededMetadata` record, which
-    /// `fetch_raw_with_cache` would otherwise write straight back into
-    /// the cache row.
+    /// All three copies are checked: the projection cache row, the
+    /// pull-dedup window's terminal record that can repopulate that row,
+    /// and the raw mirror that serves as the stale-while-error fallback.
     #[tokio::test]
     async fn refused_pull_leaves_no_evictable_copy_of_the_refuted_packument() {
         let (ctx, mocks) = build_mock_ctx(handle());
@@ -1309,6 +1307,34 @@ mod tests {
 
         let proj_key = format!("npm_packument_proj:{mapping_id}:express");
         let dedup_key = DedupKey::metadata("npm", repo.id, "/express");
+        let mirror_key = hort_domain::ports::metadata_mirror_store::mirror_key(
+            "npm",
+            &mapping_id.to_string(),
+            "express",
+        );
+
+        fetch_raw_with_cache(
+            ctx.upstream_resolver.as_ref(),
+            ctx.ephemeral_evictable.as_ref(),
+            ctx.upstream_proxy
+                .for_format(&crate::UPSTREAM_PROXY_FORMAT)
+                .as_ref(),
+            ctx.pull_dedup.as_ref(),
+            Some(ctx.metadata_mirror.as_ref()),
+            ctx.upstream_projector_version_object_max_bytes,
+            &repo,
+            "express",
+        )
+        .await
+        .expect("the refuted packument must be fetched before the mismatch");
+        assert!(
+            ctx.metadata_mirror
+                .get(&mirror_key)
+                .await
+                .expect("mirror read must succeed")
+                .is_some(),
+            "the raw packument must be mirrored before the refusal"
+        );
 
         let err = try_upstream_tarball_pull(&ctx, &repo, "express", "4.18.2", "express-4.18.2.tgz")
             .await
@@ -1336,6 +1362,14 @@ mod tests {
             "the pull-dedup window's terminal record for the refuted packument must be gone \
              too — it is served to every later caller for leader_lock_ttl with no upstream \
              call, which would re-populate the projection cache with the same disproved bytes"
+        );
+        assert!(
+            ctx.metadata_mirror
+                .get(&mirror_key)
+                .await
+                .expect("mirror read must succeed")
+                .is_none(),
+            "the raw packument must be gone from the stale-while-error mirror ({mirror_key})"
         );
     }
 
