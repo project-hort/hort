@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A proxied npm packument no longer advertises versions with missing or unusable
+  `dist.integrity`; their downloads were already refused, breaking installs that resolved to them (#383).
+
 ## [0.18.1] - 2026-11-27
 
 ### Breaking changes

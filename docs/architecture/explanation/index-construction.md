@@ -122,6 +122,13 @@ a download against names a version whose bytes hort refuses
 ([ADR 0006](../../adr/0006-mandatory-upstream-verification.md)), so
 advertising it breaks the rule this page opens with.
 
+Npm's proxy source makes the same decision for `dist.integrity`: a missing
+value, including a legacy `dist.shasum`-only entry, or an SRI without a
+usable SHA-512 component is a version the pull-through refuses. Both the
+pull and the source call `hort_formats::npm::parse_dist_integrity`, so a
+multi-algorithm SRI with a usable SHA-512 component remains advertised.
+The source leaves the cached packument projection intact for the pull path.
+
 Such an exclusion belongs to the format's **source**, and neither
 other stage can host it. A filter reads the `VersionEntry` spine with
 the per-format payload opaque to it — that opacity is what keeps the
@@ -150,7 +157,9 @@ The withheld count is reported as one aggregated `warn` per request
 naming the package, so an operator can see that an upstream is
 advertising versions hort will not serve. Per-version logging is
 wrong at this scale: one broken upstream document would emit a line
-per version of a large package.
+per version of a large package. Npm also includes these omissions in
+`hort_index_versions_filtered_total`; they never enter the `hort.held`
+diagnostic, which is reserved for temporary holds.
 
 ## The filter pipeline and its order
 
