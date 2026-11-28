@@ -1136,9 +1136,11 @@ jobs:
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
           echo "Pushed chart to oci://registry.hort.rs/hort-charts/hort-server:${VERSION} (${DIGEST})"
 
-      # Pin cosign to v2.x — identical rationale to publish-chart's ghcr
-      # flavor above: Flux discovers a chart signature only via the legacy
-      # sha256-<digest>.sig tag, which only cosign v2.x's default writes.
+      # No version pin here — the installer carries no `with:` block, so it
+      # installs the action's default. What actually produces the legacy
+      # .sig shape below is the explicit --new-bundle-format=false
+      # --registry-referrers-mode=legacy flags on the sign command, not this
+      # install step.
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -1153,6 +1155,26 @@ jobs:
             --registry-referrers-mode=legacy \
             "registry.hort.rs/hort-charts/hort-server@${DIGEST}"
           echo "Signed (keyless, legacy .sig) registry.hort.rs/hort-charts/hort-server@${DIGEST}"
+
+      # hort's own provenance discovery reads the OCI referrers surface, not
+      # the legacy .sig tag above (which is what Flux reads instead); the two
+      # coexist because they are stored differently — a referrer versus a tag.
+      - name: Sign chart with cosign (keyless, v0.3 bundle referrer for hort)
+        env:
+          DIGEST: ${{ steps.chart.outputs.digest }}
+          # COSIGN_EXPERIMENTAL is REQUIRED for the oci-1-1 referrers mode and
+          # is not optional hardening: cosign rejects the flag value outright
+          # without it — `invalid argument "oci-1-1" for
+          # "--registry-referrers-mode" flag: in order to use mode "oci-1-1",
+          # you must set COSIGN_EXPERIMENTAL=1` — which fails this job and so
+          # the whole chart publish. The legacy mode above needs no such gate.
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          cosign sign --yes \
+            --registry-referrers-mode=oci-1-1 \
+            "registry.hort.rs/hort-charts/hort-server@${DIGEST}"
+          echo "Signed (keyless, v0.3 bundle referrer) registry.hort.rs/hort-charts/hort-server@${DIGEST}"
 
   # ════════════════════════════════════════════════════════════════════════════
   # VERIFY-PUBLISHED: fail fast if a tag-triggered run did not actually
