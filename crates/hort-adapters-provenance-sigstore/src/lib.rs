@@ -83,10 +83,11 @@
 //!
 //! ## Rekor inclusion verification (closes sigstore-rs#285 for v0.3)
 //!
-//! The pinned `sigstore` 0.14 `Verifier::verify_digest` implements the Fulcio
-//! chain, SCT, signature, digest-binding, and cert-validity-window checks, but
-//! its Rekor **Merkle inclusion proof** + checkpoint/SET steps are upstream
-//! `TODO`s (`sigstore-rs#285`). This adapter closes that gap **offline** for
+//! `sigstore`'s `Verifier::verify_digest` implements the Fulcio chain, SCT,
+//! signature, digest-binding, and cert-validity-window checks, but its Rekor
+//! **Merkle inclusion proof** + checkpoint/SET steps are upstream `TODO`s
+//! (`sigstore-rs#285`) — still open as of the pinned release, re-checked
+//! whenever that pin moves. This adapter closes that gap **offline** for
 //! the Sigstore **v0.3** bundle format (ADR 0027): after `verify_digest`
 //! succeeds, [`inclusion::verify_inclusion`] reconstructs the public
 //! `rekor::models::InclusionProof` from the bundle's protobuf

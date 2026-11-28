@@ -8,7 +8,7 @@
 //! The Fulcio chain → trust root, embedded SCT, signature, and digest
 //! binding are `sigstore`'s `verify_digest`; the **Rekor Merkle inclusion
 //! proof + checkpoint signature** are verified by [`crate::inclusion`]
-//! immediately after `verify_digest` succeeds (sigstore 0.14 does not — see
+//! immediately after `verify_digest` succeeds (`sigstore` does not — see
 //! the crate-level "Rekor inclusion verification" note); the **identity
 //! decision** is the domain's exact-or-bounded-glob
 //! [`SignerIdentityPattern::matches`] applied to the observed `{issuer,
@@ -426,9 +426,10 @@ where
     let tlog_material = TlogInclusionMaterial::from_bundle(&bundle);
 
     // `verify_digest` finalizes this hasher and uses the result as BOTH the
-    // subject digest (compared against the bundle) and the prehash the
-    // signature is verified over (sigstore-0.14 `verifier.rs:127`). It must
-    // therefore be fed the artifact *preimage* so it finalizes to
+    // subject digest (compared against the bundle's in-toto subjects, or the
+    // tlog entry) and the prehash a message signature is verified over — the
+    // finalize happens in `sigstore`'s own `From<Sha256> for ArtifactDigest`.
+    // It must therefore be fed the artifact *preimage* so it finalizes to
     // `sha256(payload) == content_hash`; feeding the content-hash bytes
     // would finalize to `sha256(content_hash)` and could never reach
     // `Verified`. The caller guarantees `sha256(payload) == content_hash`
@@ -444,7 +445,7 @@ where
             // 4) Fulcio chain / SCT / signature / digest-binding passed.
             //    Now verify — fully offline — the Rekor Merkle inclusion
             //    proof + checkpoint signature against the pinned trust
-            //    root's Rekor key (sigstore 0.14's `verify_digest` does
+            //    root's Rekor key (`sigstore`'s own `verify_digest` does
             //    NOT do this; sigstore-rs#285). A bundle whose tlog entry
             //    is not provably in the log can never reach `Verified`.
             //    No extraction / conversion / crypto failure here can
