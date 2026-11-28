@@ -178,7 +178,7 @@ the result instead.
 | reqwest | 0.13.5 | MIT | https://github.com/seanmonstar/reqwest |
 | md-5 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
 | sha1 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
-| sha2 | 0.11.1 | MIT | https://github.com/RustCrypto/hashes |
+| sha2 | 0.11.2 | MIT | https://github.com/RustCrypto/hashes |
 | digest | 0.10.7 | MIT | https://github.com/RustCrypto/traits |
 | hmac | 0.12.1 | MIT | https://github.com/RustCrypto/MACs |
 | hmac | 0.13.0 | MIT | https://github.com/RustCrypto/MACs |
@@ -278,7 +278,7 @@ the result instead.
 | elliptic-curve | 0.14.1 | MIT | https://github.com/RustCrypto/traits |
 | p256 | 0.14.0 | MIT | https://github.com/RustCrypto/elliptic-curves |
 | password-hash | 0.6.1 | MIT | https://github.com/RustCrypto/traits |
-| const-oid | 0.10.2 | MIT | https://github.com/RustCrypto/formats |
+| const-oid | 0.10.3 | MIT | https://github.com/RustCrypto/formats |
 | der | 0.8.1 | MIT | https://github.com/RustCrypto/formats |
 | pkcs8 | 0.11.0 | MIT | https://github.com/RustCrypto/formats |
 | metrics-exporter-prometheus | 0.18.3 | MIT | https://github.com/metrics-rs/metrics |
@@ -330,9 +330,9 @@ the result instead.
 | is_terminal_polyfill | 1.70.2 | MIT | https://github.com/polyfill-rs/is_terminal_polyfill |
 | once_cell_polyfill | 1.70.2 | MIT | https://github.com/polyfill-rs/once_cell_polyfill |
 | serde_spanned | 1.1.3 | MIT | https://github.com/toml-rs/toml |
-| toml | 1.2.2+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
+| toml | 1.2.3+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
-| toml_parser | 1.1.6+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
+| toml_parser | 1.1.7+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT | https://github.com/toml-rs/toml |
 | num-conv | 0.2.1 | MIT | https://github.com/jhpratt/num-conv |
 | time-core | 0.1.8 | MIT | https://github.com/time-rs/time |
@@ -493,7 +493,7 @@ the result instead.
 | jiff | 0.2.24 | MIT | https://github.com/BurntSushi/jiff |
 | memchr | 2.8.0 | MIT | https://github.com/BurntSushi/memchr |
 | ucd-trie | 0.1.7 | MIT | https://github.com/BurntSushi/ucd-generate |
-| walkdir | 2.5.0 | MIT | https://github.com/BurntSushi/walkdir |
+| walkdir | 2.5.1 | MIT | https://github.com/BurntSushi/walkdir |
 | nix | 0.31.3 | MIT | https://github.com/nix-rust/nix |
 | strsim | 0.11.1 | MIT | https://github.com/rapidfuzz/strsim-rs |
 | raw-cpuid | 11.6.0 | MIT | https://github.com/gz/rust-cpuid |
@@ -8816,7 +8816,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### sha2 0.11.1 — MIT
+### sha2 0.11.2 — MIT
 
 Repository: https://github.com/RustCrypto/hashes
 
@@ -12088,7 +12088,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### const-oid 0.10.2 — MIT
+### const-oid 0.10.3 — MIT
 
 Repository: https://github.com/RustCrypto/formats
 
@@ -13675,7 +13675,7 @@ SOFTWARE.
 
 ```
 
-### toml 1.2.2+spec-1.1.0 — MIT
+### toml 1.2.3+spec-1.1.0 — MIT
 
 Repository: https://github.com/toml-rs/toml
 
@@ -13729,7 +13729,7 @@ SOFTWARE.
 
 ```
 
-### toml_parser 1.1.6+spec-1.1.0 — MIT
+### toml_parser 1.1.7+spec-1.1.0 — MIT
 
 Repository: https://github.com/toml-rs/toml
 
@@ -18348,7 +18348,7 @@ THE SOFTWARE.
 
 ```
 
-### walkdir 2.5.0 — MIT
+### walkdir 2.5.1 — MIT
 
 Repository: https://github.com/BurntSushi/walkdir
 
