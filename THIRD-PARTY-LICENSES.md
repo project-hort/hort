@@ -25,7 +25,7 @@ the result instead.
 | prost-types | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | ring | 0.17.14 | Apache-2.0 | https://github.com/briansmith/ring |
-| async-nats | 0.52.0 | Apache-2.0 | https://github.com/nats-io/nats.rs |
+| async-nats | 0.53.0 | Apache-2.0 | https://github.com/nats-io/nats.rs |
 | aws-lc-sys | 0.47.0 | Apache-2.0 | https://github.com/aws/aws-lc-rs |
 | blake3 | 1.8.8 | Apache-2.0 | https://github.com/BLAKE3-team/BLAKE3 |
 | constant_time_eq | 0.6.2 | Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
@@ -121,7 +121,7 @@ the result instead.
 | tiny_http | 0.12.0 | MIT | https://github.com/tiny-http/tiny-http |
 | float-cmp | 0.10.0 | MIT | https://github.com/mikedilger/float-cmp |
 | flate2 | 1.1.11 | MIT | https://github.com/rust-lang/flate2-rs |
-| hyper | 1.12.0 | MIT | https://github.com/hyperium/hyper |
+| hyper | 1.13.0 | MIT | https://github.com/hyperium/hyper |
 | unicase | 2.9.0 | MIT | https://github.com/seanmonstar/unicase |
 | either | 1.15.0 | MIT | https://github.com/rayon-rs/either |
 | itertools | 0.10.5 | MIT | https://github.com/rust-itertools/itertools |
@@ -225,7 +225,7 @@ the result instead.
 | rand_core | 0.10.1 | MIT | https://github.com/rust-random/rand_core |
 | zeroize | 1.9.2 | MIT | https://github.com/RustCrypto/utils |
 | getrandom | 0.4.2 | MIT | https://github.com/rust-random/getrandom |
-| postcard | 1.1.3 | MIT | https://github.com/jamesmunns/postcard |
+| postcard | 1.2.0 | MIT | https://github.com/jamesmunns/postcard |
 | slab | 0.4.12 | MIT | https://github.com/tokio-rs/slab |
 | sharded-slab | 0.1.7 | MIT | https://github.com/hawkw/sharded-slab |
 | matchers | 0.2.0 | MIT | https://github.com/hawkw/matchers |
@@ -318,8 +318,8 @@ the result instead.
 | anstyle-query | 1.1.5 | MIT | https://github.com/rust-cli/anstyle.git |
 | anstyle-wincon | 3.0.11 | MIT | https://github.com/rust-cli/anstyle.git |
 | anstyle | 1.0.14 | MIT | https://github.com/rust-cli/anstyle.git |
-| clap | 4.6.9 | MIT | https://github.com/clap-rs/clap |
-| clap_builder | 4.6.7 | MIT | https://github.com/clap-rs/clap |
+| clap | 4.6.10 | MIT | https://github.com/clap-rs/clap |
+| clap_builder | 4.6.10 | MIT | https://github.com/clap-rs/clap |
 | clap_complete | 4.6.12 | MIT | https://github.com/clap-rs/clap |
 | clap_derive | 4.6.9 | MIT | https://github.com/clap-rs/clap |
 | clap_lex | 1.1.0 | MIT | https://github.com/clap-rs/clap |
@@ -381,7 +381,7 @@ the result instead.
 | chrono | 0.4.45 | MIT | https://github.com/chronotope/chrono |
 | governor | 0.10.4 | MIT | https://github.com/boinkor-net/governor.git |
 | granit-parser | 0.0.7 | MIT | https://github.com/bourumir-wyngs/granit-parser |
-| granit-parser | 2.1.0 | MIT | https://github.com/bourumir-wyngs/granit-parser |
+| granit-parser | 2.2.0 | MIT | https://github.com/bourumir-wyngs/granit-parser |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
 | objc2-app-kit | 0.3.2 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-core-foundation | 0.3.2 | MIT | https://github.com/madsmtm/objc2 |
@@ -452,7 +452,7 @@ the result instead.
 | rustversion | 1.0.22 | MIT | https://github.com/dtolnay/rustversion |
 | semver | 1.0.28 | MIT | https://github.com/dtolnay/semver |
 | serde-saphyr | 0.0.29 | MIT | https://github.com/bourumir-wyngs/serde-saphyr |
-| serde-saphyr | 2.1.1 | MIT | https://github.com/bourumir-wyngs/serde-saphyr |
+| serde-saphyr | 2.2.0 | MIT | https://github.com/bourumir-wyngs/serde-saphyr |
 | serde | 1.0.229 | MIT | https://github.com/serde-rs/serde |
 | serde_core | 1.0.229 | MIT | https://github.com/serde-rs/serde |
 | serde_derive | 1.0.229 | MIT | https://github.com/serde-rs/serde |
@@ -476,7 +476,7 @@ the result instead.
 | spin | 0.10.1 | MIT | https://github.com/mvdnes/spin-rs.git |
 | spin | 0.9.9 | MIT | https://github.com/mvdnes/spin-rs.git |
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
-| zip | 9.3.0 | MIT | https://github.com/zip-rs/zip2 |
+| zip | 9.9.0 | MIT | https://github.com/zip-rs/zip2 |
 | typenum | 1.20.0 | MIT | https://github.com/paholg/typenum |
 | endian-type | 0.1.2 | MIT | https://github.com/Lolirofle/endian-type.git |
 | base64 | 0.21.7 | MIT | https://github.com/marshallpierce/rust-base64 |
@@ -3134,7 +3134,7 @@ limitations under the License.
 
 ```
 
-### async-nats 0.52.0 — Apache-2.0
+### async-nats 0.53.0 — Apache-2.0
 
 Repository: https://github.com/nats-io/nats.rs
 
@@ -6975,7 +6975,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### hyper 1.12.0 — MIT
+### hyper 1.13.0 — MIT
 
 Repository: https://github.com/hyperium/hyper
 
@@ -10343,7 +10343,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### postcard 1.1.3 — MIT
+### postcard 1.2.0 — MIT
 
 Repository: https://github.com/jamesmunns/postcard
 
@@ -13327,7 +13327,7 @@ SOFTWARE.
 
 ```
 
-### clap 4.6.9 — MIT
+### clap 4.6.10 — MIT
 
 Repository: https://github.com/clap-rs/clap
 
@@ -13354,7 +13354,7 @@ SOFTWARE.
 
 ```
 
-### clap_builder 4.6.7 — MIT
+### clap_builder 4.6.10 — MIT
 
 Repository: https://github.com/clap-rs/clap
 
@@ -15092,7 +15092,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ```
 
-### granit-parser 2.1.0 — MIT
+### granit-parser 2.2.0 — MIT
 
 Repository: https://github.com/bourumir-wyngs/granit-parser
 
@@ -17123,7 +17123,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### serde-saphyr 2.1.1 — MIT
+### serde-saphyr 2.2.0 — MIT
 
 Repository: https://github.com/bourumir-wyngs/serde-saphyr
 
@@ -17836,7 +17836,7 @@ SOFTWARE.
 
 ```
 
-### zip 9.3.0 — MIT
+### zip 9.9.0 — MIT
 
 Repository: https://github.com/zip-rs/zip2
 
