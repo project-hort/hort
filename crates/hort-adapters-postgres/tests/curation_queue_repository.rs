@@ -34,6 +34,7 @@ use hort_adapters_postgres::curation_queue_repository::PgCurationQueueRepository
 use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::entities::scan_policy::SeverityThreshold;
+use hort_domain::policy::DefaultPolicy;
 use hort_domain::ports::curation_queue_repository::{CurationQueueFilter, CurationQueueRepository};
 
 /// Connect via per-test isolation, run all migrations cleanly.
@@ -394,6 +395,83 @@ async fn list_queue_returns_quarantined_artifact_with_findings() {
     assert_eq!(row.quarantine_deadline, Some(expected_deadline));
 
     cleanup_repo(&pool, repo_id).await;
+}
+
+#[tokio::test]
+#[serial(hort_pg_db)]
+async fn list_queue_defaults_only_when_policy_is_absent() {
+    let Some(pool) = maybe_pool().await else {
+        return;
+    };
+    let no_policy_repo = seed_repo(&pool, "npm").await;
+    let policy_repo = seed_repo(&pool, "pypi").await;
+    let zero_policy_repo = seed_repo(&pool, "cargo").await;
+    seed_repo_scoped_policy(&pool, policy_repo, 7_200).await;
+    seed_repo_scoped_policy(&pool, zero_policy_repo, 0).await;
+
+    let anchor = truncate_us(Utc::now());
+    let default_id = seed_artifact(
+        &pool,
+        no_policy_repo,
+        "default",
+        "1.0",
+        Some("rejected"),
+        anchor,
+        Some(anchor),
+    )
+    .await;
+    let no_anchor_id = seed_artifact(
+        &pool,
+        no_policy_repo,
+        "no-anchor",
+        "1.0",
+        Some("rejected"),
+        anchor,
+        None,
+    )
+    .await;
+    let policy_id = seed_artifact(
+        &pool,
+        policy_repo,
+        "policy",
+        "1.0",
+        Some("rejected"),
+        anchor,
+        Some(anchor),
+    )
+    .await;
+    let zero_id = seed_artifact(
+        &pool,
+        zero_policy_repo,
+        "zero",
+        "1.0",
+        Some("rejected"),
+        anchor,
+        Some(anchor),
+    )
+    .await;
+
+    let rows = PgCurationQueueRepository::new(pool.clone())
+        .list_queue(CurationQueueFilter::default())
+        .await
+        .expect("list queue across repositories");
+    let deadline_for = |id| {
+        rows.iter()
+            .find(|row| row.artifact_id == id)
+            .expect("seeded row in queue")
+            .quarantine_deadline
+    };
+    assert_eq!(
+        deadline_for(default_id),
+        Some(anchor + Duration::seconds(DefaultPolicy::quarantine_duration_secs()))
+    );
+    assert_eq!(deadline_for(no_anchor_id), None);
+    assert_eq!(deadline_for(policy_id), Some(anchor + Duration::hours(2)));
+    assert_eq!(deadline_for(zero_id), Some(anchor));
+
+    cleanup_repo(&pool, no_policy_repo).await;
+    cleanup_repo(&pool, policy_repo).await;
+    cleanup_repo(&pool, zero_policy_repo).await;
 }
 
 // ---------------------------------------------------------------------------

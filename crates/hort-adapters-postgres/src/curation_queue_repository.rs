@@ -9,9 +9,9 @@
 //! The queue can span repositories whose
 //! `ScanPolicy.quarantine_duration_secs` differ; the deadline must
 //! therefore be resolved **per row, in SQL**. The adapter joins to the
-//! `policy_projections` view with the same precedence
-//! `quarantine_release_candidates` uses (repo-scoped non-archived >
-//! global non-archived; no operator policy ⇒ no deadline). The deadline
+//! `policy_projections` view with repo-scoped non-archived > global
+//! non-archived > [`DefaultPolicy`](hort_domain::policy::DefaultPolicy).
+//! An absent anchor still yields no deadline. The deadline
 //! expression `window_start + duration * INTERVAL '1 second'` mirrors
 //! [`effective_quarantine_deadline`](hort_domain::policy::effective_quarantine_deadline).
 //! The use case does NOT pre-resolve a duration parameter (single query
@@ -158,6 +158,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::entities::scan_policy::SeverityThreshold;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::RejectionReason;
+use hort_domain::policy::DefaultPolicy;
 use hort_domain::ports::curation_queue_repository::{
     CurationQueueEntry, CurationQueueFilter, CurationQueueRepository,
 };
@@ -192,9 +193,8 @@ impl PgCurationQueueRepository {
 /// variant.
 ///
 /// - The `effective_policy_duration` CTE resolves
-///   `quarantine_duration_secs` per repo using the same precedence
-///   `quarantine_release_candidates` uses (repo-scoped > global; no
-///   policy => NULL => no deadline).
+///   `quarantine_duration_secs` per repo using repo-scoped > global >
+///   default precedence. An absent anchor still produces no deadline.
 /// - The LATERAL `events` lookup pulls the latest `ArtifactRejected`
 ///   event for the artifact's stream and extracts the `rejected_by`
 ///   discriminator via a `CASE` expression that handles BOTH the
@@ -211,7 +211,7 @@ impl PgCurationQueueRepository {
 ///   or no tags (see the module docs).
 /// - `$1` = optional repository_id, `$2` = optional status text,
 ///   `$3` = optional rejection_reason_kind, `$4` = limit i64,
-///   `$5` = optional artifact_id.
+///   `$5` = optional artifact_id, `$6` = default quarantine duration.
 /// - `$1` and `$5` are a conjunction, not alternatives: a mismatched
 ///   pair (an artifact that is not in the named repository) returns
 ///   empty. There is no precedence rule and no silent widening.
@@ -219,7 +219,7 @@ const QUEUE_SQL: &str = r#"
                 WITH effective_policy_duration AS (
                     -- Per-repo effective quarantine duration. Repo-scoped
                     -- non-archived policy beats global non-archived; an
-                    -- unmatched repo gets NULL (no deadline computed).
+                    -- unmatched repo uses the bound default duration.
                     SELECT
                         a.repository_id AS repository_id,
                         COALESCE(
@@ -233,7 +233,8 @@ const QUEUE_SQL: &str = r#"
                              FROM policy_projections pp
                              WHERE pp.archived = false
                                AND pp.scope ? 'Global'
-                             LIMIT 1)
+                             LIMIT 1),
+                            $6::bigint
                         ) AS duration_secs
                     FROM (SELECT DISTINCT repository_id FROM artifacts
                           WHERE quarantine_status IN ('quarantined','rejected','scan_indeterminate')
@@ -409,6 +410,7 @@ impl CurationQueueRepository for PgCurationQueueRepository {
                 .bind(filter.rejection_reason_kind.as_deref())
                 .bind(i64::from(limit))
                 .bind(filter.artifact_id)
+                .bind(DefaultPolicy::quarantine_duration_secs())
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|e| DomainError::Invariant(format!("curation_queue_repo list: {e}")))?;

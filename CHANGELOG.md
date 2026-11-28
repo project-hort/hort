@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Re-evaluating a rejected artifact without a scan policy now preserves its default
+  observation window, and the curation queue shows the corresponding deadline (#383).
+
 - A proxied npm packument no longer advertises versions with missing or unusable
   `dist.integrity`; their downloads were already refused, breaking installs that resolved to them (#383).
 
