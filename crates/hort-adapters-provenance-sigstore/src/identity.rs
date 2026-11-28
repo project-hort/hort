@@ -63,7 +63,10 @@ pub(crate) fn observed_identity(
 /// issuer URL as a **raw string** in `extn_value` (no DER wrapping) — the
 /// same decode `sigstore`'s `OIDCIssuer` policy uses.
 fn extract_issuer(cert: &Certificate) -> Option<String> {
-    let extensions = cert.tbs_certificate.extensions.as_deref().unwrap_or(&[]);
+    let extensions = cert
+        .tbs_certificate()
+        .extensions()
+        .map_or(&[][..], |exts| exts.as_slice());
     let mut matching = extensions
         .iter()
         .filter(|ext| ext.extn_id == OIDC_ISSUER_OID);
@@ -85,7 +88,7 @@ fn extract_issuer(cert: &Certificate) -> Option<String> {
 /// Read the first usable SAN value (URI, then email, then Sigstore
 /// other-name). Mirrors the `sigstore` `Identity` policy's SAN parsing.
 fn extract_san(cert: &Certificate) -> Option<String> {
-    let (_crit, san): (bool, SubjectAltName) = match cert.tbs_certificate.get() {
+    let (_crit, san): (bool, SubjectAltName) = match cert.tbs_certificate().get_extension() {
         Ok(Some(result)) => result,
         _ => return None,
     };

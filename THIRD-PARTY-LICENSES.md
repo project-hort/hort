@@ -20,7 +20,7 @@ the result instead.
 | ring | 0.17.14 | Apache-2.0 | https://github.com/briansmith/ring |
 | zopfli | 0.8.3 | Apache-2.0 | https://github.com/zopfli-rs/zopfli |
 | sketches-ddsketch | 0.3.1 | Apache-2.0 | https://github.com/mheffner/rust-sketches-ddsketch |
-| sigstore | 0.14.0 | Apache-2.0 | https://github.com/sigstore/sigstore-rs |
+| sigstore | 0.15.1 | Apache-2.0 | https://github.com/sigstore/sigstore-rs |
 | prost-derive | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost-types | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
@@ -81,7 +81,6 @@ the result instead.
 | sqlx-macros | 0.9.1 | MIT | https://github.com/launchbadge/sqlx |
 | sqlx-postgres | 0.9.1 | MIT | https://github.com/launchbadge/sqlx |
 | sqlx | 0.9.1 | MIT | https://github.com/launchbadge/sqlx |
-| sha1 | 0.10.6 | MIT | https://github.com/RustCrypto/hashes |
 | sha2 | 0.10.9 | MIT | https://github.com/RustCrypto/hashes |
 | lazy_static | 1.5.0 | MIT | https://github.com/rust-lang-nursery/lazy-static.rs |
 | core-foundation-sys | 0.8.7 | MIT | https://github.com/servo/core-foundation-rs |
@@ -183,7 +182,6 @@ the result instead.
 | digest | 0.10.7 | MIT | https://github.com/RustCrypto/traits |
 | hmac | 0.12.1 | MIT | https://github.com/RustCrypto/MACs |
 | hmac | 0.13.0 | MIT | https://github.com/RustCrypto/MACs |
-| pbkdf2 | 0.12.2 | MIT | https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2 |
 | pbkdf2 | 0.13.0 | MIT | https://github.com/RustCrypto/password-hashes |
 | fnv | 1.0.7 | MIT | https://github.com/servo/rust-fnv |
 | stable_deref_trait | 1.2.1 | MIT | https://github.com/storyyeller/stable_deref_trait |
@@ -197,7 +195,6 @@ the result instead.
 | cookie-factory | 0.3.2 | MIT | https://github.com/rust-bakery/cookie-factory |
 | digest | 0.11.3 | MIT | https://github.com/RustCrypto/traits |
 | blake2 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
-| aes | 0.8.4 | MIT | https://github.com/RustCrypto/block-ciphers |
 | bytes | 1.12.2 | MIT | https://github.com/tokio-rs/bytes |
 | rand_xoshiro | 0.7.0 | MIT | https://github.com/rust-random/rngs |
 | smallvec | 1.15.1 | MIT | https://github.com/servo/rust-smallvec |
@@ -205,17 +202,19 @@ the result instead.
 | directories | 6.0.0 | MIT | https://github.com/soc/directories-rs |
 | want | 0.3.2 | MIT | https://github.com/seanmonstar/want |
 | block-buffer | 0.10.4 | MIT | https://github.com/RustCrypto/utils |
-| block-padding | 0.3.3 | MIT | https://github.com/RustCrypto/utils |
 | dirs-sys | 0.5.0 | MIT | https://github.com/dirs-dev/dirs-sys-rs |
 | ecdsa | 0.16.9 | MIT | https://github.com/RustCrypto/signatures/tree/master/ecdsa |
 | rfc6979 | 0.4.0 | MIT | https://github.com/RustCrypto/signatures/tree/master/rfc6979 |
-| cbc | 0.1.2 | MIT | https://github.com/RustCrypto/block-modes |
+| cbc | 0.2.1 | MIT | https://github.com/RustCrypto/block-modes |
+| ctr | 0.10.1 | MIT | https://github.com/RustCrypto/block-modes |
 | ed25519 | 2.2.3 | MIT | https://github.com/RustCrypto/signatures/tree/master/ed25519 |
 | signature | 2.2.0 | MIT | https://github.com/RustCrypto/traits/tree/master/signature |
 | try-lock | 0.2.5 | MIT | https://github.com/seanmonstar/try-lock |
 | opaque-debug | 0.3.1 | MIT | https://github.com/RustCrypto/utils |
+| aes | 0.9.4 | MIT | https://github.com/RustCrypto/block-ciphers |
 | getrandom | 0.2.17 | MIT | https://github.com/rust-random/getrandom |
 | block-buffer | 0.12.0 | MIT | https://github.com/RustCrypto/utils |
+| block-padding | 0.4.2 | MIT | https://github.com/RustCrypto/utils |
 | hex-literal | 1.1.0 | MIT | https://github.com/RustCrypto/utils |
 | getrandom | 0.3.4 | MIT | https://github.com/rust-random/getrandom |
 | ecdsa | 0.17.0 | MIT | https://github.com/RustCrypto/signatures |
@@ -253,17 +252,21 @@ the result instead.
 | tower-http | 0.7.1 | MIT | https://github.com/tower-rs/tower-http |
 | crypto_secretbox | 0.1.1 | MIT | https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox |
 | http-body | 1.0.1 | MIT | https://github.com/hyperium/http-body |
+| universal-hash | 0.6.1 | MIT | https://github.com/RustCrypto/traits |
 | http-body-util | 0.1.3 | MIT | https://github.com/hyperium/http-body |
+| aes-gcm | 0.11.1 | MIT | https://github.com/RustCrypto/AEADs |
 | chacha20 | 0.10.2 | MIT | https://github.com/RustCrypto/stream-ciphers |
+| ghash | 0.6.0 | MIT | https://github.com/RustCrypto/universal-hashes |
+| polyval | 0.7.3 | MIT | https://github.com/RustCrypto/universal-hashes |
 | zeroize_derive | 1.5.0 | MIT | https://github.com/RustCrypto/utils |
 | salsa20 | 0.11.0 | MIT | https://github.com/RustCrypto/stream-ciphers |
+| aead | 0.6.1 | MIT | https://github.com/RustCrypto/traits |
 | iana-time-zone | 0.1.65 | MIT | https://github.com/strawlab/iana-time-zone |
 | tls_codec | 0.4.2 | MIT | https://github.com/RustCrypto/formats |
 | tls_codec_derive | 0.4.2 | MIT | https://github.com/RustCrypto/formats |
 | p384 | 0.13.1 | MIT | https://github.com/RustCrypto/elliptic-curves/tree/master/p384 |
 | elliptic-curve | 0.13.8 | MIT | https://github.com/RustCrypto/traits/tree/master/elliptic-curve |
 | const-oid | 0.9.6 | MIT | https://github.com/RustCrypto/formats/tree/master/const-oid |
-| der_derive | 0.7.3 | MIT | https://github.com/RustCrypto/formats/tree/master/der/derive |
 | p256 | 0.13.2 | MIT | https://github.com/RustCrypto/elliptic-curves/tree/master/p256 |
 | primeorder | 0.13.6 | MIT | https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder |
 | primeorder | 0.14.0 | MIT | https://github.com/RustCrypto/elliptic-curves |
@@ -271,6 +274,7 @@ the result instead.
 | pkcs8 | 0.10.2 | MIT | https://github.com/RustCrypto/formats/tree/master/pkcs8 |
 | cpufeatures | 0.2.17 | MIT | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.0 | MIT | https://github.com/RustCrypto/utils |
+| der_derive | 0.8.0 | MIT | https://github.com/RustCrypto/formats |
 | elliptic-curve | 0.14.1 | MIT | https://github.com/RustCrypto/traits |
 | p256 | 0.14.0 | MIT | https://github.com/RustCrypto/elliptic-curves |
 | password-hash | 0.6.1 | MIT | https://github.com/RustCrypto/traits |
@@ -283,17 +287,16 @@ the result instead.
 | crypto-common | 0.1.7 | MIT | https://github.com/RustCrypto/traits |
 | crypto-bigint | 0.5.5 | MIT | https://github.com/RustCrypto/crypto-bigint |
 | pem-rfc7468 | 0.7.0 | MIT | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
-| x509-cert | 0.2.5 | MIT | https://github.com/RustCrypto/formats/tree/master/x509-cert |
 | sec1 | 0.7.3 | MIT | https://github.com/RustCrypto/formats/tree/master/sec1 |
 | pkcs1 | 0.7.5 | MIT | https://github.com/RustCrypto/formats/tree/master/pkcs1 |
-| pkcs5 | 0.7.1 | MIT | https://github.com/RustCrypto/formats/tree/master/pkcs5 |
-| scrypt | 0.11.0 | MIT | https://github.com/RustCrypto/password-hashes/tree/master/scrypt |
 | spki | 0.7.3 | MIT | https://github.com/RustCrypto/formats/tree/master/spki |
 | pem-rfc7468 | 1.0.0 | MIT | https://github.com/RustCrypto/formats |
+| x509-cert | 0.3.1 | MIT | https://github.com/RustCrypto/formats |
 | crypto-common | 0.2.2 | MIT | https://github.com/RustCrypto/traits |
 | argon2 | 0.6.0 | MIT | https://github.com/RustCrypto/password-hashes |
 | crypto-bigint | 0.7.11 | MIT | https://github.com/RustCrypto/crypto-bigint |
 | phc | 0.6.1 | MIT | https://github.com/RustCrypto/formats |
+| pkcs5 | 0.8.1 | MIT | https://github.com/RustCrypto/formats |
 | scrypt | 0.12.0 | MIT | https://github.com/RustCrypto/password-hashes |
 | sec1 | 0.8.1 | MIT | https://github.com/RustCrypto/formats |
 | spki | 0.8.0 | MIT | https://github.com/RustCrypto/formats |
@@ -414,8 +417,8 @@ the result instead.
 | ident_case | 1.0.1 | MIT | https://github.com/TedDriggs/ident_case |
 | unscanny | 0.1.0 | MIT | https://github.com/typst/unscanny |
 | olpc-cjson | 0.1.4 | MIT | https://github.com/awslabs/tough |
-| tough | 0.22.0 | MIT | https://github.com/awslabs/tough |
-| serde_json_canonicalizer | 0.3.2 | MIT | https://github.com/evik42/serde-json-canonicalizer |
+| tough | 0.24.0 | MIT | https://github.com/awslabs/tough |
+| serde_json_canonicalizer | 0.4.1 | MIT | https://github.com/evik42/serde-json-canonicalizer |
 | jsonpath-rust | 1.0.4 | MIT | https://github.com/besok/jsonpath-rust |
 | async-recursion | 1.1.1 | MIT | https://github.com/dcchut/async-recursion |
 | rsa | 0.9.10 | MIT | https://github.com/RustCrypto/RSA |
@@ -485,6 +488,8 @@ the result instead.
 | byteorder | 1.5.0 | MIT | https://github.com/BurntSushi/byteorder |
 | encoding_rs_io | 0.1.7 | MIT | https://github.com/BurntSushi/encoding_rs_io |
 | globset | 0.4.18 | MIT | https://github.com/BurntSushi/ripgrep/tree/master/crates/globset |
+| jiff-tzdb-platform | 0.1.3 | MIT | https://github.com/BurntSushi/jiff |
+| jiff-tzdb | 0.1.8 | MIT | https://github.com/BurntSushi/jiff |
 | jiff | 0.2.24 | MIT | https://github.com/BurntSushi/jiff |
 | memchr | 2.8.0 | MIT | https://github.com/BurntSushi/memchr |
 | ucd-trie | 0.1.7 | MIT | https://github.com/BurntSushi/ucd-generate |
@@ -505,6 +510,7 @@ the result instead.
 | derive_more | 2.1.1 | MIT | https://github.com/JelteF/derive_more |
 | hdrhistogram | 7.5.4 | MIT | https://github.com/HdrHistogram/HdrHistogram_rust.git |
 | pem | 3.0.6 | MIT | https://github.com/jcreekmore/pem-rs.git |
+| pem | 4.0.0 | MIT | https://github.com/jcreekmore/pem-rs.git |
 | hyper-timeout | 0.5.2 | MIT | https://github.com/hjr3/hyper-timeout |
 | same-file | 1.0.6 | MIT | https://github.com/BurntSushi/same-file |
 | winapi-util | 0.1.11 | MIT | https://github.com/BurntSushi/winapi-util |
@@ -2090,7 +2096,7 @@ Repository: https://github.com/mheffner/rust-sketches-ddsketch
 
 ```
 
-### sigstore 0.14.0 — Apache-2.0
+### sigstore 0.15.1 — Apache-2.0
 
 Repository: https://github.com/sigstore/sigstore-rs
 
@@ -5674,41 +5680,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### sha1 0.10.6 — MIT
-
-Repository: https://github.com/RustCrypto/hashes
-
-```text
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2016 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### sha2 0.10.9 — MIT
 
 Repository: https://github.com/RustCrypto/hashes
@@ -8980,40 +8951,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### pbkdf2 0.12.2 — MIT
-
-Repository: https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2
-
-```text
-Copyright (c) 2017 Artyom Pavlov
-Copyright (c) 2018-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### pbkdf2 0.13.0 — MIT
 
 Repository: https://github.com/RustCrypto/password-hashes
@@ -9435,39 +9372,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### aes 0.8.4 — MIT
-
-Repository: https://github.com/RustCrypto/block-ciphers
-
-```text
-Copyright (c) 2018 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### bytes 1.12.2 — MIT
 
 Repository: https://github.com/tokio-rs/bytes
@@ -9688,39 +9592,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### block-padding 0.3.3 — MIT
-
-Repository: https://github.com/RustCrypto/utils
-
-```text
-Copyright (c) 2018-2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### dirs-sys 0.5.0 — MIT
 
 Repository: https://github.com/dirs-dev/dirs-sys-rs
@@ -9814,7 +9685,41 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### cbc 0.1.2 — MIT
+### cbc 0.2.1 — MIT
+
+Repository: https://github.com/RustCrypto/block-modes
+
+```text
+Copyright (c) 2018-2022 RustCrypto Developers
+Copyright (c) 2018 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### ctr 0.10.1 — MIT
 
 Repository: https://github.com/RustCrypto/block-modes
 
@@ -9976,6 +9881,40 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
+### aes 0.9.4 — MIT
+
+Repository: https://github.com/RustCrypto/block-ciphers
+
+```text
+Copyright (c) 2018-2024 The RustCrypto Project Developers
+Copyright (c) 2018 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
 ### getrandom 0.2.17 — MIT
 
 Repository: https://github.com/rust-random/getrandom
@@ -10011,6 +9950,39 @@ DEALINGS IN THE SOFTWARE.
 ```
 
 ### block-buffer 0.12.0 — MIT
+
+Repository: https://github.com/RustCrypto/utils
+
+```text
+Copyright (c) 2018-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### block-padding 0.4.2 — MIT
 
 Repository: https://github.com/RustCrypto/utils
 
@@ -11256,6 +11228,39 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
+### universal-hash 0.6.1 — MIT
+
+Repository: https://github.com/RustCrypto/traits
+
+```text
+Copyright (c) 2019-2025 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
 ### http-body-util 0.1.3 — MIT
 
 Repository: https://github.com/hyperium/http-body
@@ -11289,9 +11294,108 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
+### aes-gcm 0.11.1 — MIT
+
+Repository: https://github.com/RustCrypto/AEADs
+
+```text
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
 ### chacha20 0.10.2 — MIT
 
 Repository: https://github.com/RustCrypto/stream-ciphers
+
+```text
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### ghash 0.6.0 — MIT
+
+Repository: https://github.com/RustCrypto/universal-hashes
+
+```text
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### polyval 0.7.3 — MIT
+
+Repository: https://github.com/RustCrypto/universal-hashes
 
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -11362,6 +11466,40 @@ Repository: https://github.com/RustCrypto/stream-ciphers
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
 Copyright (c) 2019 Eric McCorkle
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### aead 0.6.1 — MIT
+
+Repository: https://github.com/RustCrypto/traits
+
+```text
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+Copyright (c) 2019 MobileCoin, LLC
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -11557,39 +11695,6 @@ DEALINGS IN THE SOFTWARE.
 ### const-oid 0.9.6 — MIT
 
 Repository: https://github.com/RustCrypto/formats/tree/master/const-oid
-
-```text
-Copyright (c) 2020-2022 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-### der_derive 0.7.3 — MIT
-
-Repository: https://github.com/RustCrypto/formats/tree/master/der/derive
 
 ```text
 Copyright (c) 2020-2022 The RustCrypto Project Developers
@@ -11821,6 +11926,39 @@ DEALINGS IN THE SOFTWARE.
 ### cpufeatures 0.3.0 — MIT
 
 Repository: https://github.com/RustCrypto/utils
+
+```text
+Copyright (c) 2020-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### der_derive 0.8.0 — MIT
+
+Repository: https://github.com/RustCrypto/formats
 
 ```text
 Copyright (c) 2020-2025 The RustCrypto Project Developers
@@ -12229,39 +12367,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### x509-cert 0.2.5 — MIT
-
-Repository: https://github.com/RustCrypto/formats/tree/master/x509-cert
-
-```text
-Copyright (c) 2021 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### sec1 0.7.3 — MIT
 
 Repository: https://github.com/RustCrypto/formats/tree/master/sec1
@@ -12328,72 +12433,6 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### pkcs5 0.7.1 — MIT
-
-Repository: https://github.com/RustCrypto/formats/tree/master/pkcs5
-
-```text
-Copyright (c) 2021-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-### scrypt 0.11.0 — MIT
-
-Repository: https://github.com/RustCrypto/password-hashes/tree/master/scrypt
-
-```text
-Copyright (c) 2021-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
 ### spki 0.7.3 — MIT
 
 Repository: https://github.com/RustCrypto/formats/tree/master/spki
@@ -12428,6 +12467,39 @@ DEALINGS IN THE SOFTWARE.
 ```
 
 ### pem-rfc7468 1.0.0 — MIT
+
+Repository: https://github.com/RustCrypto/formats
+
+```text
+Copyright (c) 2021-2025 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### x509-cert 0.3.1 — MIT
 
 Repository: https://github.com/RustCrypto/formats
 
@@ -12560,6 +12632,39 @@ DEALINGS IN THE SOFTWARE.
 ```
 
 ### phc 0.6.1 — MIT
+
+Repository: https://github.com/RustCrypto/formats
+
+```text
+Copyright (c) 2021-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### pkcs5 0.8.1 — MIT
 
 Repository: https://github.com/RustCrypto/formats
 
@@ -15967,7 +16072,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRES
 
 ```
 
-### tough 0.22.0 — MIT
+### tough 0.24.0 — MIT
 
 Repository: https://github.com/awslabs/tough
 
@@ -15983,7 +16088,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRES
 
 ```
 
-### serde_json_canonicalizer 0.3.2 — MIT
+### serde_json_canonicalizer 0.4.1 — MIT
 
 Repository: https://github.com/evik42/serde-json-canonicalizer
 
@@ -18098,6 +18203,64 @@ THE SOFTWARE.
 
 ```
 
+### jiff-tzdb-platform 0.1.3 — MIT
+
+Repository: https://github.com/BurntSushi/jiff
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+```
+
+### jiff-tzdb 0.1.8 — MIT
+
+Repository: https://github.com/BurntSushi/jiff
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+```
+
 ### jiff 0.2.24 — MIT
 
 Repository: https://github.com/BurntSushi/jiff
@@ -18657,6 +18820,35 @@ SOFTWARE.
 ```
 
 ### pem 3.0.6 — MIT
+
+Repository: https://github.com/jcreekmore/pem-rs.git
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2016 Jonathan Creekmore
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### pem 4.0.0 — MIT
 
 Repository: https://github.com/jcreekmore/pem-rs.git
 
