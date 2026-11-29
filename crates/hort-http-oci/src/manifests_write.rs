@@ -2447,25 +2447,31 @@ pub(crate) fn parse_index_children_for_admission(
 }
 
 /// The same projection for the **pull-through membership** derivation, which
-/// skips what it cannot address instead of refusing.
+/// skips a child it cannot address instead of refusing the whole index.
 ///
 /// Separate from [`parse_index_children_for_admission`] rather than a flag on
 /// it, because the two answers are not configuration — they are two different
 /// questions, and a reader of either call site can see which one is being
-/// asked. The hosted `PUT` is an admission gate: hort decides whether these
-/// bytes enter the registry at all. This path runs over bytes that are already
-/// stored, fetched from an upstream and verified against the digest the
-/// upstream declared, and its only job is to derive the `content_references`
-/// edges those bytes imply. Refusing here would not un-store the manifest —
-/// it would mint it with **no** membership edges at all, which is the
-/// un-keepalived state `oci_membership_edge_backfill` exists to repair, and it
-/// would do so over a child the index's siblings have nothing to do with.
+/// asked. Both paths now refuse a body whose index *shape* does not parse (an
+/// `Err` from here refuses the pull, see [`pull_admission_claims`]); what they
+/// still answer differently is **one unaddressable descriptor** among
+/// otherwise readable children.
+///
+/// The hosted `PUT` refuses it: the pusher is present, authored the
+/// declaration, and can fix it. The pull-through skips it, because the
+/// alternative costs the index's other children their membership edges — the
+/// un-keepalived state `oci_membership_edge_backfill` exists to repair — over
+/// a descriptor those siblings have nothing to do with, and a child hort could
+/// never address is one no edge of this index could ever have named. The read
+/// path draws the same line in the same place
+/// (`hort_domain::oci::index_child_descriptors` + `into_resolvable`), so a
+/// manifest admitted here is one the serve path can still resolve.
 ///
 /// The claim set is therefore exactly what this path produced before — the
 /// addressable children, no more and no fewer — with each skipped descriptor
-/// now named in the log instead of vanishing. The existence check this path
+/// named in the log instead of vanishing. The existence check this path
 /// deliberately does not perform is unchanged; see
-/// [`pull_membership_claims`].
+/// [`pull_admission_claims`].
 fn parse_index_children_for_membership(
     body: &[u8],
 ) -> Result<Vec<ReferencedBlob>, serde_json::Value> {
@@ -3040,7 +3046,7 @@ async fn terminal_verdict_for(
 /// The one sound check of that finer distinction would be against the child's
 /// **own stored bytes** (`is_image_index` over them) rather than against a
 /// header — the same "the body decides, never the declared media type" rule
-/// [`pull_membership_claims`] records. It is not done here because it would
+/// [`pull_admission_claims`] records. It is not done here because it would
 /// put one CAS read per child on the manifest `PUT` path, and this resolution
 /// being a pure catalog read is what lets it run ahead of the mint at all.
 ///
@@ -3105,6 +3111,21 @@ fn check_child_against_descriptor(
 /// image index, `oci_config` + `oci_layer` per referenced blob for a
 /// single-image manifest. `target =` each declared child/blob digest.
 ///
+/// **This is the pull-through admission gate, and the claim set is its
+/// success value — one parse, two uses.** `Err` is the refusal reason and
+/// every leg that mints a pull-through manifest row must answer it by
+/// refusing the pull *before* the mint. A caller spends no separate
+/// [`refuse_past_assessment_budget`] beside this call: the bound and the
+/// derivation decide the same question — may these bytes become a manifest
+/// row here — and asking it twice over the same body is how the two answers
+/// came to differ, one requiring `config.digest` while the other skipped a
+/// descriptor it could not read.
+///
+/// The reason is upstream-derived text and exists for the leader's `warn!`
+/// alone. The wire gets the one fixed admission message and nothing out of
+/// the document — the sanitisation discipline
+/// `DomainError::UpstreamMetadataInvalid` records.
+///
 /// **Register by digest, no existence check — and that is the mechanism,
 /// not an omission.** A proxy descendant's edge is what makes it eligible
 /// for the zero-window quarantine carve-out on its own later ingest
@@ -3132,14 +3153,60 @@ fn check_child_against_descriptor(
 /// bytes match their digest and only the header lies. A disagreement is
 /// still worth knowing about, so it is logged; it just does not decide.
 ///
-/// # Derivation failure is warn-and-continue; an insert failure is not
+/// # A body this cannot parse is not mirrored at all
 ///
-/// A parse failure yields **no** claims and does not fail the pull: the
-/// bytes match the digest the upstream declared and the manifest is
-/// legitimately servable, so it is minted with its own `primary_content`
-/// edge and without membership edges — the state
-/// `oci_membership_edge_backfill` exists to repair. The warn is the report
-/// of it. (Mirrors `oci_index_child_ingest::derive_claims`.)
+/// A parse failure refuses the pull. It used to yield **no** claims and let
+/// the caller mint the manifest anyway, reasoning that the bytes matched the
+/// digest the upstream declared — but a manifest body that does not parse is
+/// one this registry can never serve, so nothing was being preserved by
+/// storing it. Three things followed from storing it, and all three are
+/// closed by refusing instead:
+///
+/// - It could never be served. `ManifestDeliverabilityUseCase` derives a
+///   manifest's closure from the manifest's own bytes and fails closed when
+///   the document being served is the body that will not parse, so such a row
+///   answered `500` on every `GET` and `HEAD` for as long as it existed.
+/// - A tag-mode pull wrote the tag onto it, publishing a reference that
+///   resolves and then permanently fails — the thing ADR 0062 is named after.
+/// - Its constituents got no claim against the storage GC, and nothing
+///   re-derives a tree edge: the refcount reconcile reads `primary_content` /
+///   `metadata_blob` off the artifact row and no relational row records what a
+///   manifest references.
+///
+/// The hosted `PUT` path has refused exactly these bodies pre-mint all along
+/// ([`parse_referenced_blobs`]), and the spec agrees independently: `config`
+/// is REQUIRED on an image manifest and `manifests` on an index, so a body
+/// this parse rejects is not a valid manifest to begin with (ADR 0011 — the
+/// spec outranks the implementation).
+///
+/// What is **not** refused is an individual index-child descriptor that names
+/// no addressable content: that is skipped, reported and costs its siblings
+/// nothing — see [`parse_index_children_for_membership`]. The refusal here is
+/// over a body whose shape does not parse at all.
+///
+/// Nor is an **index that binds no children** — `manifests: []`. The same
+/// ADR 0011 reading that refuses the bodies above admits this one: the image
+/// spec makes `manifests` REQUIRED and says "the size of the array MAY be
+/// zero", so it is a valid document, and hort reads it perfectly well. It is
+/// not one of [`hort_domain::oci::is_image_index`]'s hits — that predicate
+/// keys on a non-empty array, and its criterion is what the deliverability
+/// walk, the child ingest and the provenance cascade read as "there are
+/// children to descend into" — so
+/// [`hort_domain::oci::is_childless_image_index`] is the other half, and the
+/// `oci-index-child-ingest` handler's own derivation asks it the same
+/// question through the same call. The claim set is empty because the
+/// document binds nothing, which is the state no edge is missing from: the
+/// serve path answers `Deliverable` over an empty closure.
+///
+/// A body declaring `config` or `layers` **beside** an empty `manifests[]` is
+/// not that document and is not admitted as one: the serve path reads those
+/// bytes as an image (`is_image_index` is false, so the constituent walk
+/// takes the single-image arm) and derives a closure that is not empty, so
+/// minting it with no claims would leave its config and layers with no
+/// membership claim from the manifest referencing them. It falls to
+/// [`parse_manifest_blobs`] below, which derives the claims the serve path
+/// also derives — admission and the read classify the same bytes the same
+/// way.
 ///
 /// An **insert** failure is a different animal and no longer reachable
 /// here: there is no insert left in this function. The claims this returns
@@ -3156,13 +3223,26 @@ fn check_child_against_descriptor(
 /// Idempotency is unchanged and now belongs to the transition: the upsert is
 /// on `(repository_id, source_artifact_id, target_content_hash, kind)`, so a
 /// re-pull of the same manifest refreshes the same rows.
-pub(crate) fn pull_membership_claims(
+pub(crate) fn pull_admission_claims(
     repo_id: Uuid,
     manifest_digest: &ContentHash,
     media_type: &str,
     body: &[u8],
-) -> Vec<ContentReferenceClaim> {
-    let body_is_index = hort_domain::oci::is_image_index(body);
+) -> Result<Vec<ContentReferenceClaim>, String> {
+    // The composition bound first, before any reference is collected: a
+    // manifest declaring more than the composite scan can assemble is
+    // refused without the per-descriptor work, exactly as on the PUT path.
+    refuse_past_assessment_budget(body)?;
+
+    // Two predicates, because `is_image_index` keys on a NON-EMPTY
+    // `manifests[]` and an index may legitimately declare an empty one. The
+    // first is "has children to enumerate"; the two together are "this body
+    // is an index document and nothing else", which is the shape the
+    // media-type cross-check and the claim derivation both mean. `||`
+    // short-circuits, so a body with children is not parsed a second time to
+    // learn it.
+    let body_binds_children = hort_domain::oci::is_image_index(body);
+    let body_is_index = body_binds_children || hort_domain::oci::is_childless_image_index(body);
     if is_index_media_type(media_type) != body_is_index {
         tracing::warn!(
             %repo_id,
@@ -3173,53 +3253,34 @@ pub(crate) fn pull_membership_claims(
              shape; membership edges follow the body"
         );
     }
-    let referenced = if body_is_index {
-        match parse_index_children_for_membership(body) {
-            Ok(r) => r,
-            Err(detail) => {
-                tracing::warn!(
-                    %repo_id,
-                    manifest_digest = %manifest_digest,
-                    media_type,
-                    ?detail,
-                    "OCI pull-through: image-index child parse failed; manifest minted \
-                     without membership edges"
-                );
-                return Vec::new();
-            }
-        }
+    let referenced = if body_binds_children {
+        parse_index_children_for_membership(body)
+            .map_err(|detail| format!("image-index children did not parse: {detail}"))?
     } else {
-        let parsed: serde_json::Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    %repo_id,
-                    manifest_digest = %manifest_digest,
-                    media_type,
-                    error = %e,
-                    "OCI pull-through: manifest body did not parse as JSON; manifest \
-                     minted without membership edges"
-                );
-                return Vec::new();
-            }
-        };
-        match parse_manifest_blobs(&parsed, body) {
-            Ok(r) => r,
-            Err(detail) => {
-                tracing::warn!(
-                    %repo_id,
-                    manifest_digest = %manifest_digest,
-                    media_type,
-                    ?detail,
-                    "OCI pull-through: manifest blob parse failed; manifest minted \
-                     without membership edges"
-                );
-                return Vec::new();
-            }
+        let parsed: serde_json::Value = serde_json::from_slice(body)
+            .map_err(|e| format!("manifest body did not parse as JSON: {e}"))?;
+        if body_is_index {
+            // An index that binds no children, admitted with no claims.
+            // Reaching here means its `manifests[]` is empty — a non-empty
+            // one took the arm above — and that it declares no `config` and
+            // no `layers`, so the serve path's single-image arm derives an
+            // empty closure over the same bytes. The image spec permits
+            // exactly that: `manifests` MUST be present and "the size of the
+            // array MAY be zero" (ADR 0011 — the spec outranks the
+            // implementation). So this is a document hort reads rather than
+            // one it cannot: its closure is empty, which is why the serve
+            // path answers `Deliverable` over it, and it binds nothing, so
+            // an empty claim set is the whole truth about it. Falling
+            // through to the single-image parse instead would refuse it for
+            // a missing `config` it is not required to carry.
+            Vec::new()
+        } else {
+            parse_manifest_blobs(&parsed, body)
+                .map_err(|detail| format!("manifest blob descriptors did not parse: {detail}"))?
         }
     };
 
-    membership_claims(&referenced, media_type)
+    Ok(membership_claims(&referenced, media_type))
 }
 
 /// Extract the `Content-Type` header as an owned `String`. Missing or
@@ -8054,10 +8115,10 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // `pull_membership_claims` direct unit tests. The pull-through call
+    // `pull_admission_claims` direct unit tests. The pull-through call
     // sites (`manifests.rs`) are exercised at the HTTP level in that
     // module's own test suite; these tests pin the shared derivation's own
-    // contract (what it derives, the fail-safe on a malformed body, and
+    // contract (what it derives, the refusal of a body it cannot parse, and
     // that the BODY decides index-versus-image) directly.
     //
     // The function this replaced wrote the rows itself, and these tests
@@ -8083,14 +8144,15 @@ mod tests {
     /// `oci_layer` claim per layer, in manifest order, each targeting the
     /// blob's own content hash.
     #[test]
-    fn pull_membership_claims_derives_config_and_layer_claims() {
+    fn pull_admission_claims_derives_config_and_layer_claims() {
         let config_hash: ContentHash = hex::encode(Sha256::digest(b"pull-config")).parse().unwrap();
         let layer_hash: ContentHash = hex::encode(Sha256::digest(b"pull-layer")).parse().unwrap();
         let body = build_manifest_json(&config_hash, std::slice::from_ref(&layer_hash));
         let media_type = "application/vnd.oci.image.manifest.v1+json";
 
         let claims =
-            pull_membership_claims(Uuid::new_v4(), &compute_sha256(&body), media_type, &body);
+            pull_admission_claims(Uuid::new_v4(), &compute_sha256(&body), media_type, &body)
+                .expect("a well-formed single-image manifest is admitted");
 
         assert_eq!(
             claim_kinds(&claims),
@@ -8113,27 +8175,227 @@ mod tests {
     }
 
     /// A body that fails to parse — malformed JSON, or a body neither
-    /// `parse_manifest_blobs` nor `parse_index_children_for_admission` can
-    /// enumerate —
-    /// yields an EMPTY claim set rather than an error. The bytes matched
-    /// the digest the upstream declared, so the manifest is legitimately
-    /// servable and is minted with its own `primary_content` edge and no
-    /// membership edges; refusing the pull over a projection hort cannot
-    /// derive would be the wrong trade. Mirrors
-    /// `oci_index_child_ingest::derive_claims`.
+    /// `parse_manifest_blobs` nor `parse_index_children_for_membership` can
+    /// enumerate — is a **refusal**, and the caller must not mint it. Such a
+    /// manifest's closure is underivable from its own bytes, so the serve path
+    /// fails closed on it forever: storing it buys a row that answers `500`,
+    /// a tag that resolves onto that row, and constituents with no claim
+    /// against the storage GC.
+    ///
+    /// The reason travels as text for the leader's log; the client gets the
+    /// fixed admission message, so nothing out of the upstream document
+    /// reaches the wire.
     #[test]
-    fn pull_membership_claims_malformed_body_yields_no_claims() {
+    fn pull_admission_claims_refuses_a_body_that_does_not_parse() {
         let body = b"this is not json";
-        let claims = pull_membership_claims(
+        let reason = pull_admission_claims(
             Uuid::new_v4(),
             &compute_sha256(body),
             "application/vnd.oci.image.manifest.v1+json",
             body,
-        );
+        )
+        .expect_err("a body hort cannot parse is refused, not minted without edges");
         assert!(
-            claims.is_empty(),
-            "a malformed body derives nothing, and derives it without failing"
+            reason.contains("did not parse"),
+            "the refusal names the parse as the cause, got {reason:?}"
         );
+    }
+
+    /// The same refusal for each shape-specific arm.
+    ///
+    /// The index arm: an index whose `manifests[]` the domain refuses to
+    /// enumerate. Over the per-index child cap is the reachable form of it —
+    /// `is_image_index` and `index_child_descriptors` share one deserialize,
+    /// so a body whose index shape does not deserialize at all is not an index
+    /// body here and lands in the image arm below instead.
+    ///
+    /// The image arm: a body that parses as JSON and declares no
+    /// `config.digest`. `config` is REQUIRED by the image spec and `manifests`
+    /// by the index spec, so neither body is a valid manifest hort could
+    /// serve — and the hosted `PUT` path has refused both pre-mint all along.
+    #[test]
+    fn pull_admission_claims_refuses_each_unparsable_shape() {
+        // One past the domain's per-index child cap, which is a private
+        // constant there; the same literal pins the handler-side refusal in
+        // `oci_index_child_ingest`.
+        let children: Vec<serde_json::Value> = (0..1_025u32)
+            .map(|i| {
+                serde_json::json!({
+                    "digest": format!("sha256:{i:016x}{}", "0".repeat(48)),
+                    "size": 7,
+                })
+            })
+            .collect();
+        let index_body = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": children,
+        }))
+        .expect("fixture serialises");
+        assert!(
+            hort_domain::oci::is_image_index(&index_body),
+            "the fixture must take the index arm for the assertion below to mean anything"
+        );
+        let index_reason = pull_admission_claims(
+            Uuid::new_v4(),
+            &compute_sha256(&index_body),
+            "application/vnd.oci.image.index.v1+json",
+            &index_body,
+        )
+        .expect_err("an index whose children do not enumerate is refused");
+        assert!(
+            index_reason.contains("image-index children did not parse"),
+            "got {index_reason:?}"
+        );
+
+        let image_body = br#"{"schemaVersion":2,"layers":[]}"#;
+        let image_reason = pull_admission_claims(
+            Uuid::new_v4(),
+            &compute_sha256(image_body),
+            "application/vnd.oci.image.manifest.v1+json",
+            image_body,
+        )
+        .expect_err("a single-image manifest with no `config.digest` is refused");
+        assert!(
+            image_reason.contains("manifest blob descriptors did not parse"),
+            "got {image_reason:?}"
+        );
+    }
+
+    /// An index that binds no children is **admitted**, with an empty claim
+    /// set — under either index media type and under a single-image one,
+    /// because the body decides.
+    ///
+    /// `manifests` is REQUIRED on an index and "the size of the array MAY be
+    /// zero", so this is a valid document (ADR 0011) and hort reads it: there
+    /// is no member to claim and nothing for the serve path to withhold. It
+    /// is not an [`hort_domain::oci::is_image_index`] hit — that predicate
+    /// keys on a non-empty array — so it arrives in the single-image arm,
+    /// where falling through to [`parse_manifest_blobs`] would refuse it for
+    /// a `config` an index is not required to carry.
+    #[test]
+    fn pull_admission_claims_admits_an_index_that_binds_no_children() {
+        let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+        assert!(
+            !hort_domain::oci::is_image_index(body),
+            "the fixture must reach the single-image arm for this test to mean anything"
+        );
+        for media_type in [
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            // The declared type is irrelevant: the body decides.
+            "application/vnd.oci.image.manifest.v1+json",
+        ] {
+            let claims =
+                pull_admission_claims(Uuid::new_v4(), &compute_sha256(body), media_type, body)
+                    .expect("an index declaring zero children is a valid document");
+            assert!(
+                claims.is_empty(),
+                "{media_type}: a document that binds nothing claims nothing, got \
+                 {:?}",
+                claim_kinds(&claims)
+            );
+        }
+    }
+
+    /// The counterweight to the arm above: a body declaring **neither**
+    /// `config` nor `manifests` is still refused, so the childless-index
+    /// admission cannot be read as "anything that parses as JSON is fine".
+    #[test]
+    fn pull_admission_claims_refuses_a_body_declaring_neither_config_nor_manifests() {
+        let body = br#"{"schemaVersion":2}"#;
+        let reason = pull_admission_claims(
+            Uuid::new_v4(),
+            &compute_sha256(body),
+            "application/vnd.oci.image.manifest.v1+json",
+            body,
+        )
+        .expect_err("a body of neither shape is not a manifest hort could serve");
+        assert!(
+            reason.contains("manifest blob descriptors did not parse"),
+            "got {reason:?}"
+        );
+    }
+
+    /// The other counterweight to the childless-index arm, and the sharper
+    /// one: a body declaring `config` / `layers` **beside** an empty
+    /// `manifests[]` is admitted as the **image** it is, with its config and
+    /// layer claims — not as a childless index with none.
+    ///
+    /// The serve path reads these bytes that way:
+    /// [`hort_domain::oci::is_image_index`] is `false` over them, so the
+    /// constituent walk takes the single-image arm and
+    /// `manifest_blob_refs` returns config + layers. A "declares an empty
+    /// `manifests[]`" admission would have minted it with zero claims over a
+    /// closure that is not empty, leaving both blobs with no claim against a
+    /// storage GC that re-derives no tree edge — admission saying "binds
+    /// nothing" where the read says "binds config and layers".
+    #[test]
+    fn pull_admission_claims_derives_image_claims_for_an_empty_manifests_array_beside_config() {
+        let config_hash: ContentHash = hex::encode(Sha256::digest(b"hybrid-config"))
+            .parse()
+            .unwrap();
+        let layer_hash: ContentHash = hex::encode(Sha256::digest(b"hybrid-layer"))
+            .parse()
+            .unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "digest": format!("sha256:{}", config_hash.as_ref()), "size": 7 },
+            "layers": [{ "digest": format!("sha256:{}", layer_hash.as_ref()), "size": 9 }],
+            "manifests": [],
+        }))
+        .expect("fixture serialises");
+        assert!(
+            !hort_domain::oci::is_image_index(&body)
+                && !hort_domain::oci::is_childless_image_index(&body),
+            "neither predicate claims a hybrid body — it is the single-image arm's"
+        );
+        let claims = pull_admission_claims(
+            Uuid::new_v4(),
+            &compute_sha256(&body),
+            "application/vnd.oci.image.manifest.v1+json",
+            &body,
+        )
+        .expect("a hybrid body parses as the image manifest it is");
+        assert_eq!(
+            claim_kinds(&claims),
+            vec![
+                ("oci_config".to_string(), config_hash.as_ref().to_owned()),
+                ("oci_layer".to_string(), layer_hash.as_ref().to_owned()),
+            ],
+            "the claims the serve path's own closure over these bytes contains"
+        );
+    }
+
+    /// The gate spends the composition bound itself, so a caller holds one
+    /// call rather than a budget check beside a derivation that disagreed with
+    /// it about what is acceptable.
+    #[test]
+    fn pull_admission_claims_spends_the_assessment_budget() {
+        let references = ImageBudget::default_for_composite_scan().max_manifest_blob_references();
+        let layers: Vec<serde_json::Value> = (0..references)
+            .map(|i| {
+                serde_json::json!({
+                    "digest": format!("sha256:{i:016x}{}", "0".repeat(48)),
+                    "size": 64,
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "digest": format!("sha256:{}", "c".repeat(64)), "size": 7 },
+            "layers": layers,
+        }))
+        .expect("fixture serialises");
+        let reason = pull_admission_claims(
+            Uuid::new_v4(),
+            &compute_sha256(&body),
+            "application/vnd.oci.image.manifest.v1+json",
+            &body,
+        )
+        .expect_err("one reference past the bound is refused");
+        assert!(reason.contains("max is"), "got {reason:?}");
     }
 
     /// An upstream serving a structurally-index body under a SINGLE-IMAGE
@@ -8144,7 +8406,7 @@ mod tests {
     /// children while never claiming the index's membership, and digest
     /// verification cannot catch that — the bytes match, the header lies.
     #[test]
-    fn pull_membership_claims_index_body_under_image_media_type_yields_member_claims() {
+    fn pull_admission_claims_index_body_under_image_media_type_yields_member_claims() {
         // Nothing is seeded on the pull-through path: it registers edges by
         // digest with no existence check, so the declared size has nothing to
         // be held against here. It still states the truth about the bytes.
@@ -8157,13 +8419,14 @@ mod tests {
             "application/vnd.oci.image.index.v1+json",
         );
 
-        let claims = pull_membership_claims(
+        let claims = pull_admission_claims(
             Uuid::new_v4(),
             &compute_sha256(&body),
             // The lie: an index body announced as a single-image manifest.
             "application/vnd.oci.image.manifest.v1+json",
             &body,
-        );
+        )
+        .expect("the body's own shape parses, so the manifest is admitted");
 
         assert_eq!(
             claim_kinds(&claims),
@@ -8186,17 +8449,18 @@ mod tests {
     /// `oci_config`/`oci_layer` claims the bytes actually call for, not the
     /// zero child claims the declared type would have produced.
     #[test]
-    fn pull_membership_claims_image_body_under_index_media_type_yields_blob_claims() {
+    fn pull_admission_claims_image_body_under_index_media_type_yields_blob_claims() {
         let config_hash: ContentHash = hex::encode(Sha256::digest(b"pull-config")).parse().unwrap();
         let layer_hash: ContentHash = hex::encode(Sha256::digest(b"pull-layer")).parse().unwrap();
         let body = build_manifest_json(&config_hash, std::slice::from_ref(&layer_hash));
 
-        let claims = pull_membership_claims(
+        let claims = pull_admission_claims(
             Uuid::new_v4(),
             &compute_sha256(&body),
             "application/vnd.oci.image.index.v1+json",
             &body,
-        );
+        )
+        .expect("the body's own shape parses, so the manifest is admitted");
 
         assert_eq!(
             claim_kinds(&claims),
@@ -10041,13 +10305,14 @@ mod tests {
     }
 
     #[test]
-    fn pull_membership_claims_skips_an_unaddressable_child_and_keeps_the_rest() {
-        // The pull-through membership derivation is the other side of the
-        // split: these bytes are already stored and digest-verified, so a
-        // descriptor hort cannot address costs that child its edge and
-        // nothing else. Refusing here would mint the manifest with NO
-        // membership edges at all — the un-keepalived state the backfill
-        // handler exists to repair.
+    fn pull_admission_claims_skips_an_unaddressable_child_and_keeps_the_rest() {
+        // The pull-through derivation is the other side of the split: the
+        // index's shape parses, so a single descriptor hort cannot address
+        // costs that child its edge and nothing else. Refusing the whole
+        // index over it would cost its readable siblings their edges — the
+        // un-keepalived state the backfill handler exists to repair — and the
+        // serve path draws the same line in the same place, so this manifest
+        // stays resolvable.
         let good = SeededIndexChild {
             hash: hex::encode(Sha256::digest(b"upstream-child"))
                 .parse()
@@ -10064,7 +10329,8 @@ mod tests {
             media,
         );
 
-        let claims = pull_membership_claims(Uuid::new_v4(), &compute_sha256(&body), media, &body);
+        let claims = pull_admission_claims(Uuid::new_v4(), &compute_sha256(&body), media, &body)
+            .expect("one unaddressable descriptor does not refuse the index");
 
         assert_eq!(
             claim_kinds(&claims),
