@@ -179,9 +179,14 @@ const SUPPORTED_MANIFEST_MEDIA_TYPES: &[&str] = &[
 /// instead of `config` + `layers[]`. The write path dispatches the
 /// blob/child parse on this predicate: an index resolves its child
 /// manifests; every other media type runs the single-image parse.
+///
+/// Delegates to the domain rather than re-comparing the two constants,
+/// because the same question decides whether a document's **own** declaration
+/// contradicts its shape (`hort_domain::oci::declared_media_type_contradicts_shape`).
+/// Two spellings that drifted would refuse a push for contradicting a shape
+/// this dispatch did not agree it had.
 pub(crate) fn is_index_media_type(media_type: &str) -> bool {
-    media_type == hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE
-        || media_type == hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE
+    hort_domain::oci::is_index_media_type(media_type)
 }
 
 /// Upper bound on the manifest body read into memory before parsing.
@@ -475,6 +480,14 @@ fn parse_manifest_json(body_bytes: &[u8]) -> Result<serde_json::Value, Box<Respo
 ///
 /// Returns whether the declared type is an index/manifest-list, for reuse
 /// by the blob/child parse dispatch.
+///
+/// **This is the HEADER's check.** The document's own `mediaType` is checked
+/// separately, by [`refuse_self_contradicting_media_type`] immediately after
+/// this one, and the two are read together or neither makes sense: this one
+/// gates the parse dispatch and is about one request, while that one is about
+/// the bytes hort stores and serves. A header that merely disagrees with the
+/// body's own honest declaration is not refused anywhere — it just stops
+/// deciding what gets stored.
 fn check_declared_media_type_matches_shape(
     media_type: &str,
     body_bytes: &[u8],
@@ -495,6 +508,68 @@ fn check_declared_media_type_matches_shape(
         ));
     }
     Ok(media_type_is_index)
+}
+
+/// Refuse a manifest whose **own** `mediaType` contradicts its own structure,
+/// BEFORE any state change.
+///
+/// [`check_declared_media_type_matches_shape`] above checks the transport
+/// header; this checks the document. They are different statements about
+/// different things, and only this one travels with the bytes: the header
+/// describes one HTTP request, while the `mediaType` inside the body is part
+/// of what was hashed and is what hort stores and serves back. A document
+/// declaring the other shape does not say what it claims to say, and
+/// accepting it would make hort re-declare the mislabelling under its own
+/// name on every later pull — a client that dispatches on the served
+/// `Content-Type` then parses for the wrong members.
+///
+/// `MANIFEST_INVALID`, which is the code this path already answers for a
+/// mislabelled push — no new status and nothing for a client to learn. The
+/// `detail` deliberately does **not** echo the body's `mediaType` back:
+/// manifest-JSON strings are client-controlled content and this handler keeps
+/// them in the server log rather than in the response, exactly as
+/// `validate_subject_digest` keeps a rejected digest out of its own detail.
+/// So the `warn!` is where the declaration itself is recorded, and it is the
+/// only record of it — a refusal whose log said only "there was a
+/// contradiction" would leave an operator with no way to tell which of the
+/// two sides a pusher got wrong.
+///
+/// The declaration in that log line comes from
+/// [`hort_domain::oci::declared_media_type`], the same accessor the predicate
+/// reads, so the line cannot report as a declaration something the predicate
+/// treated as absent. It is reached only on the refusal path, so the extra
+/// read costs an accepted push nothing.
+///
+/// An absent or unrecognised declaration is not a contradiction and is not
+/// refused here — see
+/// [`hort_domain::oci::declared_media_type_contradicts_shape`] for the
+/// specification reading behind that.
+fn refuse_self_contradicting_media_type(
+    name: &str,
+    body_bytes: &[u8],
+) -> Result<(), Box<Response>> {
+    if !hort_domain::oci::declared_media_type_contradicts_shape(body_bytes) {
+        return Ok(());
+    }
+    let shape_is_index = hort_domain::oci::is_image_index(body_bytes)
+        || hort_domain::oci::is_childless_image_index(body_bytes);
+    let declared = hort_domain::oci::declared_media_type(body_bytes);
+    tracing::warn!(
+        name = %name,
+        declared_media_type = %declared.as_deref().unwrap_or("<absent>"),
+        shape_is_index,
+        "OCI manifest PUT refused: the manifest's own mediaType contradicts its \
+         structure; nothing minted"
+    );
+    Err(Box::new(
+        OciError::ManifestInvalid {
+            detail: Some(serde_json::json!({
+                "reason": "the manifest's own mediaType contradicts the manifest shape",
+                "shape_is_index": shape_is_index,
+            })),
+        }
+        .into_response(),
+    ))
 }
 
 /// `subject.digest` / `artifactType`, when present. `serde_json` returns
@@ -857,7 +932,14 @@ async fn run_manifest_ingest(
     // `Cursor` to get an `AsyncRead`.
     let manifest_coords = oci_manifest_coords(name, &hashes.computed_hash);
     let payload_metadata = serde_json::json!({
-        "oci_media_type": media_type,
+        // The DOCUMENT's media type, derived from the bytes being ingested —
+        // not `media_type`, which is this request's `Content-Type` header.
+        // This field is what `super::manifests::resolve_media_type` serves
+        // back and negotiates `Accept` against, so storing the header meant a
+        // vendor-mislabelled push was re-declared under hort's own name. The
+        // header still rides the request as `content_type` below, which keeps
+        // the transport record of what the client sent.
+        "oci_media_type": hort_domain::oci::stored_manifest_media_type(body_bytes),
         "oci_subject_digest": subject_digest_str,
     });
     // Manifest write: digest from request body (when reference is a
@@ -1826,6 +1908,10 @@ async fn put_manifest_dispatch_inner(
     let media_type = validate_manifest_media_type(&headers)?;
     let parsed_manifest = parse_manifest_json(&body_bytes)?;
     let media_type_is_index = check_declared_media_type_matches_shape(&media_type, &body_bytes)?;
+    // The header against the shape above; the DOCUMENT against the shape
+    // here. Second, so the header check keeps the precedence — and the
+    // detail — it already had for a push both of them would refuse.
+    refuse_self_contradicting_media_type(&name, &body_bytes)?;
 
     let (subject_digest_str, artifact_type_opt) =
         extract_subject_and_artifact_type(&parsed_manifest);
@@ -3184,6 +3270,20 @@ fn check_child_against_descriptor(
 /// nothing — see [`parse_index_children_for_membership`]. The refusal here is
 /// over a body whose shape does not parse at all.
 ///
+/// One refusal here is not about the composition: a document whose **own
+/// `mediaType` contradicts its own structure**
+/// ([`hort_domain::oci::declared_media_type_contradicts_shape`]) is refused
+/// too, and hort reads it perfectly well. A manifest's media type tells a
+/// client how to parse the bytes, and a document that declares the other
+/// shape does not say what it claims to say — mirroring it would make hort
+/// the author of the mislabelling on every later pull, over content it
+/// digest-verified. It shares this function's refusal rather than getting one
+/// of its own because the caller has exactly one answer for "these bytes are
+/// not mirrored", and this is not a second decision for a client to learn.
+/// An absent or unrecognised declaration is **not** a contradiction and is
+/// admitted; `mediaType` is SHOULD in both spec documents and a future type
+/// is not one hort can call wrong.
+///
 /// Nor is an **index that binds no children** — `manifests: []`. The same
 /// ADR 0011 reading that refuses the bodies above admits this one: the image
 /// spec makes `manifests` REQUIRED and says "the size of the array MAY be
@@ -3243,6 +3343,23 @@ pub(crate) fn pull_admission_claims(
     // learn it.
     let body_binds_children = hort_domain::oci::is_image_index(body);
     let body_is_index = body_binds_children || hort_domain::oci::is_childless_image_index(body);
+    // The document against ITSELF, before the upstream's header is even
+    // looked at, and ahead of the header observation below because an
+    // observation about a document nothing will mirror is noise. A body whose
+    // own `mediaType` names the other shape does not say what it claims to
+    // say: the type tells a client how to parse these bytes, and these bytes
+    // are not that shape. Mirroring it would make hort the author of the
+    // mislabelling for every later pull, under its own name and over content
+    // it digest-verified. An absent or unrecognised declaration is not a
+    // contradiction and is admitted — see the predicate.
+    if hort_domain::oci::declared_media_type_contradicts_shape(body) {
+        return Err(format!(
+            "the manifest's own mediaType {} contradicts its structure (the body is \
+             {}index-shaped)",
+            hort_domain::oci::declared_media_type(body).unwrap_or_default(),
+            if body_is_index { "" } else { "not " }
+        ));
+    }
     if is_index_media_type(media_type) != body_is_index {
         tracing::warn!(
             %repo_id,
@@ -3372,9 +3489,9 @@ mod tests {
 
     use hort_app::use_cases::test_support::{
         sample_artifact, sample_repository, GroupCommitInjection, MockArtifactGroupLifecyclePort,
-        MockArtifactGroupRepository, MockArtifactLifecycle, MockArtifactRepository,
-        MockConstituentStatusReader, MockContentReferenceIndex, MockEventStore,
-        MockPolicyProjectionRepository, MockRefLifecyclePort, MockRefRegistryPort,
+        MockArtifactGroupRepository, MockArtifactLifecycle, MockArtifactMetadataRepository,
+        MockArtifactRepository, MockConstituentStatusReader, MockContentReferenceIndex,
+        MockEventStore, MockPolicyProjectionRepository, MockRefLifecyclePort, MockRefRegistryPort,
         MockRepositoryRepository, MockStoragePort,
     };
     use hort_domain::entities::artifact::QuarantineStatus;
@@ -3383,6 +3500,7 @@ mod tests {
     use hort_domain::entities::mutable_ref::MutableRef;
     use hort_domain::entities::repository::{Repository, RepositoryFormat};
     use hort_domain::events::DomainEvent;
+    use hort_domain::ports::artifact_metadata_repository::ArtifactMetadataRepository;
     use hort_domain::ports::artifact_repository::ArtifactRepository;
     use hort_domain::ports::content_reference_index::{ContentReference, ContentReferenceIndex};
     use hort_domain::ports::ref_registry::RefRegistryPort;
@@ -3418,6 +3536,12 @@ mod tests {
         /// The catalog read behind the ADR 0062 closure question, for the
         /// admission tests that drive its fail-closed arm.
         constituent_status: Arc<MockConstituentStatusReader>,
+        /// Where `payload_metadata` lands — the mock lifecycle is wired
+        /// through this repo exactly as the Postgres adapter's atomic
+        /// artifact + metadata write is. The media-type tests read
+        /// `oci_media_type` back out of it, because that one field is what
+        /// the serve path turns into a `Content-Type`.
+        artifact_metadata: Arc<MockArtifactMetadataRepository>,
     }
 
     fn harness() -> Harness {
@@ -3437,6 +3561,7 @@ mod tests {
             lifecycle: mocks.lifecycle,
             events: mocks.events,
             constituent_status: mocks.constituent_status,
+            artifact_metadata: mocks.artifact_metadata,
         }
     }
 
@@ -7468,6 +7593,300 @@ mod tests {
             .body(Body::from(body))
             .unwrap();
         with_principal(req)
+    }
+
+    // -------- the stored media type is the document's own --------
+
+    /// Build an image-index body declaring `declared` as its own `mediaType`
+    /// (or declaring none), binding `children`.
+    fn index_json_declaring(children: &[SeededIndexChild], declared: Option<&str>) -> Vec<u8> {
+        let manifests: Vec<serde_json::Value> =
+            children.iter().map(good_child_descriptor).collect();
+        let mut body = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": manifests,
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = serde_json::json!(d);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// Build a single-image body declaring `declared` as its own `mediaType`
+    /// (or declaring none), pointing at `config_hash`.
+    fn manifest_json_declaring(config_hash: &ContentHash, declared: Option<&str>) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "schemaVersion": 2,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", config_hash.as_ref()),
+                "size": 0,
+            },
+            "layers": [],
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = serde_json::json!(d);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// Drive one hosted manifest `PUT` and read back what it stored: the
+    /// response status and, when a row was minted, the `oci_media_type` that
+    /// landed in its metadata — the field the serve path turns into the
+    /// response `Content-Type` and negotiates `Accept` against.
+    ///
+    /// `build` is handed the harness and the repository id so it can seed the
+    /// blobs or child manifests the body references before the push.
+    fn put_stored_media_type(
+        header: &str,
+        build: impl FnOnce(&Harness, Uuid) -> Vec<u8>,
+    ) -> (StatusCode, Option<String>) {
+        run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            let body = build(&h, repo_id);
+            // The pushed body's own digest is the minted row's identity, so
+            // the read back does not depend on the path shape.
+            let manifest_hash = compute_sha256(&body);
+            let resp = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body,
+                    header,
+                ))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let minted = h
+                .artifacts
+                .find_by_checksum(&manifest_hash)
+                .await
+                .expect("the artifact lookup answers");
+            let stored = match minted {
+                None => None,
+                Some(a) => h
+                    .artifact_metadata
+                    .find_by_artifact_id(a.id)
+                    .await
+                    .expect("the metadata lookup answers")
+                    .and_then(|m| {
+                        m.metadata
+                            .get("oci_media_type")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    }),
+            };
+            (status, stored)
+        })
+    }
+
+    /// **A hosted `PUT` whose document contradicts itself is refused with
+    /// `MANIFEST_INVALID`, and nothing is minted** — both directions.
+    ///
+    /// The `Content-Type` header agrees with the body's shape in each case,
+    /// so `check_declared_media_type_matches_shape` passes and the refusal
+    /// here is the document's own declaration being checked against its own
+    /// bytes. `MANIFEST_INVALID` is the answer this path already gives for a
+    /// mislabelled push; no new code and nothing for a client to learn.
+    ///
+    /// Positive controls on this same site:
+    /// `put_stores_the_documents_own_media_type_over_the_header`,
+    /// `put_stores_the_structures_type_when_the_document_declares_none` and
+    /// `put_stores_an_unrecognised_declaration_verbatim` — a gate that
+    /// refused every document carrying a `mediaType` would pass this test
+    /// and fail all three.
+    #[test]
+    fn put_refuses_a_document_whose_media_type_contradicts_its_shape() {
+        // An index type declared over a config/layers body, pushed under the
+        // single-image Content-Type the shape really is.
+        for declared in [
+            hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+        ] {
+            let (status, stored) = put_stored_media_type(
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                |h, repo_id| {
+                    let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"contradiction-cfg");
+                    manifest_json_declaring(&config, Some(declared))
+                },
+            );
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{declared} declared over a config/layers body must be refused"
+            );
+            assert_eq!(
+                stored, None,
+                "{declared}: the refusal is before the mint, so no row and no stored type"
+            );
+        }
+        // And an image type declared over a body binding children, pushed
+        // under the index Content-Type the shape really is.
+        for declared in [
+            hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+        ] {
+            let (status, stored) = put_stored_media_type(
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                |h, repo_id| {
+                    let child =
+                        seed_index_child(&h.artifacts, &h.storage, repo_id, b"contra-child");
+                    index_json_declaring(std::slice::from_ref(&child), Some(declared))
+                },
+            );
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{declared} declared over a body binding children must be refused"
+            );
+            assert_eq!(stored, None, "{declared}: nothing minted");
+        }
+    }
+
+    /// The refusal's envelope and its log line, asserted together: 400
+    /// `MANIFEST_INVALID`, a `detail` that states what was wrong **without**
+    /// echoing the body's own `mediaType` back — a manifest-JSON string is
+    /// client-controlled content, and this path's sanitisation discipline
+    /// keeps such values in the server log rather than in the response — and
+    /// a `warn!` that carries the declaration, because the response not
+    /// carrying it makes the log the only record of which side the pusher
+    /// got wrong.
+    #[test]
+    fn the_put_media_type_contradiction_answers_manifest_invalid() {
+        let (envelope, events) = capture_tracing(|| {
+            run(async {
+                let h = harness();
+                let repo = oci_repo("myrepo");
+                let repo_id = repo.id;
+                h.repositories.insert(repo);
+                let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"envelope-cfg");
+                let body = manifest_json_declaring(
+                    &config,
+                    Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                );
+                let resp = router()
+                    .with_state(h.ctx.clone())
+                    .oneshot(put_index_request(
+                        "/v2/myrepo/library/nginx/manifests/v1",
+                        body,
+                        hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                error_envelope(resp).await
+            })
+        });
+        assert_eq!(envelope["code"], "MANIFEST_INVALID");
+        let rendered = envelope.to_string();
+        assert!(
+            rendered.contains("contradicts"),
+            "the detail must say what was wrong: {rendered}"
+        );
+        assert!(
+            !rendered.contains(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "and must not echo the body's own declaration back: {rendered}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.level == tracing::Level::WARN
+                    && e.fields.contains("mediaType contradicts its structure")
+                    && e.fields
+                        .contains(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE)
+            }),
+            "the declaration the response withholds must be in the log: {events:?}"
+        );
+    }
+
+    /// **The document's declaration is what gets stored, not the `PUT`'s
+    /// `Content-Type`.** The push here is vendor-mislabelled in its
+    /// transport header — a Docker manifest-list `Content-Type` over a body
+    /// whose own `mediaType` is the OCI index type — and the shape agrees
+    /// with both, so nothing is refused. What hort serves afterwards is the
+    /// document's statement.
+    #[test]
+    fn put_stores_the_documents_own_media_type_over_the_header() {
+        let (status, stored) = put_stored_media_type(
+            hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            |h, repo_id| {
+                let child = seed_index_child(&h.artifacts, &h.storage, repo_id, b"honest-child");
+                index_json_declaring(
+                    std::slice::from_ref(&child),
+                    Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                )
+            },
+        );
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            stored.as_deref(),
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "the document's own mediaType is stored, not the transport header"
+        );
+    }
+
+    /// **No declaration → the structure decides.** `mediaType` is SHOULD in
+    /// both spec documents, so a body without one is conformant and is
+    /// admitted. The index case is pushed under a Docker manifest-list
+    /// header, so the stored OCI index type cannot be the header having been
+    /// copied.
+    #[test]
+    fn put_stores_the_structures_type_when_the_document_declares_none() {
+        let (status, stored) = put_stored_media_type(
+            hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            |h, repo_id| {
+                let child = seed_index_child(&h.artifacts, &h.storage, repo_id, b"silent-child");
+                index_json_declaring(std::slice::from_ref(&child), None)
+            },
+        );
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            stored.as_deref(),
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "an index-shaped body with no declaration gets the index type the \
+             structure implies — the OCI one, because structure cannot tell OCI \
+             from Docker"
+        );
+
+        let (status, stored) = put_stored_media_type(
+            hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            |h, repo_id| {
+                let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"silent-cfg");
+                manifest_json_declaring(&config, None)
+            },
+        );
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            stored.as_deref(),
+            Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+            "and a config/layers body with no declaration gets the OCI single-image \
+             type — the same value the serve path falls back to for a row with no \
+             stored type at all"
+        );
+    }
+
+    /// **A declaration hort does not recognise is stored as written.** A
+    /// future type is not a contradiction this registry can assert, and
+    /// replacing it with hort's own structural guess would be the same
+    /// mislabelling one source further in.
+    #[test]
+    fn put_stores_an_unrecognised_declaration_verbatim() {
+        let future = "application/vnd.example.future.manifest+json";
+        let (status, stored) = put_stored_media_type(
+            hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            |h, repo_id| {
+                let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"future-cfg");
+                manifest_json_declaring(&config, Some(future))
+            },
+        );
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "a type hort cannot judge is not a type it refuses"
+        );
+        assert_eq!(stored.as_deref(), Some(future));
     }
 
     /// A PUT of an image index whose children are all present in-repo is

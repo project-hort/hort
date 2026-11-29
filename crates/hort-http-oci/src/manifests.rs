@@ -25,7 +25,10 @@
 //! ## Content negotiation
 //!
 //! `Accept` header must include the manifest's stored media-type (read
-//! from `artifact_metadata.metadata.oci_media_type`, set at push time), `*/*`, or a `<type>/*` subtype-wildcard matching the media-
+//! from `artifact_metadata.metadata.oci_media_type`, which every write
+//! site derives from the manifest document's own `mediaType` — or, when
+//! it declares none, from its structure — rather than from the
+//! `Content-Type` it arrived under), `*/*`, or a `<type>/*` subtype-wildcard matching the media-
 //! type's type half (e.g. `application/*`). A missing `Accept` header
 //! is treated as `*/*` per RFC 9110 §12.5.1. Any other non-matching
 //! type returns 406 `MANIFEST_UNKNOWN` with `detail.media_type`. The
@@ -95,7 +98,13 @@ use hort_http_core::context::AppContext;
 /// Default OCI manifest media-type served when the artifact's metadata
 /// row is absent or missing the `oci_media_type` field. Matches what
 /// Docker clients expect for single-image manifests.
-const DEFAULT_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+///
+/// The domain's constant rather than a re-typed literal, because
+/// `hort_domain::oci::stored_manifest_media_type` resolves a document that
+/// declares no `mediaType` and is not index-shaped to the same type: an
+/// absent declaration and an absent metadata row must land a client on one
+/// answer, and two literals are two answers waiting to diverge.
+const DEFAULT_MEDIA_TYPE: &str = hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
 
 /// Ceiling on the CAS read that derives a coalesced follower's
 /// membership claims (see [`follower_manifest_bytes`]).
@@ -920,6 +929,15 @@ async fn resolve_tag_reference(
 /// artifacts that pre-date the metadata write (migration path) and for
 /// the adapter returning an error (we degrade gracefully rather than
 /// 500 the pull).
+///
+/// One field, read once, and that has not changed — what changed is what the
+/// field holds. Every write site now stores
+/// `hort_domain::oci::stored_manifest_media_type` over the manifest's own
+/// bytes (the document's `mediaType`, else the type its structure implies)
+/// instead of the transport `Content-Type` it arrived under. So this value is
+/// a statement the manifest makes about itself, which is what a client
+/// dispatching on the served type needs it to be. Rows written before that
+/// derivation keep the header they were stored with; there is no migration.
 async fn resolve_media_type(ctx: &AppContext, artifact_id: Uuid) -> String {
     match stored_media_type(ctx, artifact_id).await {
         Ok(Some(media_type)) => media_type,
@@ -1124,11 +1142,13 @@ fn build_response(
 /// distinct caller response in [`serve`]'s miss arms.
 pub(super) enum UpstreamManifestPullOutcome {
     /// Upstream fetch + ingest succeeded. `hash` is the freshly-
-    /// ingested manifest's content digest. The media-type the
-    /// upstream sent is persisted in the artifact's metadata row
-    /// via `payload_metadata.oci_media_type`; `serve`'s step 5
-    /// reads it back through `resolve_media_type` — same path the
-    /// local PUT writers use.
+    /// ingested manifest's content digest. The **document's own**
+    /// media type — `hort_domain::oci::stored_manifest_media_type`
+    /// over the mirrored bytes, not the upstream's `Content-Type`
+    /// header — is persisted in the artifact's metadata row via
+    /// `payload_metadata.oci_media_type`; `serve`'s step 5 reads it
+    /// back through `resolve_media_type` — same path the local PUT
+    /// writers use, which derive it the same way.
     Ingested {
         artifact: Box<Artifact>,
         hash: ContentHash,
@@ -1176,13 +1196,15 @@ pub(super) enum UpstreamManifestPullOutcome {
     /// The upstream manifest's composition is one hort will not assess, so
     /// the manifest is not mirrored at all. Surfaces as 400 `UNSUPPORTED`.
     ///
-    /// Four cases, one outcome, because they share the property that decides
-    /// it — hort cannot read a composition it would have to stand behind:
-    /// more constituents than the whole-image budget allows, more bytes than
-    /// it allows, a descriptor declaring no readable `size` (REQUIRED by the
-    /// image spec), and a **body hort cannot parse at all** — not JSON, an
-    /// index whose children do not enumerate, or an image manifest with no
-    /// `config.digest`.
+    /// Five cases, one outcome, because they share the property that decides
+    /// it — hort will not mirror a document it would then have to stand
+    /// behind and cannot: more constituents than the whole-image budget
+    /// allows, more bytes than it allows, a descriptor declaring no readable
+    /// `size` (REQUIRED by the image spec), a **body hort cannot parse at
+    /// all** — not JSON, an index whose children do not enumerate, or an
+    /// image manifest with no `config.digest` — and a document whose **own
+    /// `mediaType` contradicts its own structure**, which hort reads
+    /// perfectly well and which does not say what it claims to say.
     ///
     /// **An upstream manifest in any of those states cannot be mirrored, and
     /// that is the accepted cost rather than an oversight.** Accepting one
@@ -1473,7 +1495,16 @@ async fn try_upstream_manifest_pull_by_digest(
                     "oci_source": "upstream",
                     "oci_upstream_url": blob_upstream_url,
                     "oci_upstream_name": blob_upstream_name,
-                    "oci_media_type": media_type,
+                    // The DOCUMENT's media type, derived from the bytes the
+                    // ingest is about to verify — not the `media_type` header
+                    // above, which is a statement about one HTTP response.
+                    // This is the field `resolve_media_type` serves back and
+                    // negotiates `Accept` against, so storing the header made
+                    // hort re-declare an upstream's mislabelling under its own
+                    // name. `content_type` beside it keeps the transport
+                    // record.
+                    "oci_media_type":
+                        hort_domain::oci::stored_manifest_media_type(&manifest_bytes),
                 }),
                 upstream_digest: blob_upstream_digest,
                 upstream_published_at,
@@ -1784,7 +1815,10 @@ async fn try_upstream_manifest_pull_by_tag(
                     "oci_source": "upstream",
                     "oci_upstream_url": meta_upstream_url,
                     "oci_upstream_name": meta_upstream_name,
-                    "oci_media_type": media_type,
+                    // The DOCUMENT's media type — see the digest-ref leg for
+                    // why the transport header is not the statement to keep.
+                    "oci_media_type":
+                        hort_domain::oci::stored_manifest_media_type(&manifest_bytes),
                 }),
                 upstream_digest: upstream_digest.clone(),
                 upstream_published_at,
@@ -2032,6 +2066,18 @@ fn map_manifest_tag_pull_error(
 /// fallback here is safe — the byte-identical row it would have found is
 /// what `resolve_media_type` also defaults, and it is strictly better
 /// than the previous unconditional single-image label.
+///
+/// **This reads the leader's row and deliberately does not derive its own
+/// answer from the bytes**, which the follower does hold (it reads them for
+/// its own admission gate). Following the leader *is* the derivation for
+/// every row this registry mints: the dedup key is the content digest, so
+/// the leader's row carries
+/// `hort_domain::oci::stored_manifest_media_type` over byte-identical
+/// content. The two can differ only for a leader row minted before that
+/// derivation existed, which still stores the header it was handed — and
+/// there the leader's value is the better answer anyway, because two rows
+/// for one content address must not serve two different `Content-Type`s.
+/// Correcting such a row is a migration decision of its own.
 async fn follower_media_type_for_hash(ctx: &Arc<AppContext>, content_hash: &ContentHash) -> String {
     let source = match ctx.artifact_use_case.find_by_checksum(content_hash).await {
         Ok(Some(a)) => a,
@@ -2384,14 +2430,17 @@ fn upstream_pull_failure_response(
         // valid index this registry cannot store. The specifics stay in the
         // leader's `warn!` (upstream-derived text).
         //
-        // One message for all four admission refusals, and worded over what
+        // One message for all five admission refusals, and worded over what
         // they share rather than over the byte and count bounds alone: the
-        // third is a descriptor declaring no readable `size` and the fourth a
-        // body that does not parse, and telling either operator the
-        // composition was "larger than this registry can assess" would send
-        // them to size a bound that is not what refused them. "Cannot assess"
-        // is true of all four — reading the composition is the first part of
-        // assessing it — and which one it was is in the leader's `warn!`.
+        // third is a descriptor declaring no readable `size`, the fourth a
+        // body that does not parse and the fifth a document whose own
+        // `mediaType` contradicts its structure, and telling any of those
+        // operators the composition was "larger than this registry can
+        // assess" would send them to size a bound that is not what refused
+        // them. "Cannot assess" is true of all five — reading the composition
+        // is the first part of assessing it, and a document that disagrees
+        // with itself about what it is leaves nothing to read it as — and
+        // which one it was is in the leader's `warn!`.
         UpstreamManifestPullOutcome::UnassessableComposition => OciError::Unsupported {
             message: "upstream manifest declares a composition this registry cannot \
                       assess, so it is not mirrored"
@@ -6648,6 +6697,436 @@ mod tests {
         }
     }
 
+    // -------- the served media type is the document's own --------
+
+    /// A single-image body that declares `declared` as its own `mediaType`.
+    /// `marker` rides in an annotation so each fixture's bytes, and so its
+    /// content hash, stay distinct from its neighbours'.
+    fn image_body_declaring(declared: Option<&str>, marker: &str) -> Vec<u8> {
+        let media = declared
+            .map(|d| format!("\"mediaType\":\"{d}\","))
+            .unwrap_or_default();
+        format!(
+            "{{\"schemaVersion\":2,{media}\
+             \"config\":{{\
+             \"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7}},\
+             \"layers\":[],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}",
+            "c".repeat(64)
+        )
+        .into_bytes()
+    }
+
+    /// An index body binding one child that declares `declared` as its own
+    /// `mediaType` (or none at all).
+    fn index_body_declaring(declared: Option<&str>, marker: &str) -> Vec<u8> {
+        let media = declared
+            .map(|d| format!("\"mediaType\":\"{d}\","))
+            .unwrap_or_default();
+        format!(
+            "{{\"schemaVersion\":2,{media}\
+             \"manifests\":[{{\
+             \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7,\
+             \"platform\":{{\"architecture\":\"amd64\",\"os\":\"linux\"}}}}],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}",
+            "d".repeat(64)
+        )
+        .into_bytes()
+    }
+
+    /// What one pull-through GET of `content` produced: the client-visible
+    /// status and `Content-Type`, and whether a row was minted.
+    struct PullOutcome {
+        status: StatusCode,
+        content_type: Option<String>,
+        body: Vec<u8>,
+        minted: bool,
+        edges: usize,
+        tag_written: bool,
+    }
+
+    /// Drive one pull-through leg end to end: the upstream serves `content`
+    /// under the `upstream_header` `Content-Type`, the client sends `accept`.
+    ///
+    /// `reference` selects the leg — a `sha256:` reference takes the
+    /// digest-ref branch, anything else the tag branch, which also writes the
+    /// `tag → digest` mapping and so is the leg a refusal is felt on twice.
+    fn pull_through_once(
+        content: &[u8],
+        upstream_header: &str,
+        reference: &str,
+        accept: &str,
+    ) -> PullOutcome {
+        use hort_domain::ports::ref_registry::RefRegistryPort;
+        use hort_domain::ports::upstream_proxy::ManifestFetch;
+
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(content))
+        };
+        run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            mocks.repositories.insert(repo);
+
+            seed_upstream_mapping(&mocks, repo_id);
+            mocks.upstream_proxy.insert_manifest(
+                UP_PREFIX,
+                UP_NAME,
+                reference,
+                ManifestFetch {
+                    bytes: content.to_vec(),
+                    media_type: upstream_header.into(),
+                    declared_digest: Some(format!("sha256:{hex}")),
+                    last_modified: None,
+                },
+            );
+
+            let router = manifest_router(ctx);
+            let uri = format!("/v2/myrepo/{UP_PREFIX}{UP_NAME}/manifests/{reference}");
+            let resp = router
+                .oneshot(
+                    Request::get(&uri)
+                        .header(ACCEPT, accept)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .map(|v| v.to_str().unwrap().to_string());
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            let minted = mocks
+                .artifacts
+                .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                .await
+                .expect("the artifact lookup answers")
+                .is_some();
+            let ns = format!("{UP_PREFIX}{UP_NAME}");
+            let tag_written = mocks.refs.find(repo_id, &ns, reference).await.is_ok();
+            PullOutcome {
+                status,
+                content_type,
+                body,
+                minted,
+                edges: mocks.content_references.entry_count(),
+                tag_written,
+            }
+        })
+    }
+
+    /// **The defect, closed: the served media type is the document's own, not
+    /// the transport header's.**
+    ///
+    /// The upstream labels an image manifest as a Docker manifest list. The
+    /// body's own `mediaType` is honest, so hort mirrors it and serves the
+    /// document's statement — the bytes that were hashed and digest-verified
+    /// are what say what they are. Before this, hort stored the header and
+    /// re-declared the mislabelling under its own name, so a client that
+    /// dispatched on the `Content-Type` it was handed parsed for
+    /// `manifests[]` and found `config` + `layers`.
+    ///
+    /// The second half is the accepted cost, asserted rather than implied: a
+    /// client whose `Accept` names **only** the header's wrong type now gets
+    /// `406` instead of a mislabelled `200`. The pair chosen here is
+    /// cross-vendor on purpose — `accept_matches`'s manifest-pair leniency
+    /// relates an OCI manifest to an OCI index and a Docker manifest to a
+    /// Docker list, so a same-vendor mislabel would have been negotiated
+    /// through and proved nothing about the stored type.
+    #[test]
+    fn pull_through_serves_the_documents_media_type_over_a_lying_header() {
+        let honest = hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
+        let lying_header = hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE;
+        let content = image_body_declaring(Some(honest), "header-lies");
+
+        for (leg, reference) in [("digest-ref", None), ("tag", Some("v1"))] {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            let reference = reference.unwrap_or(&digest_ref);
+
+            // A client that accepts anything sees the document's own type.
+            let wide = pull_through_once(&content, lying_header, reference, "*/*");
+            assert_eq!(wide.status, StatusCode::OK, "{leg}");
+            assert!(wide.minted, "{leg}: an honest document is mirrored");
+            assert_eq!(
+                wide.content_type.as_deref(),
+                Some(honest),
+                "{leg}: the served Content-Type is the document's own mediaType, not the \
+                 upstream header"
+            );
+            assert_eq!(
+                wide.body, content,
+                "{leg}: and the mirrored bytes come back"
+            );
+
+            // A client that names only the header's type is refused, because
+            // that is not what this manifest is.
+            let narrow = pull_through_once(&content, lying_header, reference, lying_header);
+            assert_eq!(
+                narrow.status,
+                StatusCode::NOT_ACCEPTABLE,
+                "{leg}: an Accept naming only the header's wrong type must not be \
+                 answered with a mislabelled 200"
+            );
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&narrow.body).expect("an OCI error envelope is JSON");
+            assert_eq!(envelope["errors"][0]["code"], "MANIFEST_UNKNOWN");
+            assert_eq!(
+                envelope["errors"][0]["detail"]["media_type"], honest,
+                "{leg}: and the 406 names the type hort does hold"
+            );
+            // A client naming the honest type gets it — the 406 above is
+            // negotiation, not a broken row.
+            let right = pull_through_once(&content, lying_header, reference, honest);
+            assert_eq!(right.status, StatusCode::OK, "{leg}");
+            assert_eq!(right.content_type.as_deref(), Some(honest), "{leg}");
+        }
+    }
+
+    /// **A document whose own `mediaType` contradicts its own structure is
+    /// refused, and nothing is minted** — both directions of the
+    /// contradiction, on both request legs, because each leg mints through
+    /// its own call site and the tag leg also publishes a tag.
+    ///
+    /// Such a document does not say what it claims to say: the type tells a
+    /// client how to parse the bytes, and these bytes are not that shape.
+    /// Mirroring it would make hort the author of the mislabelling for every
+    /// later pull.
+    ///
+    /// The positive controls for this gate, on these same two legs, are
+    /// `pull_through_serves_the_documents_media_type_over_a_lying_header`,
+    /// `pull_through_stores_the_structures_type_when_the_document_declares_none`
+    /// and `pull_through_stores_an_unrecognised_declaration_verbatim` — a gate
+    /// that refused every document carrying a `mediaType` would pass this
+    /// test and fail all three.
+    #[test]
+    fn pull_through_refuses_a_document_whose_media_type_contradicts_its_shape() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "an index type declared over a config/layers body",
+                image_body_declaring(
+                    Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                    "index-type-image-body",
+                ),
+            ),
+            (
+                "a manifest-list type declared over a config/layers body",
+                image_body_declaring(
+                    Some(hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE),
+                    "list-type-image-body",
+                ),
+            ),
+            (
+                "an image type declared over a body binding children",
+                index_body_declaring(
+                    Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+                    "image-type-index-body",
+                ),
+            ),
+            (
+                "a Docker v2 manifest type declared over a body binding children",
+                index_body_declaring(
+                    Some(hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE),
+                    "docker-image-type-index-body",
+                ),
+            ),
+        ];
+
+        for (case, content) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                // `*/*` so the refusal cannot be mistaken for content
+                // negotiation on either side of the comparison.
+                let out = pull_through_once(&content, "*/*", reference, "*/*");
+                assert_eq!(
+                    out.status,
+                    StatusCode::BAD_REQUEST,
+                    "{leg}/{case}: a self-contradicting document is not mirrored"
+                );
+                let envelope: serde_json::Value =
+                    serde_json::from_slice(&out.body).expect("an OCI error envelope is JSON");
+                assert_eq!(
+                    envelope["errors"][0]["code"], "UNSUPPORTED",
+                    "{leg}/{case}: the refusal is the admission answer this leg already \
+                     has, not a new code: {envelope}"
+                );
+                assert!(
+                    !out.minted,
+                    "{leg}/{case}: the refusal is before the mint, so there is no row"
+                );
+                assert_eq!(
+                    out.edges, 0,
+                    "{leg}/{case}: and no content_references row — not even the \
+                     manifest's own primary_content edge"
+                );
+                assert!(
+                    !out.tag_written,
+                    "{leg}/{case}: and no tag resolving onto a row that would never serve"
+                );
+            }
+        }
+    }
+
+    /// **A document declaring no `mediaType` is admitted and stored with the
+    /// type its structure implies.** `mediaType` is SHOULD in both the
+    /// image-manifest and image-index specs, so a body without one is
+    /// conformant and refusing it would make a proxy answer `400` where the
+    /// upstream answers `200` (ADR 0011 — the spec outranks the
+    /// implementation).
+    ///
+    /// Structure cannot tell an OCI document from a Docker one, so the OCI
+    /// type is the only honest answer on each side, and it is what the serve
+    /// path already defaults to for a manifest with no stored type at all.
+    /// The upstream header here declares the *other* shape in each case, so
+    /// the assertion cannot pass by the header being copied.
+    #[test]
+    fn pull_through_stores_the_structures_type_when_the_document_declares_none() {
+        let cases = [
+            (
+                "image-shaped",
+                image_body_declaring(None, "no-declaration-image"),
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            ),
+            (
+                "index-shaped",
+                index_body_declaring(None, "no-declaration-index"),
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            ),
+        ];
+        for (case, content, expected, misleading_header) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let out = pull_through_once(&content, misleading_header, reference, "*/*");
+                assert_eq!(out.status, StatusCode::OK, "{leg}/{case}");
+                assert!(
+                    out.minted,
+                    "{leg}/{case}: a conformant document is mirrored"
+                );
+                assert_eq!(
+                    out.content_type.as_deref(),
+                    Some(expected),
+                    "{leg}/{case}: with the type its structure implies"
+                );
+            }
+        }
+    }
+
+    /// **A `mediaType` hort does not recognise is admitted and stored as the
+    /// document wrote it.** The spec says nothing about a declaration this
+    /// registry has never heard of, so a future type is not a contradiction
+    /// hort can assert — and substituting hort's own structural guess for a
+    /// statement it cannot evaluate would be the same mislabelling one source
+    /// further in.
+    ///
+    /// Both shapes, so neither arm of the derivation can be the one being
+    /// exercised; and the upstream header is the honest structural type in
+    /// each case, so a stored header would read as a pass.
+    #[test]
+    fn pull_through_stores_an_unrecognised_declaration_verbatim() {
+        let future = "application/vnd.example.future.manifest+json";
+        let cases = [
+            (
+                "image-shaped",
+                image_body_declaring(Some(future), "future-image"),
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            ),
+            (
+                "index-shaped",
+                index_body_declaring(Some(future), "future-index"),
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            ),
+        ];
+        for (case, content, structural_header) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let out = pull_through_once(&content, structural_header, reference, future);
+                assert_eq!(
+                    out.status,
+                    StatusCode::OK,
+                    "{leg}/{case}: a type hort cannot judge is not a type it refuses"
+                );
+                assert!(out.minted, "{leg}/{case}");
+                assert_eq!(
+                    out.content_type.as_deref(),
+                    Some(future),
+                    "{leg}/{case}: stored verbatim, so a client that understands the \
+                     type gets it back"
+                );
+                assert_ne!(
+                    out.content_type.as_deref(),
+                    Some(structural_header),
+                    "{leg}/{case}: and hort's own structural guess does not displace the \
+                     document's statement"
+                );
+            }
+        }
+    }
+
+    /// The header disagreement is still **observed** — it stopped deciding,
+    /// it did not stop being a fact about the upstream. An operator
+    /// diagnosing why a mirrored manifest serves a different type than the
+    /// upstream sent has exactly one line to find.
+    #[test]
+    fn pull_through_still_logs_a_header_that_disagrees_with_the_body() {
+        let content = image_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+            "header-warn",
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (_, events) = capture_tracing(|| {
+            let out = pull_through_once(
+                &content,
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                &format!("sha256:{hex}"),
+                "*/*",
+            );
+            assert_eq!(out.status, StatusCode::OK);
+        });
+        let disagreements: Vec<&CapturedEvent> = events
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::WARN
+                    && e.fields
+                        .contains("media type disagrees with the manifest body")
+            })
+            .collect();
+        assert!(
+            !disagreements.is_empty(),
+            "the upstream-header disagreement must still be logged; got {:?}",
+            events.iter().map(|e| &e.fields).collect::<Vec<_>>()
+        );
+    }
+
     /// The boundary, on the same path: an upstream image **exactly at** the
     /// bound is mirrored. Refusing a composable image is the failure the
     /// admission gate must not introduce, and a proxy is where it would be
@@ -9468,6 +9947,164 @@ mod tests {
         assert!(
             !follower_row,
             "and registers no row of its own for a body it cannot parse"
+        );
+        assert_eq!(edges, 0, "and claims nothing on its behalf");
+    }
+
+    /// **The follower takes the leader's stored type and does not derive its
+    /// own.** Verified rather than assumed, because the follower holds the
+    /// bytes — it reads them for its own admission gate — so deriving would
+    /// have been available to it.
+    ///
+    /// Following the leader IS the derivation for every row this registry
+    /// mints today: the dedup key is the content digest, so the leader's row
+    /// holds `hort_domain::oci::stored_manifest_media_type` over byte-
+    /// identical content. Where the two answers can differ is a leader row
+    /// minted before that derivation existed, which is the case pinned here:
+    /// its stored type is the upstream header it was given, while the
+    /// document's own `mediaType` says something else. The follower stays
+    /// with the leader's, so **two rows for the same digest agree about what
+    /// those bytes are** — deriving here would have made one repository
+    /// serve a different `Content-Type` than another for one content
+    /// address, which is worse than the stale label it would have corrected.
+    /// Rewriting the stale rows is a migration decision of its own.
+    #[test]
+    fn follower_reregister_takes_the_leaders_stored_type_without_deriving() {
+        // Index-shaped bytes whose own `mediaType` is the OCI index type …
+        let content = index_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "follower-follows-leader",
+        );
+        // … and a leader row carrying the OTHER vendor's index type, the
+        // shape a header-derived row has.
+        let leader_stored = hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE;
+        assert_ne!(
+            hort_domain::oci::stored_manifest_media_type(&content),
+            leader_stored,
+            "the fixture's whole point: the two answers must differ, or the \
+             assertion below cannot tell them apart"
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let stored = run(async {
+            let h = harness();
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            h.repositories.insert(leader_repo.clone());
+            h.repositories.insert(follower_repo.clone());
+            seed_manifest(
+                &h.artifacts,
+                &h.storage,
+                &h.metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some(leader_stored),
+                QuarantineStatus::None,
+            );
+            let content_hash: ContentHash = hex.parse().unwrap();
+            match finalise_manifest_pull(
+                &h.ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash,
+                /*write_tag=*/ false,
+            )
+            .await
+            {
+                UpstreamManifestPullOutcome::Ingested { artifact, .. } => {
+                    assert_eq!(
+                        artifact.repository_id, follower_repo.id,
+                        "follower must register its own per-repo row"
+                    );
+                    artifact.content_type
+                }
+                other => panic!(
+                    "expected Ingested from cross-repo follower re-register; got {}",
+                    manifest_outcome_variant_name(&other)
+                ),
+            }
+        });
+        assert_eq!(
+            stored, leader_stored,
+            "the follower's row carries the leader's stored type for these bytes"
+        );
+    }
+
+    /// **The follower refuses a self-contradicting document too**, through
+    /// the same admission call the ingesting legs make. The row it mints is a
+    /// per-repository row of its own, with its own tag resolution and its own
+    /// GC claims, so a document the leader's gate would have refused is no
+    /// more mirrorable here — and the leader's row may well predate the gate
+    /// or have been minted by a pod still running the previous release.
+    ///
+    /// Positive control for this leg:
+    /// `follower_reregister_takes_the_leaders_stored_type_without_deriving`
+    /// and `follower_reregister_single_image_is_unchanged`, which take this
+    /// same branch over a self-consistent document and get their row.
+    #[test]
+    fn coalesced_follower_refuses_a_self_contradicting_document() {
+        // An image type declared over a body that binds children.
+        let content = index_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+            "follower-contradiction",
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let (outcome, follower_row, edges) = run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            mocks.repositories.insert(leader_repo.clone());
+            mocks.repositories.insert(follower_repo.clone());
+            seed_manifest(
+                &mocks.artifacts,
+                &mocks.storage,
+                &mocks.artifact_metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                QuarantineStatus::None,
+            );
+            let content_hash: ContentHash = hex.parse().unwrap();
+            let outcome = finalise_manifest_pull(
+                &ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash.clone(),
+                /*write_tag=*/ false,
+            )
+            .await;
+            let follower_row = mocks
+                .artifacts
+                .find_by_repo_and_checksum(follower_repo.id, &content_hash)
+                .await
+                .expect("the artifact lookup answers");
+            (
+                manifest_outcome_variant_name(&outcome).to_string(),
+                follower_row.is_some(),
+                mocks.content_references.entry_count(),
+            )
+        });
+        assert_eq!(
+            outcome, "UnassessableComposition",
+            "the follower answers the same admission refusal the leader would"
+        );
+        assert!(
+            !follower_row,
+            "and registers no row of its own for a document that contradicts itself"
         );
         assert_eq!(edges, 0, "and claims nothing on its behalf");
     }

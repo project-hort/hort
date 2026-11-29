@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An OCI manifest is now served under the media type its own body declares
+  rather than the `Content-Type` it was pushed or pulled under, and a manifest
+  whose declared type contradicts its own shape is refused; a client whose
+  `Accept` names only the old, wrong type now gets `406` (#464).
+
 - The OCI pull-through no longer mirrors an upstream manifest whose body hort
   cannot parse: the pull is refused with `400 UNSUPPORTED` and no artifact row
   or tag is created, where such a manifest was previously stored and then

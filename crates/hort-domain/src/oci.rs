@@ -225,6 +225,19 @@ pub const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manif
 pub const DOCKER_MANIFEST_LIST_MEDIA_TYPE: &str =
     "application/vnd.docker.distribution.manifest.list.v2+json";
 
+/// The `mediaType` of a Docker v2 single-image manifest — the Docker-schema
+/// analogue of [`OCI_IMAGE_MANIFEST_MEDIA_TYPE`], exactly as
+/// [`DOCKER_MANIFEST_LIST_MEDIA_TYPE`] is of [`OCI_IMAGE_INDEX_MEDIA_TYPE`].
+///
+/// Named here so the four types hort recognises are one set in one place:
+/// [`declared_media_type_contradicts_shape`] refuses a document on the
+/// strength of its declaration being recognised, and a vendor half missing
+/// from that set would make a Docker-toolchain manifest's honest declaration
+/// read as "a type hort cannot judge" — admitted, but with its own statement
+/// about itself unusable.
+pub const DOCKER_MANIFEST_V2_MEDIA_TYPE: &str =
+    "application/vnd.docker.distribution.manifest.v2+json";
+
 /// Upper bound on the number of child descriptors [`index_child_descriptors`]
 /// returns from a single image index, so a pathological `manifests[]` array
 /// cannot force the caller to hold an unbounded reference set. Sized with
@@ -2247,6 +2260,170 @@ pub fn is_childless_image_index(manifest_json: &[u8]) -> bool {
     doc.get("manifests")
         .and_then(|manifests| manifests.as_array())
         .is_some_and(Vec::is_empty)
+}
+
+/// Returns `true` iff `media_type` is an image-index / manifest-list media
+/// type — the shape that carries `manifests[]` (child descriptors) instead of
+/// `config` + `layers[]`.
+///
+/// **One definition, because two decisions read it and must not come to
+/// disagree.** Every write path dispatches its blob/child parse on this
+/// question (an index resolves its child manifests; every other type runs the
+/// single-image parse), and [`declared_media_type_contradicts_shape`]
+/// classifies a document's own declaration with it. A second spelling that
+/// drifted would refuse a document for contradicting a shape no other reader
+/// of the same bytes agreed it had.
+pub fn is_index_media_type(media_type: &str) -> bool {
+    media_type == OCI_IMAGE_INDEX_MEDIA_TYPE || media_type == DOCKER_MANIFEST_LIST_MEDIA_TYPE
+}
+
+/// Returns `true` iff `media_type` is a single-image manifest media type —
+/// the `config` + `layers[]` shape, [`is_index_media_type`]'s counterpart.
+///
+/// Private because nothing dispatches on it: the write paths branch on "is
+/// this an index", so the single-image arm is everything else. What this set
+/// is for is the other half of [`declared_media_type_contradicts_shape`] —
+/// hort can only call a declaration wrong about a shape it recognises, and
+/// "not an index type" is not the same statement as "an image type". Docker
+/// schema 1 is in neither set, which is the distinction: hort does not know
+/// that document's shape, so it has nothing to check the declaration against.
+fn is_image_manifest_media_type(media_type: &str) -> bool {
+    media_type == OCI_IMAGE_MANIFEST_MEDIA_TYPE || media_type == DOCKER_MANIFEST_V2_MEDIA_TYPE
+}
+
+/// The `mediaType` the document declares **about itself**, when it declares
+/// one that says anything.
+///
+/// `None` for a body that is not a JSON object, carries no `mediaType`, or
+/// whose `mediaType` is not a non-blank string. The last case is the one worth
+/// naming: a member that is a number, an object, `""` or whitespace declares
+/// nothing, and treating it as a declaration would store it and then serve it
+/// as a `Content-Type` — which an empty value turns into a response no client
+/// can dispatch on and no `Accept` entry can match.
+///
+/// A declaration that does say something is returned **verbatim**, padding
+/// included. `Accept` negotiation compares the stored string against what the
+/// client sent, so a normalised copy would be a type the document did not
+/// write.
+///
+/// Public because the three admission sites that refuse a self-contradicting
+/// document name the declaration in their refusal diagnostics — the client
+/// response deliberately does not carry it (manifest-JSON strings are
+/// client-controlled content), which makes the log the only record of which
+/// side the pusher or the upstream got wrong. One accessor rather than a read
+/// per site, so no log can report a blank `mediaType` as a declaration this
+/// function would have called absent.
+pub fn declared_media_type(manifest_json: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(manifest_json).ok()?;
+    let declared = doc.get("mediaType")?.as_str()?;
+    (!declared.trim().is_empty()).then(|| declared.to_owned())
+}
+
+/// Whether these bytes are an **index document**: [`is_image_index`] (a
+/// non-empty `manifests[]`) or [`is_childless_image_index`] (an empty one and
+/// no `config` / `layers`).
+///
+/// The two predicates together are "this body is an index and nothing else",
+/// which is the shape question every admission gate and the serve path's
+/// constituent walk already ask in exactly this pair. Reusing them rather
+/// than re-deriving the criterion is load-bearing: [`is_image_index`] keys on
+/// a typed parse of `manifests[]`, so a hand-rolled copy would classify a
+/// malformed child array differently and admission would then disagree with
+/// the read about the same bytes.
+fn is_index_shaped(manifest_json: &[u8]) -> bool {
+    is_image_index(manifest_json) || is_childless_image_index(manifest_json)
+}
+
+/// Returns `true` iff the document's **own** `mediaType` contradicts its own
+/// structure: a recognised index type ([`is_index_media_type`]) on a body
+/// that is not index-shaped, or a recognised single-image type
+/// ([`is_image_manifest_media_type`]) on a body that is.
+///
+/// A document whose own declaration disagrees with its own bytes does not say
+/// what it claims to say, and a registry that mirrors it re-declares the
+/// mislabelling under its own name: a client that dispatches on the type it
+/// was served then parses the wrong shape. So the admission gates refuse one,
+/// each in the answer it already has — the pull-through's admission refusal,
+/// the hosted `PUT`'s `MANIFEST_INVALID`.
+///
+/// **Absent and unrecognised are not contradictions**, and that is a reading
+/// of the specification rather than leniency. `mediaType` is SHOULD in both
+/// `manifest.md` and `image-index.md` — *"This property SHOULD be used …
+/// When used, this field MUST contain the media type
+/// `application/vnd.oci.image.index.v1+json`"* — and neither says anything
+/// about a declaration that contradicts the contents. So a body that declares
+/// none is conformant, and one that declares a type hort does not recognise
+/// (a future type, or Docker schema 1) is making a statement hort is not
+/// equipped to call wrong. Both answer `false` here and are admitted; what
+/// they get stored with is [`stored_manifest_media_type`]'s business.
+///
+/// A body that does not parse as a JSON object answers `false` too — never a
+/// panic. Those bytes are refused by the caller's own parse, which is the
+/// refusal that can name what failed; a "contradiction" verdict over them
+/// would blame the wrong thing.
+///
+/// # Why this lives here
+///
+/// Beside [`is_image_index`] and [`is_childless_image_index`], for the reason
+/// that placed the second one there: its correctness is coupled to their
+/// exact criteria — it is the pair of them that decides what "index-shaped"
+/// means for this check — and a reader who finds this predicate without them
+/// cannot tell which bodies it calls self-consistent. It is a pure-byte
+/// predicate with zero I/O, so the domain layer is where it belongs, and the
+/// admission sites that ask it live in three different crates and share this
+/// one call rather than re-stating a rule that would then be stated
+/// differently per site.
+pub fn declared_media_type_contradicts_shape(manifest_json: &[u8]) -> bool {
+    let Some(declared) = declared_media_type(manifest_json) else {
+        return false;
+    };
+    if is_index_media_type(&declared) {
+        !is_index_shaped(manifest_json)
+    } else if is_image_manifest_media_type(&declared) {
+        is_index_shaped(manifest_json)
+    } else {
+        false
+    }
+}
+
+/// The media type to **store** for a manifest document — the value hort will
+/// serve it under and negotiate a client's `Accept` against.
+///
+/// The document's own `mediaType` when it declares one, else the type its
+/// structure implies: [`OCI_IMAGE_INDEX_MEDIA_TYPE`] for an index-shaped body
+/// (children or none), [`OCI_IMAGE_MANIFEST_MEDIA_TYPE`] for everything else.
+///
+/// **The transport header is not an input, and that is the whole point.** A
+/// manifest's media type tells a client how to parse the bytes it just
+/// received; an upstream `Content-Type` is a statement about one HTTP
+/// response, while the document's `mediaType` is part of the bytes that were
+/// hashed, digest-verified and stored. Storing the header meant hort served
+/// back a mislabelling it had already detected, so a client that dispatches
+/// on the type it was handed parsed the wrong shape. The accepted cost of
+/// keeping the document's statement instead is that a client whose `Accept`
+/// names only the header's wrong type is refused rather than mis-served.
+///
+/// An **unrecognised** declaration is stored as the document wrote it, not
+/// replaced by the structural fallback. hort cannot judge a future type (see
+/// [`declared_media_type_contradicts_shape`]), and substituting its own guess
+/// for a statement it cannot evaluate is the same mislabelling one source
+/// further in — a Docker schema 1 body served as an OCI image manifest is as
+/// wrong as an index served as an image.
+///
+/// Where nothing is declared, the structure cannot tell an OCI document from
+/// a Docker one, so the OCI type is the only honest answer on each side — and
+/// the single-image one is what the OCI serve path already falls back to for
+/// a manifest with no stored type at all, so an absent declaration and an
+/// absent row resolve to the same thing.
+pub fn stored_manifest_media_type(manifest_json: &[u8]) -> String {
+    if let Some(declared) = declared_media_type(manifest_json) {
+        return declared;
+    }
+    if is_index_shaped(manifest_json) {
+        OCI_IMAGE_INDEX_MEDIA_TYPE.to_owned()
+    } else {
+        OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_owned()
+    }
 }
 
 /// Projects an image index's `manifests[]` into [`IndexChildren`]: one
@@ -5462,5 +5639,351 @@ mod tests {
         assert_eq!(ImageDescriptorSlot::Config.to_string(), "config");
         assert_eq!(ImageDescriptorSlot::Layer(0).to_string(), "layers[0]");
         assert_eq!(ImageDescriptorSlot::Layer(12).to_string(), "layers[12]");
+    }
+
+    // ---------------- a document's own media-type declaration ----------------
+
+    /// The recognition halves are exact and closed: the two index types, the
+    /// two single-image types, and nothing else. Pinned because
+    /// [`declared_media_type_contradicts_shape`] refuses a push on the
+    /// strength of a declaration being recognised, so a type that drifted
+    /// into or out of either set changes what the admission gates refuse.
+    #[test]
+    fn media_type_recognition_covers_the_two_index_and_two_image_types_only() {
+        assert!(is_index_media_type(OCI_IMAGE_INDEX_MEDIA_TYPE));
+        assert!(is_index_media_type(DOCKER_MANIFEST_LIST_MEDIA_TYPE));
+        assert!(!is_index_media_type(OCI_IMAGE_MANIFEST_MEDIA_TYPE));
+        assert!(!is_index_media_type(DOCKER_MANIFEST_V2_MEDIA_TYPE));
+        assert!(!is_index_media_type("application/vnd.example.future+json"));
+
+        assert!(is_image_manifest_media_type(OCI_IMAGE_MANIFEST_MEDIA_TYPE));
+        assert!(is_image_manifest_media_type(DOCKER_MANIFEST_V2_MEDIA_TYPE));
+        assert!(!is_image_manifest_media_type(OCI_IMAGE_INDEX_MEDIA_TYPE));
+        assert!(!is_image_manifest_media_type(
+            DOCKER_MANIFEST_LIST_MEDIA_TYPE
+        ));
+        // Docker schema 1 is in neither set: hort does not know its shape, so
+        // it has no structure to be checked against.
+        assert!(!is_image_manifest_media_type(
+            "application/vnd.docker.distribution.manifest.v1+json"
+        ));
+    }
+
+    /// A recognised declaration that agrees with the structure is not a
+    /// contradiction — both directions, and both vendors on each side, since
+    /// the recognition sets have two members each.
+    #[test]
+    fn a_declaration_agreeing_with_the_structure_is_no_contradiction() {
+        let hex = hex64('a');
+        for index_type in [OCI_IMAGE_INDEX_MEDIA_TYPE, DOCKER_MANIFEST_LIST_MEDIA_TYPE] {
+            let with_children = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": index_type,
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }));
+            assert!(
+                !declared_media_type_contradicts_shape(&with_children),
+                "{index_type} over a body binding children"
+            );
+            // A childless index is index-shaped too: `manifests` is REQUIRED
+            // and its size MAY be zero, so the declaration is honest.
+            let childless = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": index_type,
+                "manifests": [],
+            }));
+            assert!(
+                !declared_media_type_contradicts_shape(&childless),
+                "{index_type} over a body binding no children"
+            );
+        }
+        for image_type in [OCI_IMAGE_MANIFEST_MEDIA_TYPE, DOCKER_MANIFEST_V2_MEDIA_TYPE] {
+            let image = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": image_type,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }));
+            assert!(
+                !declared_media_type_contradicts_shape(&image),
+                "{image_type} over a config/layers body"
+            );
+        }
+    }
+
+    /// The refusal case: a recognised declaration against the other shape,
+    /// in both directions and for both vendors.
+    #[test]
+    fn a_recognised_declaration_against_the_other_shape_contradicts() {
+        let hex = hex64('b');
+        for image_type in [OCI_IMAGE_MANIFEST_MEDIA_TYPE, DOCKER_MANIFEST_V2_MEDIA_TYPE] {
+            let index_body = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": image_type,
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }));
+            assert!(
+                declared_media_type_contradicts_shape(&index_body),
+                "{image_type} declared over an index-shaped body"
+            );
+        }
+        for index_type in [OCI_IMAGE_INDEX_MEDIA_TYPE, DOCKER_MANIFEST_LIST_MEDIA_TYPE] {
+            let image_body = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": index_type,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }));
+            assert!(
+                declared_media_type_contradicts_shape(&image_body),
+                "{index_type} declared over a config/layers body"
+            );
+        }
+    }
+
+    /// A body carrying `config`/`layers` beside a non-empty `manifests[]` is
+    /// index-shaped, because that is how every other reader of these bytes
+    /// classifies it: [`is_image_index`] keys on the non-empty array and the
+    /// constituent walk follows it. So an image declaration over it
+    /// contradicts, and an index declaration does not — admission and the
+    /// read must not disagree about the same bytes.
+    #[test]
+    fn children_beside_config_are_index_shaped_for_the_declaration_check() {
+        let hex = hex64('c');
+        let hybrid = |declared: &str| {
+            manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": declared,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }))
+        };
+        assert!(declared_media_type_contradicts_shape(&hybrid(
+            OCI_IMAGE_MANIFEST_MEDIA_TYPE
+        )));
+        assert!(!declared_media_type_contradicts_shape(&hybrid(
+            OCI_IMAGE_INDEX_MEDIA_TYPE
+        )));
+        // The counterpart with an EMPTY `manifests[]` is image-shaped —
+        // `is_childless_image_index` refuses a body declaring `config` — so
+        // the verdicts invert.
+        let empty_beside_config = |declared: &str| {
+            manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": declared,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+                "manifests": [],
+            }))
+        };
+        assert!(!declared_media_type_contradicts_shape(
+            &empty_beside_config(OCI_IMAGE_MANIFEST_MEDIA_TYPE)
+        ));
+        assert!(declared_media_type_contradicts_shape(&empty_beside_config(
+            OCI_IMAGE_INDEX_MEDIA_TYPE
+        )));
+    }
+
+    /// No declaration, and a declaration hort does not recognise, are both
+    /// conformant: `mediaType` is SHOULD in the image-manifest and
+    /// image-index specs, and a future type is not something this registry
+    /// can call wrong. Neither is a contradiction.
+    #[test]
+    fn an_absent_or_unrecognised_declaration_is_never_a_contradiction() {
+        let hex = hex64('d');
+        let bodies = [
+            // No `mediaType` at all, over each shape.
+            serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }),
+            serde_json::json!({
+                "schemaVersion": 2,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }),
+            // A type hort does not know, over each shape.
+            serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.example.future.index+json",
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }),
+            serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.docker.distribution.manifest.v1+json",
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }),
+            // A `mediaType` that is not a non-blank string declares nothing.
+            serde_json::json!({ "schemaVersion": 2, "mediaType": "", "manifests": [] }),
+            serde_json::json!({ "schemaVersion": 2, "mediaType": "   ", "manifests": [] }),
+            serde_json::json!({ "schemaVersion": 2, "mediaType": 7, "manifests": [] }),
+            serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": { "value": OCI_IMAGE_INDEX_MEDIA_TYPE },
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+            }),
+        ];
+        for body in bodies {
+            let bytes = manifest(&body);
+            assert!(!declared_media_type_contradicts_shape(&bytes), "{body}");
+        }
+    }
+
+    /// A body that is not JSON, or not a JSON object, declares nothing and is
+    /// never a contradiction — never a panic either. The caller's own parse is
+    /// what refuses those bytes, and it names the failure.
+    #[test]
+    fn a_body_that_is_not_a_json_object_declares_nothing() {
+        for bytes in [
+            &b"<html>this was never a manifest</html>"[..],
+            &b"[]"[..],
+            &b"\"a string\""[..],
+            &b"null"[..],
+            &b""[..],
+        ] {
+            assert!(!declared_media_type_contradicts_shape(bytes));
+            assert_eq!(
+                stored_manifest_media_type(bytes),
+                OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "an unreadable body has no structure to derive from either"
+            );
+        }
+    }
+
+    /// The derivation: a declaration that says something is what gets stored,
+    /// verbatim — including a type hort does not recognise. The document's own
+    /// `mediaType` is part of the bytes that were hashed and digest-verified;
+    /// substituting hort's own guess for it is the mislabelling this
+    /// derivation exists to stop, whichever direction the guess runs in.
+    #[test]
+    fn the_derivation_stores_the_documents_own_declaration() {
+        let hex = hex64('e');
+        for declared in [
+            OCI_IMAGE_INDEX_MEDIA_TYPE,
+            DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            "application/vnd.example.future.index+json",
+        ] {
+            let body = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": declared,
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }));
+            assert_eq!(stored_manifest_media_type(&body), declared);
+        }
+        for declared in [
+            OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            "application/vnd.docker.distribution.manifest.v1+json",
+        ] {
+            let body = manifest(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": declared,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }));
+            assert_eq!(stored_manifest_media_type(&body), declared);
+        }
+    }
+
+    /// With no usable declaration the structure decides, and the OCI type is
+    /// the only honest answer: the shape cannot tell an OCI document from a
+    /// Docker one, so the index-shaped body gets the OCI index type and
+    /// everything else the OCI single-image type.
+    #[test]
+    fn the_derivation_falls_back_to_the_structure_when_nothing_is_declared() {
+        let hex = hex64('f');
+        let index_shaped = [
+            serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{ "digest": format!("sha256:{hex}"), "size": 7 }],
+            }),
+            // Childless: index-shaped, so it keeps the index type rather than
+            // degrading to single-image.
+            serde_json::json!({ "schemaVersion": 2, "manifests": [] }),
+            // A blank declaration is no declaration.
+            serde_json::json!({ "schemaVersion": 2, "mediaType": "", "manifests": [] }),
+        ];
+        for body in index_shaped {
+            assert_eq!(
+                stored_manifest_media_type(&manifest(&body)),
+                OCI_IMAGE_INDEX_MEDIA_TYPE,
+                "{body}"
+            );
+        }
+        let image_shaped = [
+            serde_json::json!({
+                "schemaVersion": 2,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "layers": [],
+            }),
+            // Neither shape: no `manifests` member at all and no `config`.
+            serde_json::json!({ "schemaVersion": 2 }),
+            // An empty `manifests[]` beside `config` is an image manifest,
+            // which is how the constituent walk reads it.
+            serde_json::json!({
+                "schemaVersion": 2,
+                "config": { "digest": format!("sha256:{hex}"), "size": 7 },
+                "manifests": [],
+            }),
+        ];
+        for body in image_shaped {
+            assert_eq!(
+                stored_manifest_media_type(&manifest(&body)),
+                OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "{body}"
+            );
+        }
+    }
+
+    /// The accessor the refusal diagnostics name the declaration with, pinned
+    /// directly because it is what keeps a log line from reporting as a
+    /// declaration something the predicate treated as absent.
+    #[test]
+    fn the_declaration_accessor_answers_only_for_a_non_blank_string() {
+        let declared = |body: &serde_json::Value| declared_media_type(&manifest(body));
+        assert_eq!(
+            declared(&serde_json::json!({ "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE })).as_deref(),
+            Some(OCI_IMAGE_INDEX_MEDIA_TYPE)
+        );
+        // Verbatim, padding included — `Accept` is matched against the stored
+        // string, so a trimmed copy is a type the document did not write.
+        assert_eq!(
+            declared(&serde_json::json!({ "mediaType": " a/b " })).as_deref(),
+            Some(" a/b ")
+        );
+        for nothing in [
+            serde_json::json!({ "schemaVersion": 2 }),
+            serde_json::json!({ "mediaType": "" }),
+            serde_json::json!({ "mediaType": "\t " }),
+            serde_json::json!({ "mediaType": 7 }),
+            serde_json::json!({ "mediaType": serde_json::Value::Null }),
+            serde_json::json!({ "mediaType": ["a/b"] }),
+        ] {
+            assert_eq!(declared(&nothing), None, "{nothing}");
+        }
+        assert_eq!(declared_media_type(b"not json"), None);
+        assert_eq!(declared_media_type(b"[]"), None);
+    }
+
+    /// A declaration is stored verbatim rather than normalised: the document
+    /// said it, and `Accept` negotiation compares the stored string to what
+    /// the client sent. A whitespace-padded declaration is a declaration, and
+    /// trimming one would make the stored type differ from the document's.
+    #[test]
+    fn a_declaration_is_stored_exactly_as_the_document_wrote_it() {
+        let body = manifest(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": " application/vnd.oci.image.index.v1+json ",
+            "manifests": [],
+        }));
+        assert_eq!(
+            stored_manifest_media_type(&body),
+            " application/vnd.oci.image.index.v1+json "
+        );
+        // And a padded spelling is not a recognised type, so it cannot
+        // contradict anything either.
+        assert!(!declared_media_type_contradicts_shape(&body));
     }
 }
