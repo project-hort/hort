@@ -187,8 +187,10 @@
 //!   [`MAX_CHILD_INGEST_DEPTH`] so its own children were not enqueued.
 //!   Refusing to recurse is a bound being enforced, never a failure.
 //! - `unparseable_manifest` — `Completed`, normal severity, with a `warn!`:
-//!   the body verified against the digest the index bound and hort cannot
-//!   parse it, so nothing is minted. Terminal rather than retrying, because
+//!   the body verified against the digest the index bound and hort will not
+//!   stand behind it — either it cannot parse it, or the document's own
+//!   `mediaType` contradicts its own structure — so nothing is minted.
+//!   Terminal rather than retrying, because
 //!   the retry fetches the same digest and so the same bytes; and nothing is
 //!   lost by stopping, because a manifest with no derivable closure is one the
 //!   serve path refuses for as long as a row exists. The parent index reads an
@@ -260,9 +262,9 @@ use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::oci::{
-    index_child_descriptors, is_childless_image_index, is_image_index, legacy_oci_artifact_path,
-    oci_artifact_path, ManifestBlobRole, OciArtifactRole, DOCKER_MANIFEST_LIST_MEDIA_TYPE,
-    OCI_IMAGE_INDEX_MEDIA_TYPE,
+    declared_media_type, declared_media_type_contradicts_shape, index_child_descriptors,
+    is_childless_image_index, is_image_index, legacy_oci_artifact_path, oci_artifact_path,
+    ManifestBlobRole, OciArtifactRole, DOCKER_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
 };
 use hort_domain::ports::artifact_repository::ArtifactRepository;
 use hort_domain::ports::content_reference_index::ContentReferenceClaim;
@@ -298,14 +300,18 @@ pub const OCI_INDEX_CHILD_INGEST_KIND: &str = "oci-index-child-ingest";
 /// layer).
 const OCI_INDEX_MEMBER_KIND: &str = "oci_index_member";
 
-/// The OCI single-image manifest media type. Spelled out here rather than
-/// imported because the OCI inbound-HTTP crate's allowlist is not reachable
-/// from `hort-app` (ADR 0008 runs the dependency the other way); the two index
-/// media types DO have domain constants and are used from there.
-const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+/// The OCI single-image manifest media type, and the Docker-schema analogue
+/// beside it.
+///
+/// Aliases of the domain's constants rather than literals of their own: the
+/// four manifest media types hort recognises are one set, and
+/// `hort_domain::oci::declared_media_type_contradicts_shape` refuses a
+/// document on the strength of membership in it, so a re-typed copy here
+/// would be a second answer to the same question.
+const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
 
 /// The Docker-schema analogue of [`OCI_IMAGE_MANIFEST_MEDIA_TYPE`].
-const DOCKER_MANIFEST_V2_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
+const DOCKER_MANIFEST_V2_MEDIA_TYPE: &str = hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE;
 
 /// Content type recorded when the upstream response declares none. Mirrors the
 /// fallback the OCI manifest pull-through applies to the same `Option<String>`.
@@ -381,8 +387,13 @@ fn manifest_accept() -> Vec<String> {
 /// shape that carries `manifests[]` instead of `config` + `layers[]`. Used only
 /// to cross-check the upstream's declared type against the body's own shape;
 /// the body is authoritative.
+///
+/// Delegates to the domain, which is also where the document's own
+/// declaration is classified — one definition, because a second spelling that
+/// drifted would have this cross-check and that refusal disagree about the
+/// same string.
 fn is_index_media_type(media_type: &str) -> bool {
-    media_type == OCI_IMAGE_INDEX_MEDIA_TYPE || media_type == DOCKER_MANIFEST_LIST_MEDIA_TYPE
+    hort_domain::oci::is_index_media_type(media_type)
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +641,13 @@ enum ChildOutcome {
     /// The upstream no longer serves a manifest the index declared.
     UpstreamNotFound,
     /// The child's body was fetched and verified against the digest the index
-    /// bound, and hort cannot parse it — so it is **not** minted.
+    /// bound, and hort will not stand behind it — so it is **not** minted.
+    ///
+    /// Two causes, one outcome: hort cannot parse the body at all, or the
+    /// document's own `mediaType` contradicts its own structure. The second
+    /// parses perfectly well and is refused because it does not say what it
+    /// claims to say — a type is how a client knows what to parse, and
+    /// minting it would make hort re-declare the mislabelling as its own.
     ///
     /// Terminal and never retried: the retry would fetch the same digest, so
     /// the same bytes, so the same refusal. Nothing is lost by stopping here —
@@ -1086,7 +1103,14 @@ impl OciIndexChildIngestHandler {
                 "oci_source": "upstream",
                 "oci_upstream_url": mapping.upstream_url,
                 "oci_upstream_name": upstream_name,
-                "oci_media_type": media_type,
+                // The DOCUMENT's media type, derived from the bytes the ingest
+                // verifies — not `media_type`, which is what the upstream's
+                // response header said. An eagerly-ingested child is served by
+                // the same read path as a lazily-pulled one, out of this one
+                // field, so a header stored here is an upstream's mislabelling
+                // re-declared under hort's own name. `content_type` above
+                // keeps the transport record.
+                "oci_media_type": hort_domain::oci::stored_manifest_media_type(&body),
                 "source": "oci_index_child_ingest",
             }),
             upstream_digest: child_hash.clone(),
@@ -1208,6 +1232,20 @@ impl OciIndexChildIngestHandler {
     /// leaves none of that behind, and the request path's admission gate makes
     /// the same decision over the same bytes.
     ///
+    /// The other refusal is not about the shape parsing: a child whose **own
+    /// `mediaType` contradicts its own structure**
+    /// ([`declared_media_type_contradicts_shape`]) is refused too, through
+    /// the same `Err` and so the same terminal outcome. A manifest's media
+    /// type tells a client how to parse the bytes, and this handler's row is
+    /// served by the same read path a lazy pull's is — so minting one would
+    /// have hort re-declare the mislabelling as its own. The request path's
+    /// admission gate (`hort-http-oci`'s `pull_admission_claims`) makes the
+    /// same decision over the same bytes through the same predicate, so a
+    /// child reached eagerly and one reached by a client GET get one answer.
+    /// An absent or unrecognised declaration is **not** a contradiction and
+    /// is admitted: `mediaType` is SHOULD in both spec documents, and a type
+    /// hort does not recognise is not one it can call wrong.
+    ///
     /// What is still skipped rather than refused is an individual *grandchild*
     /// descriptor that names no addressable content — see the arm below: the
     /// nested index's shape parsed, and refusing it would cost its readable
@@ -1247,6 +1285,22 @@ impl OciIndexChildIngestHandler {
         // a body with children is not parsed a second time to learn it.
         let body_binds_children = is_image_index(body);
         let body_is_index = body_binds_children || is_childless_image_index(body);
+        // The document against ITSELF, ahead of the header observation below
+        // because an observation about a child nothing will mint is noise. A
+        // body whose own `mediaType` names the other shape does not say what
+        // it claims to say, and minting it would have hort serve that
+        // declaration back as its own — the request path's admission gate
+        // refuses the same bytes through the same predicate, so a child
+        // reached eagerly and one reached by a client GET get one answer. An
+        // absent or unrecognised declaration is not a contradiction.
+        if declared_media_type_contradicts_shape(body) {
+            return Err(format!(
+                "the manifest's own mediaType {} contradicts its structure (the body is \
+                 {}index-shaped)",
+                declared_media_type(body).unwrap_or_default(),
+                if body_is_index { "" } else { "not " }
+            ));
+        }
         if is_index_media_type(media_type) != body_is_index {
             tracing::warn!(
                 repository = %repo.key,
@@ -1769,12 +1823,13 @@ mod tests {
     use crate::use_cases::artifact_group_use_case::ArtifactGroupUseCase;
     use crate::use_cases::test_support::{
         sample_repository, MockArtifactGroupLifecyclePort, MockArtifactGroupRepository,
-        MockArtifactLifecycle, MockArtifactRepository, MockContentReferenceIndex,
-        MockCurationRuleRepository, MockEventStore, MockJobsRepository,
+        MockArtifactLifecycle, MockArtifactMetadataRepository, MockArtifactRepository,
+        MockContentReferenceIndex, MockCurationRuleRepository, MockEventStore, MockJobsRepository,
         MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
         MockUpstreamProxy, MockUpstreamResolver, OciMembershipEdgesStubBehaviour,
         StubFormatHandler,
     };
+    use hort_domain::ports::artifact_metadata_repository::ArtifactMetadataRepository;
 
     const IMAGE_MANIFEST_MEDIA_TYPE: &str = OCI_IMAGE_MANIFEST_MEDIA_TYPE;
 
@@ -1911,7 +1966,29 @@ mod tests {
         storage: Arc<MockStoragePort>,
         lifecycle: Arc<MockArtifactLifecycle>,
         jobs: Arc<MockJobsRepository>,
+        /// Where the ingest's `payload_metadata` lands, so a test can read
+        /// `oci_media_type` back — the one field the OCI serve path turns
+        /// into a response `Content-Type`.
+        artifact_metadata: Arc<MockArtifactMetadataRepository>,
         repo: Repository,
+    }
+
+    /// The `oci_media_type` stored on the child minted for `child_hash`, or
+    /// `None` when no row or no field.
+    async fn stored_oci_media_type(f: &Fixture, child_hash: &ContentHash) -> Option<String> {
+        let minted = f
+            .artifacts
+            .find_by_repo_and_checksum(f.repo.id, child_hash)
+            .await
+            .expect("query")?;
+        f.artifact_metadata
+            .find_by_artifact_id(minted.id)
+            .await
+            .expect("query")?
+            .metadata
+            .get("oci_media_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
     }
 
     /// Build a fully-wired handler over a real `IngestUseCase` and empty
@@ -1947,9 +2024,15 @@ mod tests {
         // adapter writing them in the artifact's own transaction. Without it
         // the membership pins below would read an empty index and an armed
         // insert failure could not abort the ingest.
+        // And through a metadata repo, so the ingest's `payload_metadata`
+        // lands where a read can find it — the real Postgres adapter writes
+        // the artifact and its metadata row in one transaction, and
+        // `oci_media_type` is what the OCI serve path reads back out of it.
+        let artifact_metadata = Arc::new(MockArtifactMetadataRepository::new());
         let lifecycle = Arc::new(
             MockArtifactLifecycle::new(artifacts.clone(), events.clone())
-                .with_content_references(refs.clone()),
+                .with_content_references(refs.clone())
+                .with_metadata_repo(artifact_metadata.clone()),
         );
         let storage = Arc::new(MockStoragePort::new());
         let groups = Arc::new(MockArtifactGroupRepository::new());
@@ -1997,6 +2080,7 @@ mod tests {
             storage,
             lifecycle,
             jobs,
+            artifact_metadata,
             repo,
         }
     }
@@ -3197,6 +3281,215 @@ mod tests {
             .expect("query")
             .expect("minted");
         assert_eq!(minted.content_type, FALLBACK_MEDIA_TYPE);
+    }
+
+    /// A single-image body declaring `declared` as its own `mediaType`, or
+    /// declaring none at all.
+    fn image_manifest_body_declaring(declared: Option<&str>) -> Vec<u8> {
+        let mut body = json!({
+            "schemaVersion": 2,
+            "config": { "digest": format!("sha256:{}", deterministic_sha(0xC0FF_EE00).as_ref()) },
+            "layers": [ { "digest": format!("sha256:{}", deterministic_sha(0xDEC0_0001).as_ref()) } ],
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = json!(d);
+        }
+        body.to_string().into_bytes()
+    }
+
+    /// An index body binding `children` and declaring `declared` as its own
+    /// `mediaType`, or declaring none at all.
+    fn index_body_declaring(children: &[ContentHash], declared: Option<&str>) -> Vec<u8> {
+        let manifests: Vec<serde_json::Value> = children
+            .iter()
+            .map(|c| {
+                json!({
+                    "mediaType": IMAGE_MANIFEST_MEDIA_TYPE,
+                    "digest": format!("sha256:{}", c.as_ref()),
+                    "size": 7,
+                })
+            })
+            .collect();
+        let mut body = json!({ "schemaVersion": 2, "manifests": manifests });
+        if let Some(d) = declared {
+            body["mediaType"] = json!(d);
+        }
+        body.to_string().into_bytes()
+    }
+
+    /// **An eagerly-ingested child whose own `mediaType` contradicts its own
+    /// structure is refused, and nothing is minted** — the same decision the
+    /// request-path admission gate makes over the same bytes, in this
+    /// handler's existing terminal answer.
+    ///
+    /// Terminal and not retried for the reason every refusal on this path is:
+    /// the retry fetches the same `child_digest`, so the same bytes, so the
+    /// same refusal.
+    ///
+    /// Positive controls for this gate, on this same site:
+    /// `run_stores_the_childs_own_media_type_rather_than_the_upstream_header`,
+    /// `run_stores_the_structures_media_type_when_the_child_declares_none`
+    /// and `run_records_the_upstream_declared_media_type_on_the_minted_row`
+    /// — a gate that refused every body carrying a `mediaType` would pass
+    /// this test and fail all three.
+    #[tokio::test]
+    async fn run_refuses_a_child_whose_media_type_contradicts_its_shape() {
+        for declared in [OCI_IMAGE_INDEX_MEDIA_TYPE, DOCKER_MANIFEST_LIST_MEDIA_TYPE] {
+            let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
+                config_and_layer_refs(1),
+            ))
+            .await;
+            // An index type declared over a config/layers body.
+            let body = image_manifest_body_declaring(Some(declared));
+            let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
+            let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+            let summary = completed(
+                f.handler
+                    .run(&params(f.repo.id, &digest), make_context())
+                    .await
+                    .expect("Ok"),
+            );
+            assert_eq!(
+                summary["outcome"], "unparseable_manifest",
+                "{declared} over a config/layers body"
+            );
+            assert_eq!(summary["membership_edges_written"], 0, "{declared}");
+            assert!(
+                f.artifacts
+                    .find_by_repo_and_checksum(f.repo.id, &child_hash)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{declared}: a self-contradicting document leaves no artifacts row",
+            );
+            assert_eq!(f.refs.entry_count(), 0, "{declared}: and no edge either");
+        }
+        for declared in [IMAGE_MANIFEST_MEDIA_TYPE, DOCKER_MANIFEST_V2_MEDIA_TYPE] {
+            let f = fixture(OciMembershipEdgesStubBehaviour::Edges(Vec::new())).await;
+            // An image type declared over a body binding children.
+            let grandchild = deterministic_sha(0x0BAD_0001);
+            let body = index_body_declaring(std::slice::from_ref(&grandchild), Some(declared));
+            let digest = seed_child(&f.proxy, &body, OCI_IMAGE_INDEX_MEDIA_TYPE, None);
+            let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+            let summary = completed(
+                f.handler
+                    .run(&params(f.repo.id, &digest), make_context())
+                    .await
+                    .expect("Ok"),
+            );
+            assert_eq!(
+                summary["outcome"], "unparseable_manifest",
+                "{declared} over a body binding children"
+            );
+            assert!(
+                f.artifacts
+                    .find_by_repo_and_checksum(f.repo.id, &child_hash)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{declared}: nothing minted",
+            );
+            assert_eq!(f.refs.entry_count(), 0, "{declared}");
+        }
+    }
+
+    /// **The child's stored media type is the document's own, not the
+    /// upstream response header.** An eagerly-ingested child is served by the
+    /// same read path as a lazily-pulled one, out of the same
+    /// `oci_media_type` field, so a header stored here is the same
+    /// mislabelling re-declared under hort's name — just reached by the
+    /// worker instead of by a client GET.
+    ///
+    /// The upstream header declares the *index* type over a config/layers
+    /// body here, so a stored header could not be mistaken for the right
+    /// answer; `content_type` beside it still records what the response said.
+    #[tokio::test]
+    async fn run_stores_the_childs_own_media_type_rather_than_the_upstream_header() {
+        let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
+            config_and_layer_refs(1),
+        ))
+        .await;
+        let body = image_manifest_body_declaring(Some(IMAGE_MANIFEST_MEDIA_TYPE));
+        let digest = seed_child(&f.proxy, &body, OCI_IMAGE_INDEX_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(summary["outcome"], "ingested");
+        assert_eq!(
+            stored_oci_media_type(&f, &child_hash).await.as_deref(),
+            Some(IMAGE_MANIFEST_MEDIA_TYPE),
+            "the served type is the document's own mediaType",
+        );
+        let minted = f
+            .artifacts
+            .find_by_repo_and_checksum(f.repo.id, &child_hash)
+            .await
+            .expect("query")
+            .expect("minted");
+        assert_eq!(
+            minted.content_type, OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "and the transport record of what the upstream answered is unchanged",
+        );
+    }
+
+    /// A child declaring no `mediaType` is admitted — it is SHOULD in both
+    /// spec documents — and stored with the type its structure implies.
+    #[tokio::test]
+    async fn run_stores_the_structures_media_type_when_the_child_declares_none() {
+        let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
+            config_and_layer_refs(1),
+        ))
+        .await;
+        let body = image_manifest_body_declaring(None);
+        // The header declares the index type, so the stored single-image type
+        // can only have come from the structure.
+        let digest = seed_child(&f.proxy, &body, OCI_IMAGE_INDEX_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(summary["outcome"], "ingested");
+        assert_eq!(
+            stored_oci_media_type(&f, &child_hash).await.as_deref(),
+            Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+        );
+    }
+
+    /// A `mediaType` this registry does not recognise is stored as the
+    /// document wrote it: hort cannot judge a future type, and substituting
+    /// its own structural guess would be the same mislabelling one source
+    /// further in.
+    #[tokio::test]
+    async fn run_stores_an_unrecognised_child_declaration_verbatim() {
+        let future = "application/vnd.example.future.manifest+json";
+        let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
+            config_and_layer_refs(1),
+        ))
+        .await;
+        let body = image_manifest_body_declaring(Some(future));
+        let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(
+            summary["outcome"], "ingested",
+            "a type hort cannot judge is not a type it refuses"
+        );
+        assert_eq!(
+            stored_oci_media_type(&f, &child_hash).await.as_deref(),
+            Some(future),
+        );
     }
 
     /// A `FormatHandler` that cannot derive the blob set means the child is
