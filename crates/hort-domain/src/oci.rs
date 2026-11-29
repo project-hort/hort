@@ -2164,6 +2164,91 @@ pub fn is_image_index(manifest_json: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` iff `manifest_json` parses as a JSON object that declares
+/// `manifests` as an **empty array** and declares **neither `config` nor
+/// `layers`** — an index document and nothing else, binding no children.
+///
+/// The one question about a manifest body that [`is_image_index`] deliberately
+/// does not answer. That predicate keys on a **non-empty** `manifests[]`, and
+/// its criterion is load-bearing exactly as it stands — the deliverability
+/// walk, the index-child ingest and the provenance cascade all read it as
+/// "this document has children to descend into". A childless index has none,
+/// so it is correctly not one of its hits, and it is equally correctly **not**
+/// a single-image manifest: it carries no `config`, which the image spec makes
+/// REQUIRED.
+///
+/// That leaves a valid document falling between the two shapes, and the image
+/// spec is explicit that it is valid — of an index's `manifests` property:
+/// *"This REQUIRED property contains a list of manifests for specific
+/// platforms. While this property MUST be present, the size of the array MAY
+/// be zero."* ADR 0011 puts the specification above the implementation, so a
+/// zero-length `manifests[]` is a document hort must read, not a malformed one
+/// to refuse. hort does read it: its closure is empty, so
+/// `ManifestDeliverabilityUseCase` answers `Deliverable` over it — "a document
+/// that binds nothing has nothing to withhold it" — and it binds no children,
+/// so it legitimately carries zero membership edges.
+///
+/// # Why `config` / `layers` disqualify a body with an empty `manifests[]`
+///
+/// **An admission gate and the serve path must classify the same bytes the
+/// same way.** `{"config":{…},"layers":[…],"manifests":[]}` declares an empty
+/// `manifests[]`, but the serve path reads it as an image —
+/// `is_image_index` is `false` over it, so the constituent walk takes the
+/// single-image arm and [`manifest_blob_refs`] returns its config and its
+/// layers. Its closure is therefore **not** empty. Were this predicate to
+/// answer `true` for it, admission would say "binds nothing" and mint it with
+/// zero claims while the read says "binds config and layers" — leaving those
+/// blobs carrying no membership claim from the manifest that references them,
+/// the exact admission-vs-closure divergence refusing-at-the-door exists to
+/// end. `{"manifests":[],"layers":[…]}` is the same shape one member down:
+/// [`manifest_blob_refs`] skips the absent `config` and still returns the
+/// layers.
+///
+/// So a body carrying image-manifest members is an image manifest whatever
+/// else it declares, and it falls to its caller's single-image parse, which
+/// derives the config and layer claims the serve path will also derive. The
+/// spec does not arbitrate such a hybrid; hort's serve path does, and
+/// admission follows it.
+///
+/// Everything that is not an index-and-nothing-else document answers `false`,
+/// and four of those cases are worth naming because a caller's refusal depends
+/// on them:
+///
+/// - A body with **no `manifests` member at all** (`{"schemaVersion":2}`) —
+///   neither an index nor an image manifest, and still refused. This predicate
+///   is not "the body is JSON".
+/// - A `manifests` member that is **not an array** — a declaration the index
+///   spec does not admit, so it is not a childless index either.
+/// - A body declaring `config` or `layers` beside its empty `manifests[]` —
+///   above.
+/// - A body that is **not JSON**, or not a JSON object. Never a panic: the
+///   parse failure is the `false`, and the caller's own JSON parse is what
+///   names it in the refusal.
+///
+/// # Why this lives here
+///
+/// Beside [`is_image_index`], because its correctness is coupled to that
+/// function's exact criterion — the two are read together or not at all, and a
+/// reader who finds one without the other cannot tell which bodies fall
+/// between them. It is a pure-byte predicate with zero I/O, so the domain
+/// layer is where it belongs; the two admission sites that ask it (the
+/// pull-through request legs' gate in `hort-http-oci` and `hort-app`'s
+/// `oci-index-child-ingest` handler) share this one call rather than
+/// re-stating a predicate that would then be stated differently per site.
+pub fn is_childless_image_index(manifest_json: &[u8]) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(manifest_json) else {
+        return false;
+    };
+    // `Value::get` answers `None` for every non-object, so a JSON array,
+    // string or `null` body falls out here rather than at the parse.
+    if doc.get("config").is_some() || doc.get("layers").is_some() {
+        return false;
+    }
+    doc.get("manifests")
+        .and_then(|manifests| manifests.as_array())
+        .is_some_and(Vec::is_empty)
+}
+
 /// Projects an image index's `manifests[]` into [`IndexChildren`]: one
 /// [`IndexChildDescriptor`] per child whose `digest` names a CAS object, one
 /// [`IndexChildFault`] per child whose does not.
@@ -2860,6 +2945,157 @@ mod tests {
     #[test]
     fn is_image_index_false_for_non_object_json() {
         assert!(!is_image_index(b"[1, 2, 3]"));
+    }
+
+    // ----------------------------------------------------------------
+    // `is_childless_image_index` — the truth table
+    // ----------------------------------------------------------------
+    //
+    // Read beside `is_image_index` above: the criterion is "an index document
+    // and nothing else" — an empty `manifests[]`, no `config`, no `layers`.
+    // The two predicates do NOT partition every body between them, and the
+    // rows below are mostly about what falls outside both: a body either
+    // predicate misses is one its caller hands to the single-image parse, so
+    // what each `false` really asserts is which parse these bytes get.
+
+    #[test]
+    fn an_empty_manifests_array_is_a_childless_index() {
+        for body in [
+            &br#"{"schemaVersion":2,"manifests":[]}"#[..],
+            &br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#[..],
+            &br#"{"manifests":[],"annotations":{"a":"b"}}"#[..],
+        ] {
+            assert!(
+                is_childless_image_index(body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(
+                !is_image_index(body),
+                "the two predicates must not both claim the same body: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_with_children_is_not_childless() {
+        let body = br#"{"schemaVersion":2,"manifests":[{"digest":"sha256:aa","size":7}]}"#;
+        assert!(!is_childless_image_index(body));
+        assert!(is_image_index(body), "the sibling predicate owns this body");
+    }
+
+    /// The case the admission sites must keep refusing: a body that declares
+    /// neither `config` nor `manifests` is not a manifest of either shape,
+    /// and this predicate must not be readable as "it parsed as JSON".
+    #[test]
+    fn a_body_declaring_neither_config_nor_manifests_is_not_a_childless_index() {
+        for body in [
+            &br#"{"schemaVersion":2}"#[..],
+            &br#"{}"#[..],
+            &br#"{"schemaVersion":2,"layers":[]}"#[..],
+        ] {
+            assert!(
+                !is_childless_image_index(body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_image_manifest_is_not_a_childless_index() {
+        let body = br#"{"schemaVersion":2,"config":{"digest":"sha256:cc","size":7},"layers":[]}"#;
+        assert!(!is_childless_image_index(body));
+    }
+
+    /// **A hybrid body is an image manifest, not a childless index.** Its
+    /// empty `manifests[]` is not what the serve path reads: `is_image_index`
+    /// is `false` over it, so the constituent walk takes the single-image arm
+    /// and `manifest_blob_refs` returns the config and the layers. Admitting
+    /// it as "binds nothing" would mint it with zero claims over a closure
+    /// that is not empty.
+    #[test]
+    fn a_body_declaring_image_members_beside_an_empty_manifests_array_is_not_childless() {
+        let config = format!(
+            "{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7}}",
+            hex64('c')
+        );
+        let layer = format!("{{\"digest\":\"sha256:{}\",\"size\":9}}", hex64('d'));
+        let with_config = format!(
+            "{{\"schemaVersion\":2,\"config\":{config},\"layers\":[{layer}],\"manifests\":[]}}"
+        )
+        .into_bytes();
+        let layers_only =
+            format!("{{\"schemaVersion\":2,\"layers\":[{layer}],\"manifests\":[]}}").into_bytes();
+        let config_only =
+            format!("{{\"schemaVersion\":2,\"config\":{config},\"manifests\":[]}}").into_bytes();
+        for body in [&with_config, &layers_only, &config_only] {
+            assert!(
+                !is_childless_image_index(body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(
+                !is_image_index(body),
+                "its `manifests[]` is empty, so the sibling predicate does not \
+                 claim it either — the single-image parse does: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // And the closure the serve path derives over the same bytes, which is
+        // what the three `false`s above are protecting: not empty.
+        assert_eq!(
+            manifest_blob_refs(&with_config)
+                .expect("a config + layers body parses as a single-image manifest")
+                .len(),
+            2,
+            "config + one layer"
+        );
+        assert_eq!(
+            manifest_blob_refs(&layers_only)
+                .expect("an absent config is skipped, not an error")
+                .len(),
+            1,
+            "the layer alone"
+        );
+    }
+
+    /// A `manifests` member the index spec does not admit is not a childless
+    /// index — the admission sites refuse it through their own parse.
+    #[test]
+    fn a_manifests_member_that_is_not_an_array_is_not_a_childless_index() {
+        for body in [
+            &br#"{"manifests":{}}"#[..],
+            &br#"{"manifests":null}"#[..],
+            &br#"{"manifests":"none"}"#[..],
+            &br#"{"manifests":0}"#[..],
+        ] {
+            assert!(
+                !is_childless_image_index(body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// Not JSON, not an object, and empty input: `false`, never a panic.
+    #[test]
+    fn a_body_that_is_not_a_json_object_is_not_a_childless_index() {
+        for body in [
+            &b"<html>404 not found</html>"[..],
+            &b""[..],
+            &b"[]"[..],
+            &b"null"[..],
+            &b"\"manifests\""[..],
+        ] {
+            assert!(
+                !is_childless_image_index(body),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     /// `sha512:<128 hex>` — a digest that complies with the descriptor digest

@@ -69,8 +69,10 @@
 //! The child's media type is deliberately **not** a param: it is read from the
 //! fetch response, so a stale or hand-crafted job row cannot disagree with what
 //! upstream actually serves. The response's media type is additionally
-//! cross-checked against the fetched body's own shape ([`is_image_index`]), and
-//! the **body wins** — those are the bytes that were hashed and stored.
+//! cross-checked against the fetched body's own shape ([`is_image_index`], plus
+//! [`is_childless_image_index`] for the index that declares an empty
+//! `manifests[]` and nothing else), and the **body wins** — those are the
+//! bytes that were hashed and stored.
 //!
 //! # Behaviour, in order
 //!
@@ -184,6 +186,14 @@
 //!   the child was minted and its member edges written, but it sat at
 //!   [`MAX_CHILD_INGEST_DEPTH`] so its own children were not enqueued.
 //!   Refusing to recurse is a bound being enforced, never a failure.
+//! - `unparseable_manifest` — `Completed`, normal severity, with a `warn!`:
+//!   the body verified against the digest the index bound and hort cannot
+//!   parse it, so nothing is minted. Terminal rather than retrying, because
+//!   the retry fetches the same digest and so the same bytes; and nothing is
+//!   lost by stopping, because a manifest with no derivable closure is one the
+//!   serve path refuses for as long as a row exists. The parent index reads an
+//!   absent constituent as "not local yet", and a client asking for this child
+//!   directly meets the request path's identical admission refusal.
 //! - `hard_failure` (network, 5xx, storage, a body that does not verify against
 //!   the requested digest) — `Completed`, ERROR severity. Deliberately not a
 //!   retrying `Failed`: the child is still reachable through the lazy pull path,
@@ -250,8 +260,9 @@ use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::oci::{
-    index_child_descriptors, is_image_index, legacy_oci_artifact_path, oci_artifact_path,
-    ManifestBlobRole, OciArtifactRole, DOCKER_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    index_child_descriptors, is_childless_image_index, is_image_index, legacy_oci_artifact_path,
+    oci_artifact_path, ManifestBlobRole, OciArtifactRole, DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+    OCI_IMAGE_INDEX_MEDIA_TYPE,
 };
 use hort_domain::ports::artifact_repository::ArtifactRepository;
 use hort_domain::ports::content_reference_index::ContentReferenceClaim;
@@ -618,6 +629,17 @@ enum ChildOutcome {
     UpstreamMappingMissing,
     /// The upstream no longer serves a manifest the index declared.
     UpstreamNotFound,
+    /// The child's body was fetched and verified against the digest the index
+    /// bound, and hort cannot parse it — so it is **not** minted.
+    ///
+    /// Terminal and never retried: the retry would fetch the same digest, so
+    /// the same bytes, so the same refusal. Nothing is lost by stopping here —
+    /// a manifest whose body does not parse has no derivable closure, so the
+    /// serve path refuses it for as long as a row exists, and the parent
+    /// index's own read treats an absent constituent as "not local yet". A
+    /// client that asks for this child directly meets the request path's
+    /// identical refusal, which is where the answer belongs.
+    UnparseableManifest,
     /// Network, 5xx, storage, or a body that did not verify against the
     /// requested digest.
     HardFailure,
@@ -632,6 +654,7 @@ impl ChildOutcome {
             Self::RepositoryMissing => "repository_missing",
             Self::UpstreamMappingMissing => "upstream_mapping_missing",
             Self::UpstreamNotFound => "upstream_not_found",
+            Self::UnparseableManifest => "unparseable_manifest",
             Self::HardFailure => "hard_failure",
         }
     }
@@ -855,41 +878,69 @@ impl OciIndexChildIngestHandler {
                                 true,
                             ));
                         }
-                        let claims = self.derive_claims(
+                        // A parse failure here is not an admission
+                        // decision: this row already exists, so there is no
+                        // mint to refuse and nothing this handler can do about
+                        // it. What it can do is not pretend to have repaired
+                        // anything — a stored manifest whose body does not
+                        // parse has no constituents to claim and the serve
+                        // path refuses it anyway, so the repair and the warm
+                        // are both skipped and the outcome stays
+                        // `already_present`.
+                        match self.derive_claims(
                             &repo,
                             parsed,
                             child_hash,
                             &existing.content_type,
                             &body,
                             summary,
-                        );
-                        summary.membership_edges_written = self
-                            .ingest
-                            .reconcile_claimed_edges(&existing, &claims.edges)
-                            .await
-                            .map_err(|err| {
-                                TaskOutcome::fail(
-                                    format!("oci-index-child-ingest: claim repair failed: {err}"),
-                                    true,
+                        ) {
+                            Ok(claims) => {
+                                summary.membership_edges_written = self
+                                    .ingest
+                                    .reconcile_claimed_edges(&existing, &claims.edges)
+                                    .await
+                                    .map_err(|err| {
+                                        TaskOutcome::fail(
+                                            format!(
+                                                "oci-index-child-ingest: claim repair failed: \
+                                                 {err}"
+                                            ),
+                                            true,
+                                        )
+                                    })?;
+                                // The second warm call site. A child minted
+                                // before the warm existed has its edges and
+                                // none of its bytes — the same cold state this
+                                // branch's claim repair was built for, one
+                                // level down — and both of the warm's inputs
+                                // are already in hand here: the digests out of
+                                // the `derive_claims` the repair just ran, and
+                                // the fetch route out of the mapping resolved
+                                // above.
+                                self.warm_child_blobs(
+                                    &repo,
+                                    parsed,
+                                    &mapping,
+                                    &upstream_name,
+                                    &claims.edges,
+                                    summary,
                                 )
-                            })?;
-                        // The second warm call site. A child minted
-                        // before the warm existed has its edges and none
-                        // of its bytes — the same cold state this
-                        // branch's claim repair was built for, one level
-                        // down — and both of the warm's inputs are
-                        // already in hand here: the digests out of the
-                        // `derive_claims` the repair just ran, and the
-                        // fetch route out of the mapping resolved above.
-                        self.warm_child_blobs(
-                            &repo,
-                            parsed,
-                            &mapping,
-                            &upstream_name,
-                            &claims.edges,
-                            summary,
-                        )
-                        .await;
+                                .await;
+                            }
+                            Err(reason) => {
+                                tracing::warn!(
+                                    repository = %repo.key,
+                                    artifact_id = %existing.id,
+                                    child_digest = %parsed.child_digest,
+                                    refusal = %reason,
+                                    "oci-index-child-ingest: the stored child's body does not \
+                                     parse, so it has no claims to repair and no blobs to \
+                                     warm; the row predates the admission gate that would \
+                                     have refused it",
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -1053,7 +1104,20 @@ impl OciIndexChildIngestHandler {
         // not what it references, which is exactly why
         // `oci_membership_edge_backfill` has to re-read manifest bodies to
         // repair this.
-        let claims = self.derive_claims(&repo, parsed, child_hash, &media_type, &body, summary);
+        let claims =
+            match self.derive_claims(&repo, parsed, child_hash, &media_type, &body, summary) {
+                Ok(claims) => claims,
+                Err(reason) => {
+                    tracing::warn!(
+                        repository = %repo.key,
+                        child_digest = %parsed.child_digest,
+                        refusal = %reason,
+                        "oci-index-child-ingest: the child's body is refused at admission; \
+                         nothing minted, no membership edge, no retry",
+                    );
+                    return Ok(ChildOutcome::UnparseableManifest);
+                }
+            };
 
         let ingested = match self
             .ingest
@@ -1130,12 +1194,38 @@ impl OciIndexChildIngestHandler {
     /// were hashed and stored, and a mis-declared `Content-Type` must not
     /// misfile the edges.
     ///
-    /// A derivation failure yields **no** claims and does not fail the
-    /// ingest: the bytes still match the digest the index bound, so the
-    /// child is still minted — with its own `primary_content` edge and
-    /// without membership edges, which is the state
-    /// [`super::oci_membership_edge_backfill`] exists to repair. The warn is
-    /// the report of it.
+    /// # A body this cannot parse is refused, not minted
+    ///
+    /// `Err` is the reason, and the mint path answers it with
+    /// [`ChildOutcome::UnparseableManifest`] — the child is not minted at all.
+    /// It used to yield no claims and mint the child anyway, on the strength
+    /// of the bytes matching the digest the index bound; but a manifest's
+    /// constituents exist nowhere but in its own bytes, so a body that does
+    /// not parse has no derivable closure and the serve path refuses it for as
+    /// long as the row exists. Storing it bought a row that answers nothing,
+    /// a constituent set with no claim against the storage GC, and work for
+    /// [`super::oci_membership_edge_backfill`]; refusing before the mint
+    /// leaves none of that behind, and the request path's admission gate makes
+    /// the same decision over the same bytes.
+    ///
+    /// What is still skipped rather than refused is an individual *grandchild*
+    /// descriptor that names no addressable content — see the arm below: the
+    /// nested index's shape parsed, and refusing it would cost its readable
+    /// siblings their edges over one child hort could never fetch.
+    ///
+    /// Nor is an **index that binds no children** — `manifests: []` — refused.
+    /// The image spec makes `manifests` REQUIRED and says "the size of the
+    /// array MAY be zero" (ADR 0011), so it is a valid document hort reads:
+    /// it claims no member edge because it binds nothing, and the serve path
+    /// answers `Deliverable` over its empty closure. [`is_image_index`] keys
+    /// on a non-empty array and so does not hit it, which is why the other
+    /// half is [`is_childless_image_index`] — the same call the pull-through
+    /// request legs' gate (`hort_http_oci`'s `pull_admission_claims`) makes
+    /// over the same question, so the two admission sites cannot come to
+    /// disagree about it. A body declaring `config` or `layers` beside an
+    /// empty `manifests[]` is neither predicate's hit and falls to the
+    /// single-image parse below, which derives the same config and layer
+    /// claims the serve path derives over those bytes.
     ///
     /// No `&self` port is touched here and nothing is awaited: this is a
     /// pure read of the body plus the format handler's parse, which is what
@@ -1148,8 +1238,15 @@ impl OciIndexChildIngestHandler {
         media_type: &str,
         body: &[u8],
         summary: &mut ChildSummary,
-    ) -> ChildClaims {
-        let body_is_index = is_image_index(body);
+    ) -> Result<ChildClaims, String> {
+        // Two predicates, because `is_image_index` keys on a NON-EMPTY
+        // `manifests[]` and an index may legitimately declare an empty one.
+        // The first is "has grandchildren to enumerate"; the two together are
+        // "this body is an index document and nothing else", which is what the
+        // media-type cross-check and the summary mean. `||` short-circuits, so
+        // a body with children is not parsed a second time to learn it.
+        let body_binds_children = is_image_index(body);
+        let body_is_index = body_binds_children || is_childless_image_index(body);
         if is_index_media_type(media_type) != body_is_index {
             tracing::warn!(
                 repository = %repo.key,
@@ -1162,20 +1259,9 @@ impl OciIndexChildIngestHandler {
         }
         summary.is_index = body_is_index;
 
-        if body_is_index {
-            let declared = match index_child_descriptors(body) {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        repository = %repo.key,
-                        child_digest = %parsed.child_digest,
-                        "oci-index-child-ingest: nested index children not derivable; \
-                         no member edges, no grandchild rows",
-                    );
-                    return ChildClaims::default();
-                }
-            };
+        if body_binds_children {
+            let declared = index_child_descriptors(body)
+                .map_err(|err| format!("nested index children did not parse: {err}"))?;
             // A grandchild descriptor that names no addressable content is
             // skipped per child, reported, and costs its siblings nothing.
             // Refusing the whole nested index instead would give it NO member
@@ -1220,37 +1306,44 @@ impl OciIndexChildIngestHandler {
                     }),
                 })
                 .collect();
-            return ChildClaims {
+            return Ok(ChildClaims {
                 edges,
                 grandchildren: if summary.depth_capped {
                     Vec::new()
                 } else {
                     children.into_iter().map(|c| c.hash).collect()
                 },
-            };
+            });
+        }
+
+        if body_is_index {
+            // An index that binds no children, admitted with no claims.
+            // Reaching here means its `manifests[]` is empty — a non-empty
+            // one took the arm above — and that it declares no `config` and
+            // no `layers`, so the serve path's single-image arm derives an
+            // empty closure over the same bytes. The image spec permits
+            // exactly that: `manifests` MUST be present and "the size of the
+            // array MAY be zero" (ADR 0011 — the spec outranks the
+            // implementation). It binds nothing, so there is no member edge
+            // to claim and no grandchild row to enqueue, and the serve path
+            // answers `Deliverable` over its empty closure. Handing it to
+            // the single-image parse below instead would refuse it for a
+            // missing `config` an index is not required to carry.
+            return Ok(ChildClaims {
+                edges: Vec::new(),
+                grandchildren: Vec::new(),
+            });
         }
 
         // The coords the ingest is about to build, from the same digest: the
         // request is keyed on `child_digest` and mint-after-verify, so the
         // minted row's `sha256_checksum` cannot be anything else.
         let coords = child_manifest_coords(&parsed.requested_name, child_hash);
-        let refs = match self
+        let refs = self
             .oci_handler
             .extract_oci_manifest_blob_refs(&coords, &mut &body[..])
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    repository = %repo.key,
-                    child_digest = %parsed.child_digest,
-                    "oci-index-child-ingest: manifest blob references not derivable; \
-                     the child's config/layer blobs have no GC keepalive from this row",
-                );
-                return ChildClaims::default();
-            }
-        };
-        ChildClaims {
+            .map_err(|err| format!("manifest blob references did not parse: {err}"))?;
+        Ok(ChildClaims {
             edges: refs
                 .iter()
                 .map(|blob| ContentReferenceClaim {
@@ -1267,7 +1360,7 @@ impl OciIndexChildIngestHandler {
                 })
                 .collect(),
             grandchildren: Vec::new(),
-        }
+        })
     }
 
     /// Fetch and ingest the child's config and layer blobs — the set
@@ -2186,6 +2279,11 @@ mod tests {
                 false,
             ),
             (ChildOutcome::UpstreamNotFound, "upstream_not_found", false),
+            (
+                ChildOutcome::UnparseableManifest,
+                "unparseable_manifest",
+                false,
+            ),
             (ChildOutcome::HardFailure, "hard_failure", true),
         ] {
             assert_eq!(outcome.as_str(), label);
@@ -2854,6 +2952,68 @@ mod tests {
         );
     }
 
+    /// The already-present branch is a **repair**, not an admission: the row
+    /// exists, so there is no mint to refuse. A stored body that does not
+    /// parse has no constituents to claim and the serve path refuses it
+    /// anyway, so the repair and the blob warm are both skipped and the
+    /// outcome stays `already_present` — such a row predates the gate that
+    /// would have refused it, and this handler is not the instrument that
+    /// removes it.
+    ///
+    /// Positive control for this branch:
+    /// `repeat_child_ingest_repairs_missing_claims_without_rewriting_existing_edges`,
+    /// where the same branch over a derivable body writes both edges.
+    #[tokio::test]
+    async fn repeat_child_ingest_over_an_underivable_stored_body_repairs_nothing() {
+        let f = fixture(OciMembershipEdgesStubBehaviour::Validation(
+            "corrupt manifest",
+        ))
+        .await;
+        let body = image_manifest_body();
+        let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
+        let child_hash: ContentHash = sha256_hex(&body).parse().expect("child hash");
+        f.handler
+            .ingest
+            .ingest_verified(
+                VerifiedIngestRequest::ProtocolNative {
+                    repository_id: f.repo.id,
+                    coords: child_manifest_coords("library/nginx", &child_hash),
+                    content_type: IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+                    actor: ApiActor {
+                        user_id: Uuid::nil(),
+                    },
+                    payload_metadata: serde_json::Value::Null,
+                    upstream_digest: child_hash.clone(),
+                    upstream_published_at: None,
+                    trust_upstream_publish_time: false,
+                },
+                &[],
+                Box::new(std::io::Cursor::new(body)),
+                f.handler.oci_handler.as_ref(),
+            )
+            .await
+            .expect("a row minted before the admission gate existed");
+        assert_eq!(f.refs.entry_count(), 1, "only primary_content exists");
+
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(summary["outcome"], "already_present");
+        assert_eq!(summary["membership_edges_written"], 0);
+        assert_eq!(
+            summary["blobs_attempted"], 0,
+            "no derivable edge means no blob digest to warm",
+        );
+        assert_eq!(
+            f.refs.entry_count(),
+            1,
+            "nothing is claimed for a body whose constituents are unknown",
+        );
+    }
+
     #[tokio::test]
     async fn verified_dedup_inserts_only_missing_claims_and_reports_inserted_rows() {
         let f = fixture(OciMembershipEdgesStubBehaviour::Edges(Vec::new())).await;
@@ -3039,24 +3199,56 @@ mod tests {
         assert_eq!(minted.content_type, FALLBACK_MEDIA_TYPE);
     }
 
-    /// A `FormatHandler` that cannot derive the blob set leaves the child
-    /// ingested but un-edged — logged, never fatal.
+    /// A `FormatHandler` that cannot derive the blob set means the child is
+    /// **not minted at all**: no artifact row, no `content_references` row,
+    /// and a terminal `unparseable_manifest` rather than a retry. The child's
+    /// constituents exist nowhere but in its own bytes, so a body that does
+    /// not parse is one the serve path refuses for as long as a row exists —
+    /// storing it buys an unservable row whose blobs carry no claim against
+    /// the storage GC.
+    ///
+    /// The retry is pointless rather than merely expensive: the next attempt
+    /// fetches the same `child_digest`, so the same bytes, so the same
+    /// refusal.
+    ///
+    /// Positive control for this site:
+    /// `run_commits_the_membership_edges_with_the_child_transition` — same
+    /// fixture, a body the handler *can* derive, minted with both edges. A
+    /// gate that fired on everything would fail it.
     #[tokio::test]
-    async fn run_with_underivable_blob_refs_still_ingests_but_writes_no_edges() {
+    async fn run_with_underivable_blob_refs_mints_nothing_and_does_not_retry() {
         let f = fixture(OciMembershipEdgesStubBehaviour::Validation(
             "corrupt manifest",
         ))
         .await;
         let body = image_manifest_body();
         let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
-        let summary = completed(
-            f.handler
-                .run(&params(f.repo.id, &digest), make_context())
-                .await
-                .expect("Ok"),
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+        let outcome = f
+            .handler
+            .run(&params(f.repo.id, &digest), make_context())
+            .await
+            .expect("Ok");
+        assert!(
+            matches!(outcome, TaskOutcome::Completed { .. }),
+            "the refusal is terminal and reported, not a retrying failure",
         );
-        assert_eq!(summary["outcome"], "ingested");
+        let summary = completed(outcome);
+        assert_eq!(summary["outcome"], "unparseable_manifest");
         assert_eq!(summary["membership_edges_written"], 0);
+        assert!(
+            f.artifacts
+                .find_by_repo_and_checksum(f.repo.id, &child_hash)
+                .await
+                .unwrap()
+                .is_none(),
+            "a body hort cannot parse leaves no artifacts row behind",
+        );
+        assert_eq!(
+            f.refs.entry_count(),
+            0,
+            "and no content_references row either",
+        );
     }
 
     /// **The acceptance.** A failed membership edge takes the whole child
@@ -3436,16 +3628,140 @@ mod tests {
     }
 
     /// An index declaring more children than the domain's per-index cap is
-    /// REFUSED by `index_child_descriptors`, never truncated. The child manifest
-    /// itself still ingests; it simply contributes no member edges and no
-    /// grandchild rows — an over-cap index must not be silently accepted with
-    /// a partial child set.
+    /// REFUSED by `index_child_descriptors`, never truncated — so the child
+    /// is not minted either. An index hort will not enumerate is one whose
+    /// closure it cannot resolve, which is the same refusal a body that is not
+    /// JSON gets, and accepting it with a partial or empty child set is what
+    /// this forecloses.
+    ///
+    /// Positive control for this site:
+    /// `run_with_index_child_enqueues_one_row_per_grandchild` — an index
+    /// inside the cap, minted with a member edge and a row per grandchild.
     #[tokio::test]
-    async fn run_with_over_cap_index_children_writes_no_edges_and_no_rows() {
+    async fn run_with_over_cap_index_children_mints_nothing() {
         let f = fixture(OciMembershipEdgesStubBehaviour::Edges(Vec::new())).await;
         let over_cap: Vec<ContentHash> = (0..1_025u32).map(deterministic_sha).collect();
         let body = index_body(&over_cap);
         let digest = seed_child(&f.proxy, &body, OCI_IMAGE_INDEX_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(summary["outcome"], "unparseable_manifest");
+        assert_eq!(summary["membership_edges_written"], 0);
+        assert_eq!(summary["grandchildren_enqueued"], 0);
+        assert!(f.jobs.idempotent_batch_calls().is_empty());
+        assert!(
+            f.artifacts
+                .find_by_repo_and_checksum(f.repo.id, &child_hash)
+                .await
+                .unwrap()
+                .is_none(),
+            "an index hort will not enumerate leaves no artifacts row behind",
+        );
+        assert_eq!(f.refs.entry_count(), 0, "and no content_references row");
+    }
+
+    /// An index that binds **no** children is minted, with no member edge and
+    /// no grandchild row — not refused.
+    ///
+    /// `manifests` is REQUIRED on an index and "the size of the array MAY be
+    /// zero" (ADR 0011), so this is a valid document and hort reads it: it
+    /// binds nothing, so there is no edge for it to be missing and the serve
+    /// path answers over its empty closure. `is_image_index` keys on a
+    /// non-empty array and so routes it to the single-image arm, where the
+    /// `FormatHandler` would refuse it for a `config` an index is not
+    /// required to carry — which is exactly what the armed `Validation` stub
+    /// here stands for. The mint happening anyway is what pins that the
+    /// childless-index arm is reached **before** the blob-ref derivation, and
+    /// `run_with_underivable_blob_refs_mints_nothing_and_does_not_retry` is
+    /// the negative control on the same stub.
+    #[tokio::test]
+    async fn run_with_an_index_that_binds_no_children_mints_it_with_no_edges() {
+        let f = fixture(OciMembershipEdgesStubBehaviour::Validation(
+            "an index carries no config",
+        ))
+        .await;
+        let body = index_body(&[]);
+        assert!(
+            !is_image_index(&body),
+            "the fixture must reach the single-image arm for this test to mean anything"
+        );
+        let digest = seed_child(&f.proxy, &body, OCI_IMAGE_INDEX_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
+
+        let summary = completed(
+            f.handler
+                .run(&params(f.repo.id, &digest), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(
+            summary["outcome"], "ingested",
+            "an index declaring zero children is a document hort admits"
+        );
+        assert_eq!(
+            summary["is_index"], true,
+            "and the diagnostic says what the body is"
+        );
+        assert_eq!(summary["membership_edges_written"], 0);
+        assert_eq!(summary["grandchildren_enqueued"], 0);
+        assert!(f.jobs.idempotent_batch_calls().is_empty());
+        let minted = f
+            .artifacts
+            .find_by_repo_and_checksum(f.repo.id, &child_hash)
+            .await
+            .unwrap()
+            .expect("the row is minted");
+        assert_eq!(
+            f.refs.closure_targets_of(
+                f.repo.id,
+                minted.id,
+                &["oci_index_member", "oci_config", "oci_layer"],
+            ),
+            Vec::<ContentHash>::new(),
+            "and claims no constituent, because it binds nothing — the one edge it \
+             does carry is the mint's own `primary_content`",
+        );
+    }
+
+    /// A body declaring `config` / `layers` **beside** an empty `manifests[]`
+    /// is minted as the **image** it is, with its config and layer edges — not
+    /// as a childless index with none.
+    ///
+    /// Its empty `manifests[]` is not what any reader of these bytes sees:
+    /// `is_image_index` is `false` over them, so the constituent walk takes
+    /// the single-image arm and derives config + layers. Admitting it as
+    /// "binds nothing" would mint it with zero claims over a closure that is
+    /// not empty, leaving both blobs with no claim against a storage GC that
+    /// re-derives no tree edge. The stub returning real refs is what makes
+    /// the difference observable: the childless arm never reaches it, so this
+    /// pins that the body goes past it.
+    #[tokio::test]
+    async fn run_with_an_empty_manifests_array_beside_config_mints_image_edges() {
+        let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
+            config_and_layer_refs(1),
+        ))
+        .await;
+        let body = json!({
+            "schemaVersion": 2,
+            "mediaType": IMAGE_MANIFEST_MEDIA_TYPE,
+            "config": { "digest": format!("sha256:{}", deterministic_sha(0xC0FF_EE00).as_ref()) },
+            "layers": [ { "digest": format!("sha256:{}", deterministic_sha(0xDEC0_0000).as_ref()) } ],
+            "manifests": [],
+        })
+        .to_string()
+        .into_bytes();
+        assert!(
+            !is_image_index(&body) && !is_childless_image_index(&body),
+            "neither predicate claims a hybrid body — it is the single-image arm's"
+        );
+        let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
+        let child_hash: ContentHash = digest.trim_start_matches("sha256:").parse().unwrap();
 
         let summary = completed(
             f.handler
@@ -3454,10 +3770,33 @@ mod tests {
                 .expect("Ok"),
         );
         assert_eq!(summary["outcome"], "ingested");
-        assert_eq!(summary["is_index"], true);
-        assert_eq!(summary["membership_edges_written"], 0);
+        assert_eq!(
+            summary["is_index"], false,
+            "an empty `manifests[]` beside `config` is not an index document"
+        );
+        assert_eq!(
+            summary["membership_edges_written"], 2,
+            "its config and its layer, not the childless arm's zero"
+        );
         assert_eq!(summary["grandchildren_enqueued"], 0);
-        assert!(f.jobs.idempotent_batch_calls().is_empty());
+        let minted = f
+            .artifacts
+            .find_by_repo_and_checksum(f.repo.id, &child_hash)
+            .await
+            .unwrap()
+            .expect("the row is minted");
+        assert_eq!(
+            f.refs.closure_targets_of(
+                f.repo.id,
+                minted.id,
+                &["oci_index_member", "oci_config", "oci_layer"],
+            ),
+            vec![
+                deterministic_sha(0xC0FF_EE00),
+                deterministic_sha(0xDEC0_0000),
+            ],
+            "the closure the serve path derives over the same bytes",
+        );
     }
 
     /// An index whose every child descriptor uses a non-CAS digest algorithm

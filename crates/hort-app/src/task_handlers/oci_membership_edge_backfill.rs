@@ -14,7 +14,7 @@
 //! streams each manifest from CAS, invokes
 //! [`FormatHandler::extract_oci_manifest_blob_refs`] to re-derive the
 //! `config`/`layers[*]` blob set, and inserts the missing edges —
-//! mirroring the write path's `pull_membership_claims` derivation one for
+//! mirroring the write path's `pull_admission_claims` derivation one for
 //! one (`hort-http-oci::manifests_write`), which this handler cannot call
 //! directly (ADR 0008 layering — format-crate internals are not
 //! reachable from `hort-app`).

@@ -1231,6 +1231,34 @@ weighed and leave it held with no verdict — the state these bounds
 exist to prevent. The server log names which descriptor; the client's
 response does not.
 
+**And an upstream manifest hort cannot parse is not mirrored.** A body
+that is not JSON, a body declaring neither `config` nor `manifests`, an
+image manifest declaring no `config.digest`, or an image index whose
+`manifests[]` hort will not enumerate (more than **1024** children) is
+refused with the same `400 UNSUPPORTED` before any row is minted — and
+on a tag pull, before the tag is written. `config` is REQUIRED on an
+image manifest and `manifests` on an index, so such a body is not a
+valid manifest to begin with, and a manifest's constituents exist
+nowhere but in its own bytes: a stored one hort could not parse answered
+`500` on every subsequent `GET` and `HEAD`, published a tag that
+resolved onto it, and gave the blobs it referenced no claim against the
+storage garbage collector. The server log names which parse refused it;
+the client's response does not. The same applies to the eager per-child
+fetch behind an image index — an unparseable child is reported as
+`unparseable_manifest` in the job's `result_summary` and not retried,
+since the retry would fetch the same digest.
+
+An index declaring an **empty** `manifests[]` is **not** in that set: the
+image spec makes `manifests` REQUIRED but permits a zero-length array, so
+such a document is mirrored like any other and served back. It binds no
+children, so it carries no membership edges and queues no per-child
+fetch. That holds for a body which *is* an index and nothing else — one
+declaring `config` or `layers` beside an empty `manifests[]` is mirrored
+as the image manifest hort serves it as, carrying its config and layer
+edges. A direct `PUT` of an empty `manifests[]` is still refused
+(`400 MANIFEST_INVALID`, declared media type does not match manifest
+shape).
+
 The same bounds apply to a direct `PUT` by a pushing client, which gets
 `400 MANIFEST_INVALID`. A bound refusal names its actual count or byte
 sum and the bound — it sent the manifest, so the numbers are its own —

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The OCI pull-through no longer mirrors an upstream manifest whose body hort
+  cannot parse: the pull is refused with `400 UNSUPPORTED` and no artifact row
+  or tag is created, where such a manifest was previously stored and then
+  failed every read (#383).
+
 ### Fixed
 
 - Re-evaluating a rejected artifact without a scan policy now preserves its default
