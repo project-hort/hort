@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A conforming OCI image index that binds no children (`manifests: []`) is no
+  longer refused on a hosted `PUT`; it was already accepted through the
+  pull-through (#464).
+
 - Re-evaluating a rejected artifact without a scan policy now preserves its default
   observation window, and the curation queue shows the corresponding deadline (#383).
 

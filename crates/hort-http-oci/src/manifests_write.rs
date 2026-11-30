@@ -467,19 +467,38 @@ fn parse_manifest_json(body_bytes: &[u8]) -> Result<serde_json::Value, Box<Respo
 
 /// Cross-check the client-declared media type against the manifest's actual
 /// shape BEFORE any state change. The blob/child parse dispatches on the
-/// declared `Content-Type` (`is_index_media_type`); `is_image_index` is the
-/// structural shape probe (non-empty `manifests[]`). If the two disagree the
-/// push is mislabeled and is rejected as `MANIFEST_INVALID`:
+/// declared `Content-Type` (`is_index_media_type`);
+/// [`hort_domain::oci::is_index_shaped`] is the structural shape probe. If
+/// the two disagree the push is mislabeled and is rejected as
+/// `MANIFEST_INVALID`:
 ///
-///   * declared index / manifest-list, but the bytes carry no `manifests[]`
-///     (a single-image manifest sent under an index Content-Type) — the
-///     index parse would find zero children; and
+///   * declared index / manifest-list, but the bytes are not an index
+///     document (a single-image manifest sent under an index Content-Type) —
+///     the index parse would find no `manifests[]` to walk; and
 ///   * declared single-image, but the bytes ARE an index — the single-image
 ///     parse would look for a `config` the index lacks, silently
 ///     mis-handling the children.
 ///
-/// Returns whether the declared type is an index/manifest-list, for reuse
-/// by the blob/child parse dispatch.
+/// **The shape probe is the index-shaped pair, not the bare
+/// [`hort_domain::oci::is_image_index`].** That predicate keys on a
+/// *non-empty* `manifests[]`, and an index whose `manifests[]` is empty is a
+/// conforming document — the image-index spec makes the property REQUIRED
+/// and says in the same breath that "the size of the array MAY be zero" (ADR
+/// 0011 puts the specification above the implementation). Asking the narrow
+/// predicate here refused such a push as mislabeled and reported
+/// `shape_is_index: false` about bytes that are index-shaped, while
+/// [`refuse_self_contradicting_media_type`] immediately below — which asks
+/// the pair — would have answered `true` for the same bytes, and the
+/// pull-through admits them. One definition answering one question is what
+/// keeps a document's classification from depending on which door it
+/// arrived through.
+///
+/// Returns whether the declared **type** is an index/manifest-list, for
+/// reuse by the blob/child parse dispatch — the header's answer, not the
+/// shape's. The two are equal by the time this returns `Ok`, so either would
+/// do today; it stays the header's because that is what the dispatch is
+/// about, and because an admitted body whose shape the header did not
+/// describe is a change to this function and not to its callers.
 ///
 /// **This is the HEADER's check.** The document's own `mediaType` is checked
 /// separately, by [`refuse_self_contradicting_media_type`] immediately after
@@ -493,7 +512,7 @@ fn check_declared_media_type_matches_shape(
     body_bytes: &[u8],
 ) -> Result<bool, Box<Response>> {
     let media_type_is_index = is_index_media_type(media_type);
-    let bytes_are_index = hort_domain::oci::is_image_index(body_bytes);
+    let bytes_are_index = hort_domain::oci::is_index_shaped(body_bytes);
     if media_type_is_index != bytes_are_index {
         return Err(Box::new(
             OciError::ManifestInvalid {
@@ -540,6 +559,13 @@ fn check_declared_media_type_matches_shape(
 /// treated as absent. It is reached only on the refusal path, so the extra
 /// read costs an accepted push nothing.
 ///
+/// The `shape_is_index` the log and the `detail` report is
+/// [`hort_domain::oci::is_index_shaped`] — the same call
+/// [`hort_domain::oci::declared_media_type_contradicts_shape`] reached its
+/// verdict with, and the same one the header cross-check above asks. A second
+/// spelling of the pair here could report a shape the verdict was not reached
+/// over, which is the failure that reached the client from the check above.
+///
 /// An absent or unrecognised declaration is not a contradiction and is not
 /// refused here — see
 /// [`hort_domain::oci::declared_media_type_contradicts_shape`] for the
@@ -551,8 +577,7 @@ fn refuse_self_contradicting_media_type(
     if !hort_domain::oci::declared_media_type_contradicts_shape(body_bytes) {
         return Ok(());
     }
-    let shape_is_index = hort_domain::oci::is_image_index(body_bytes)
-        || hort_domain::oci::is_childless_image_index(body_bytes);
+    let shape_is_index = hort_domain::oci::is_index_shaped(body_bytes);
     let declared = hort_domain::oci::declared_media_type(body_bytes);
     tracing::warn!(
         name = %name,
@@ -7887,6 +7912,445 @@ mod tests {
             "a type hort cannot judge is not a type it refuses"
         );
         assert_eq!(stored.as_deref(), Some(future));
+    }
+
+    // -------- an index that binds no children, on the hosted PUT --------
+    //
+    // The whole block stands on one specification sentence, of an index's
+    // `manifests` property: "This REQUIRED property contains a list of
+    // manifests for specific platforms. While this property MUST be present,
+    // the size of the array MAY be zero." So `manifests: []` is a conforming
+    // document, and ADR 0011 puts the specification above the implementation.
+    //
+    // Read the four tests together: two admit and two refuse, and each pair
+    // is the other pair's positive control. A gate that refused every body
+    // declaring `manifests` would pass both refusal tests and fail both
+    // admissions; a gate that admitted everything index-typed would pass both
+    // admissions and fail both refusals. Neither half means anything alone.
+
+    /// Build an image-index body that binds **no** children: `manifests` as
+    /// an empty array, no `config`, no `layers`.
+    ///
+    /// `marker` rides in an annotation so each fixture's bytes — and so its
+    /// content hash, which is the minted row's identity — stay distinct from
+    /// its neighbours'.
+    fn childless_index_json(declared: Option<&str>, marker: &str) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [],
+            "annotations": { "org.hort.fixture": marker },
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = serde_json::json!(d);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// A router carrying the hosted `PUT` **and** the serve `GET`, for the
+    /// one assertion that needs both doors in one process: that what a push
+    /// stored is what a later pull hands back, byte for byte.
+    ///
+    /// Separate from [`router`] rather than folded into it: every other write
+    /// test asserts about what the push *stored*, and a serve route they
+    /// never call would put the read path's own gates behind their failures.
+    fn push_and_serve_router(ctx: Arc<AppContext>) -> Router {
+        Router::new()
+            .route(
+                "/v2/{repo_key}/{*tail}",
+                axum::routing::put(put_manifest_dispatch).get(super::super::get_pull),
+            )
+            .with_state(ctx)
+    }
+
+    /// **A conforming index that binds no children is admitted on the hosted
+    /// `PUT`** — under either index `Content-Type` — stores the document's
+    /// own `mediaType`, and is served back byte-identically.
+    ///
+    /// The bytes are index-shaped: `hort_domain::oci::is_image_index` keys on
+    /// a NON-empty `manifests[]` and so does not claim them, and
+    /// `is_childless_image_index` does. The header check asks
+    /// `hort_domain::oci::is_index_shaped` — the named pair of the two — so
+    /// an index `Content-Type` over these bytes agrees with them.
+    ///
+    /// Byte-identity is the part that could not be asserted from the stored
+    /// metadata alone: the document hort serves is the document that was
+    /// hashed, so a push that rewrote the body would change the digest the
+    /// client addressed it by.
+    #[test]
+    fn put_admits_an_index_that_binds_no_children() {
+        for header in [
+            hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+        ] {
+            let body = childless_index_json(Some(header), header);
+            assert!(
+                !hort_domain::oci::is_image_index(&body)
+                    && hort_domain::oci::is_childless_image_index(&body),
+                "the fixture's whole point: these bytes fall to the childless half \
+                 of the pair, so admitting them is the narrow predicate NOT being \
+                 the one asked"
+            );
+            let hex = hex::encode(Sha256::digest(&body));
+            let (stored, served, serve_status) = run(async {
+                let h = harness();
+                h.repositories.insert(oci_repo("myrepo"));
+                let router = push_and_serve_router(h.ctx.clone());
+                let resp = router
+                    .clone()
+                    .oneshot(put_index_request(
+                        "/v2/myrepo/library/nginx/manifests/v1",
+                        body.clone(),
+                        header,
+                    ))
+                    .await
+                    .unwrap();
+                // Asserted here rather than after the block: a refused push
+                // mints no row, so every read below would be about a document
+                // that does not exist.
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::CREATED,
+                    "{header}: `manifests` MUST be present and its size MAY be zero, \
+                     so this is a conforming push"
+                );
+                let minted = h
+                    .artifacts
+                    .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                    .await
+                    .expect("the artifact lookup answers")
+                    .expect("an admitted push minted a row");
+                let stored = h
+                    .artifact_metadata
+                    .find_by_artifact_id(minted.id)
+                    .await
+                    .expect("the metadata lookup answers")
+                    .and_then(|m| {
+                        m.metadata
+                            .get("oci_media_type")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    });
+                let uri = format!("/v2/myrepo/library/nginx/manifests/sha256:{hex}");
+                let resp = router
+                    .oneshot(
+                        HttpRequest::get(&uri)
+                            .header(axum::http::header::ACCEPT, header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let serve_status = resp.status();
+                let served = to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                (stored, served, serve_status)
+            });
+            assert_eq!(
+                stored.as_deref(),
+                Some(header),
+                "{header}: the document's own declaration is what gets stored"
+            );
+            assert_eq!(serve_status, StatusCode::OK, "{header}: and it serves");
+            assert_eq!(
+                served, body,
+                "{header}: byte-identical to what was pushed — the bytes that were \
+                 hashed are the bytes served"
+            );
+        }
+    }
+
+    /// **The admitted childless index mints no membership claim.** Its only
+    /// content-reference edge is the claim on its own bytes.
+    ///
+    /// Not an omission but the document's content: it binds nothing, so there
+    /// is no member for an edge to name. An `oci_index_member` row here would
+    /// be a claim over an empty array — which is why the claim dispatch keeps
+    /// asking the narrow `hort_domain::oci::is_image_index` while the header
+    /// cross-check asks the pair.
+    #[test]
+    fn the_admitted_childless_index_claims_only_its_own_bytes() {
+        let body = childless_index_json(
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "no-member-claim",
+        );
+        let hex = hex::encode(Sha256::digest(&body));
+        let (status, edges) = run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            h.repositories.insert(repo);
+            let resp = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body.clone(),
+                    hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                ))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let manifest = h
+                .artifacts
+                .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                .await
+                .expect("the artifact lookup answers")
+                .expect("a conforming index is minted");
+            let edges: Vec<(String, String)> = h
+                .lifecycle
+                .ingest_edge_kinds()
+                .into_iter()
+                .filter(|(id, _, _)| *id == manifest.id)
+                .map(|(_, kind, target)| (kind, target))
+                .collect();
+            (status, edges)
+        });
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            edges,
+            vec![("primary_content".to_string(), hex.clone())],
+            "a document that binds nothing claims nothing beyond its own bytes"
+        );
+    }
+
+    /// **An empty `manifests[]` beside `config` or `layers` is still refused
+    /// under an index `Content-Type`**, and the refusal reports
+    /// `shape_is_index: false` — which is true of those bytes.
+    ///
+    /// That body is an image manifest whatever else it declares: the serve
+    /// path reads it through the single-image arm and derives a closure
+    /// containing its config and its layers, so neither half of the
+    /// index-shaped pair claims it. An index `Content-Type` over it is a
+    /// genuine mislabel and the push that carries it is wrong about its own
+    /// content.
+    ///
+    /// Positive control for this direction:
+    /// [`put_admits_an_index_that_binds_no_children`] — a check that refused
+    /// every body declaring `manifests` would pass this test and fail that
+    /// one.
+    #[test]
+    fn put_refuses_an_empty_manifests_array_beside_image_members() {
+        let config_hex = hex::encode(Sha256::digest(b"hybrid-config"));
+        let layer_hex = hex::encode(Sha256::digest(b"hybrid-layer"));
+        let with_config = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "digest": format!("sha256:{config_hex}"), "size": 7 },
+            "layers": [{ "digest": format!("sha256:{layer_hex}"), "size": 9 }],
+            "manifests": [],
+        }))
+        .unwrap();
+        let layers_only = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{ "digest": format!("sha256:{layer_hex}"), "size": 9 }],
+            "manifests": [],
+        }))
+        .unwrap();
+        for (case, body) in [("config+layers", with_config), ("layers", layers_only)] {
+            assert!(
+                !hort_domain::oci::is_index_shaped(&body),
+                "{case}: a body carrying image members is not index-shaped under \
+                 either predicate"
+            );
+            let envelope = run(async {
+                let h = harness();
+                h.repositories.insert(oci_repo("myrepo"));
+                let resp = router()
+                    .with_state(h.ctx.clone())
+                    .oneshot(put_index_request(
+                        "/v2/myrepo/library/nginx/manifests/v1",
+                        body,
+                        hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{case}");
+                error_envelope(resp).await
+            });
+            assert_eq!(envelope["code"], "MANIFEST_INVALID", "{case}");
+            assert_eq!(
+                envelope["detail"]["reason"], "declared media type does not match manifest shape",
+                "{case}"
+            );
+            assert_eq!(
+                envelope["detail"]["shape_is_index"], false,
+                "{case}: the reported shape must be true of the bytes"
+            );
+        }
+    }
+
+    /// **A header that genuinely disagrees with the body's shape is refused,
+    /// and the reported `shape_is_index` matches the bytes** — both
+    /// directions, and on the index side both index shapes.
+    ///
+    /// The childless row on the index side is the one that moved: it used to
+    /// take the single-image arm and die on a `config` an index is not
+    /// required to carry, reporting `shape_is_index: false` about bytes that
+    /// are index-shaped. Now the cross-check sees the disagreement itself and
+    /// says so.
+    ///
+    /// Positive control for this direction:
+    /// [`put_admits_an_index_that_binds_no_children`] and
+    /// [`put_stores_the_documents_own_media_type_over_the_header`] — a check
+    /// that refused every header/shape pairing would pass this test and fail
+    /// both of those.
+    #[test]
+    fn put_refuses_a_header_that_disagrees_with_the_bodys_shape() {
+        // An index Content-Type over a single-image body: the bytes are not
+        // index-shaped and the refusal says so.
+        let single_image = run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"mislabel-cfg");
+            let body = manifest_json_declaring(&config, None);
+            let resp = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body,
+                    hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            error_envelope(resp).await
+        });
+        assert_eq!(single_image["code"], "MANIFEST_INVALID");
+        assert_eq!(single_image["detail"]["declared_index"], true);
+        assert_eq!(
+            single_image["detail"]["shape_is_index"], false,
+            "a config/layers body is not index-shaped"
+        );
+
+        // A single-image Content-Type over an index body — both index
+        // shapes, because the childless one is the shape the narrow
+        // predicate misses.
+        for (case, build) in [
+            (
+                "binds children",
+                Box::new(|h: &Harness, repo_id: Uuid| {
+                    let child =
+                        seed_index_child(&h.artifacts, &h.storage, repo_id, b"mislabel-kid");
+                    index_json_declaring(std::slice::from_ref(&child), None)
+                }) as Box<dyn FnOnce(&Harness, Uuid) -> Vec<u8>>,
+            ),
+            (
+                "binds nothing",
+                Box::new(|_h: &Harness, _repo_id: Uuid| childless_index_json(None, "mislabelled")),
+            ),
+        ] {
+            let envelope = run(async {
+                let h = harness();
+                let repo = oci_repo("myrepo");
+                let repo_id = repo.id;
+                h.repositories.insert(repo);
+                let body = build(&h, repo_id);
+                assert!(
+                    hort_domain::oci::is_index_shaped(&body),
+                    "{case}: the fixture must be index-shaped"
+                );
+                let resp = router()
+                    .with_state(h.ctx.clone())
+                    .oneshot(put_index_request(
+                        "/v2/myrepo/library/nginx/manifests/v1",
+                        body,
+                        hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{case}");
+                error_envelope(resp).await
+            });
+            assert_eq!(envelope["code"], "MANIFEST_INVALID", "{case}");
+            assert_eq!(
+                envelope["detail"]["reason"], "declared media type does not match manifest shape",
+                "{case}: the header cross-check is the refusal, not a missing `config`"
+            );
+            assert_eq!(envelope["detail"]["declared_index"], false, "{case}");
+            assert_eq!(
+                envelope["detail"]["shape_is_index"], true,
+                "{case}: an index body IS index-shaped, whether or not it binds \
+                 children"
+            );
+        }
+    }
+
+    /// **One body, both doors, one classification.** The same bytes reach the
+    /// hosted `PUT` and the pull-through admission gate, and both admit them
+    /// as an index document that binds nothing: `201` with no membership edge
+    /// on the push, an empty claim set on the proxy.
+    ///
+    /// Asserted over shared bytes in one test on purpose. Two tests that
+    /// happen to agree are what the divergence this closes looked like for as
+    /// long as it lasted — each door had a passing suite, and nothing
+    /// compared them. A single `body` that both calls read makes the
+    /// comparison the test itself rather than a property of two fixtures
+    /// somebody has to notice drifting apart.
+    #[test]
+    fn the_push_and_the_pull_through_classify_one_childless_index_alike() {
+        let body = childless_index_json(
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "one-body-two-doors",
+        );
+        let digest = compute_sha256(&body);
+
+        // The shape question itself, asked once — the predicate both doors
+        // now stand on.
+        assert!(
+            hort_domain::oci::is_index_shaped(&body),
+            "the body is an index document and nothing else"
+        );
+
+        // Door one: the pull-through's admission gate.
+        let proxy_claims = pull_admission_claims(
+            Uuid::new_v4(),
+            &digest,
+            hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            &body,
+        )
+        .expect("the proxy admits a conforming index that binds nothing");
+        assert!(
+            proxy_claims.is_empty(),
+            "the proxy mints it with no membership claim, got {:?}",
+            claim_kinds(&proxy_claims)
+        );
+
+        // Door two: the hosted PUT, over the same bytes.
+        let edges = run(async {
+            let h = harness();
+            h.repositories.insert(oci_repo("myrepo"));
+            let resp = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body.clone(),
+                    hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CREATED,
+                "the push admits what the proxy admits, over the same bytes"
+            );
+            let manifest = h
+                .artifacts
+                .find_by_checksum(&digest)
+                .await
+                .expect("the artifact lookup answers")
+                .expect("an admitted push minted a row");
+            h.lifecycle
+                .ingest_edge_kinds()
+                .into_iter()
+                .filter(|(id, kind, _)| *id == manifest.id && kind != "primary_content")
+                .map(|(_, kind, _)| kind)
+                .collect::<Vec<String>>()
+        });
+        assert!(
+            edges.is_empty(),
+            "and binds the same nothing the proxy did, got {edges:?}"
+        );
     }
 
     /// A PUT of an image index whose children are all present in-repo is
