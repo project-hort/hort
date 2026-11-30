@@ -41,10 +41,18 @@ impl FormatHandler for OciFormatHandler {
 
     /// An OCI row's path prefix is the only role signal it carries.
     ///
-    /// `blobs/sha256:<hex>` is a blob — a layer or the image config — and
-    /// `manifests/…` is a manifest or index. The two prefixes are
+    /// `blobs/<name>/sha256:<hex>` is a blob — a layer or the image config —
+    /// and `manifests/…` is a manifest or index. The two prefixes are
     /// disjoint by construction (they are what keeps a manifest and a
     /// blob sharing bytes from colliding on `(repository_id, path)`).
+    ///
+    /// The role is read with no reference to the name, which is why a path
+    /// that carries none — a row the identity rewrite in
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` deliberately
+    /// left behind — still classifies. A blob is a blob whichever release
+    /// wrote its path; what such a row loses is reachability under a name it
+    /// does not carry, which is a decision for the read paths and not for a
+    /// role classifier.
     ///
     /// **Why a layer and a config share one kind.** Every blob is stored
     /// with `content_type: application/octet-stream` regardless of the
@@ -144,8 +152,7 @@ impl FormatHandler for OciFormatHandler {
     ///
     /// The discriminator is the row's own `path`: the OCI adapter projects
     /// blobs at `blobs/<name>/sha256:<hex>` and manifests/indexes at
-    /// `manifests/<name>/sha256:<hex>` (plus the legacy name-free paths),
-    /// and the two roles are disjoint by
+    /// `manifests/<name>/sha256:<hex>`, and the two roles are disjoint by
     /// construction (they are what keeps a manifest and a blob sharing
     /// bytes from colliding on `(repository_id, path)`). Media type is
     /// deliberately NOT consulted: every blob is stored as

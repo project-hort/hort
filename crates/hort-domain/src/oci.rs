@@ -78,10 +78,11 @@ pub const SPDX_JSON_MEDIA_TYPE: &str = "application/spdx+json";
 /// declares its payload layer with.
 pub const CYCLONEDX_JSON_MEDIA_TYPE: &str = "application/vnd.cyclonedx+json";
 
-/// Role prefixes for OCI artifact paths. The role leads both the scoped
-/// `role/<name>/sha256:<hex>` path and the legacy `role/sha256:<hex>` path.
-/// Keeping the role first lets a name literally equal to `blobs` or
-/// `manifests` classify by the role it actually carries.
+/// Role prefixes for OCI artifact paths. The role leads the
+/// `role/<name>/sha256:<hex>` path, and led the name-free
+/// `role/sha256:<hex>` shape that preceded it. Keeping the role first lets a
+/// name literally equal to `blobs` or `manifests` classify by the role it
+/// actually carries.
 pub const OCI_BLOB_PATH_PREFIX: &str = "blobs/";
 pub const OCI_MANIFEST_PATH_PREFIX: &str = "manifests/";
 
@@ -102,7 +103,18 @@ impl OciArtifactRole {
     }
 }
 
-/// Parsed OCI artifact identity. `None` means the old name-free shape.
+/// Parsed OCI artifact identity.
+///
+/// `name: None` is the name-free shape rows carried before the name moved
+/// into the identity key. **Nothing builds one** — [`oci_artifact_path`] is
+/// the only builder and it always writes the name — and nothing looks a row
+/// up by one: the rewrite in `migrations/047_oci_artifact_paths_carry_the_name.sql`
+/// gives every such path its name, and the arm survives for the rows that
+/// rewrite deliberately leaves (a name outside this grammar, or a row whose
+/// name-carrying twin already holds the target path). The parse still reports
+/// the role for them, because a blob is a blob whichever release wrote its
+/// path — what `None` no longer buys is reachability under a name the row does
+/// not carry, so every name-scoped decision reads it as "not the asked name".
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedOciArtifactPath<'a> {
     pub role: OciArtifactRole,
@@ -110,14 +122,9 @@ pub struct ParsedOciArtifactPath<'a> {
     pub digest: &'a str,
 }
 
-/// Build the current, name-scoped identity path for a write.
+/// Build the name-scoped identity path — the only path any write produces.
 pub fn oci_artifact_path(role: OciArtifactRole, name: &str, digest: &ContentHash) -> String {
     format!("{}{name}/sha256:{}", role.prefix(), digest.as_ref())
-}
-
-/// Build the old name-free identity path for an expand-window read.
-pub fn legacy_oci_artifact_path(role: OciArtifactRole, digest: &ContentHash) -> String {
-    format!("{}sha256:{}", role.prefix(), digest.as_ref())
 }
 
 /// Parse either path shape, validating the role, name, and SHA-256 segment.
@@ -165,7 +172,7 @@ mod oci_path_tests {
     use super::*;
 
     #[test]
-    fn scoped_and_legacy_paths_round_trip() {
+    fn the_built_path_round_trips_with_its_name() {
         let hash: ContentHash = "a".repeat(64).parse().unwrap();
         for role in [OciArtifactRole::Blob, OciArtifactRole::Manifest] {
             for name in ["library/nginx", "single", "blobs", "manifests"] {
@@ -179,8 +186,23 @@ mod oci_path_tests {
                     })
                 );
             }
-            let legacy = legacy_oci_artifact_path(role, &hash);
-            assert_eq!(parse_oci_artifact_path(&legacy).unwrap().name, None);
+        }
+    }
+
+    /// A name-free path is no longer built by anything, and the rows the
+    /// rewrite leaves behind still have to classify: the parse reports their
+    /// role and reports the namespace as unknown, which is what makes every
+    /// name-scoped read refuse them.
+    #[test]
+    fn a_name_free_residue_path_classifies_its_role_with_no_name() {
+        let hex = "a".repeat(64);
+        for (path, role) in [
+            (format!("blobs/sha256:{hex}"), OciArtifactRole::Blob),
+            (format!("manifests/sha256:{hex}"), OciArtifactRole::Manifest),
+        ] {
+            let parsed = parse_oci_artifact_path(&path).expect("the residue shape still parses");
+            assert_eq!(parsed.role, role);
+            assert_eq!(parsed.name, None);
         }
     }
 

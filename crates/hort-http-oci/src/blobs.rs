@@ -74,7 +74,6 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::{ApiActor, RejectionReason};
-use hort_domain::oci::{legacy_oci_artifact_path, OciArtifactRole};
 use hort_domain::types::{ByteRange, ContentHash};
 use hort_formats::oci::OciFormatHandler;
 
@@ -434,12 +433,7 @@ pub(super) async fn serve(
     let coords = oci_blob_coords(name, &hash);
     let (repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path_with_fallback(
-            repo_key,
-            &coords.path,
-            &legacy_oci_artifact_path(OciArtifactRole::Blob, &hash),
-            actor,
-        )
+        .find_visible_by_path(repo_key, &coords.path, actor)
         .await
     {
         Ok((r, a)) => (r, a),
@@ -997,28 +991,20 @@ pub(crate) enum UpstreamPullOutcome {
     Internal,
 }
 
+/// The blob row for these bytes **under the asked name**, after the
+/// single-flight coalesce — one lookup at the one path that name's blob is
+/// stored at. A row holding the same bytes at another path is another name's
+/// row, and answering with it is what minting this name's own row (below)
+/// exists to avoid.
 async fn find_post_coalesce_blob(
     ctx: &Arc<AppContext>,
     repo_id: Uuid,
     name: &str,
     content_hash: &ContentHash,
 ) -> Result<Option<Artifact>, AppError> {
-    let scoped_path = oci_blob_coords(name, content_hash).path;
-    match ctx
-        .artifact_use_case
-        .find_in_repo_by_path(repo_id, &scoped_path)
-        .await?
-    {
-        Some(artifact) => Ok(Some(artifact)),
-        None => {
-            ctx.artifact_use_case
-                .find_in_repo_by_path(
-                    repo_id,
-                    &legacy_oci_artifact_path(OciArtifactRole::Blob, content_hash),
-                )
-                .await
-        }
-    }
+    ctx.artifact_use_case
+        .find_in_repo_by_path(repo_id, &oci_blob_coords(name, content_hash).path)
+        .await
 }
 
 /// On local CAS miss, attempt to fetch the blob from a configured
@@ -1448,6 +1434,12 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    /// The OCI name the seeded-blob tests `GET` under. Named because a blob's
+    /// identity path carries it: a row seeded under another name is another
+    /// name's row, and the 404 that follows is the point of
+    /// [`scoped_blob_get_does_not_cross_names`] rather than a fixture slip.
+    const SERVED_NAME: &str = "nginx";
+
     // ---------------------------------------------------------------------
     // Range-header parser tests
     // ---------------------------------------------------------------------
@@ -1728,7 +1720,9 @@ mod tests {
             .block_on(f)
     }
 
-    /// Seed an artifact at `blobs/sha256:<hex>` with content pre-loaded
+    /// Seed an artifact at `blobs/<name>/sha256:<hex>` under
+    /// [`SERVED_NAME`] — the name these tests `GET` under, because the
+    /// identity path carries it — with content pre-loaded
     /// into CAS. Takes concrete mock handles from [`Harness`] so no
     /// `as_any` / downcast is required.
     fn seed_blob(
@@ -1742,7 +1736,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -1787,7 +1781,7 @@ mod tests {
             let hash: ContentHash = hex.parse().unwrap();
             let mut artifact = h
                 .artifacts
-                .find_by_path(repo_id, &format!("blobs/sha256:{hex}"))
+                .find_by_path(repo_id, &oci_blob_coords(SERVED_NAME, &hash).path)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1849,7 +1843,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -3163,7 +3157,11 @@ mod tests {
     ) -> Uuid {
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("{name}/blobs/sha256:{hex}");
+        a.path = oci_blob_coords(
+            name,
+            &hex.parse().expect("the fixture hex is a content hash"),
+        )
+        .path;
         a.sha256_checksum = hex.parse().unwrap();
         a.size_bytes = TERMINAL_BLOB_CONTENT.len() as i64;
         a.quarantine_status = status;
@@ -6014,40 +6012,52 @@ mod tests {
         });
     }
 
+    /// A row from before the name moved into the identity key does not
+    /// satisfy the post-coalesce read: it is reachable at the path it carries
+    /// and at no other, so the pull mints this name's own row instead of
+    /// serving a row whose namespace is unknown.
+    ///
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` is what gives
+    /// such a row its name, and the second half here is the rewritten
+    /// state — the same bytes at the name-carrying path do satisfy the read,
+    /// so the first half cannot be passing because nothing ever resolves.
     #[test]
-    fn legacy_name_free_blob_row_satisfies_post_coalesce_read() {
-        use hort_domain::ports::artifact_repository::ArtifactRepository;
+    fn a_name_free_blob_row_does_not_satisfy_the_post_coalesce_read() {
         use sha2::Digest;
 
         run(async {
             let (ctx, mocks) = build_mock_ctx(handle());
             let repo = oci_repo("myrepo");
             mocks.repositories.insert(repo.clone());
-            let hex = hex::encode(sha2::Sha256::digest(b"legacy-blob"));
+            let name = "dockerhub/library/nginx";
+            let hex = hex::encode(sha2::Sha256::digest(b"name-free-blob"));
             let hash: ContentHash = hex.parse().unwrap();
-            let legacy_path = format!("blobs/sha256:{hex}");
-            let mut legacy = sample_artifact(QuarantineStatus::None);
-            legacy.repository_id = repo.id;
-            legacy.path = legacy_path.clone();
-            legacy.sha256_checksum = hash.clone();
-            let legacy_id = legacy.id;
-            mocks.artifacts.insert(legacy);
+            let mut name_free = sample_artifact(QuarantineStatus::None);
+            name_free.repository_id = repo.id;
+            name_free.path = format!("blobs/sha256:{hex}");
+            name_free.sha256_checksum = hash.clone();
+            mocks.artifacts.insert(name_free);
 
-            let found = find_post_coalesce_blob(&ctx, repo.id, "dockerhub/library/nginx", &hash)
+            assert!(
+                find_post_coalesce_blob(&ctx, repo.id, name, &hash)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a path with no name is not this name's row"
+            );
+
+            let mut rewritten = sample_artifact(QuarantineStatus::None);
+            rewritten.repository_id = repo.id;
+            rewritten.path = oci_blob_coords(name, &hash).path;
+            rewritten.sha256_checksum = hash.clone();
+            let rewritten_id = rewritten.id;
+            mocks.artifacts.insert(rewritten);
+
+            let found = find_post_coalesce_blob(&ctx, repo.id, name, &hash)
                 .await
                 .unwrap()
-                .expect("legacy row remains readable after coalesce");
-            assert_eq!(found.id, legacy_id);
-            assert_eq!(found.path, legacy_path);
-            assert!(mocks
-                .artifacts
-                .find_by_path(
-                    repo.id,
-                    &format!("blobs/dockerhub/library/nginx/sha256:{hex}")
-                )
-                .await
-                .unwrap()
-                .is_none());
+                .expect("the name-carrying path is the one that answers");
+            assert_eq!(found.id, rewritten_id);
         });
     }
 

@@ -42,7 +42,7 @@
 //!   `IngestRequest::payload_metadata` at ingest time, not on coords.
 
 use hort_domain::entities::repository::RepositoryFormat;
-use hort_domain::oci::{legacy_oci_artifact_path, oci_artifact_path, OciArtifactRole};
+use hort_domain::oci::{oci_artifact_path, OciArtifactRole};
 use hort_domain::types::{ArtifactCoords, ContentHash};
 
 /// Build `ArtifactCoords` for an OCI blob addressed by `(name, digest)`.
@@ -82,15 +82,6 @@ pub fn oci_manifest_coords(name: &str, digest: &ContentHash) -> ArtifactCoords {
         format: RepositoryFormat::Oci,
         metadata: serde_json::Value::Null,
     }
-}
-
-/// Legacy name-free manifest path, retained for tests that seed expand-window
-/// rows. Production admission builds the scoped path first and falls back to
-/// the domain's legacy builder. It asks for a manifest row by path rather than
-/// for some row holding these bytes: a repository may legitimately hold a blob
-/// and a manifest at the same digest.
-pub fn oci_manifest_path(digest: &ContentHash) -> String {
-    legacy_oci_artifact_path(OciArtifactRole::Manifest, digest)
 }
 
 /// Build `ArtifactCoords` for the OCI manifest-group root addressed by
@@ -171,25 +162,6 @@ mod tests {
             c.path,
             format!("manifests/library/nginx/sha256:{SAMPLE_HEX}")
         );
-    }
-
-    /// The name-free builder continues to describe old rows only.
-    #[test]
-    fn manifest_path_is_the_path_manifest_coords_carry() {
-        assert_ne!(
-            oci_manifest_path(&sample_hash()),
-            oci_manifest_coords("library/nginx", &sample_hash()).path
-        );
-    }
-
-    /// And it is not the blob path: the prefix is what keeps a manifest
-    /// row and a blob row for the same bytes apart, which is the whole
-    /// of what the admission check keys on.
-    #[test]
-    fn manifest_path_never_collides_with_the_blob_path() {
-        let m = oci_manifest_path(&sample_hash());
-        assert_ne!(m, oci_blob_coords("x", &sample_hash()).path);
-        assert!(m.starts_with("manifests/"));
     }
 
     #[test]

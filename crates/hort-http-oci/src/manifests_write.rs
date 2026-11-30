@@ -136,7 +136,7 @@ use hort_domain::entities::artifact::{Artifact, QuarantineStatus};
 use hort_domain::entities::mutable_ref::RefTarget;
 use hort_domain::error::DomainError;
 use hort_domain::events::{Actor, ApiActor, RejectionReason};
-use hort_domain::oci::{legacy_oci_artifact_path, AdmissionRefusal, ImageBudget, OciArtifactRole};
+use hort_domain::oci::{AdmissionRefusal, ImageBudget};
 use hort_domain::ports::constituent_status::TerminalConstituent;
 use hort_domain::ports::content_reference_index::ContentReferenceClaim;
 use hort_domain::types::{ArtifactCoords, ContentHash};
@@ -146,8 +146,6 @@ use hort_http_core::authz::{DeleteRepoAccess, WriteRepoAccess};
 use hort_http_core::context::AppContext;
 use hort_http_core::limits::BoundedPath;
 
-#[cfg(test)]
-use super::coords::oci_manifest_path;
 use super::coords::{oci_blob_coords, oci_group_coords, oci_manifest_coords};
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::error::OciError;
@@ -1706,8 +1704,9 @@ async fn set_tag_ref(
 ///
 /// A same-digest retry reconciles missing claims but preserves metadata on an
 /// existing edge. The key `(repository_id, source_artifact_id,
-/// target_content_hash, kind)` excludes the OCI name, so two names for the
-/// same manifest and subject cannot retain separate descriptor projections.
+/// target_content_hash, kind)` excludes the OCI name, and so does the
+/// projection: the name is on the source artifact's identity path, which is
+/// where the referrers read takes it from.
 ///
 /// Keep the descriptor's declared inputs beside the edge, not an effective
 /// `artifactType` verdict. A referrers request is client-waited and reads every
@@ -1716,20 +1715,25 @@ async fn set_tag_ref(
 /// read CAS because nobody waits for it (ADR 0056). The read path interprets
 /// these inputs when needed, as evidence and policy stay separate in ADR 0041.
 ///
-/// **Two of these keys are a cache; one is not, and the difference decides
-/// what a missing key means.** `config_media_type` and `annotations` are
-/// derivable from the manifest bytes, so CAS stays their source of truth.
-/// `projection_version: 1` declares that their absence is known: an index has
-/// no config descriptor, or the object has no annotations. Without that marker,
-/// absence is a cache miss and the reader must read through to the payload.
-/// `name` is not derivable from any
-/// payload: the bytes do not record which OCI name they were pushed under, so
-/// it is recorded here or it is lost, and its absence means *unknown*, never
-/// *none*. Treating an unmarked absence as a declaration would invert the
-/// spec's `artifactType` fallback. `media_type` is derivable too — see below —
-/// and is written on every row this path records, so the read side's
-/// single-image default for a missing one only ever covers a row whose
-/// projection predates that key.
+/// **Every key here is a cache of something derivable from the bytes, and
+/// `projection_version` is what says so.** `config_media_type` and
+/// `annotations` are derivable from the manifest document, so CAS stays their
+/// source of truth, and the marker declares that their absence is known: an
+/// index has no config descriptor, or the object has no annotations. Without
+/// it, absence is a cache miss and the reader must read through to the
+/// payload. `media_type` is derivable too — see below — and is written on
+/// every row this path records, so the read side's single-image default for a
+/// missing one only ever covers a row whose projection predates that key.
+///
+/// **The OCI name is deliberately NOT among them.** It is not derivable from
+/// any payload, so a copy here would be a second source of truth for one
+/// fact — and the first is the source artifact's own identity path
+/// (`manifests/<name>/sha256:<hex>`), which the referrers read parses and
+/// which is the only one of the two that cannot disagree with where the row
+/// actually lives. Version 2 of this projection is version 1 without that
+/// copy; both declare the cache keys, which is why the read side's
+/// read-through still turns on the marker being present rather than on its
+/// value.
 ///
 /// **The media type is the DOCUMENT's, which is why this takes the bytes and
 /// not a `&str`.** A Referrers consumer dispatches on a descriptor's
@@ -1754,7 +1758,6 @@ async fn set_tag_ref(
 fn subject_content_reference_claim(
     subject_digest_parsed: &Option<ContentHash>,
     body_bytes: &[u8],
-    name: &str,
     artifact_type_opt: &Option<String>,
     parsed_manifest: &serde_json::Value,
     is_index: bool,
@@ -1763,8 +1766,7 @@ fn subject_content_reference_claim(
         let mut metadata = serde_json::json!({
             "artifact_type": artifact_type_opt,
             "media_type": hort_domain::oci::stored_manifest_media_type(body_bytes),
-            "name": name,
-            "projection_version": 1,
+            "projection_version": 2,
         });
         let config_media_type = if is_index {
             None
@@ -1976,7 +1978,6 @@ async fn put_manifest_dispatch_inner(
     let subject_claim = subject_content_reference_claim(
         &subject_digest_parsed,
         &body_bytes,
-        &name,
         &artifact_type_opt,
         &parsed_manifest,
         media_type_is_index,
@@ -2238,12 +2239,7 @@ async fn delete_by_digest(
     // crate and matches the enforcement guarantee.
     let artifact = match ctx
         .artifact_use_case
-        .find_visible_by_path_with_fallback(
-            repo_key,
-            &coords.path,
-            &legacy_oci_artifact_path(OciArtifactRole::Manifest, &hash),
-            Some(principal),
-        )
+        .find_visible_by_path(repo_key, &coords.path, Some(principal))
         .await
     {
         Ok((_repo, a)) => a,
@@ -2704,8 +2700,8 @@ struct ReferenceResolution {
 /// **Which lookup depends on what the reference is**, and the loop body
 /// records why: a config / layer reference asks for a blob row under the
 /// pushing name, while an index child asks for a manifest row under that
-/// same name. Both take `find_in_repo_by_path`, with a role-specific legacy
-/// fallback during the expand window, as their respective GET routes do.
+/// same name. Both take `find_in_repo_by_path` at the role's
+/// name-carrying path, as their respective GET routes do.
 ///
 /// **A row is not enough: a terminal verdict against those bytes decides
 /// too, and it decides which of two refusals the push gets.** A
@@ -2822,8 +2818,8 @@ async fn resolve_referenced_blobs(
         // The row's own layout is the fact in question and the only one
         // consulted: the manifest role prefix separates the two kinds
         // of row, and `(repository_id, path)` is unique. The
-        // scoped path resolves one row (with a legacy fallback during the
-        // expand window), while the hash-keyed lookup is a `LIMIT 1` with
+        // name-carrying path resolves one row, while the hash-keyed
+        // lookup is a `LIMIT 1` with
         // no `ORDER BY` over a set a repository may legitimately hold
         // more than one member of. Nothing here reads the child's bytes;
         // a parse would be a second, weaker definition of "is this a
@@ -2834,42 +2830,14 @@ async fn resolve_referenced_blobs(
         // it: this name does not resolve that child manifest, the
         // refusal names the digest to send, and the push-then-retry path
         // reconciles once the child is pushed as a manifest.
-        let lookup = match r.role {
-            BlobRole::ChildManifest { .. } => {
-                let scoped = ctx
-                    .artifact_use_case
-                    .find_in_repo_by_path(repo, &oci_manifest_coords(name, &r.hash).path)
-                    .await;
-                match scoped {
-                    Ok(None) => {
-                        ctx.artifact_use_case
-                            .find_in_repo_by_path(
-                                repo,
-                                &legacy_oci_artifact_path(OciArtifactRole::Manifest, &r.hash),
-                            )
-                            .await
-                    }
-                    other => other,
-                }
-            }
-            BlobRole::Config | BlobRole::Layer => {
-                let scoped = ctx
-                    .artifact_use_case
-                    .find_in_repo_by_path(repo, &oci_blob_coords(name, &r.hash).path)
-                    .await;
-                match scoped {
-                    Ok(None) => {
-                        ctx.artifact_use_case
-                            .find_in_repo_by_path(
-                                repo,
-                                &legacy_oci_artifact_path(OciArtifactRole::Blob, &r.hash),
-                            )
-                            .await
-                    }
-                    other => other,
-                }
-            }
+        let constituent_path = match r.role {
+            BlobRole::ChildManifest { .. } => oci_manifest_coords(name, &r.hash).path,
+            BlobRole::Config | BlobRole::Layer => oci_blob_coords(name, &r.hash).path,
         };
+        let lookup = ctx
+            .artifact_use_case
+            .find_in_repo_by_path(repo, &constituent_path)
+            .await;
         let hit = match lookup {
             Ok(o) => o,
             Err(e) => {
@@ -3167,9 +3135,8 @@ async fn terminal_verdict_for(
 /// **`mediaType`**: deliberately NOT compared — and the question it looks
 /// like it would answer is answered one step earlier instead. *Whether the
 /// child is a manifest at all* is settled by the resolution that produced
-/// `stored`: an index child is looked up at the scoped manifest path (or its
-/// expand-window legacy fallback), so a
-/// row reaching here is a manifest row by construction. What a
+/// `stored`: an index child is looked up at the name-carrying manifest path,
+/// so a row reaching here is a manifest row by construction. What a
 /// `mediaType` comparison would add on top is the *finer* distinction — index
 /// versus single image, OCI versus Docker schema — and its apparent
 /// counterpart cannot carry it: `Artifact::content_type` is not the
@@ -3556,6 +3523,12 @@ mod tests {
 
     use hort_http_core::test_support::build_mock_ctx;
 
+    /// The OCI name every PUT in this module pushes under. Named because the
+    /// identity path carries it: a constituent seeded under another name is
+    /// not the one the push resolves, which is what the name-scoping cases
+    /// turn on.
+    const PUSHED_NAME: &str = "library/nginx";
+
     // -------------------- Harness --------------------
 
     struct Harness {
@@ -3733,8 +3706,11 @@ mod tests {
     /// `MANIFEST_UNKNOWN` for. A fixture that keeps passing after admission
     /// starts asking the delivery question has not demonstrated the fix.
     ///
-    /// - The **row at `manifests/sha256:<hex>`** exercises the legacy
-    ///   fallback in admission during the expand window.
+    /// - The **row at `manifests/<name>/sha256:<hex>`** is the identity
+    ///   admission resolves, under [`PUSHED_NAME`] — the name every PUT in
+    ///   this module uses, so a child seeded here belongs to the index that
+    ///   binds it. [`seed_scoped_index_child`] is the form that takes
+    ///   another name, which is how the name-scoping cases are stated.
     /// - The **parseable manifest body** is what the closure walk reads to
     ///   learn the child's own constituents. Opaque bytes are a legal state
     ///   (the walk warns and judges the child alone), but a corpus made
@@ -3753,6 +3729,34 @@ mod tests {
         seed_index_child_with_status(artifacts, storage, repo_id, label, QuarantineStatus::None)
     }
 
+    /// A child manifest row at the **name-free** path rows carried before the
+    /// name moved into the identity key, which
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` rewrote. Seeded
+    /// only to assert that admission no longer resolves one: its namespace is
+    /// unknown, and unknown is not the pushing name.
+    fn seed_name_free_index_child(
+        artifacts: &MockArtifactRepository,
+        storage: &MockStoragePort,
+        repo_id: Uuid,
+        label: &[u8],
+    ) -> SeededIndexChild {
+        let config = seed_blob(artifacts, storage, repo_id, &[label, b"-config"].concat());
+        let body = build_manifest_json(&config, &[]);
+        let hex = hex::encode(Sha256::digest(&body));
+        let hash: ContentHash = hex.parse().unwrap();
+        let mut a = sample_artifact(QuarantineStatus::None);
+        a.repository_id = repo_id;
+        a.path = format!("manifests/sha256:{hex}");
+        a.sha256_checksum = hash.clone();
+        a.size_bytes = body.len() as i64;
+        artifacts.insert(a);
+        storage.insert_content(hash.clone(), body.clone());
+        SeededIndexChild {
+            hash,
+            size: body.len() as i64,
+        }
+    }
+
     /// [`seed_index_child`] with an explicit status on the **child's own
     /// row** — for the admission cases that turn on the child's state
     /// rather than on its existence.
@@ -3763,6 +3767,7 @@ mod tests {
         label: &[u8],
         status: QuarantineStatus,
     ) -> SeededIndexChild {
+        // `seed_child_manifest` seeds under `PUSHED_NAME`.
         let config = seed_blob(artifacts, storage, repo_id, &[label, b"-config"].concat());
         seed_child_manifest(
             artifacts,
@@ -3773,6 +3778,9 @@ mod tests {
         )
     }
 
+    /// [`seed_index_child`] under an explicit OCI name — the form the
+    /// name-scoping cases take, where the child belongs to a name other than
+    /// the one the index is pushed under.
     fn seed_scoped_index_child(
         artifacts: &MockArtifactRepository,
         storage: &MockStoragePort,
@@ -3781,18 +3789,19 @@ mod tests {
         label: &[u8],
     ) -> SeededIndexChild {
         let config = seed_blob(artifacts, storage, repo_id, &[label, b"-config"].concat());
-        seed_child_manifest_at_path(
+        seed_child_manifest_under_name(
             artifacts,
             storage,
             repo_id,
             &build_manifest_json(&config, &[]),
             QuarantineStatus::None,
-            Some(name),
+            name,
         )
     }
 
     /// The one seeding site for a child manifest: a row at the **manifest**
-    /// path carrying `status`, and `body` in CAS under the same hash.
+    /// path under [`PUSHED_NAME`] carrying `status`, and `body` in CAS under
+    /// the same hash.
     fn seed_child_manifest(
         artifacts: &MockArtifactRepository,
         storage: &MockStoragePort,
@@ -3800,25 +3809,22 @@ mod tests {
         body: &[u8],
         status: QuarantineStatus,
     ) -> SeededIndexChild {
-        seed_child_manifest_at_path(artifacts, storage, repo_id, body, status, None)
+        seed_child_manifest_under_name(artifacts, storage, repo_id, body, status, PUSHED_NAME)
     }
 
-    fn seed_child_manifest_at_path(
+    fn seed_child_manifest_under_name(
         artifacts: &MockArtifactRepository,
         storage: &MockStoragePort,
         repo_id: Uuid,
         body: &[u8],
         status: QuarantineStatus,
-        name: Option<&str>,
+        name: &str,
     ) -> SeededIndexChild {
         let hex = hex::encode(Sha256::digest(body));
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(status);
         a.repository_id = repo_id;
-        a.path = match name {
-            Some(name) => oci_manifest_coords(name, &hash).path,
-            None => oci_manifest_path(&hash),
-        };
+        a.path = oci_manifest_coords(name, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = body.len() as i64;
         artifacts.insert(a);
@@ -3856,11 +3862,10 @@ mod tests {
         content: &[u8],
         status: QuarantineStatus,
     ) -> ContentHash {
-        let hex = hex::encode(Sha256::digest(content));
-        let hash: ContentHash = hex.parse().unwrap();
+        let hash: ContentHash = hex::encode(Sha256::digest(content)).parse().unwrap();
         let mut a = sample_artifact(status);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(PUSHED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         artifacts.insert(a);
@@ -3886,11 +3891,10 @@ mod tests {
         repo_id: Uuid,
         content: &[u8],
     ) -> ContentHash {
-        let hex = hex::encode(Sha256::digest(content));
-        let hash: ContentHash = hex.parse().unwrap();
+        let hash: ContentHash = hex::encode(Sha256::digest(content)).parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::Quarantined);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(PUSHED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_window_start = Some(Utc::now() - chrono::Duration::seconds(3600));
@@ -3974,24 +3978,22 @@ mod tests {
         // so a fixture that let the two drift would be asserting over a
         // document that cannot exist.
         let body = serde_json::to_vec(&image).unwrap();
-        let claim = subject_content_reference_claim(
-            &Some(subject.clone()),
-            &body,
-            "library/nginx",
-            &None,
-            &image,
-            false,
-        )
-        .unwrap();
+        let claim =
+            subject_content_reference_claim(&Some(subject.clone()), &body, &None, &image, false)
+                .unwrap();
         assert_eq!(claim.target_content_hash, subject);
-        assert_eq!(claim.metadata["name"], "library/nginx");
+        assert!(
+            claim.metadata.get("name").is_none(),
+            "the OCI name lives on the source artifact's identity path; a copy here \
+             would be a second source of truth for one fact"
+        );
         assert_eq!(
             claim.metadata["config_media_type"],
             "application/vnd.example.config+json"
         );
         assert_eq!(claim.metadata["annotations"], image["annotations"]);
         assert!(claim.metadata["artifact_type"].is_null());
-        assert_eq!(claim.metadata["projection_version"], 1);
+        assert_eq!(claim.metadata["projection_version"], 2);
         assert_eq!(
             claim.metadata["media_type"],
             hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
@@ -4015,7 +4017,6 @@ mod tests {
         let claim = subject_content_reference_claim(
             &Some(subject),
             &index_body,
-            "library/nginx",
             &Some("application/vnd.example.index".into()),
             &index,
             true,
@@ -4023,7 +4024,7 @@ mod tests {
         .unwrap();
         assert!(claim.metadata.get("config_media_type").is_none());
         assert!(claim.metadata.get("annotations").is_none());
-        assert_eq!(claim.metadata["projection_version"], 1);
+        assert_eq!(claim.metadata["projection_version"], 2);
         assert_eq!(
             claim.metadata["artifact_type"],
             "application/vnd.example.index"
@@ -4038,7 +4039,6 @@ mod tests {
         let absent_config = subject_content_reference_claim(
             &Some("33".repeat(32).parse().unwrap()),
             &serde_json::to_vec(&no_config).unwrap(),
-            "library/nginx",
             &None,
             &no_config,
             false,
@@ -4805,7 +4805,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].metadata["name"], "library/nginx");
+            assert!(
+                rows[0].metadata.get("name").is_none(),
+                "the edge records no name: the source artifact's identity path carries it"
+            );
             assert_eq!(
                 rows[0].metadata["config_media_type"],
                 "application/vnd.oci.image.config.v1+json"
@@ -4821,12 +4824,34 @@ mod tests {
             let repo = oci_repo("myrepo");
             let repo_id = repo.id;
             h.repositories.insert(repo);
-            let config_hash = seed_blob(&h.artifacts, &h.storage, repo_id, b"config-multiname");
+            // The config is a constituent, so it has to exist UNDER EACH
+            // pushing name — same bytes, one row per name, which is what the
+            // name-scoped identity means and what cross-repo blob mount
+            // exists to arrange.
+            let names = ["first/image", "second/image"];
+            let config_hash = seed_scoped_blob(
+                &h.artifacts,
+                &h.storage,
+                repo_id,
+                names[0],
+                b"config-multiname",
+            );
+            assert_eq!(
+                config_hash,
+                seed_scoped_blob(
+                    &h.artifacts,
+                    &h.storage,
+                    repo_id,
+                    names[1],
+                    b"config-multiname"
+                ),
+                "one content hash, two names"
+            );
             let subject_hash = seed_blob(&h.artifacts, &h.storage, repo_id, b"subject-multiname");
             let body = build_manifest_with_subject(&config_hash, &[], &subject_hash);
             let manifest_hex = hex::encode(Sha256::digest(&body));
 
-            for name in ["first/image", "second/image"] {
+            for name in names {
                 let uri = format!("/v2/myrepo/{name}/manifests/v1");
                 let resp = router()
                     .with_state(h.ctx.clone())
@@ -6364,7 +6389,7 @@ mod tests {
             // the manifest push to repo_a.
             let mut foreign = sample_artifact(QuarantineStatus::None);
             foreign.repository_id = repo_b_id;
-            foreign.path = format!("blobs/sha256:{}", layer_hash.as_ref());
+            foreign.path = oci_blob_coords(PUSHED_NAME, &layer_hash).path;
             foreign.sha256_checksum = layer_hash.clone();
             foreign.size_bytes = b"layer-bytes".len() as i64;
             h.artifacts.insert(foreign);
@@ -9608,19 +9633,37 @@ mod tests {
         );
     }
 
-    /// A legacy name-free child remains resolvable during the expand window.
+    /// A name-free child — a row from before the identity rewrite — does not
+    /// satisfy a descriptor. Its namespace is unknown, and unknown is not the
+    /// pushing name, so the index is refused at that descriptor exactly as it
+    /// is for a child scoped to another name. The push-then-retry path is the
+    /// remedy: pushing the child under this name mints the row admission
+    /// resolves.
     #[test]
-    fn index_admits_legacy_name_free_child_during_expand_window() {
+    fn index_refuses_a_name_free_child_at_its_descriptor() {
+        let config_hash: ContentHash = hex::encode(Sha256::digest(b"name-free-config"))
+            .parse()
+            .unwrap();
+        let child_digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(build_manifest_json(&config_hash, &[])))
+        );
         let out = push_index_with(|h, repo_id| {
             Box::pin(async move {
-                let child = seed_index_child(&h.artifacts, &h.storage, repo_id, b"legacy-child");
+                let child =
+                    seed_name_free_index_child(&h.artifacts, &h.storage, repo_id, b"name-free");
                 build_index_json(
                     std::slice::from_ref(&child),
                     "application/vnd.oci.image.index.v1+json",
                 )
             })
         });
-        assert_eq!(out.status, StatusCode::CREATED, "{}", out.rendered());
+        assert_eq!(out.status, StatusCode::BAD_REQUEST, "{}", out.rendered());
+        assert_eq!(envelope_code(&out.body), "MANIFEST_BLOB_UNKNOWN");
+        assert_eq!(
+            out.envelope()["detail"]["blobs"],
+            serde_json::json!([child_digest]),
+        );
     }
 
     /// An out-of-order index push commits the index for retry. Publishing its
@@ -9654,13 +9697,13 @@ mod tests {
                 .await
                 .unwrap()
                 .to_vec();
-            let seeded = seed_child_manifest_at_path(
+            let seeded = seed_child_manifest_under_name(
                 &h.artifacts,
                 &h.storage,
                 repo_id,
                 &child_body,
                 QuarantineStatus::None,
-                Some("library/nginx"),
+                PUSHED_NAME,
             );
             assert_eq!(seeded.hash, child.hash);
             let retry_status = router()
@@ -10575,7 +10618,10 @@ mod tests {
                     seed_blob_only_child(&h.artifacts, &h.storage, repo_id, b"arbitrary-bytes");
                 assert!(
                     h.artifacts
-                        .find_by_path(repo_id, &oci_manifest_path(&blob_only.hash))
+                        .find_by_path(
+                            repo_id,
+                            &oci_manifest_coords(PUSHED_NAME, &blob_only.hash).path,
+                        )
                         .await
                         .unwrap()
                         .is_none(),
@@ -10616,7 +10662,7 @@ mod tests {
                 // which of the two a checksum lookup happened to return.
                 let mut blob_twin = sample_artifact(QuarantineStatus::None);
                 blob_twin.repository_id = repo_id;
-                blob_twin.path = format!("blobs/sha256:{}", child.hash.as_ref());
+                blob_twin.path = oci_blob_coords(PUSHED_NAME, &child.hash).path;
                 blob_twin.sha256_checksum = child.hash.clone();
                 blob_twin.size_bytes = child.size;
                 h.artifacts.insert(blob_twin);
