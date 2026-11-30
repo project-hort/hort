@@ -1435,6 +1435,19 @@ pub fn build_mock_ctx_with_label_flag(
         RbacAccess::Disabled,
         include_repository_label,
     ));
+    // The content-level verdict read, over the SAME seeded
+    // `MockArtifactRepository` the rest of the harness uses: a test that
+    // seeds a row's status has already told both the manifest-closure
+    // resolution and the download gate everything they need, and the
+    // harness cannot drift into a state where the artifact store and the
+    // gate disagree. A hash with no seeded row is absent, which is how
+    // the cold-pull-through arm is reachable from a test.
+    //
+    // ONE instance for both consumers, as in production: the same
+    // statement answers "is anything in this manifest's closure
+    // terminal?" and "is a terminal verdict standing against these
+    // bytes?".
+    let constituent_status = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
     let artifact_use_case = Arc::new(
         ArtifactUseCase::new(
             artifacts.clone(),
@@ -1450,7 +1463,10 @@ pub fn build_mock_ctx_with_label_flag(
         // `ArtifactDownloaded` batch on `MockPorts.events`. Mirrors the
         // production composition wiring; no-op unless the served repo
         // sets `download_audit_enabled = true`.
-        .with_audit_events(event_publisher.clone()),
+        .with_audit_events(event_publisher.clone())
+        // The content-level half of the download gate — a terminal
+        // verdict withholds the bytes under every name that binds them.
+        .with_constituent_status(constituent_status.clone()),
     );
     let artifact_groups = Arc::new(MockArtifactGroupRepository::new());
     let artifact_group_lifecycle =
@@ -1749,14 +1765,6 @@ pub fn build_mock_ctx_with_label_flag(
         event_repository_resolver.clone(),
     ));
 
-    // The manifest-deliverability resolution, over the SAME seeded
-    // `MockStoragePort` / `MockArtifactRepository` the rest of the
-    // harness uses: a test that stores a manifest body and seeds its
-    // layers' statuses has already told the gate everything it needs,
-    // and the harness cannot drift into a state where the artifact store
-    // and the gate disagree. A constituent with no seeded row is absent,
-    // which is how the cold-pull-through arm is reachable from a test.
-    let constituent_status = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
     let manifest_deliverability_use_case = Arc::new(ManifestDeliverabilityUseCase::new(
         storage.clone(),
         constituent_status.clone(),
@@ -2570,6 +2578,24 @@ pub fn with_trust_config(base: &Arc<AppContext>, new_trust_config: TrustConfig) 
     rebuild(base, |ctx| ctx.trust_config = new_trust_config)
 }
 
+/// Carry the content-verdict reader across an [`ArtifactUseCase`]
+/// rebuild.
+///
+/// The download gate fails closed when that port is unwired — a use case
+/// that cannot ask "is a terminal verdict standing against these bytes?"
+/// refuses rather than serving past an unasked gate — so a rebuild that
+/// dropped the reader would turn every download in the rebuilt context
+/// into a composition error, which is a refusal that looks right for a
+/// harness reason. Four helpers below rebuild the use case in order to
+/// change exactly one other port; all four come through here, so the
+/// carry is one call each rather than four chances to forget it.
+fn carry_content_verdict(rebuilt: ArtifactUseCase, from: &ArtifactUseCase) -> ArtifactUseCase {
+    match from.constituent_status() {
+        Some(reader) => rebuilt.with_constituent_status(reader),
+        None => rebuilt,
+    }
+}
+
 /// Replace the wired
 /// [`RepositoryAccessUseCase`] on an existing context. Used by handler
 /// tests that need enabled-RBAC semantics (e.g. anonymous-on-private
@@ -2606,18 +2632,17 @@ pub fn with_repository_access(
 ) -> Arc<AppContext> {
     rebuild(base, |ctx| {
         ctx.repository_access_use_case = new_access.clone();
-        ctx.artifact_use_case = Arc::new(
-            ArtifactUseCase::new(
-                ctx.artifacts.clone(),
-                ctx.storage.clone(),
-                ctx.repositories.clone(),
-                ctx.include_repository_label,
-            )
-            .with_repository_access(new_access.clone())
-            .with_artifact_metadata(ctx.artifact_metadata.clone())
-            .with_policy_projections(ctx.policy_projections.clone())
-            .with_artifact_stream_events(ctx.event_store.clone()),
-        );
+        let rebuilt = ArtifactUseCase::new(
+            ctx.artifacts.clone(),
+            ctx.storage.clone(),
+            ctx.repositories.clone(),
+            ctx.include_repository_label,
+        )
+        .with_repository_access(new_access.clone())
+        .with_artifact_metadata(ctx.artifact_metadata.clone())
+        .with_policy_projections(ctx.policy_projections.clone())
+        .with_artifact_stream_events(ctx.event_store.clone());
+        ctx.artifact_use_case = Arc::new(carry_content_verdict(rebuilt, &ctx.artifact_use_case));
         // Keep the content-reference use case in
         // sync with the new access policy. The OCI anonymous-on-private
         // referrers regression test relies on the visibility check
@@ -2803,18 +2828,17 @@ pub fn with_repositories(
 /// the policy it means to exercise.
 pub fn with_provenance_hold_hydration(base: &Arc<AppContext>) -> Arc<AppContext> {
     rebuild(base, |ctx| {
-        ctx.artifact_use_case = Arc::new(
-            ArtifactUseCase::new(
-                ctx.artifacts.clone(),
-                ctx.storage.clone(),
-                ctx.repositories.clone(),
-                ctx.include_repository_label,
-            )
-            .with_repository_access(ctx.repository_access_use_case.clone())
-            .with_artifact_metadata(ctx.artifact_metadata.clone())
-            .with_policy_projections(ctx.policy_projections.clone())
-            .with_artifact_stream_events(ctx.event_store.clone()),
-        );
+        let rebuilt = ArtifactUseCase::new(
+            ctx.artifacts.clone(),
+            ctx.storage.clone(),
+            ctx.repositories.clone(),
+            ctx.include_repository_label,
+        )
+        .with_repository_access(ctx.repository_access_use_case.clone())
+        .with_artifact_metadata(ctx.artifact_metadata.clone())
+        .with_policy_projections(ctx.policy_projections.clone())
+        .with_artifact_stream_events(ctx.event_store.clone());
+        ctx.artifact_use_case = Arc::new(carry_content_verdict(rebuilt, &ctx.artifact_use_case));
         // The wheel-metadata use case composes an `ArtifactUseCase` by
         // value-held `Arc`, so it keeps whichever one it was built with:
         // without this rebuild a PEP 658 `.metadata` test that opts into
@@ -2855,16 +2879,15 @@ pub fn with_storage(
         // storage adapter. Mirror the composition shape used in
         // `build_mock_ctx_with_label_flag` — `with_repository_access`
         // and `with_artifact_metadata` carry forward.
-        ctx.artifact_use_case = Arc::new(
-            ArtifactUseCase::new(
-                ctx.artifacts.clone(),
-                storage.clone(),
-                ctx.repositories.clone(),
-                ctx.include_repository_label,
-            )
-            .with_repository_access(ctx.repository_access_use_case.clone())
-            .with_artifact_metadata(ctx.artifact_metadata.clone()),
-        );
+        let rebuilt = ArtifactUseCase::new(
+            ctx.artifacts.clone(),
+            storage.clone(),
+            ctx.repositories.clone(),
+            ctx.include_repository_label,
+        )
+        .with_repository_access(ctx.repository_access_use_case.clone())
+        .with_artifact_metadata(ctx.artifact_metadata.clone());
+        ctx.artifact_use_case = Arc::new(carry_content_verdict(rebuilt, &ctx.artifact_use_case));
         // Rebuild IngestUseCase so publish() writes to the new
         // storage adapter. All other dependencies thread through from
         // the existing context / mocks.
@@ -2922,17 +2945,66 @@ pub fn with_artifacts(
         // Mirror the composition shape `build_mock_ctx_with_label_flag`
         // uses, so the rebuilt use case differs from the default in
         // exactly one port.
-        ctx.artifact_use_case = Arc::new(
-            ArtifactUseCase::new(
-                artifacts,
-                ctx.storage.clone(),
-                ctx.repositories.clone(),
-                ctx.include_repository_label,
-            )
-            .with_repository_access(ctx.repository_access_use_case.clone())
-            .with_artifact_metadata(ctx.artifact_metadata.clone()),
-        );
+        let rebuilt = ArtifactUseCase::new(
+            artifacts,
+            ctx.storage.clone(),
+            ctx.repositories.clone(),
+            ctx.include_repository_label,
+        )
+        .with_repository_access(ctx.repository_access_use_case.clone())
+        .with_artifact_metadata(ctx.artifact_metadata.clone());
+        ctx.artifact_use_case = Arc::new(carry_content_verdict(rebuilt, &ctx.artifact_use_case));
     })
+}
+
+#[cfg(test)]
+mod carry_tests {
+    //! The carry's own two arms.
+    //!
+    //! The `Some` arm is exercised by every `with_*` helper below on a
+    //! `build_mock_ctx` context, which always wires the reader. The
+    //! `None` arm is not reachable that way — nothing in the harness
+    //! builds an unwired context — so it is asserted directly here
+    //! rather than left as the one branch of a fail-closed gate's
+    //! harness that nothing has ever run.
+
+    use std::sync::Arc;
+
+    use hort_app::use_cases::artifact_use_case::ArtifactUseCase;
+    use hort_app::use_cases::test_support::{
+        MockArtifactRepository, MockConstituentStatusReader, MockRepositoryRepository,
+        MockStoragePort,
+    };
+
+    use super::carry_content_verdict;
+
+    fn bare() -> ArtifactUseCase {
+        ArtifactUseCase::new(
+            Arc::new(MockArtifactRepository::new()),
+            Arc::new(MockStoragePort::new()),
+            Arc::new(MockRepositoryRepository::new()),
+            true,
+        )
+    }
+
+    #[test]
+    fn a_wired_reader_survives_the_rebuild_and_an_unwired_one_adds_nothing() {
+        let artifacts = Arc::new(MockArtifactRepository::new());
+        let wired =
+            bare().with_constituent_status(Arc::new(MockConstituentStatusReader::new(artifacts)));
+        assert!(
+            carry_content_verdict(bare(), &wired)
+                .constituent_status()
+                .is_some(),
+            "a rebuild must not drop the gate the source had"
+        );
+        assert!(
+            carry_content_verdict(bare(), &bare())
+                .constituent_status()
+                .is_none(),
+            "and must not invent one the source never had"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -226,6 +226,11 @@ use case:
 - looks up the artifact row;
 - runs `artifact.is_downloadable()` — blocks if quarantined or
   rejected;
+- asks `ArtifactUseCase::content_verdict` — a scan verdict is about the
+  **bytes**, not the row, so a terminal verdict against this checksum
+  anywhere in the repository blocks the download under every name that
+  binds it, with the strictest verdict winning. Fails closed: a
+  resolution hort cannot complete refuses the read;
 - calls `storage.get(&artifact.sha256_checksum)` — returns an
   `AsyncRead` stream **wrapped in `VerifyingReader`**: bytes are
   hashed incrementally as they flow, and an EOF hash mismatch yields

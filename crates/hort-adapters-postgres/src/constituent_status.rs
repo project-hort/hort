@@ -39,6 +39,28 @@
 //! is. `crates/hort-adapters-postgres/tests/terminal_status_set_is_derived.rs`
 //! is the DB-free guard over both halves.
 //!
+//! # Why the unnested hash is cast to the column's own type
+//!
+//! `artifacts.checksum_sha256` is `character(64)` and `unnest($2::text[])`
+//! yields `text`, so an uncast join reads
+//! `(a.checksum_sha256)::text = w.content_hash` — the cast lands on the
+//! **column** side, and no index on `checksum_sha256` is usable for it.
+//! Measured on a 20-repository × 400-checksum corpus: without the cast
+//! the plan is a bitmap scan of every live row in the repository
+//! (`cost=359.49`, one heap visit per candidate to read the status); with
+//! it the plan is an `Index Only Scan using
+//! idx_artifacts_repo_checksum_status_covering` at `cost=8.43`. The cast
+//! is therefore not tidiness — it is what makes the covering index apply
+//! at all, and the same holds for the per-hash statement below.
+//!
+//! It changes no answer. Every value reaching `$2` is a
+//! [`ContentHash`], which only parses from exactly 64 lowercase hex
+//! characters, so `::character(64)` neither pads a shorter value nor
+//! truncates a longer one — there are none of either — and both sides of
+//! the comparison are then exactly 64 characters, which is also why
+//! `bpchar`'s trailing-blank-insensitive equality cannot differ from
+//! `text`'s here. Do not "simplify" the cast away.
+//!
 //! # Determinism
 //!
 //! `HEAD` and `GET` resolve the same closure and must name the same
@@ -89,9 +111,17 @@ use crate::{map_sqlx_error, BoxFuture};
 /// [`ConstituentStatusReader::strongest_terminal_constituent`]. Hoisted to
 /// a `const` so the DB-free guard can read it without lexing the method
 /// body around it.
-const STRONGEST_TERMINAL_CONSTITUENT_SQL: &str = r#"
+///
+/// `pub` for the same reason [`PgConstituentStatusReader::terminal_status_binding`]
+/// is: a test that has to stand on this statement binds the symbol
+/// instead of re-typing it. The plan test
+/// (`tests/migration_046_artifacts_repo_checksum_status_covering.rs`)
+/// `EXPLAIN`s exactly this text, so the plan it proves is the plan
+/// production runs — a re-typed copy would be a second definition free to
+/// drift into a different plan from the one that serves reads.
+pub const STRONGEST_TERMINAL_CONSTITUENT_SQL: &str = r#"
     WITH wanted AS (
-        SELECT content_hash, position
+        SELECT content_hash::character(64) AS content_hash, position
           FROM unnest($2::text[]) WITH ORDINALITY AS w(content_hash, position)
     ),
     terminal AS (
@@ -128,7 +158,7 @@ const STRONGEST_TERMINAL_CONSTITUENT_SQL: &str = r#"
 /// this file without lexing a method body.
 const TERMINAL_CONSTITUENTS_SQL: &str = r#"
     WITH wanted AS (
-        SELECT content_hash, position
+        SELECT content_hash::character(64) AS content_hash, position
           FROM unnest($2::text[]) WITH ORDINALITY AS w(content_hash, position)
     ),
     terminal AS (

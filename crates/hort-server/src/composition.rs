@@ -3492,11 +3492,20 @@ pub async fn build_app_context(
     // edges nominate, the bytes decide), and the catalog is then asked
     // once, through a single statement whose terminal-status set is bound
     // from `QuarantineStatus::is_terminal` rather than written into SQL.
+    //
+    // ONE instance, shared with the download gate below: the same
+    // statement answers "is anything in this manifest's closure
+    // terminal?" and "is a terminal verdict standing against these
+    // bytes?", and a second reader would be a second place for
+    // strictest-wins to be decided.
+    let constituent_status: Arc<
+        dyn hort_domain::ports::constituent_status::ConstituentStatusReader,
+    > = Arc::new(
+        hort_adapters_postgres::constituent_status::PgConstituentStatusReader::new(db.clone()),
+    );
     let manifest_deliverability_use_case = Arc::new(ManifestDeliverabilityUseCase::new(
         storage.clone(),
-        Arc::new(
-            hort_adapters_postgres::constituent_status::PgConstituentStatusReader::new(db.clone()),
-        ),
+        constituent_status.clone(),
     ));
 
     // ADR 0062's **omission** half for the OCI surfaces hort builds out
@@ -3575,7 +3584,14 @@ pub async fn build_app_context(
         // otherwise advertise a retry schedule the hold does not have;
         // and the axis a `Rejected` artifact was rejected on, which
         // lives only on its `ArtifactRejected` event.
-        .with_artifact_stream_events(event_store.clone()),
+        .with_artifact_stream_events(event_store.clone())
+        // The content-level half of the download gate: a terminal
+        // verdict is about the bytes, so it withholds them under every
+        // name in the repository that binds them. Wired from the same
+        // reader the manifest-closure resolution uses. Not optional in
+        // effect — a use case without it refuses every download rather
+        // than serving one past an unasked gate.
+        .with_constituent_status(constituent_status.clone()),
     );
 
     // `CurationUseCase` backing the

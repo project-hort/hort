@@ -2714,7 +2714,10 @@ mod tests {
                 pool.clone(),
             )),
             true,
-        );
+        )
+        .with_constituent_status(Arc::new(
+            crate::constituent_status::PgConstituentStatusReader::new(pool.clone()),
+        ));
         match download.download(artifact, None).await {
             Err(hort_app::error::AppError::Domain(DomainError::NotFound { entity, .. })) => {
                 assert_eq!(entity, "Artifact");

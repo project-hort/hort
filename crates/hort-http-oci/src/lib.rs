@@ -40,6 +40,11 @@ pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Oci
 pub mod blobs;
 pub mod catalog;
 pub mod config;
+// What a pull answers when a terminal verdict stands against the bytes
+// it would serve rather than against the row it resolved. `pub(crate)`:
+// both pull handlers ask it from their `HEAD` paths and nothing outside
+// the crate shapes an OCI refusal.
+pub(crate) mod content_verdict;
 pub mod coords;
 pub(crate) mod digest;
 // What a pull answers when the download refuses after the handler's own
