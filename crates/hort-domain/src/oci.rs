@@ -2330,7 +2330,16 @@ pub fn declared_media_type(manifest_json: &[u8]) -> Option<String> {
 /// a typed parse of `manifests[]`, so a hand-rolled copy would classify a
 /// malformed child array differently and admission would then disagree with
 /// the read about the same bytes.
-fn is_index_shaped(manifest_json: &[u8]) -> bool {
+///
+/// **Public because the hazard it names is not hypothetical.** The hosted
+/// `PUT`'s header-vs-shape cross-check re-derived this question from the bare
+/// [`is_image_index`], so `manifests: []` — a document the specification
+/// makes conforming and the pull-through admits — was refused on a client
+/// push with a `shape_is_index: false` that was untrue of those bytes, while
+/// the self-contradiction check in the same handler would have answered
+/// `true` for them. One definition answering one question is what stops a
+/// document's classification depending on which door it arrived through.
+pub fn is_index_shaped(manifest_json: &[u8]) -> bool {
     is_image_index(manifest_json) || is_childless_image_index(manifest_json)
 }
 
@@ -3273,6 +3282,85 @@ mod tests {
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    // ----------------------------------------------------------------
+    // `is_index_shaped` — the pair, as one answer
+    // ----------------------------------------------------------------
+
+    /// The verdict per body, spelled out — **both** index shapes are
+    /// index-shaped, and everything the two predicates above leave between or
+    /// outside them is not.
+    ///
+    /// Spelled out rather than compared against
+    /// `is_image_index(..) || is_childless_image_index(..)`: that comparison
+    /// is this function's own body, so it would hold however wrong either
+    /// half became. What a caller needs from this predicate is the verdict,
+    /// because asking it is how a caller avoids re-deriving the criterion and
+    /// getting a different answer — a re-derivation that drifted is what made
+    /// one admission gate refuse a document its sibling in the same handler
+    /// called index-shaped.
+    ///
+    /// The union identity is asserted too, at the end, so the two halves
+    /// cannot start answering about bodies this predicate does not.
+    #[test]
+    fn is_index_shaped_claims_both_index_shapes_and_nothing_else() {
+        let child = format!("{{\"digest\":\"sha256:{}\",\"size\":7}}", hex64('a'));
+        let config = format!("{{\"digest\":\"sha256:{}\",\"size\":7}}", hex64('c'));
+        let cases: Vec<(bool, Vec<u8>)> = vec![
+            // An index that binds children.
+            (
+                true,
+                format!("{{\"schemaVersion\":2,\"manifests\":[{child}]}}").into_bytes(),
+            ),
+            // An index that binds none — `manifests` MUST be present and
+            // "the size of the array MAY be zero".
+            (true, br#"{"schemaVersion":2,"manifests":[]}"#.to_vec()),
+            (
+                true,
+                br#"{"manifests":[],"annotations":{"a":"b"}}"#.to_vec(),
+            ),
+            // A single-image manifest.
+            (
+                false,
+                format!("{{\"schemaVersion\":2,\"config\":{config},\"layers\":[]}}").into_bytes(),
+            ),
+            // The hybrid: image members beside an empty `manifests[]`. The
+            // serve path reads it as the image it is, so its closure is not
+            // empty and neither predicate claims it.
+            (
+                false,
+                format!("{{\"schemaVersion\":2,\"config\":{config},\"manifests\":[]}}")
+                    .into_bytes(),
+            ),
+            // A `manifests` member the index spec does not admit.
+            (false, br#"{"manifests":"none"}"#.to_vec()),
+            // Neither shape.
+            (false, br#"{"schemaVersion":2}"#.to_vec()),
+            // Not a JSON object — `false`, never a panic.
+            (false, b"<html>404 not found</html>".to_vec()),
+        ];
+        for (expected, body) in &cases {
+            assert_eq!(
+                is_index_shaped(body),
+                *expected,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            // The union identity, per body: nothing is index-shaped that
+            // neither half claims, and nothing either half claims is left
+            // out.
+            assert_eq!(
+                is_index_shaped(body),
+                is_image_index(body) || is_childless_image_index(body),
+                "the pair and its union disagreed about {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // Both verdicts are exercised, so neither assertion above can hold
+        // vacuously over a corpus that is all one answer.
+        assert_eq!(cases.iter().filter(|(e, _)| *e).count(), 3);
+        assert_eq!(cases.iter().filter(|(e, _)| !*e).count(), 5);
     }
 
     /// `sha512:<128 hex>` — a digest that complies with the descriptor digest

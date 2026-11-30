@@ -2632,11 +2632,13 @@ mod tests {
     /// on a body a real multi-arch upstream would serve, where the children
     /// are the point of the document being an index at all.
     ///
-    /// What neither body gets is the hosted `PUT`: under an index media type
-    /// `check_declared_media_type_matches_shape` rejects an empty
-    /// `manifests[]` (`is_image_index` reads it as "not an index"), and under
-    /// an image media type the missing `config` does. That asymmetry is the
-    /// push path's, not this gate's.
+    /// The hosted `PUT` reaches the same verdict over the same bytes — its
+    /// header cross-check asks `hort_domain::oci::is_index_shaped`, the pair
+    /// of "binds children" and "binds nothing", so an index `Content-Type`
+    /// over an empty `manifests[]` agrees with it
+    /// (`manifests_write::tests::put_admits_an_index_that_binds_no_children`).
+    /// It once did not, which is what made a document's classification depend
+    /// on which door it arrived through.
     fn admissible_index_body(media_type: &str, child_hex: &str) -> Vec<u8> {
         format!(
             "{{\"schemaVersion\":2,\"mediaType\":\"{media_type}\",\
