@@ -111,6 +111,16 @@ there means *not cached*, and the reader reads through. A missing `name` means
 invert the specification's `artifactType` fallback, which turns on
 empty-or-missing versus present.
 
+The referring manifest's **own** `mediaType` is derivable too, and it is taken
+from the document rather than from the push's `Content-Type`: a consumer
+dispatches on a descriptor's `mediaType` and `artifactType` to decide what a
+referrer is before fetching it, so a header-derived value there tells
+verification tooling to parse bytes one way when the bytes say another. A
+declaration is carried verbatim, including one hort does not recognise;
+otherwise the type the structure implies. A row written before this key existed
+has no declaration to serve, and the read falls back to the OCI single-image
+type.
+
 ## Legacy data is readable now and rewritten at the contract step
 
 Rows written before this model are name-independent. A reader of such a row
