@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client asking for another name gets that verdict's own refusal (`403` for a
   rejection, `503` without a deadline for an indeterminate scan) instead of the
   bytes (#459).
+- A referrer is now listed in the OCI Referrers response under the media type its
+  own document declares rather than the one its `PUT` carried; referrers pushed
+  before this keep the type recorded for them (#464).
 
 - Re-evaluating a rejected artifact without a scan policy now preserves its default
   observation window, and the curation queue shows the corresponding deadline (#383).

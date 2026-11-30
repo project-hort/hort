@@ -116,6 +116,20 @@ const IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 /// `metadata.media_type` field is missing or null. Matches the OCI v1
 /// single-image manifest type — the same fallback the manifest pull
 /// path uses.
+///
+/// **Only a row predating the projection's `media_type` key reaches it.**
+/// Every row the manifest `PUT` records carries the type the referrer's own
+/// document declares, or the one its structure implies when it declares none
+/// (`subject_content_reference_claim`), so a row written today always holds
+/// the value and this default never decides what such a referrer is.
+///
+/// Where it still decides, it can only be wrong one way: it lists a
+/// pre-existing *index* referrer as an image manifest, and `is_index` below
+/// then applies the `config_media_type` fallback for `artifactType` to a
+/// document that has no config. Repairing that is a repair of those rows
+/// rather than a change of this constant — the single-image type is also what
+/// the serve path answers for a manifest with no stored type at all, so both
+/// surfaces say the same thing about the same absent datum.
 const DEFAULT_DESCRIPTOR_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// Serve the referrers list for `(repo_key, name, digest_str)`.

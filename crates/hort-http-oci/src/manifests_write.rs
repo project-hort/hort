@@ -1726,10 +1726,34 @@ async fn set_tag_ref(
 /// payload: the bytes do not record which OCI name they were pushed under, so
 /// it is recorded here or it is lost, and its absence means *unknown*, never
 /// *none*. Treating an unmarked absence as a declaration would invert the
-/// spec's `artifactType` fallback.
+/// spec's `artifactType` fallback. `media_type` is derivable too — see below —
+/// and is written on every row this path records, so the read side's
+/// single-image default for a missing one only ever covers a row whose
+/// projection predates that key.
+///
+/// **The media type is the DOCUMENT's, which is why this takes the bytes and
+/// not a `&str`.** A Referrers consumer dispatches on a descriptor's
+/// `mediaType` and `artifactType` to decide what a referrer *is* — a
+/// signature, an SBOM, an attestation — before fetching it, which is the
+/// whole point of the API and makes this the one field whose job is to be
+/// trusted before the content is read. The `PUT`'s `Content-Type` is one
+/// hop's statement about one request; the document's own `mediaType` is part
+/// of the bytes that were hashed, digest-verified and stored. Storing the
+/// header meant hort re-published a mislabelling under its own name on the
+/// surface built to be trusted: a Docker `Content-Type` over a body declaring
+/// the OCI type, or any unrecognised type a client sent, became the
+/// referrer's advertised identity.
+///
+/// [`hort_domain::oci::stored_manifest_media_type`] is the single rule for
+/// that — a present declaration verbatim, including one hort does not
+/// recognise, else the type the structure implies — and it is the same call
+/// [`run_manifest_ingest`]'s `oci_media_type` makes, so a descriptor cannot
+/// name a type the pull of those same bytes would not answer with. Taking a
+/// pre-derived string instead would let a caller hand the header back in;
+/// taking the bytes is what makes that unexpressible.
 fn subject_content_reference_claim(
     subject_digest_parsed: &Option<ContentHash>,
-    media_type: &str,
+    body_bytes: &[u8],
     name: &str,
     artifact_type_opt: &Option<String>,
     parsed_manifest: &serde_json::Value,
@@ -1738,7 +1762,7 @@ fn subject_content_reference_claim(
     subject_digest_parsed.clone().map(|subject_hash| {
         let mut metadata = serde_json::json!({
             "artifact_type": artifact_type_opt,
-            "media_type": media_type,
+            "media_type": hort_domain::oci::stored_manifest_media_type(body_bytes),
             "name": name,
             "projection_version": 1,
         });
@@ -1951,7 +1975,7 @@ async fn put_manifest_dispatch_inner(
     // fewer claim against the storage GC.
     let subject_claim = subject_content_reference_claim(
         &subject_digest_parsed,
-        &media_type,
+        &body_bytes,
         &name,
         &artifact_type_opt,
         &parsed_manifest,
@@ -3945,9 +3969,14 @@ mod tests {
             "config": { "mediaType": "application/vnd.example.config+json" },
             "annotations": { "org.example.note": "present" },
         });
+        // One document, parsed and raw: the claim reads its declared
+        // descriptor inputs from the parse and its media type from the bytes,
+        // so a fixture that let the two drift would be asserting over a
+        // document that cannot exist.
+        let body = serde_json::to_vec(&image).unwrap();
         let claim = subject_content_reference_claim(
             &Some(subject.clone()),
-            "application/vnd.oci.image.manifest.v1+json",
+            &body,
             "library/nginx",
             &None,
             &image,
@@ -3963,17 +3992,29 @@ mod tests {
         assert_eq!(claim.metadata["annotations"], image["annotations"]);
         assert!(claim.metadata["artifact_type"].is_null());
         assert_eq!(claim.metadata["projection_version"], 1);
+        assert_eq!(
+            claim.metadata["media_type"],
+            hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            "a config/layers body declaring nothing gets the type its structure implies"
+        );
     }
 
     #[test]
     fn subject_claim_keeps_index_config_and_missing_annotations_absent() {
         let subject: ContentHash = "22".repeat(32).parse().unwrap();
+        // An index that also carries a `config` member — the only shape that
+        // can demonstrate the gate, and an admissible one: it binds a child,
+        // so its own index declaration agrees with its structure and
+        // `refuse_self_contradicting_media_type` lets it through.
         let index = serde_json::json!({
+            "mediaType": hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "manifests": [{ "digest": format!("sha256:{}", "44".repeat(32)), "size": 7 }],
             "config": { "mediaType": "application/vnd.example.must-not-fallback" },
         });
+        let index_body = serde_json::to_vec(&index).unwrap();
         let claim = subject_content_reference_claim(
             &Some(subject),
-            "application/vnd.oci.image.index.v1+json",
+            &index_body,
             "library/nginx",
             &Some("application/vnd.example.index".into()),
             &index,
@@ -3987,13 +4028,19 @@ mod tests {
             claim.metadata["artifact_type"],
             "application/vnd.example.index"
         );
+        assert_eq!(
+            claim.metadata["media_type"],
+            hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "and the document's own declaration is what the claim carries"
+        );
 
+        let no_config = serde_json::json!({ "annotations": {} });
         let absent_config = subject_content_reference_claim(
             &Some("33".repeat(32).parse().unwrap()),
-            "application/vnd.oci.image.manifest.v1+json",
+            &serde_json::to_vec(&no_config).unwrap(),
             "library/nginx",
             &None,
-            &serde_json::json!({ "annotations": {} }),
+            &no_config,
             false,
         )
         .unwrap();
@@ -12686,5 +12733,377 @@ mod tests {
             StatusCode::FORBIDDEN,
             "PUT-finalize must stay WriteRepoAccess — write-only principal must NOT be denied"
         );
+    }
+    // -------- the Referrers descriptor's media type is the document's --------
+
+    /// The `artifactType` every referrer fixture below declares, so the
+    /// descriptor assertions can name it. A Referrers consumer dispatches on
+    /// `mediaType` **and** `artifactType`, so a change to one has to be shown
+    /// not to disturb the other.
+    const REFERRER_ARTIFACT_TYPE: &str = "application/vnd.example.signature";
+
+    /// The `annotations` every referrer fixture below declares — the second
+    /// descriptor key projected from the body beside `artifactType`.
+    fn referrer_annotations() -> serde_json::Value {
+        serde_json::json!({ "org.example.note": "kept" })
+    }
+
+    /// A single-image **referrer** body: [`manifest_json_declaring`]'s shape
+    /// plus the three members a Referrers descriptor projects — the
+    /// `subject` that makes it a referrer at all, an `artifactType` and
+    /// `annotations`.
+    fn referrer_manifest_declaring(
+        config_hash: &ContentHash,
+        declared: Option<&str>,
+        subject_hash: &ContentHash,
+    ) -> Vec<u8> {
+        let mut body = serde_json::json!({
+            "schemaVersion": 2,
+            "artifactType": REFERRER_ARTIFACT_TYPE,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", config_hash.as_ref()),
+                "size": 0,
+            },
+            "layers": [],
+            "subject": {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": format!("sha256:{}", subject_hash.as_ref()),
+                "size": 0,
+            },
+            "annotations": referrer_annotations(),
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = serde_json::json!(d);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// An index-shaped **referrer** body — the counterpart to
+    /// [`referrer_manifest_declaring`] for the case whose descriptor type the
+    /// structure has to decide when the document declares none.
+    fn referrer_index_declaring(
+        children: &[SeededIndexChild],
+        declared: Option<&str>,
+        subject_hash: &ContentHash,
+    ) -> Vec<u8> {
+        let manifests: Vec<serde_json::Value> =
+            children.iter().map(good_child_descriptor).collect();
+        let mut body = serde_json::json!({
+            "schemaVersion": 2,
+            "artifactType": REFERRER_ARTIFACT_TYPE,
+            "manifests": manifests,
+            "subject": {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": format!("sha256:{}", subject_hash.as_ref()),
+                "size": 0,
+            },
+            "annotations": referrer_annotations(),
+        });
+        if let Some(d) = declared {
+            body["mediaType"] = serde_json::json!(d);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// The Referrers list for `subject`, as the descriptor array it carries.
+    ///
+    /// Driven through the real read path rather than by inspecting the
+    /// `oci_subject` row, because the descriptor is what a consumer
+    /// dispatches on: the row's `media_type` reaches the client through the
+    /// read side's own fallback and `is_index` derivation, and an assertion
+    /// on the row alone would not cover either.
+    async fn referrer_descriptors(h: &Harness, subject: &ContentHash) -> Vec<serde_json::Value> {
+        let resp = crate::referrers::serve(
+            h.ctx.clone(),
+            "myrepo",
+            "library/nginx",
+            &format!("sha256:{}", subject.as_ref()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "the referrers list answers");
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        parsed["manifests"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Push one referrer under `header` and answer the single descriptor the
+    /// Referrers list then carries for its subject.
+    ///
+    /// `build` is handed the harness, the repository id and the subject hash
+    /// so it can seed whatever its body references before the push. The 201
+    /// is asserted here: a refused push has no descriptor, and a test that
+    /// read an empty list as "the media type is wrong" would report the
+    /// wrong fault.
+    fn push_referrer_and_list_one(
+        header: &str,
+        build: impl FnOnce(&Harness, Uuid, &ContentHash) -> Vec<u8>,
+    ) -> serde_json::Value {
+        run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            let subject = seed_blob(&h.artifacts, &h.storage, repo_id, b"referrers-subject");
+            let body = build(&h, repo_id, &subject);
+            let resp = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body,
+                    header,
+                ))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let envelope = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "the referrer must be admitted for a descriptor to exist: {}",
+                String::from_utf8_lossy(&envelope)
+            );
+            let mut descriptors = referrer_descriptors(&h, &subject).await;
+            assert_eq!(
+                descriptors.len(),
+                1,
+                "one referrer pushed, one descriptor listed"
+            );
+            descriptors.remove(0)
+        })
+    }
+
+    /// **A referrer is listed under the media type its own document
+    /// declares, not the one its `PUT` carried.** The descriptor is the one
+    /// surface a consumer trusts before it reads the content — it decides
+    /// from `mediaType` and `artifactType` whether a referrer is a
+    /// signature, an SBOM or an attestation — so a header-derived value
+    /// there tells verification tooling to parse bytes one way when the
+    /// bytes say another.
+    ///
+    /// Asserted in **both directions over the same pair of types**, which is
+    /// the positive control: an implementation that answered either constant
+    /// unconditionally, or that kept answering the header, fails one half of
+    /// the loop. Both pushes are admitted — the header agrees with the
+    /// body's shape in each, so nothing is mislabelled about the shape and
+    /// the only disagreement is the one this test is about.
+    #[test]
+    fn referrer_is_listed_under_its_documents_media_type_not_the_push_header() {
+        for (header, declared) in [
+            (
+                hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            ),
+            (
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            ),
+        ] {
+            let descriptor = push_referrer_and_list_one(header, |h, repo_id, subject| {
+                let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"header-vs-body-cfg");
+                referrer_manifest_declaring(&config, Some(declared), subject)
+            });
+            assert_eq!(
+                descriptor["mediaType"], declared,
+                "the descriptor must carry the document's own declaration"
+            );
+            assert_ne!(
+                descriptor["mediaType"], header,
+                "and not the `PUT`'s Content-Type"
+            );
+        }
+    }
+
+    /// **An unrecognised declaration is listed verbatim.** hort cannot judge
+    /// a type it does not know, and substituting its own structural guess
+    /// would be the same mislabelling one source further in — so the
+    /// descriptor repeats what the document wrote.
+    ///
+    /// Both halves run under the **same** Docker `Content-Type`, which is
+    /// the control: the recognised half proves the unrecognised string came
+    /// out of the body rather than out of a "type hort does not know"
+    /// passthrough, and neither half can be the header.
+    #[test]
+    fn referrer_with_an_unrecognised_declaration_is_listed_verbatim() {
+        let future = "application/vnd.example.future.manifest+json";
+        let header = hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE;
+
+        let unrecognised = push_referrer_and_list_one(header, |h, repo_id, subject| {
+            let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"future-referrer-cfg");
+            referrer_manifest_declaring(&config, Some(future), subject)
+        });
+        assert_eq!(
+            unrecognised["mediaType"], future,
+            "a type hort cannot judge is listed as the document wrote it"
+        );
+
+        let recognised = push_referrer_and_list_one(header, |h, repo_id, subject| {
+            let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"known-referrer-cfg");
+            referrer_manifest_declaring(
+                &config,
+                Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+                subject,
+            )
+        });
+        assert_eq!(
+            recognised["mediaType"],
+            hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            "while a recognised declaration under the same header is listed as itself"
+        );
+    }
+
+    /// **A referrer that declares nothing is listed under the type its
+    /// structure implies.** `mediaType` is SHOULD in both spec documents, so
+    /// a body without one is conformant and gets the only honest answer the
+    /// structure can give: the OCI index type for a body binding children,
+    /// the OCI single-image type otherwise.
+    ///
+    /// The index half is asserted specifically because it is the case the
+    /// read side cannot recover: `DEFAULT_DESCRIPTOR_MEDIA_TYPE` is the
+    /// single-image type unconditionally, so a stored type that is wrong
+    /// about the index shape — or missing — lists an index as an image
+    /// manifest, and the `config_media_type` fallback for `artifactType`
+    /// then applies to a document that has no config. Each half is the
+    /// other's positive control: an implementation answering one constant
+    /// for every body fails the other.
+    #[test]
+    fn referrer_declaring_nothing_is_listed_under_the_type_its_structure_implies() {
+        let index = push_referrer_and_list_one(
+            hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            |h, repo_id, subject| {
+                let child =
+                    seed_index_child(&h.artifacts, &h.storage, repo_id, b"silent-referrer-child");
+                referrer_index_declaring(std::slice::from_ref(&child), None, subject)
+            },
+        );
+        assert_eq!(
+            index["mediaType"],
+            hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "an index-shaped referrer with no declaration is listed as an index — the OCI \
+             one, because structure cannot tell OCI from Docker, and under a Docker \
+             manifest-list header so the value cannot be the header copied"
+        );
+
+        let image = push_referrer_and_list_one(
+            hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            |h, repo_id, subject| {
+                let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"silent-referrer-cfg");
+                referrer_manifest_declaring(&config, None, subject)
+            },
+        );
+        assert_eq!(
+            image["mediaType"],
+            hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            "and a config/layers referrer with no declaration is listed as a single-image \
+             manifest"
+        );
+    }
+
+    /// **A row written before this rule still lists, and its media type is
+    /// the only thing about it that differs.** Rows already in the index
+    /// keep the header-derived value they were written with — nothing
+    /// rewrites them — so the read path has to serve both shapes, and the
+    /// descriptor it builds from an aged row must differ in exactly one key.
+    ///
+    /// The aged row here is the real one this push wrote, with its
+    /// `media_type` put back to the header the old write path recorded: same
+    /// source artifact, same target, same projection marker, same cached
+    /// keys. That is precisely the difference between a row written before
+    /// this change and one written after it, and the test asserts the rest
+    /// of the descriptor is byte-identical rather than naming fields one by
+    /// one — a key added to the projection later cannot slip past a whole
+    /// object comparison.
+    ///
+    /// It also carries the `artifactType` / `annotations` assertion: both
+    /// are projected from the body and neither moves, which is what makes
+    /// the object comparison meaningful rather than an equality between two
+    /// descriptors that both carry nothing.
+    #[test]
+    fn a_header_derived_row_lists_unchanged_beside_a_body_derived_one() {
+        run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            let subject = seed_blob(&h.artifacts, &h.storage, repo_id, b"referrers-subject");
+            let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"aged-row-cfg");
+            let body = referrer_manifest_declaring(
+                &config,
+                Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+                &subject,
+            );
+            let status = router()
+                .with_state(h.ctx.clone())
+                .oneshot(put_index_request(
+                    "/v2/myrepo/library/nginx/manifests/v1",
+                    body,
+                    hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+                ))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::CREATED);
+
+            let fresh = {
+                let mut listed = referrer_descriptors(&h, &subject).await;
+                assert_eq!(listed.len(), 1);
+                listed.remove(0)
+            };
+            assert_eq!(
+                fresh["mediaType"],
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "the body-derived row lists the document's declaration"
+            );
+            assert_eq!(
+                fresh["artifactType"], REFERRER_ARTIFACT_TYPE,
+                "the body's artifactType rides the descriptor untouched"
+            );
+            assert_eq!(
+                fresh["annotations"],
+                referrer_annotations(),
+                "and so do its annotations"
+            );
+
+            // Age the row: the header-derived `media_type` the old write
+            // path recorded, and nothing else about it changed.
+            let rows = h
+                .content_references
+                .find_by_target(repo_id, &subject, Some("oci_subject"))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "one oci_subject row per referrer");
+            let mut aged_row = rows[0].clone();
+            aged_row.metadata["media_type"] =
+                serde_json::json!(hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE);
+            h.content_references.insert(aged_row).await.unwrap();
+
+            let aged = {
+                let mut listed = referrer_descriptors(&h, &subject).await;
+                assert_eq!(
+                    listed.len(),
+                    1,
+                    "aging a row does not drop it from the list"
+                );
+                listed.remove(0)
+            };
+            assert_eq!(
+                aged["mediaType"],
+                hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+                "an aged row is still served the value it holds"
+            );
+
+            let strip = |descriptor: &serde_json::Value| {
+                let mut object = descriptor.as_object().expect("descriptor object").clone();
+                object.remove("mediaType");
+                object
+            };
+            assert_eq!(
+                strip(&aged),
+                strip(&fresh),
+                "and differs from a body-derived row in nothing but that value"
+            );
+        })
     }
 }
