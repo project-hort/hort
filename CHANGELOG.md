@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Upgraded `openidconnect` to 4.1.0, moving off the `curve25519-dalek` versions
+  affected by RUSTSEC-2026-0620 and off the `crypto-bigint` version behind
+  RUSTSEC-2026-0387, whose risk acceptance is withdrawn rather than carried (#20).
+
 - An OCI request whose `Authorization` header cannot be used — invalid base64, a
   Basic payload that is not `username:password`, an unsupported scheme — is now
   refused with `401` and the usual challenge instead of being served as
