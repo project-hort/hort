@@ -17,6 +17,7 @@ use hort_domain::events::{
 use hort_domain::policy::{effective_quarantine_deadline, DefaultPolicy};
 use hort_domain::ports::artifact_metadata_repository::ArtifactMetadataRepository;
 use hort_domain::ports::artifact_repository::ArtifactRepository;
+use hort_domain::ports::constituent_status::{ConstituentStatusReader, TerminalConstituent};
 use hort_domain::ports::event_store::{AppendEvents, EventStore, EventToAppend, ExpectedVersion};
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
@@ -198,6 +199,20 @@ pub struct ArtifactUseCase {
     /// composition root always wires it via
     /// [`Self::with_artifact_stream_events`].
     artifact_stream_events: Option<Arc<dyn EventStore>>,
+    /// The catalog read behind [`Self::content_verdict`] — "is a
+    /// terminal verdict standing against these bytes in this
+    /// repository?", which both download gates ask after the asked
+    /// row's own status has admitted it.
+    ///
+    /// `Option` for the same construction-site reason as the fields
+    /// above, but **not** with the same unwired semantics: the two
+    /// fields above degrade a derived read-path field, where this one
+    /// gates whether withheld content is served. So
+    /// [`Self::constituents`] errors when it is unwired and the
+    /// download refuses, rather than the gate quietly not running —
+    /// see [`Self::content_verdict`]. Wired via
+    /// [`Self::with_constituent_status`].
+    constituent_status: Option<Arc<dyn ConstituentStatusReader>>,
 }
 
 impl ArtifactUseCase {
@@ -217,7 +232,31 @@ impl ArtifactUseCase {
             audit_events: None,
             policy_projections: None,
             artifact_stream_events: None,
+            constituent_status: None,
         }
+    }
+
+    /// Wire the [`ConstituentStatusReader`] both download gates ask the
+    /// content-level question through ([`Self::content_verdict`]).
+    ///
+    /// Unlike the other `with_*` builders this one is not optional in
+    /// effect: a use case without it refuses every download rather than
+    /// serving one past an unasked gate.
+    #[must_use]
+    pub fn with_constituent_status(mut self, reader: Arc<dyn ConstituentStatusReader>) -> Self {
+        self.constituent_status = Some(reader);
+        self
+    }
+
+    /// The wired [`ConstituentStatusReader`], for a composition that
+    /// rebuilds this use case out of an existing one's parts rather than
+    /// out of its own (the `hort-http-core` test-support `with_access`
+    /// helper does exactly that). Returning it keeps the rebuilt use
+    /// case's gate wired; dropping it would leave a rebuilt context
+    /// refusing every download.
+    #[must_use]
+    pub fn constituent_status(&self) -> Option<Arc<dyn ConstituentStatusReader>> {
+        self.constituent_status.clone()
     }
 
     /// Wire the read-only [`EventStore`] handle
@@ -491,6 +530,118 @@ impl ArtifactUseCase {
         Ok(())
     }
 
+    // -- the verdict over the bytes ------------------------------------------
+
+    /// The strongest **terminal** verdict standing against an artifact's
+    /// own content inside its own repository, or [`None`] when nothing
+    /// terminal binds those bytes.
+    ///
+    /// # Why the download gate asks this at all
+    ///
+    /// A scan verdict is a statement about **bytes**, not about a
+    /// catalog row: one verdict per content, narrowed to the strictest
+    /// available. `artifacts` is unique on `(repository_id, path)` and
+    /// not on the checksum, so one repository legitimately holds several
+    /// live rows over one hash — an OCI blob and a manifest sharing
+    /// bytes, or the same layer bound by two image names, each row
+    /// carrying its own status because each was last scanned at its own
+    /// time. [`Artifact::is_downloadable`] reads one row, so without
+    /// this the same bytes were served under one name while a terminal
+    /// verdict stood against them under another.
+    ///
+    /// # Why it is read-side, and in this layer
+    ///
+    /// Propagating a *rejection* across the rows over one hash is safe;
+    /// propagating `Released` is not, because each row carries its own
+    /// quarantine-window anchor and one row reaching `Released` says
+    /// nothing about a sibling still inside its own window. A write-side
+    /// fold would therefore be rejection-only and a read-side
+    /// strictest-wins query would still be needed for the hold states.
+    /// One read-side fold is both simpler and complete.
+    ///
+    /// It lives here rather than in [`hort_domain`] because it needs a
+    /// port and the domain layer has no I/O (ADR 0001), and it lives
+    /// beside the download gates rather than in a format crate because
+    /// the invariant is about bytes and says nothing about protocols —
+    /// one fold here holds for every format.
+    ///
+    /// # What it asks, and what it must not
+    ///
+    /// Exactly the question
+    /// [`ConstituentStatusReader::strongest_terminal_constituent`]
+    /// already answers, with the artifact's own checksum as a
+    /// one-element closure: live rows only (`deleted_at IS NULL`,
+    /// matching every live read), scoped to this repository, ranked by
+    /// the domain's refusal precedence. No new port and no new
+    /// statement — a second selection over the same question is a second
+    /// place for "strictest wins" to be decided differently.
+    ///
+    /// Repository scope is the artifact's own and is deliberately not
+    /// widened: a verdict is reached under a repository's policy, and
+    /// another repository's policy is another operator's decision.
+    ///
+    /// # This only ever adds a refusal
+    ///
+    /// The answer can only be [`QuarantineStatus::Rejected`] or
+    /// [`QuarantineStatus::ScanIndeterminate`] — the port matches rows
+    /// against [`QuarantineStatus::is_terminal`] — so a [`Some`] here is
+    /// always a refusal and a [`None`] never releases anything. Both
+    /// gates run the row's own [`Artifact::is_downloadable`] first, so a
+    /// row that is itself held stays held under its own status and its
+    /// own refusal shape, and this question is only asked about a row
+    /// that would otherwise have been served.
+    ///
+    /// # Unwired fails closed
+    ///
+    /// An unwired reader is a composition-root bug, and the honest
+    /// answer to "is a verdict standing against these bytes?" from a use
+    /// case that cannot look is not "no". It errors, exactly as
+    /// [`Self::access`] does for its own port, rather than skipping the
+    /// gate — the alternative is a deployment serving withheld content
+    /// with nothing failing.
+    pub async fn content_verdict(
+        &self,
+        artifact: &Artifact,
+    ) -> AppResult<Option<TerminalConstituent>> {
+        let reader = self.constituents()?;
+        reader
+            .strongest_terminal_constituent(
+                artifact.repository_id,
+                std::slice::from_ref(&artifact.sha256_checksum),
+            )
+            .await
+            .map_err(AppError::Domain)
+    }
+
+    /// Borrow the wired [`ConstituentStatusReader`] or surface a
+    /// composition-root error — see [`Self::content_verdict`] for why an
+    /// unwired port is an error rather than a skipped gate.
+    fn constituents(&self) -> AppResult<&Arc<dyn ConstituentStatusReader>> {
+        self.constituent_status.as_ref().ok_or_else(|| {
+            AppError::Repository(
+                "ConstituentStatusReader not wired — call `with_constituent_status` in composition"
+                    .into(),
+            )
+        })
+    }
+
+    /// The refusal message a content-level verdict produces, written
+    /// once so both download gates say the same thing.
+    ///
+    /// It names the **verdict that won**, which is the one thing a
+    /// reader cannot recover from the row they asked about: that row's
+    /// own status is servable, so a message quoting it would describe a
+    /// state nothing refused. Distinct wording from the row-own gate's
+    /// so an operator can tell the two refusals apart in a log without
+    /// correlating ids.
+    fn content_verdict_refusal(artifact_id: Uuid, verdict: &TerminalConstituent) -> String {
+        format!(
+            "artifact {artifact_id} is not downloadable: a {} verdict stands against its \
+             content {} in this repository",
+            verdict.status, verdict.content_hash
+        )
+    }
+
     /// Download an artifact's content as a stream.
     ///
     /// Returns the artifact metadata and a content stream. Blocks download
@@ -603,6 +754,39 @@ impl ArtifactUseCase {
                 format,
                 repo_key,
             });
+        }
+
+        // The same gate asked about the **bytes** rather than about this
+        // row. See [`Self::content_verdict`]: a verdict is about content,
+        // so a sibling row over the same checksum carrying a terminal one
+        // withholds these bytes under every name that binds them.
+        match self.content_verdict(&artifact).await {
+            Ok(None) => {}
+            Ok(Some(verdict)) => {
+                return Err(DownloadFailure {
+                    error: AppError::Domain(DomainError::Forbidden(Self::content_verdict_refusal(
+                        artifact_id,
+                        &verdict,
+                    ))),
+                    result: DownloadResult::Rejected,
+                    format,
+                    repo_key,
+                });
+            }
+            Err(e) => {
+                // Fail closed (ADR 0007): an unanswered question about
+                // these bytes is not an answer in their favour. Counted
+                // as `storage_error` and not as `rejected` — the two
+                // verdict buckets mean "a verdict withheld this", and a
+                // read hort could not complete is not one. No new label
+                // value, so the catalogued `result` arity is unchanged.
+                return Err(DownloadFailure {
+                    error: e,
+                    result: DownloadResult::StorageError,
+                    format,
+                    repo_key,
+                });
+            }
         }
 
         let stream = self
@@ -1213,6 +1397,15 @@ impl ArtifactUseCase {
                 "artifact {} is not downloadable (status: {})",
                 artifact_id, artifact.quarantine_status
             ))));
+        }
+        // The content-level half of the same gate — see
+        // [`Self::content_verdict`]. A ranged read is a read of the same
+        // bytes, so it answers to the same verdict as the whole-object
+        // one; a resolution failure fails closed and propagates.
+        if let Some(verdict) = self.content_verdict(&artifact).await? {
+            return Err(AppError::Domain(DomainError::Forbidden(
+                Self::content_verdict_refusal(artifact_id, &verdict),
+            )));
         }
         let stream = self
             .storage
@@ -1997,8 +2190,10 @@ mod tests {
         }
         artifacts.insert(artifact.clone());
 
+        let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
         DownloadHarness {
-            uc: ArtifactUseCase::new(artifacts, storage, repositories, true),
+            uc: ArtifactUseCase::new(artifacts, storage, repositories, true)
+                .with_constituent_status(constituents),
             artifact,
             repo_key,
             repo_format,
@@ -2226,7 +2421,9 @@ mod tests {
         let artifact_id = artifact.id;
         artifacts.insert(artifact);
 
-        let uc = ArtifactUseCase::new(artifacts, storage, repositories, true);
+        let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
+        let uc = ArtifactUseCase::new(artifacts, storage, repositories, true)
+            .with_constituent_status(constituents);
 
         let snap = capture_metrics(|| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -2408,13 +2605,7 @@ mod tests {
             _package: &str,
         ) -> hort_domain::ports::BoxFuture<
             '_,
-            DomainResult<
-                Vec<(
-                    String,
-                    hort_domain::entities::artifact::QuarantineStatus,
-                    Option<DateTime<Utc>>,
-                )>,
-            >,
+            DomainResult<Vec<(String, QuarantineStatus, Option<DateTime<Utc>>)>>,
         > {
             Box::pin(async { Ok(Vec::new()) })
         }
@@ -2570,7 +2761,9 @@ mod tests {
         storage.insert_content(hash, b"payload".to_vec());
         artifacts.insert(artifact);
 
-        let uc = ArtifactUseCase::new(artifacts, storage, repositories, true);
+        let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
+        let uc = ArtifactUseCase::new(artifacts, storage, repositories, true)
+            .with_constituent_status(constituents);
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             match uc.download(artifact_id, None).await {
@@ -2634,7 +2827,9 @@ mod tests {
             let artifact_id = artifact.id;
             artifacts.insert(artifact);
 
-            let mut uc = ArtifactUseCase::new(artifacts, storage, repositories, true);
+            let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
+            let mut uc = ArtifactUseCase::new(artifacts, storage, repositories, true)
+                .with_constituent_status(constituents);
             if let Some(p) = publisher {
                 uc = uc.with_audit_events(p);
             }
@@ -3177,6 +3372,421 @@ mod tests {
             "error must identify the mid-stream failure; got: {err}"
         );
     }
+
+    // -- the verdict over the bytes -----------------------------------------
+
+    /// The content-level half of the download gate: a terminal verdict
+    /// against the **bytes** withholds them under every name in the
+    /// repository that binds them.
+    ///
+    /// The harness seeds two live rows at one checksum under two paths —
+    /// the shape OCI's name-scoped rows produce routinely, and one
+    /// `artifacts` admits anywhere because the table is unique on
+    /// `(repository_id, path)` and not on the checksum. Every test here
+    /// asks the row that is itself servable, so what is being asserted
+    /// is always the *sibling's* verdict reaching the asked read.
+    mod content_verdict_fold {
+        use super::*;
+
+        /// Two live rows over the same bytes in one repository, plus the
+        /// content in storage so a served read actually streams.
+        struct TwoNames {
+            uc: ArtifactUseCase,
+            /// `repo/one`, always servable on its own status.
+            one: Artifact,
+            /// `repo/two`, whose status each test sets.
+            two: Artifact,
+            artifacts: Arc<MockArtifactRepository>,
+            repo_id: Uuid,
+            repo_key: String,
+            repo_format: String,
+        }
+
+        /// Seed `one` (status `status_one`) and `two` (status
+        /// `status_two`) at the same checksum under different paths.
+        fn two_names(status_one: QuarantineStatus, status_two: QuarantineStatus) -> TwoNames {
+            let artifacts = Arc::new(MockArtifactRepository::new());
+            let storage = Arc::new(MockStoragePort::new());
+            let repositories = Arc::new(MockRepositoryRepository::new());
+
+            let hash: ContentHash = VALID_SHA256.parse().unwrap();
+            storage.insert_content(hash.clone(), b"shared bytes".to_vec());
+
+            let repo = sample_repository();
+            let repo_id = repo.id;
+            let repo_key = repo.key.clone();
+            let repo_format = repo.format.to_string();
+            repositories.insert(repo);
+
+            let mut one = sample_artifact_in_repo(repo_id);
+            one.path = "names/one/blob".into();
+            one.sha256_checksum = hash.clone();
+            one.quarantine_status = status_one;
+            let mut two = sample_artifact_in_repo(repo_id);
+            two.path = "names/two/blob".into();
+            two.sha256_checksum = hash;
+            two.quarantine_status = status_two;
+            if matches!(status_two, QuarantineStatus::Quarantined) {
+                two.quarantine_window_start = Some(Utc::now());
+            }
+            artifacts.insert(one.clone());
+            artifacts.insert(two.clone());
+
+            let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
+            TwoNames {
+                uc: ArtifactUseCase::new(artifacts.clone(), storage, repositories, true)
+                    .with_constituent_status(constituents),
+                one,
+                two,
+                artifacts,
+                repo_id,
+                repo_key,
+                repo_format,
+            }
+        }
+
+        /// Assert `download` refused `id` and the message names
+        /// `verdict` — the strictest verdict is the one fact the asked
+        /// row cannot supply, so a refusal that does not carry it would
+        /// be indistinguishable from the row-own gate's.
+        async fn assert_refused_naming(uc: &ArtifactUseCase, id: Uuid, verdict: &str) {
+            match uc.download(id, None).await {
+                Err(AppError::Domain(DomainError::Forbidden(msg))) => {
+                    assert!(
+                        msg.contains(verdict),
+                        "the refusal must name the winning verdict {verdict:?}: {msg}"
+                    );
+                    assert!(
+                        msg.contains(VALID_SHA256),
+                        "the refusal must name the content it is about: {msg}"
+                    );
+                }
+                Err(other) => panic!("expected a Forbidden naming {verdict:?}, got: {other:?}"),
+                Ok(_) => panic!("expected a Forbidden naming {verdict:?}, got a served stream"),
+            }
+        }
+
+        /// The case the whole unit exists for, in both directions: one of
+        /// two names over the same bytes is `Rejected`, and the download
+        /// under the other name is refused.
+        ///
+        /// Both directions because the fold must not depend on which row
+        /// the caller happened to address — an implementation that read
+        /// "some row for these bytes" would pass one direction and fail
+        /// the other.
+        #[tokio::test]
+        async fn a_rejected_sibling_withholds_the_bytes_under_the_other_name() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Rejected);
+            assert_refused_naming(&h.uc, h.one.id, "rejected").await;
+
+            let h = two_names(QuarantineStatus::Rejected, QuarantineStatus::None);
+            assert_refused_naming(&h.uc, h.two.id, "rejected").await;
+        }
+
+        /// The other terminal state, which answers in a different
+        /// envelope upstream (`503` with no deadline against the
+        /// rejection's `403`), so the fold has to report *which* one won
+        /// rather than a single "withheld".
+        #[tokio::test]
+        async fn a_scan_indeterminate_sibling_withholds_the_bytes_under_the_other_name() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::ScanIndeterminate);
+            assert_refused_naming(&h.uc, h.one.id, "scan_indeterminate").await;
+
+            let h = two_names(QuarantineStatus::ScanIndeterminate, QuarantineStatus::None);
+            assert_refused_naming(&h.uc, h.two.id, "scan_indeterminate").await;
+        }
+
+        /// Strictest wins: with both terminal states over one hash the
+        /// refusal reports the rejection, which is the stronger statement
+        /// and the one carrying an axis.
+        #[tokio::test]
+        async fn the_rejection_wins_over_an_indeterminate_scan_on_the_same_bytes() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Rejected);
+            let mut third = sample_artifact_in_repo(h.repo_id);
+            third.path = "names/three/blob".into();
+            third.sha256_checksum = h.one.sha256_checksum.clone();
+            third.quarantine_status = QuarantineStatus::ScanIndeterminate;
+            h.artifacts.insert(third);
+
+            assert_refused_naming(&h.uc, h.one.id, "rejected").await;
+        }
+
+        /// The positive control the fold's shape demands: a gate that
+        /// refused everything would pass every test above. Two live rows,
+        /// neither terminal, and the bytes are served.
+        #[tokio::test]
+        async fn a_released_sibling_does_not_withhold_anything() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let (got, mut stream) =
+                h.uc.download(h.one.id, None)
+                    .await
+                    .expect("nothing terminal binds these bytes");
+            assert_eq!(got.id, h.one.id);
+            let mut buf = Vec::new();
+            AsyncReadExt::read_to_end(&mut stream, &mut buf)
+                .await
+                .unwrap();
+            assert_eq!(buf, b"shared bytes");
+
+            h.uc.download(h.two.id, None)
+                .await
+                .expect("and the same in the other direction");
+        }
+
+        /// A hold is **not** propagated. A sibling waiting on its own
+        /// verdict says nothing about these bytes — propagating it would
+        /// refuse every fresh push and every pull-through whose siblings
+        /// arrive later, which is ADR 0062's own decision on the manifest
+        /// side and holds for the same reason here.
+        #[tokio::test]
+        async fn a_quarantined_sibling_does_not_withhold_the_bytes() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Quarantined);
+            h.uc.download(h.one.id, None)
+                .await
+                .expect("a hold on a sibling is not a verdict about the bytes");
+        }
+
+        /// A verdict is reached under one repository's policy, and
+        /// another repository's policy is another operator's decision —
+        /// so the fold is repository-scoped and a terminal row elsewhere
+        /// over the same bytes does not reach this read.
+        #[tokio::test]
+        async fn a_rejected_row_in_another_repository_does_not_withhold_the_bytes() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let mut elsewhere = sample_artifact_in_repo(Uuid::new_v4());
+            elsewhere.path = "names/one/blob".into();
+            elsewhere.sha256_checksum = h.one.sha256_checksum.clone();
+            elsewhere.quarantine_status = QuarantineStatus::Rejected;
+            h.artifacts.insert(elsewhere);
+
+            h.uc.download(h.one.id, None)
+                .await
+                .expect("another repository's verdict is not this repository's");
+        }
+
+        /// Absence is not a hold, and a soft-deleted row is absent: every
+        /// live read filters `deleted_at IS NULL`, deliverability is the
+        /// question those reads answer, so a retired row must not keep
+        /// withholding the bytes it used to bind.
+        #[tokio::test]
+        async fn a_soft_deleted_rejected_sibling_does_not_withhold_the_bytes() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Rejected);
+            let mut retired = h.two.clone();
+            retired.deleted_at = Some(Utc::now());
+            h.artifacts.insert(retired);
+
+            h.uc.download(h.one.id, None)
+                .await
+                .expect("a retired row is absent, and absence is not a hold");
+        }
+
+        /// A row whose **own** status withholds it stays withheld under
+        /// that status, with its own refusal shape: the row-own gate runs
+        /// first, so the message an operator and a client see is
+        /// unchanged by this unit for every population that was already
+        /// being refused.
+        #[tokio::test]
+        async fn the_row_own_refusal_is_unchanged_when_the_bytes_are_also_terminal() {
+            let h = two_names(QuarantineStatus::Quarantined, QuarantineStatus::Rejected);
+            match h.uc.download(h.one.id, None).await {
+                Err(AppError::Domain(DomainError::Forbidden(msg))) => {
+                    assert!(
+                        msg.contains("not downloadable (status: quarantined)"),
+                        "the row's own hold answers in its own shape: {msg}"
+                    );
+                }
+                Err(other) => panic!("expected the row-own Forbidden, got: {other:?}"),
+                Ok(_) => panic!("a quarantined row must not serve"),
+            }
+        }
+
+        /// Fail closed (ADR 0007): a reader that cannot answer is not an
+        /// answer in the content's favour.
+        #[tokio::test]
+        async fn a_failing_content_verdict_read_refuses_the_download() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let constituents = Arc::new(MockConstituentStatusReader::new(h.artifacts.clone()));
+            constituents.fail_next(DomainError::Invariant("catalog unavailable".into()));
+            let uc = h.uc.with_constituent_status(constituents);
+
+            let Err(err) = uc.download(h.one.id, None).await else {
+                panic!("an unresolved verdict question must not serve the bytes");
+            };
+            assert!(
+                err.to_string().contains("catalog unavailable"),
+                "the resolution failure propagates rather than being reported as a refusal: {err}"
+            );
+        }
+
+        /// An unwired reader is a composition-root bug, and the download
+        /// refuses rather than running past a gate it cannot ask.
+        #[tokio::test]
+        async fn an_unwired_reader_refuses_the_download() {
+            let artifacts = Arc::new(MockArtifactRepository::new());
+            let storage = Arc::new(MockStoragePort::new());
+            let repositories = Arc::new(MockRepositoryRepository::new());
+            let repo = sample_repository();
+            let repo_id = repo.id;
+            repositories.insert(repo);
+            let artifact = sample_artifact_in_repo(repo_id);
+            let id = artifact.id;
+            storage.insert_content(artifact.sha256_checksum.clone(), b"bytes".to_vec());
+            artifacts.insert(artifact);
+
+            let uc = ArtifactUseCase::new(artifacts, storage, repositories, true);
+            let Err(err) = uc.download(id, None).await else {
+                panic!("an unasked content gate must not serve");
+            };
+            assert!(
+                matches!(err, AppError::Repository(_)),
+                "an unwired port is a composition error, not a verdict: {err:?}"
+            );
+        }
+
+        /// The builder's accessor hands the wired reader back, which is
+        /// what lets a composition rebuild this use case out of an
+        /// existing one's parts without dropping the gate.
+        #[test]
+        fn the_wired_reader_is_recoverable_and_an_unwired_one_is_absent() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            assert!(h.uc.constituent_status().is_some());
+
+            let artifacts = Arc::new(MockArtifactRepository::new());
+            let bare = ArtifactUseCase::new(
+                artifacts,
+                Arc::new(MockStoragePort::new()),
+                Arc::new(MockRepositoryRepository::new()),
+                true,
+            );
+            assert!(bare.constituent_status().is_none());
+        }
+
+        /// A content-level refusal is counted in the same
+        /// `hort_download_total` bucket as a verdict refusal on the row
+        /// itself — it is one, about the bytes — and a resolution
+        /// failure is not, because hort reached no verdict.
+        #[test]
+        fn the_two_outcomes_land_in_their_own_download_result_buckets() {
+            let refused = two_names(QuarantineStatus::None, QuarantineStatus::Rejected);
+            let snap = capture_metrics(|| {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    assert!(refused.uc.download(refused.one.id, None).await.is_err());
+                });
+            });
+            assert_counter(
+                &snap.into_vec(),
+                "hort_download_total",
+                &[
+                    ("format", refused.repo_format.as_str()),
+                    ("repository", refused.repo_key.as_str()),
+                    ("result", "rejected"),
+                ],
+                1,
+            );
+
+            let served = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let constituents = Arc::new(MockConstituentStatusReader::new(served.artifacts.clone()));
+            constituents.fail_next(DomainError::Invariant("catalog unavailable".into()));
+            let asked = served.one.id;
+            let format = served.repo_format.clone();
+            let key = served.repo_key.clone();
+            let uc = served.uc.with_constituent_status(constituents);
+            let snap = capture_metrics(|| {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    assert!(uc.download(asked, None).await.is_err());
+                });
+            });
+            assert_counter(
+                &snap.into_vec(),
+                "hort_download_total",
+                &[
+                    ("format", format.as_str()),
+                    ("repository", key.as_str()),
+                    ("result", "storage_error"),
+                ],
+                1,
+            );
+        }
+
+        // -- download_range, the other gate ---------------------------------
+
+        /// The ranged read is a read of the same bytes and answers to the
+        /// same verdict — both directions, for the same reason the
+        /// whole-object gate is tested both ways.
+        #[tokio::test]
+        async fn download_range_is_refused_under_the_other_name_too() {
+            for (one, two) in [
+                (QuarantineStatus::None, QuarantineStatus::Rejected),
+                (QuarantineStatus::Rejected, QuarantineStatus::None),
+            ] {
+                let h = two_names(one, two);
+                let asked = if matches!(one, QuarantineStatus::None) {
+                    h.one.id
+                } else {
+                    h.two.id
+                };
+                match h
+                    .uc
+                    .download_range(asked, ByteRange::From { start: 0 })
+                    .await
+                {
+                    Err(AppError::Domain(DomainError::Forbidden(msg))) => assert!(
+                        msg.contains("rejected"),
+                        "the ranged refusal must name the winning verdict: {msg}"
+                    ),
+                    Err(other) => panic!("expected Forbidden, got: {other:?}"),
+                    Ok(_) => panic!("a rejected sibling must not serve a ranged read"),
+                }
+            }
+        }
+
+        /// The ranged gate's other terminal state.
+        #[tokio::test]
+        async fn download_range_is_refused_for_an_indeterminate_sibling() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::ScanIndeterminate);
+            match h
+                .uc
+                .download_range(h.one.id, ByteRange::From { start: 0 })
+                .await
+            {
+                Err(AppError::Domain(DomainError::Forbidden(msg))) => assert!(
+                    msg.contains("scan_indeterminate"),
+                    "the ranged refusal must name the winning verdict: {msg}"
+                ),
+                Err(other) => panic!("expected Forbidden, got: {other:?}"),
+                Ok(_) => panic!("an indeterminate sibling must not serve a ranged read"),
+            }
+        }
+
+        /// The ranged gate's positive control.
+        #[tokio::test]
+        async fn download_range_still_serves_when_nothing_terminal_binds_the_bytes() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let (_got, mut stream) =
+                h.uc.download_range(h.one.id, ByteRange::Inclusive { start: 0, end: 5 })
+                    .await
+                    .expect("nothing terminal binds these bytes");
+            let mut buf = Vec::new();
+            AsyncReadExt::read_to_end(&mut stream, &mut buf)
+                .await
+                .unwrap();
+            assert_eq!(buf, b"shared");
+        }
+
+        /// And the ranged gate fails closed on an unresolved question.
+        #[tokio::test]
+        async fn download_range_fails_closed_on_a_failing_content_verdict_read() {
+            let h = two_names(QuarantineStatus::None, QuarantineStatus::Released);
+            let constituents = Arc::new(MockConstituentStatusReader::new(h.artifacts.clone()));
+            constituents.fail_next(DomainError::Invariant("catalog unavailable".into()));
+            let uc = h.uc.with_constituent_status(constituents);
+
+            assert!(uc
+                .download_range(h.one.id, ByteRange::From { start: 0 })
+                .await
+                .is_err());
+        }
+    }
 }
 
 // ===========================================================================
@@ -3202,8 +3812,8 @@ mod visibility_extension_tests {
     use crate::use_cases::repository_access::{AccessLevel, RbacAccess, RepositoryAccessUseCase};
     use crate::use_cases::test_support::{
         dummy_persisted_event, persisted_artifact_rejected, sample_artifact, sample_repository,
-        MockArtifactMetadataRepository, MockArtifactRepository, MockEventStore,
-        MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
+        MockArtifactMetadataRepository, MockArtifactRepository, MockConstituentStatusReader,
+        MockEventStore, MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
         StubFormatHandler, VALID_SHA256,
     };
     use crate::use_cases::STREAM_EVENT_CAP;
@@ -3278,9 +3888,11 @@ mod visibility_extension_tests {
         metadata: Arc<MockArtifactMetadataRepository>,
     ) -> ArtifactUseCase {
         let access_uc = Arc::new(RepositoryAccessUseCase::new(repos.clone(), access, true));
+        let constituents = Arc::new(MockConstituentStatusReader::new(artifacts.clone()));
         ArtifactUseCase::new(artifacts, storage, repos, true)
             .with_repository_access(access_uc)
             .with_artifact_metadata(metadata)
+            .with_constituent_status(constituents)
     }
 
     fn artifact_in_repo(repo_id: Uuid, path: &str, sha: &str) -> Artifact {

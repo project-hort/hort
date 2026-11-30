@@ -1,0 +1,54 @@
+-- Migration 046 — covering index for the content-level verdict read.
+--
+-- A scan verdict is a statement about BYTES, not about a catalog row, so
+-- the download gate asks "is a terminal verdict standing against this
+-- content inside this repository?" before it serves. That question is the
+-- existing single-hash form of
+-- `ConstituentStatusReader::strongest_terminal_constituent`: it joins
+-- `artifacts` on `checksum_sha256`, filters `repository_id` and
+-- `deleted_at IS NULL`, and ranks the matches by terminal precedence.
+--
+-- ## Why it needs an index of its own
+--
+-- The only checksum index was `idx_artifacts_checksum` on
+-- `(checksum_sha256)` alone (migration 003), with nothing on
+-- `(repository_id, checksum_sha256)`. A popular base-image layer lives in
+-- many repositories, so that index returns every row over those bytes
+-- ACROSS ALL repositories and the `repository_id` filter is applied
+-- afterwards — plus a heap visit per candidate to read
+-- `quarantine_status`, which is not in the index. On the registry's
+-- hottest read that is the wrong shape: the work should be bounded by the
+-- rows in THIS repository over those bytes, which is one or two in
+-- practice and at most the number of names binding them.
+--
+-- `(repository_id, checksum_sha256)` is the lookup key; `INCLUDE
+-- (quarantine_status)` keeps the ranked column in the leaf so Postgres
+-- plans an index-only scan with no heap visit. This mirrors
+-- `idx_artifacts_repo_name_status_covering` (migration 021), the covering
+-- index for the per-(package, version) servability query, which exists
+-- for the same reason stated the same way.
+--
+-- ## The predicate matches the query's, exactly
+--
+-- `WHERE (deleted_at IS NULL)` is the fold query's own row filter, and a
+-- partial index whose predicate does not match the query's is not usable
+-- for that query at all — so this is correctness of the plan, not a
+-- refinement of it. It is the same predicate
+-- `idx_artifacts_repo_name_status_covering` and
+-- `idx_artifacts_name_as_published` carry since migration 021 moved them
+-- off the removed `is_deleted` flag, and it excludes the (in steady state,
+-- growing) soft-deleted tail, which the fold must not see anyway: every
+-- live read filters retired rows out, deliverability is the question those
+-- reads answer, and a retired row must not keep withholding the bytes it
+-- used to bind.
+--
+-- ## Additive
+--
+-- A non-unique index on two pre-existing columns takes nothing away from
+-- any writer and narrows no column's write contract, so it is an expansion
+-- and owes `CONTRACTIONS.toml` no entry.
+
+CREATE INDEX idx_artifacts_repo_checksum_status_covering
+    ON public.artifacts USING btree (repository_id, checksum_sha256)
+    INCLUDE (quarantine_status)
+    WHERE (deleted_at IS NULL);

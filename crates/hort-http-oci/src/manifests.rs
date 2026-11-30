@@ -86,6 +86,7 @@ use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::types::ContentHash;
 use hort_formats::oci::OciFormatHandler;
 
+use super::content_verdict;
 use super::coords::oci_manifest_coords;
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::download_refusal::{self, FailedDownload};
@@ -365,8 +366,34 @@ pub(super) async fn serve(
             .resolve_granted_write(repo_key, actor)
             .await
             .is_ok();
+    // A verdict is a statement about the document's BYTES, not about
+    // this row, so (b) keys on the row's own `Rejected` **or** on a
+    // terminal verdict over those bytes: the probe's question — "must I
+    // still send these bytes?" — does not distinguish them, because the
+    // bytes are here either way, and keying on the row alone would
+    // refuse exactly the clients that ask first.
+    //
+    // The content question is resolved **only for a `HEAD`**. A `GET`
+    // reaches `ArtifactUseCase::download`, whose own gate is the
+    // authority for every format and whose refusal
+    // `crate::download_refusal` answers in the right envelope, so asking
+    // here as well would put a second catalog read on every served
+    // manifest pull. A `HEAD` reaches neither — which is also what keeps
+    // it from advertising `200` beside a `GET` that answers `403` (see
+    // `crate::content_verdict`).
+    let bytes_verdict = if head {
+        match content_verdict::bytes_verdict(&ctx, &artifact).await {
+            Ok(verdict) => verdict,
+            // A question hort could not settle is not an answer in the
+            // document's favour (ADR 0007); already logged.
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     let write_authorized_existence_probe = head
-        && matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
+        && (matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
+            || bytes_verdict.is_some())
         && ctx
             .repository_access_use_case
             .resolve_granted_write(repo_key, actor)
@@ -541,6 +568,28 @@ pub(super) async fn serve(
         return refusal;
     }
 
+    // 4c. And the same question about this document's OWN bytes. Step 4b
+    //     asked about everything the manifest *binds*; its own hash is
+    //     not in its own closure, so a manifest `Released` under one name
+    //     and `Rejected` under another — two name-scoped rows over one
+    //     digest — was advertised by whichever name had not been judged.
+    //     The authoritative refusal is the download gate's, one fold in
+    //     the application layer for every format; this is the `HEAD`
+    //     answer, which reaches no download.
+    //
+    //     Not asked when the push-then-sign hold-read exemption is in
+    //     force: that caller's `GET` is served by
+    //     `ArtifactUseCase::download_hold_read`, which is not one of the
+    //     two gates the fold reaches, so refusing their `HEAD` would make
+    //     the two disagree in the opposite direction. The existence probe
+    //     answers "present" here exactly as it does on the row's own
+    //     reached verdict.
+    if let Some(verdict) = bytes_verdict {
+        if !write_authorized_hold_read && !write_authorized_existence_probe {
+            return content_verdict::refusal_for(&ctx, &artifact, &verdict, &refused).await;
+        }
+    }
+
     // 5. Media-type + content negotiation. The stored type comes from
     //    `ArtifactMetadata.metadata.oci_media_type`;
     //    fall back to the OCI v1 single-image default when absent.
@@ -657,9 +706,9 @@ async fn constituent_deliverability_refusal(
         .await
     {
         Ok(ManifestDeliverability::Deliverable) => None,
-        Ok(ManifestDeliverability::TerminalConstituent(constituent)) => {
-            Some(terminal_constituent_response(ctx, repo, &constituent, refused).await)
-        }
+        Ok(ManifestDeliverability::TerminalConstituent(constituent)) => Some(
+            terminal_constituent_response(ctx, repo.id, &repo.key, &constituent, refused).await,
+        ),
         Err(e) => {
             tracing::error!(
                 repo_key = %repo.key,
@@ -712,9 +761,17 @@ async fn constituent_deliverability_refusal(
 /// the match, so the third arm is untouched: it is not a refusal, and a
 /// shared call it had to opt out of would be a line it could come to
 /// emit by someone else's edit.
-async fn terminal_constituent_response(
-    ctx: &Arc<AppContext>,
-    repo: &Repository,
+///
+/// `repo_id` + `repo_key` rather than the `Repository` itself, because
+/// the other caller — the content-level verdict over the bytes a read
+/// *is* (`crate::content_verdict`) — reaches this mapping from a refusal
+/// path that holds the row and the client's repository key and never
+/// loaded the repository entity. The two fields are everything the
+/// mapping used.
+pub(crate) async fn terminal_constituent_response(
+    ctx: &AppContext,
+    repo_id: Uuid,
+    repo_key: &str,
     constituent: &TerminalConstituent,
     refused: &RefusedRead<'_>,
 ) -> Response {
@@ -722,7 +779,7 @@ async fn terminal_constituent_response(
     match constituent.status {
         QuarantineStatus::Rejected => {
             let axis =
-                terminal_constituent_axis(ctx, repo.id, &constituent.content_hash, &repo.key).await;
+                terminal_constituent_axis(ctx, repo_id, &constituent.content_hash, repo_key).await;
             let response = OciError::ArtifactRejected { subject, axis }.into_response();
             log_refused_read(&response, refused, &RefusalReason::TerminalConstituent);
             response
@@ -748,7 +805,7 @@ async fn terminal_constituent_response(
         // this arm's record.
         QuarantineStatus::None | QuarantineStatus::Quarantined | QuarantineStatus::Released => {
             tracing::error!(
-                repo_key = %repo.key,
+                repo_key = %repo_key,
                 constituent = %constituent.content_hash,
                 constituent_status = %constituent.status,
                 "OCI manifest: the deliverability resolution reported a non-terminal \
@@ -4776,6 +4833,116 @@ mod tests {
             "the refusal names the offending constituent, not the reference: {parsed}"
         );
         assert_eq!(parsed["errors"][0]["detail"]["axis"], "scanner");
+    }
+
+    // -- The verdict over the document's OWN bytes -------------------------
+
+    /// Step 4b asks about everything a manifest *binds*; its own hash is
+    /// not in its own closure. OCI rows are name-scoped, so a manifest
+    /// `Released` under one name and `Rejected` under another is two rows
+    /// over one digest — and whichever name had not been judged went on
+    /// advertising it.
+    ///
+    /// Asserted on `GET` **and** `HEAD`: the `GET` is refused by the
+    /// download gate (one fold in the application layer, for every
+    /// format) and shaped by `crate::download_refusal`; the `HEAD`
+    /// reaches no download, so the handler asks the same question itself.
+    /// A `HEAD` answering `200` beside that `GET` is exactly the
+    /// advertise-what-you-will-not-serve contradiction ADR 0062 removes.
+    #[test]
+    fn a_manifest_rejected_under_another_name_is_withheld_on_both_methods() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(h, repo, &hex, QuarantineStatus::Rejected);
+            },
+            // RBAC-enabled with the Write grant on a claim this
+            // (anonymous) caller does not carry, so neither
+            // write-authorized exemption is in force.
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            /* anonymous */ None,
+        );
+        assert_get_and_head_agree(&get, &head, "a manifest rejected under another name");
+        assert_eq!(get.status, StatusCode::FORBIDDEN);
+        let parsed = get.json();
+        assert_eq!(parsed["errors"][0]["code"], "DENIED");
+        assert_eq!(
+            parsed["errors"][0]["detail"]["subject"],
+            format!("sha256:{hex}"),
+            "the refusal names the content the verdict is about: {parsed}"
+        );
+    }
+
+    /// The other terminal verdict over the document's own bytes answers
+    /// in the other envelope — `503`, no `Retry-After`.
+    #[test]
+    fn a_manifest_left_indeterminate_under_another_name_is_withheld_without_a_deadline() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(
+                    h,
+                    repo,
+                    &hex,
+                    QuarantineStatus::ScanIndeterminate,
+                );
+            },
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            None,
+        );
+        assert_get_and_head_agree(
+            &get,
+            &head,
+            "a manifest left indeterminate under another name",
+        );
+        assert_eq!(get.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(get.retry_after, None, "this verdict advertises no deadline");
+    }
+
+    /// The positive control: a servable second name leaves the manifest
+    /// served on both methods, so a fold that refused everything would
+    /// fail here.
+    #[test]
+    fn a_servable_second_name_leaves_the_manifest_served() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(h, repo, &hex, QuarantineStatus::Released);
+            },
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            None,
+        );
+        assert_eq!(get.status, StatusCode::OK);
+        assert_eq!(head.status, StatusCode::OK);
+    }
+
+    /// Give the manifest's own bytes a second live row in `repo` under
+    /// another name, carrying `status`. Nothing resolves it — the asked
+    /// row is still the one the handler loads — so what the arms above
+    /// assert is that row's verdict reaching this read.
+    fn seed_sibling_name_over_the_same_manifest(
+        h: &Harness,
+        repo: Uuid,
+        hex: &str,
+        status: QuarantineStatus,
+    ) {
+        let mut sibling = sample_artifact(status);
+        sibling.repository_id = repo;
+        sibling.path = format!("other/manifests/sha256:{hex}");
+        sibling.sha256_checksum = hex.parse().unwrap();
+        h.artifacts.insert(sibling);
     }
 
     /// The **config** blob, which is the shape the production population

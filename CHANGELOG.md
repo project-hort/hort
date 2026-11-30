@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer refused on a hosted `PUT`; it was already accepted through the
   pull-through (#464).
 
+- A rejected or scan-indeterminate verdict now withholds the content under every
+  name in the repository that binds it, not only the one that was judged; a
+  client asking for another name gets that verdict's own refusal (`403` for a
+  rejection, `503` without a deadline for an indeterminate scan) instead of the
+  bytes (#459).
+
 - Re-evaluating a rejected artifact without a scan policy now preserves its default
   observation window, and the curation queue shows the corresponding deadline (#383).
 
