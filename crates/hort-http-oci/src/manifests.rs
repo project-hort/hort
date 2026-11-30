@@ -134,10 +134,95 @@ pub(super) async fn serve(
     head: bool,
     actor: Option<&CallerPrincipal>,
 ) -> Response {
-    // 1. Resolve + visibility-check repo through the use case.
-    //    Missing OR invisible private repo collapses to NAME_UNKNOWN
-    //    (anti-enumeration, ADR 0008).
-    let repo = match ctx
+    // 1. Which repository, and may this caller read it?
+    let repo = match resolve_readable_repository(&ctx, repo_key, name, reference, head, actor).await
+    {
+        Ok(repo) => repo,
+        Err(response) => return *response,
+    };
+
+    // 2 + 3. Which stored artifact does `reference` name? One phase,
+    //        because the upstream pull-through a tag miss falls back to
+    //        and the one a digest miss falls back to are the same fetch.
+    let (hash, artifact) =
+        match resolve_manifest_artifact(&ctx, &repo, repo_key, name, reference, headers, actor)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(response) => return *response,
+        };
+
+    // Which read the refusal sites below record when they refuse. Bound
+    // once rather than per arm: it is four borrows and a discriminant,
+    // every field is already resolved by here, and a copy per site would
+    // be that many places for one of them to go stale.
+    let refused = RefusedRead {
+        route: ReadRoute::Manifest,
+        repo_key,
+        name,
+        reference,
+        digest: &hash,
+    };
+
+    // 4, 4b, 4c. May this manifest be served at all — on its own
+    //            quarantine status, on the status of everything it binds,
+    //            and on the verdict standing over its own bytes?
+    let write_authorized_hold_read =
+        match resolve_servability(&ctx, &repo, &artifact, &refused, head, actor).await {
+            Ok(hold_read) => hold_read,
+            Err(response) => return *response,
+        };
+
+    // 5. Media-type + content negotiation. The stored type comes from
+    //    `ArtifactMetadata.metadata.oci_media_type`;
+    //    fall back to the OCI v1 single-image default when absent.
+    let media_type = resolve_media_type(&ctx, artifact.id).await;
+    if !accept_matches(headers, &media_type) {
+        return not_acceptable_response(repo_key, name, reference, headers, media_type);
+    }
+
+    // 6. Happy path. HEAD short-circuits the stream but keeps the
+    //    header set bit-identical (spec: HEAD-before-GET parity).
+    if head {
+        return build_response(&artifact, &hash, &media_type, /* body = */ None);
+    }
+    stream_manifest_body(
+        &ctx,
+        &artifact,
+        &hash,
+        &media_type,
+        write_authorized_hold_read,
+        actor,
+        &refused,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Repository resolution
+// ---------------------------------------------------------------------------
+
+/// Step 1 of [`serve`]: the repository this read is against, or the
+/// response the caller is owed instead.
+///
+/// A missing repository and an invisible private one collapse to the same
+/// answer (anti-enumeration, ADR 0008), and which answer that is depends
+/// on the caller: an anonymous one is challenged (401 + a mode-aware
+/// `WWW-Authenticate`), an authenticated one is anti-enumerated to
+/// `NAME_UNKNOWN` 404 (D1/D2, ADR 0021).
+///
+/// The refusal is a boxed `Response` for the reason
+/// [`resolve_digest_reference`] gives: `http::Response<Body>` is > 128
+/// bytes and `clippy::result_large_err` flags it at workspace level.
+async fn resolve_readable_repository(
+    ctx: &AppContext,
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> Result<Repository, Box<Response>> {
+    match ctx
         .repository_access_use_case
         .resolve(
             repo_key,
@@ -146,20 +231,17 @@ pub(super) async fn serve(
         )
         .await
     {
-        Ok(r) => r,
+        Ok(repo) => Ok(repo),
         Err(AppError::Domain(DomainError::NotFound { .. })) => {
-            // Repo-level read denial: challenge an anonymous caller (401 +
-            // mode-aware WWW-Authenticate), anti-enumerate an authenticated
-            // one to NAME_UNKNOWN 404 (D1/D2, ADR 0021).
             let method = if head {
                 axum::http::Method::HEAD
             } else {
                 axum::http::Method::GET
             };
             let path = format!("/v2/{repo_key}/{name}/manifests/{reference}");
-            return crate::middleware::oci_auth::read_denied_response(
-                &ctx, actor, &method, &path, repo_key,
-            );
+            Err(Box::new(crate::middleware::oci_auth::read_denied_response(
+                ctx, actor, &method, &path, repo_key,
+            )))
         }
         Err(e) => {
             tracing::error!(
@@ -167,371 +249,233 @@ pub(super) async fn serve(
                 error = %e,
                 "repo lookup failed during OCI manifest pull"
             );
-            return OciError::Internal.into_response();
+            Err(Box::new(OciError::Internal.into_response()))
         }
-    };
+    }
+}
 
-    // 2. Resolve the manifest hash. Branch on reference shape:
-    //    - digest (`sha256:<hex>`): parse, surface DIGEST_INVALID /
-    //      UNSUPPORTED on parse failure (no pull-through can fix a
-    //      malformed digest). The artifact lookup in step 3 may
-    //      still try upstream pull-through if the digest parsed but
-    //      no local artifact exists.
-    //    - tag: look up via RefUseCase. Three outcomes:
-    //        Resolved(hash) → continue with hash.
-    //        NotFound       → try upstream pull-through (the new
-    //                         path; mirror discovery flow).
-    //        Failed(resp)   → surface verbatim. This carries the
-    //                         RefTarget::Version 500 (data
-    //                         integrity bug — must NOT be masked
-    //                         behind a 404 from upstream pull).
-    let (hash, prefetched_artifact) = if reference.contains(':') {
-        match resolve_digest_reference(reference) {
-            Ok(h) => (h, None),
-            Err(e) => return *e,
-        }
-    } else {
-        // Tag branch. Validate the tag against the OCI Distribution Spec
-        // grammar `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}` BEFORE the
-        // `RefUseCase::get` lookup or any upstream pull-through URL
-        // construction. The digest branch above is already validated by
-        // `parse_digest`; this is its tag-branch sibling. An out-of-grammar
-        // tag is a malformed reference — 400 `MANIFEST_INVALID` via the
-        // shared `tag_invalid_response` (the same mapping the PUT / DELETE
-        // tag branches use); the reason never echoes the offending bytes
-        // (log-injection defence; mirrors `validate_oci_name`).
-        if let Err(e) = super::tag::validate_oci_tag(reference) {
-            return super::tag_invalid_response(e);
-        }
-        match resolve_tag_reference(&ctx, &repo.id, name, reference).await {
-            TagResolveOutcome::Resolved(h) => (h, None),
-            TagResolveOutcome::Failed(resp) => return *resp,
-            TagResolveOutcome::NotFound => {
-                // Tag missing locally → try the upstream.
-                match try_upstream_manifest_pull(
-                    &ctx,
-                    &repo,
-                    name,
-                    reference,
-                    accept_values(headers),
-                )
-                .await
-                {
-                    UpstreamManifestPullOutcome::Ingested { artifact, hash, .. } => {
-                        (hash, Some(artifact))
-                    }
-                    other => return upstream_pull_failure_response(&other, reference),
-                }
-            }
-        }
-    };
+// ---------------------------------------------------------------------------
+// Artifact identity — which bytes is this read about
+// ---------------------------------------------------------------------------
 
-    // 3. Look up the manifest artifact by its path inside THIS repo
-    //    via the visibility-aware artifact use case. Repo visibility
-    //    has already been confirmed in step 1; we re-use the same
-    //    enforcement here to keep the call shape uniform across the
-    //    crate (direct port access is a compile error per ADR 0008).
-    //
-    //    The tag-pull-through branch above already returned the
-    //    freshly-ingested `Artifact` — skip the round-trip and use
-    //    it directly. Digest-addressed pulls and locally-resolved
-    //    tag pulls fall through to the lookup as before.
+/// Steps 2 + 3 of [`serve`]: the content hash `reference` names, and the
+/// stored artifact holding it.
+///
+/// One phase rather than two, because the fallback both halves take is the
+/// same one: a tag with no local mapping and a digest with no local row
+/// are the same cache miss seen from two sides, and both reach
+/// [`pull_through_manifest`].
+///
+/// The hash returned is always the one `reference` resolved to, never a
+/// second one the upstream reported. On the tag branch the upstream's
+/// discovered digest *is* what the tag resolved to; on the digest branch
+/// the ingested hash matches the requested digest by construction
+/// (`declared_sha256` is set in the ingest request), so the freshly
+/// ingested artifact is used with the hash already in hand.
+async fn resolve_manifest_artifact(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+    actor: Option<&CallerPrincipal>,
+) -> Result<(ContentHash, Artifact), Box<Response>> {
+    let (hash, prefetched_artifact) =
+        resolve_manifest_reference(ctx, repo, name, reference, headers).await?;
+    // The tag-pull-through branch already returned the freshly-ingested
+    // `Artifact` — skip the round-trip and use it directly.
+    // Digest-addressed pulls and locally-resolved tag pulls fall through
+    // to the lookup as before.
+    if let Some(artifact) = prefetched_artifact {
+        return Ok((hash, *artifact));
+    }
+    // Look up the manifest artifact by its path inside THIS repo via the
+    // visibility-aware artifact use case. Repo visibility has already
+    // been confirmed by `resolve_readable_repository`; we re-use the same
+    // enforcement here to keep the call shape uniform across the crate
+    // (direct port access is a compile error per ADR 0008).
     let coords = oci_manifest_coords(name, &hash);
-    let artifact: Artifact = if let Some(a) = prefetched_artifact {
-        *a
-    } else {
-        match ctx
-            .artifact_use_case
-            .find_visible_by_path_with_fallback(
-                repo_key,
-                &coords.path,
-                &legacy_oci_artifact_path(OciArtifactRole::Manifest, &hash),
-                actor,
-            )
-            .await
-        {
-            Ok((_repo, a)) => a,
-            Err(AppError::Domain(DomainError::NotFound { .. })) => {
-                // Digest reference resolved (parsed cleanly) but
-                // no local artifact. Try the upstream by digest.
-                // The Ingested.hash matches the request digest by
-                // construction (`declared_sha256` is set in the
-                // IngestRequest); use the returned artifact directly.
-                match try_upstream_manifest_pull(
-                    &ctx,
-                    &repo,
-                    name,
-                    reference,
-                    accept_values(headers),
-                )
-                .await
-                {
-                    UpstreamManifestPullOutcome::Ingested { artifact, .. } => *artifact,
-                    other => return upstream_pull_failure_response(&other, reference),
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    repo_key = %repo_key,
-                    hash = %hash,
-                    error = %e,
-                    "manifest artifact lookup failed"
-                );
-                return OciError::Internal.into_response();
-            }
+    let artifact = match ctx
+        .artifact_use_case
+        .find_visible_by_path_with_fallback(
+            repo_key,
+            &coords.path,
+            &legacy_oci_artifact_path(OciArtifactRole::Manifest, &hash),
+            actor,
+        )
+        .await
+    {
+        Ok((_repo, artifact)) => artifact,
+        // Digest reference resolved (parsed cleanly) but no local
+        // artifact. Try the upstream by digest.
+        Err(AppError::Domain(DomainError::NotFound { .. })) => {
+            *pull_through_manifest(ctx, repo, name, reference, headers)
+                .await?
+                .0
+        }
+        Err(e) => {
+            tracing::error!(
+                repo_key = %repo_key,
+                hash = %hash,
+                error = %e,
+                "manifest artifact lookup failed"
+            );
+            return Err(Box::new(OciError::Internal.into_response()));
         }
     };
+    Ok((hash, artifact))
+}
 
-    // 4. Quarantine / terminal verdict. Same shape as blob pull:
-    //    quarantined → 503 + Retry-After via the shared helper; a
-    //    terminal verdict refuses with its own envelope — `403 DENIED`
-    //    naming the client's reference and the rejection axis, or the
-    //    `503 UNAVAILABLE` an indeterminate scan answers with — built
-    //    inline here because the subject is route-specific.
-    //
-    //    Two exemptions live below, and they are deliberately separate
-    //    predicates rather than one widened `matches!`, because what they
-    //    release is not the same thing.
-    //
-    //    (a) `write_authorized_hold_read` — the push-then-sign exception
-    //    (ADR 0039 §10, generalised by ADR 0055): a caller whose identity
-    //    holds *granted* Write authority may read a held MANIFEST — the
-    //    existence check (`HEAD`) AND the body (`GET`) — so a held
-    //    subject image can be signed. Under `provenance_mode: Required`
-    //    the subject is held `Quarantined` until a signature arrives, and
-    //    keyed `cosign sign` resolves the subject manifest by `GET`
-    //    before attaching the signature. Hence no `head` term: the body
-    //    is the point.
-    //
-    //    It covers both holds *pending a verdict*. `ScanIndeterminate`
-    //    is one: `QuarantineEvent::SupersedeAbsentVerdict` admits it and
-    //    reaches `Quarantined`, so a verdict arriving later supersedes
-    //    the absent one and the artifact rejoins the ordinary timed
-    //    hold. The two holds differ in what is known about the artifact,
-    //    not in whether the publisher may finish publishing it — a
-    //    publisher that could sign an artifact held by the timed
-    //    quarantine but not one held for want of a verdict would be
-    //    blocked by the same unreachable precondition this exemption
-    //    exists to remove.
-    //
-    //    (b) `write_authorized_existence_probe` — the pre-upload
-    //    existence probe on a verdict already reached, which is
-    //    `Rejected` and only `Rejected` (ADR 0055's 2026-10-21 amendment
-    //    D2, as amended 2026-11-11). `head`-bound, and that bound is the
-    //    whole difference: a hold means "not yet", so serving its
-    //    manifest lets the publisher complete a workflow that resolves
-    //    it, while a reached verdict is final and no workflow makes it
-    //    deliverable. Widening (a) to cover it would serve a rejected
-    //    manifest's BODY, which the amendment refuses outright. What the
-    //    probe answers is "must I still send these bytes?" — the caller
-    //    already holds them, the answer leads to no download, and the
-    //    `GET` on this same route keeps refusing with its axis for every
-    //    caller.
-    //
-    //    Both key on GRANTED write authority (`resolve_granted_write`:
-    //    the grants leg alone, cap ignored), not the presented token's
-    //    cap: standard OCI clients scope a subject read as `pull`, so
-    //    under native tokens the capability JWT carries a read-only cap
-    //    while the principal's grants carry Write. The read itself stays
-    //    cap-gated — a pull-scoped token satisfies the step-1
-    //    `resolve(Read)` normally; only the held-visibility decision
-    //    consults identity-level authority (bounded ADR 0036 exception,
-    //    recorded in ADR 0039 §10).
-    //
-    //    A manifest is a routing document (config + layer digests), not
-    //    runnable content; the real bytes are the layer blobs, and
-    //    `blobs.rs` keeps its existence probe `HEAD`-only, so a held
-    //    layer's bytes are never served — the image cannot be pulled or
-    //    run. The refusal stays in force for every read caller whose
-    //    identity lacks the Write grant (non-writers / anonymous / proxy
-    //    read scopes) and for every layer blob. So no runnable content
-    //    leaves quarantine (only the metadata manifest, only to a
-    //    write-granted principal), the transparent-proxy contract
-    //    (quarantine invariant #5) is untouched, and a `Rejected`
-    //    manifest's body is served to nobody. Fail closed on both: ONLY
-    //    a definitive granted-Write authorization lifts the refusal — a
-    //    denied or errored resolve keeps it. The two status sets are
-    //    disjoint, so at most one `resolve_granted_write` ever fires, and
-    //    only on the narrow withheld-manifest path — the hot read path is
-    //    unaffected.
-    //
-    //    (a) asks `HeldVisibility::exemption_covers` rather than
-    //    spelling the pair again here: that type carries the hold-read's
-    //    status set for every consumer, and a route that re-states it
-    //    locally is a copy that can answer a status differently from the
-    //    rule it is enforcing.
-    let write_authorized_hold_read = HeldVisibility::exemption_covers(artifact.quarantine_status)
-        && ctx
-            .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
-            .await
-            .is_ok();
-    // A verdict is a statement about the document's BYTES, not about
-    // this row, so (b) keys on the row's own `Rejected` **or** on a
-    // terminal verdict over those bytes: the probe's question — "must I
-    // still send these bytes?" — does not distinguish them, because the
-    // bytes are here either way, and keying on the row alone would
-    // refuse exactly the clients that ask first.
-    //
-    // The content question is resolved **only for a `HEAD`**. A `GET`
-    // reaches `ArtifactUseCase::download`, whose own gate is the
-    // authority for every format and whose refusal
-    // `crate::download_refusal` answers in the right envelope, so asking
-    // here as well would put a second catalog read on every served
-    // manifest pull. A `HEAD` reaches neither — which is also what keeps
-    // it from advertising `200` beside a `GET` that answers `403` (see
-    // `crate::content_verdict`).
-    let bytes_verdict = if head {
-        match content_verdict::bytes_verdict(&ctx, &artifact).await {
-            Ok(verdict) => verdict,
-            // A question hort could not settle is not an answer in the
-            // document's favour (ADR 0007); already logged.
-            Err(response) => return *response,
+/// Step 2 of [`serve`]: `reference` → the manifest's content hash.
+///
+/// Branches on reference shape:
+/// - digest (`sha256:<hex>`): parse, surface DIGEST_INVALID /
+///   UNSUPPORTED on parse failure (no pull-through can fix a malformed
+///   digest). The artifact lookup in step 3 may still try upstream
+///   pull-through if the digest parsed but no local artifact exists.
+/// - tag: look up via `RefUseCase`. Three outcomes:
+///     - `Resolved(hash)` → continue with hash.
+///     - `NotFound` → try upstream pull-through (mirror discovery flow).
+///     - `Failed(resp)` → surface verbatim. This carries the
+///       `RefTarget::Version` 500 (data integrity bug — must NOT be
+///       masked behind a 404 from upstream pull).
+///
+/// The second element is the artifact an upstream pull-through has
+/// already ingested, which only the tag branch can produce; `None` leaves
+/// the catalog lookup to the caller.
+async fn resolve_manifest_reference(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+) -> Result<(ContentHash, Option<Box<Artifact>>), Box<Response>> {
+    if reference.contains(':') {
+        return Ok((resolve_digest_reference(reference)?, None));
+    }
+    // Tag branch. Validate the tag against the OCI Distribution Spec
+    // grammar `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}` BEFORE the
+    // `RefUseCase::get` lookup or any upstream pull-through URL
+    // construction. The digest branch above is already validated by
+    // `parse_digest`; this is its tag-branch sibling. An out-of-grammar
+    // tag is a malformed reference — 400 `MANIFEST_INVALID` via the
+    // shared `tag_invalid_response` (the same mapping the PUT / DELETE
+    // tag branches use); the reason never echoes the offending bytes
+    // (log-injection defence; mirrors `validate_oci_name`).
+    if let Err(e) = super::tag::validate_oci_tag(reference) {
+        return Err(Box::new(super::tag_invalid_response(e)));
+    }
+    match resolve_tag_reference(ctx, &repo.id, name, reference).await {
+        TagResolveOutcome::Resolved(hash) => Ok((hash, None)),
+        TagResolveOutcome::Failed(response) => Err(response),
+        // Tag missing locally → try the upstream.
+        TagResolveOutcome::NotFound => {
+            let (artifact, hash) =
+                pull_through_manifest(ctx, repo, name, reference, headers).await?;
+            Ok((hash, Some(artifact)))
         }
-    } else {
-        None
-    };
-    let write_authorized_existence_probe = head
-        && (matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
-            || bytes_verdict.is_some())
-        && ctx
-            .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
-            .await
-            .is_ok();
-    // Which read the arms below record when they refuse. Bound once
-    // rather than per arm: it is four borrows and a discriminant, every
-    // field is already resolved by here, and three copies of the literal
-    // would be three places for one of them to go stale.
-    let refused = RefusedRead {
-        route: ReadRoute::Manifest,
-        repo_key,
-        name,
-        reference,
-        digest: &hash,
-    };
-    // Exhaustive match (issue #92) — no wildcard arm, so a future
-    // `QuarantineStatus` variant is a compile error here, not a
-    // fall-through 500/200. `None` / `Released` continue to the happy
-    // path below; every other arm returns.
-    //
-    // Every arm that refuses records the refusal before returning it (see
-    // `crate::refusal`): the served read is audited as an
-    // `ArtifactDownloaded` event further down, so without this the only
-    // reads hort could account for were the ones it granted.
-    match artifact.quarantine_status {
-        QuarantineStatus::None | QuarantineStatus::Released => {}
-        QuarantineStatus::Quarantined => {
-            if !write_authorized_hold_read {
-                let response = quarantine::check_quarantine(
-                    &artifact,
-                    repo_key,
-                    ctx.quarantine_retry_after_floor_secs,
-                );
-                log_refused_read(&response, &refused, &RefusalReason::hold(&artifact));
-                return response;
-            }
-            // else: ADR 0039 §10 write-authorized hold-read — fall
-            // through to serve the manifest (HEAD and GET alike). The
-            // `ScanIndeterminate` arm below reaches the same
-            // fall-through through the same predicate.
-        }
-        QuarantineStatus::Rejected => {
-            if !write_authorized_existence_probe {
-                // Same decision as the blob arm: a caller the read gate
-                // admitted would have received the manifest itself, so
-                // the reason it is withheld reveals strictly less (ADR
-                // 0055's 2026-10-12 clarification). The
-                // `MANIFEST_UNKNOWN` 404 this replaces was byte-identical
-                // to "no such tag", which cost the reporter days of
-                // distinguishing a blocked image from a broken registry.
-                // A caller the gate refuses never reaches here — step 1's
-                // repository challenge / `NAME_UNKNOWN` (ADR 0021 / 0045)
-                // is unchanged.
-                //
-                // Resolvability is NOT what changes. The manifest still
-                // never resolves to bytes, for anyone, publisher
-                // included: the hold-read exemption serves a body held
-                // *pending a verdict* and stops short of a verdict
-                // reached, and the probe exemption that does reach this
-                // arm is `head`-bound. So every `GET` lands here,
-                // whatever the caller's grants.
-                // What the write-granted caller gains is the diagnosis,
-                // which they are owed for the same reason every admitted
-                // reader is: they certainly pass the read gate.
-                //
-                // The axis is a plain field — derived by
-                // `ArtifactUseCase` from the artifact's own
-                // `ArtifactRejected` event during the load, because the
-                // `artifacts` projection carries no such column and a
-                // format crate must not read a stream (ADR 0008).
-                let axis = artifact
-                    .rejection_reason
-                    .as_ref()
-                    .map(RejectionReason::wire_kind);
-                if axis.is_none() {
-                    // Refuse naming the subject and no axis: never an
-                    // `unknown` token, which would make an inconsistency
-                    // look like a verdict. `Rejected` with no rejection on
-                    // the record is the illegal state ADR 0039 D6 names —
-                    // the status is a projection, the stream is the
-                    // record — and the use-case layer distinguishes "read
-                    // the stream, no `ArtifactRejected` there" (`error!`)
-                    // from "could not read it" (`warn!`) in its own log.
-                    tracing::error!(
-                        artifact_id = %artifact.id,
-                        reference = %reference,
-                        "refusing a Rejected manifest with no rejection axis to report"
-                    );
-                }
-                let response = OciError::ArtifactRejected {
-                    subject: reference.to_string(),
-                    axis,
-                }
-                .into_response();
-                log_refused_read(&response, &refused, &RefusalReason::Rejected);
-                return response;
-            }
-            // else: the `head`-bound existence probe (ADR 0055's
-            // 2026-10-21 amendment D2). It reports that the reference
-            // resolves to bytes already held, so a pusher need not send
-            // them again; it never yields the body, because step 6 below
-            // short-circuits every `head` request before the download
-            // and the flag cannot be set without `head`. The axis is
-            // deliberately not derived here — a writer learns "present",
-            // never "rejected".
-            //
-            // The exemption keys on the STATUS and on nothing else. A
-            // `Rejected` row with no `ArtifactRejected` behind it is the
-            // illegal state ADR 0039 D6 names, and it is exactly the
-            // population a pusher collides with, so a predicate that
-            // required a recoverable axis would miss the rows this
-            // exemption exists for.
-        }
-        QuarantineStatus::ScanIndeterminate => {
-            if !write_authorized_hold_read {
-                // A hold pending a verdict, refused to every caller that
-                // has not established granted Write on this repository —
-                // the same gate and the same predicate the `Quarantined`
-                // arm above applies, because an arriving verdict leads
-                // out of this state too
-                // (`QuarantineEvent::SupersedeAbsentVerdict` reaches
-                // `Quarantined`), so the publisher workflow the exemption
-                // exists for stays reachable here. No `Retry-After`,
-                // which is where the two holds still differ: this one
-                // advertises no deadline, because its exit is an arriving
-                // verdict or an operator, never elapsed time.
-                let response = quarantine::check_scan_indeterminate();
-                log_refused_read(&response, &refused, &RefusalReason::ScanIndeterminate);
-                return response;
-            }
-            // else: the same write-authorized hold-read as the
-            // `Quarantined` arm — fall through and serve, HEAD and GET
-            // alike. Bytes are untouched: a layer blob of this artifact
-            // stays `503` for every caller (`blobs.rs` keeps its
-            // existence probe `HEAD`-only), so what leaves the hold is
-            // the resolution document and nothing else.
-        }
+    }
+}
+
+/// The manifest an upstream holds, ingested locally — or the response
+/// this cache miss owes the client.
+///
+/// Both misses that reach the upstream come through here, the tag with no
+/// local mapping (step 2) and the digest with no local row (step 3), so
+/// every non-`Ingested` outcome maps onto the wire in one place rather
+/// than two.
+async fn pull_through_manifest(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+) -> Result<(Box<Artifact>, ContentHash), Box<Response>> {
+    match try_upstream_manifest_pull(ctx, repo, name, reference, accept_values(headers)).await {
+        UpstreamManifestPullOutcome::Ingested { artifact, hash } => Ok((artifact, hash)),
+        other => Err(Box::new(upstream_pull_failure_response(&other, reference))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Servability — may this manifest be served at all
+// ---------------------------------------------------------------------------
+
+/// Steps 4, 4b and 4c of [`serve`]: three questions, asked in this order,
+/// each able to end the read — the manifest's OWN quarantine status
+/// ([`quarantine_status_refusal`]), the status of everything it binds
+/// ([`constituent_deliverability_refusal`]), and the verdict standing over
+/// its own bytes ([`content_verdict_refusal`]).
+///
+/// `Ok` admits the read and carries the one piece of the decision the
+/// happy path still needs: `true` means the push-then-sign hold-read
+/// exemption is what admitted it, so the body comes from
+/// `download_hold_read` rather than the audited `download` (see
+/// [`stream_manifest_body`]). `Err` carries the refusal, already
+/// recorded.
+///
+/// # The two write-authorized exemptions
+///
+/// [`hold_read_authorized`] and [`existence_probe_authorized`] are
+/// deliberately separate predicates rather than one widened `matches!`,
+/// because what they release is not the same thing — a hold means "not
+/// yet" and a reached verdict is final.
+///
+/// Both key on GRANTED write authority (`resolve_granted_write`: the
+/// grants leg alone, cap ignored), not the presented token's cap:
+/// standard OCI clients scope a subject read as `pull`, so under native
+/// tokens the capability JWT carries a read-only cap while the
+/// principal's grants carry Write. The read itself stays cap-gated — a
+/// pull-scoped token satisfies step 1's `resolve(Read)` normally; only
+/// the held-visibility decision consults identity-level authority
+/// (bounded ADR 0036 exception, recorded in ADR 0039 §10).
+///
+/// A manifest is a routing document (config + layer digests), not
+/// runnable content; the real bytes are the layer blobs, and `blobs.rs`
+/// keeps its existence probe `HEAD`-only, so a held layer's bytes are
+/// never served — the image cannot be pulled or run. The refusal stays in
+/// force for every read caller whose identity lacks the Write grant
+/// (non-writers / anonymous / proxy read scopes) and for every layer
+/// blob. So no runnable content leaves quarantine (only the metadata
+/// manifest, only to a write-granted principal), the transparent-proxy
+/// contract (quarantine invariant #5) is untouched, and a `Rejected`
+/// manifest's body is served to nobody. Fail closed on both: ONLY a
+/// definitive granted-Write authorization lifts the refusal — a denied or
+/// errored resolve keeps it. Both predicates short-circuit before the
+/// authorization call on the status they key on, so `resolve_granted_write`
+/// only ever fires on the narrow withheld-manifest path — the hot read
+/// path is unaffected.
+async fn resolve_servability(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    artifact: &Artifact,
+    refused: &RefusedRead<'_>,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> Result<bool, Box<Response>> {
+    let write_authorized_hold_read =
+        hold_read_authorized(ctx, refused.repo_key, artifact, actor).await;
+    let bytes_verdict = bytes_verdict_for_head(ctx, artifact, head).await?;
+    let write_authorized_existence_probe = existence_probe_authorized(
+        ctx,
+        refused.repo_key,
+        artifact,
+        bytes_verdict.is_some(),
+        head,
+        actor,
+    )
+    .await;
+
+    // 4. The manifest's own status.
+    if let Some(response) = quarantine_status_refusal(
+        ctx,
+        artifact,
+        refused,
+        write_authorized_hold_read,
+        write_authorized_existence_probe,
+    ) {
+        return Err(Box::new(response));
     }
 
     // 4b. Constituent deliverability (ADR 0062). Step 4 asked whether
@@ -564,110 +508,301 @@ pub(super) async fn serve(
     //     manifest hash, so it cannot name the image the client asked
     //     for; see the `refusal` module doc for why the two records are
     //     not one incident twice.
-    if let Some(refusal) = constituent_deliverability_refusal(&ctx, &repo, &hash, &refused).await {
-        return refusal;
+    if let Some(refusal) =
+        constituent_deliverability_refusal(ctx, repo, refused.digest, refused).await
+    {
+        return Err(Box::new(refusal));
     }
 
-    // 4c. And the same question about this document's OWN bytes. Step 4b
-    //     asked about everything the manifest *binds*; its own hash is
-    //     not in its own closure, so a manifest `Released` under one name
-    //     and `Rejected` under another — two name-scoped rows over one
-    //     digest — was advertised by whichever name had not been judged.
-    //     The authoritative refusal is the download gate's, one fold in
-    //     the application layer for every format; this is the `HEAD`
-    //     answer, which reaches no download.
-    //
-    //     Not asked when the push-then-sign hold-read exemption is in
-    //     force: that caller's `GET` is served by
-    //     `ArtifactUseCase::download_hold_read`, which is not one of the
-    //     two gates the fold reaches, so refusing their `HEAD` would make
-    //     the two disagree in the opposite direction. The existence probe
-    //     answers "present" here exactly as it does on the row's own
-    //     reached verdict.
-    if let Some(verdict) = bytes_verdict {
-        if !write_authorized_hold_read && !write_authorized_existence_probe {
-            return content_verdict::refusal_for(&ctx, &artifact, &verdict, &refused).await;
-        }
-    }
-
-    // 5. Media-type + content negotiation. The stored type comes from
-    //    `ArtifactMetadata.metadata.oci_media_type`;
-    //    fall back to the OCI v1 single-image default when absent.
-    let media_type = resolve_media_type(&ctx, artifact.id).await;
-    if !accept_matches(headers, &media_type) {
-        // Tracing on the 406 branch: logging both sides of the
-        // comparison makes future operator bug-reports self-describing.
-        let accept_header = headers
-            .get(ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("<absent>");
-        tracing::warn!(
-            repo_key = %repo_key,
-            name = %name,
-            reference = %reference,
-            stored_media_type = %media_type,
-            request_accept = %accept_header,
-            "OCI manifest accept negotiation failed"
-        );
-        return OciError::ManifestNotAcceptable { media_type }.into_response();
-    }
-
-    // 6. Happy path. HEAD short-circuits the stream but keeps the
-    //    header set bit-identical (spec: HEAD-before-GET parity).
-    if head {
-        return build_response(&artifact, &hash, &media_type, /* body = */ None);
-    }
-
-    // A held manifest served under the write-authorized hold-read exemption
-    // (ADR 0039 §10) streams via `download_hold_read`: the audited `download`
-    // path refuses a held artifact (`is_downloadable()` is false), so it
-    // cannot serve the held subject keyed `cosign sign` resolves by GET.
-    // `download_hold_read` gates on `HeldVisibility::exemption_covers` too,
-    // so the two halves ask one question rather than agreeing by hand: a
-    // status the gate above admits is one that read serves, and a future
-    // one is decided in that predicate alone. An admitted status refused
-    // there would arrive here as the `OciError::Internal` below — a `500`
-    // on a read this route already decided was allowed.
-    // Otherwise (a released / `None` artifact) thread the resolved principal
-    // through the audited `download` for opt-in download-audit attribution
-    // (ADR 0020). No per-handler auth code.
-    let download_result = if write_authorized_hold_read {
-        ctx.artifact_use_case.download_hold_read(artifact.id).await
-    } else {
-        ctx.artifact_use_case.download(artifact.id, actor).await
-    };
-    // A refusal from either call is answered in the refused status's own
-    // envelope and recorded, rather than reported as a server fault: the
-    // row can turn terminal between step 4's gate and the download's own
-    // re-read, and that is a withheld read, not a broken registry. Which
-    // failures are refusals, and why the discrimination is on the error,
-    // is `crate::download_refusal`.
-    let (_a, stream) = match download_result {
-        Ok(r) => r,
-        Err(e) => {
-            return download_refusal::response_for(
-                &ctx,
-                &FailedDownload {
-                    error: &e,
-                    artifact_id: artifact.id,
-                    operation: if write_authorized_hold_read {
-                        "manifest_download_hold_read"
-                    } else {
-                        "manifest_download"
-                    },
-                    refused: &refused,
-                },
-            )
-            .await;
-        }
-    };
-
-    build_response(
-        &artifact,
-        &hash,
-        &media_type,
-        Some(stream_blob(stream, DEFAULT_STREAM_CAPACITY)),
+    // 4c. And the same question about this document's OWN bytes.
+    if let Some(refusal) = content_verdict_refusal(
+        ctx,
+        artifact,
+        bytes_verdict.as_ref(),
+        write_authorized_hold_read || write_authorized_existence_probe,
+        refused,
     )
+    .await
+    {
+        return Err(Box::new(refusal));
+    }
+
+    Ok(write_authorized_hold_read)
+}
+
+/// Whether this caller may read a **held** manifest — the push-then-sign
+/// exception (ADR 0039 §10, generalised by ADR 0055).
+///
+/// A caller whose identity holds *granted* Write authority may read a
+/// held MANIFEST — the existence check (`HEAD`) AND the body (`GET`) — so
+/// a held subject image can be signed. Under `provenance_mode: Required`
+/// the subject is held `Quarantined` until a signature arrives, and keyed
+/// `cosign sign` resolves the subject manifest by `GET` before attaching
+/// the signature. Hence no `head` term: the body is the point.
+///
+/// It covers both holds *pending a verdict*. `ScanIndeterminate` is one:
+/// `QuarantineEvent::SupersedeAbsentVerdict` admits it and reaches
+/// `Quarantined`, so a verdict arriving later supersedes the absent one
+/// and the artifact rejoins the ordinary timed hold. The two holds differ
+/// in what is known about the artifact, not in whether the publisher may
+/// finish publishing it — a publisher that could sign an artifact held by
+/// the timed quarantine but not one held for want of a verdict would be
+/// blocked by the same unreachable precondition this exemption exists to
+/// remove.
+///
+/// Asks `HeldVisibility::exemption_covers` rather than spelling the pair
+/// again here: that type carries the hold-read's status set for every
+/// consumer, and a route that re-states it locally is a copy that can
+/// answer a status differently from the rule it is enforcing.
+async fn hold_read_authorized(
+    ctx: &AppContext,
+    repo_key: &str,
+    artifact: &Artifact,
+    actor: Option<&CallerPrincipal>,
+) -> bool {
+    HeldVisibility::exemption_covers(artifact.quarantine_status)
+        && ctx
+            .repository_access_use_case
+            .resolve_granted_write(repo_key, actor)
+            .await
+            .is_ok()
+}
+
+/// Whether this caller may be told that bytes under a **reached** verdict
+/// are already held — the pre-upload existence probe (ADR 0055's
+/// 2026-10-21 amendment D2, as amended 2026-11-11).
+///
+/// `head`-bound, and that bound is the whole difference from
+/// [`hold_read_authorized`]: a hold means "not yet", so serving its
+/// manifest lets the publisher complete a workflow that resolves it,
+/// while a reached verdict is final and no workflow makes it deliverable.
+/// Widening the hold-read to cover it would serve a rejected manifest's
+/// BODY, which the amendment refuses outright. What the probe answers is
+/// "must I still send these bytes?" — the caller already holds them, the
+/// answer leads to no download, and the `GET` on this same route keeps
+/// refusing with its axis for every caller.
+///
+/// A verdict is a statement about the document's BYTES, not about this
+/// row, so the predicate keys on the row's own `Rejected` **or** on a
+/// terminal verdict over those bytes (`bytes_verdict_reached`): the
+/// probe's question does not distinguish them, because the bytes are here
+/// either way, and keying on the row alone would refuse exactly the
+/// clients that ask first.
+async fn existence_probe_authorized(
+    ctx: &AppContext,
+    repo_key: &str,
+    artifact: &Artifact,
+    bytes_verdict_reached: bool,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> bool {
+    head && (matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
+        || bytes_verdict_reached)
+        && ctx
+            .repository_access_use_case
+            .resolve_granted_write(repo_key, actor)
+            .await
+            .is_ok()
+}
+
+/// The terminal verdict standing over this document's OWN bytes,
+/// resolved **only for a `HEAD`**.
+///
+/// A `GET` reaches `ArtifactUseCase::download`, whose own gate is the
+/// authority for every format and whose refusal
+/// `crate::download_refusal` answers in the right envelope, so asking
+/// here as well would put a second catalog read on every served manifest
+/// pull. A `HEAD` reaches neither — which is also what keeps it from
+/// advertising `200` beside a `GET` that answers `403` (see
+/// `crate::content_verdict`).
+///
+/// A question hort could not settle is not an answer in the document's
+/// favour (ADR 0007): the resolution's own fail-closed response comes
+/// back as the error, already logged.
+async fn bytes_verdict_for_head(
+    ctx: &Arc<AppContext>,
+    artifact: &Artifact,
+    head: bool,
+) -> Result<Option<TerminalConstituent>, Box<Response>> {
+    if !head {
+        return Ok(None);
+    }
+    content_verdict::bytes_verdict(ctx, artifact).await
+}
+
+/// Step 4 of [`serve`]: the response this manifest's own quarantine
+/// status owes the caller, or [`None`] when that status admits the read.
+///
+/// A quarantined manifest answers `503` + `Retry-After` via the shared
+/// helper; a terminal verdict refuses with its own envelope — `403
+/// DENIED` naming the client's reference and the rejection axis, or the
+/// `503 UNAVAILABLE` an indeterminate scan answers with — built here
+/// because the subject is route-specific.
+///
+/// Exhaustive match with no wildcard arm, so a future `QuarantineStatus`
+/// variant is a compile error here, not a fall-through 500/200. `None` /
+/// `Released` admit the read; every other arm decides.
+///
+/// Every arm that refuses records the refusal before returning it (see
+/// `crate::refusal`): the served read is audited as an
+/// `ArtifactDownloaded` event on the happy path, so without this the only
+/// reads hort could account for were the ones it granted.
+fn quarantine_status_refusal(
+    ctx: &AppContext,
+    artifact: &Artifact,
+    refused: &RefusedRead<'_>,
+    write_authorized_hold_read: bool,
+    write_authorized_existence_probe: bool,
+) -> Option<Response> {
+    match artifact.quarantine_status {
+        QuarantineStatus::None | QuarantineStatus::Released => None,
+        QuarantineStatus::Quarantined => {
+            if !write_authorized_hold_read {
+                let response = quarantine::check_quarantine(
+                    artifact,
+                    refused.repo_key,
+                    ctx.quarantine_retry_after_floor_secs,
+                );
+                log_refused_read(&response, refused, &RefusalReason::hold(artifact));
+                return Some(response);
+            }
+            // else: ADR 0039 §10 write-authorized hold-read — admit the
+            // read and serve the manifest (HEAD and GET alike). The
+            // `ScanIndeterminate` arm below admits it through the same
+            // predicate.
+            None
+        }
+        QuarantineStatus::Rejected => {
+            if !write_authorized_existence_probe {
+                return Some(rejected_manifest_refusal(artifact, refused));
+            }
+            // else: the `head`-bound existence probe (ADR 0055's
+            // 2026-10-21 amendment D2). It reports that the reference
+            // resolves to bytes already held, so a pusher need not send
+            // them again; it never yields the body, because `serve`'s
+            // step 6 short-circuits every `head` request before the
+            // download and the flag cannot be set without `head`. The
+            // axis is deliberately not derived here — a writer learns
+            // "present", never "rejected".
+            //
+            // The exemption keys on the STATUS and on nothing else. A
+            // `Rejected` row with no `ArtifactRejected` behind it is the
+            // illegal state ADR 0039 D6 names, and it is exactly the
+            // population a pusher collides with, so a predicate that
+            // required a recoverable axis would miss the rows this
+            // exemption exists for.
+            None
+        }
+        QuarantineStatus::ScanIndeterminate => {
+            if !write_authorized_hold_read {
+                // A hold pending a verdict, refused to every caller that
+                // has not established granted Write on this repository —
+                // the same gate and the same predicate the `Quarantined`
+                // arm above applies, because an arriving verdict leads
+                // out of this state too
+                // (`QuarantineEvent::SupersedeAbsentVerdict` reaches
+                // `Quarantined`), so the publisher workflow the exemption
+                // exists for stays reachable here. No `Retry-After`,
+                // which is where the two holds still differ: this one
+                // advertises no deadline, because its exit is an arriving
+                // verdict or an operator, never elapsed time.
+                let response = quarantine::check_scan_indeterminate();
+                log_refused_read(&response, refused, &RefusalReason::ScanIndeterminate);
+                return Some(response);
+            }
+            // else: the same write-authorized hold-read as the
+            // `Quarantined` arm — admit the read and serve, HEAD and GET
+            // alike. Bytes are untouched: a layer blob of this artifact
+            // stays `503` for every caller (`blobs.rs` keeps its
+            // existence probe `HEAD`-only), so what leaves the hold is
+            // the resolution document and nothing else.
+            None
+        }
+    }
+}
+
+/// The refusal a `Rejected` manifest owes a caller the existence probe
+/// does not cover.
+///
+/// Same decision as the blob arm: a caller the read gate admitted would
+/// have received the manifest itself, so the reason it is withheld
+/// reveals strictly less (ADR 0055's 2026-10-12 clarification). The
+/// `MANIFEST_UNKNOWN` 404 this replaces was byte-identical to "no such
+/// tag", which cost the reporter days of distinguishing a blocked image
+/// from a broken registry. A caller the gate refuses never reaches here —
+/// step 1's repository challenge / `NAME_UNKNOWN` (ADR 0021 / 0045) is
+/// unchanged.
+///
+/// Resolvability is NOT what changes. The manifest still never resolves
+/// to bytes, for anyone, publisher included: the hold-read exemption
+/// serves a body held *pending a verdict* and stops short of a verdict
+/// reached, and the probe exemption that admits this arm is `head`-bound.
+/// So every `GET` lands here, whatever the caller's grants. What the
+/// write-granted caller gains is the diagnosis, which they are owed for
+/// the same reason every admitted reader is: they certainly pass the read
+/// gate.
+fn rejected_manifest_refusal(artifact: &Artifact, refused: &RefusedRead<'_>) -> Response {
+    // The axis is a plain field — derived by `ArtifactUseCase` from the
+    // artifact's own `ArtifactRejected` event during the load, because
+    // the `artifacts` projection carries no such column and a format
+    // crate must not read a stream (ADR 0008).
+    let axis = artifact
+        .rejection_reason
+        .as_ref()
+        .map(RejectionReason::wire_kind);
+    if axis.is_none() {
+        // Refuse naming the subject and no axis: never an `unknown`
+        // token, which would make an inconsistency look like a verdict.
+        // `Rejected` with no rejection on the record is the illegal state
+        // ADR 0039 D6 names — the status is a projection, the stream is
+        // the record — and the use-case layer distinguishes "read the
+        // stream, no `ArtifactRejected` there" (`error!`) from "could not
+        // read it" (`warn!`) in its own log.
+        tracing::error!(
+            artifact_id = %artifact.id,
+            reference = %refused.reference,
+            "refusing a Rejected manifest with no rejection axis to report"
+        );
+    }
+    let response = OciError::ArtifactRejected {
+        subject: refused.reference.to_string(),
+        axis,
+    }
+    .into_response();
+    log_refused_read(&response, refused, &RefusalReason::Rejected);
+    response
+}
+
+/// Step 4c of [`serve`]: the refusal a terminal verdict over this
+/// document's OWN bytes owes the caller.
+///
+/// [`constituent_deliverability_refusal`] asked about everything the
+/// manifest *binds*; its own hash is not in its own closure, so a
+/// manifest `Released` under one name and `Rejected` under another — two
+/// name-scoped rows over one digest — was advertised by whichever name
+/// had not been judged. The authoritative refusal is the download gate's,
+/// one fold in the application layer for every format; this is the `HEAD`
+/// answer, which reaches no download, so `bytes_verdict` is `None` for
+/// every `GET` (see [`bytes_verdict_for_head`]) and this returns `None`.
+///
+/// Not asked when a write-authorized exemption is in force
+/// (`write_authorized_exemption`): the hold-read caller's `GET` is served
+/// by `ArtifactUseCase::download_hold_read`, which is not one of the two
+/// gates the fold reaches, so refusing their `HEAD` would make the two
+/// disagree in the opposite direction. The existence probe answers
+/// "present" here exactly as it does on the row's own reached verdict.
+async fn content_verdict_refusal(
+    ctx: &AppContext,
+    artifact: &Artifact,
+    bytes_verdict: Option<&TerminalConstituent>,
+    write_authorized_exemption: bool,
+    refused: &RefusedRead<'_>,
+) -> Option<Response> {
+    let verdict = bytes_verdict?;
+    if write_authorized_exemption {
+        return None;
+    }
+    Some(content_verdict::refusal_for(ctx, artifact, verdict, refused).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1292,32 @@ fn is_manifest_pair_sibling(accept_entry: &str, stored_media_type: &str) -> bool
     )
 }
 
+/// The `406` a stored media-type the request's `Accept` does not admit
+/// earns, built once with both sides of the comparison logged.
+///
+/// Tracing on the 406 branch: logging both sides makes future operator
+/// bug-reports self-describing.
+fn not_acceptable_response(
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+    media_type: String,
+) -> Response {
+    let accept_header = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("<absent>");
+    tracing::warn!(
+        repo_key = %repo_key,
+        name = %name,
+        reference = %reference,
+        stored_media_type = %media_type,
+        request_accept = %accept_header,
+        "OCI manifest accept negotiation failed"
+    );
+    OciError::ManifestNotAcceptable { media_type }.into_response()
+}
 // ---------------------------------------------------------------------------
 // Response builder
 // ---------------------------------------------------------------------------
@@ -1189,6 +1350,72 @@ fn build_response(
     );
     let body = body.unwrap_or_else(Body::empty);
     (StatusCode::OK, headers, body).into_response()
+}
+
+/// Step 6 of [`serve`]: the manifest's bytes, from whichever download the
+/// servability gate's verdict names.
+///
+/// A held manifest served under the write-authorized hold-read exemption
+/// (ADR 0039 §10) streams via `download_hold_read`: the audited
+/// `download` path refuses a held artifact (`is_downloadable()` is
+/// false), so it cannot serve the held subject keyed `cosign sign`
+/// resolves by GET. `download_hold_read` gates on
+/// `HeldVisibility::exemption_covers` too, so the two halves ask one
+/// question rather than agreeing by hand: a status the gate admits is one
+/// that read serves, and a future one is decided in that predicate alone.
+/// An admitted status refused there would arrive here as the
+/// `OciError::Internal` the refusal mapping ends on — a `500` on a read
+/// this route already decided was allowed.
+/// Otherwise (a released / `None` artifact) thread the resolved principal
+/// through the audited `download` for opt-in download-audit attribution
+/// (ADR 0020). No per-handler auth code.
+///
+/// A refusal from either call is answered in the refused status's own
+/// envelope and recorded, rather than reported as a server fault: the row
+/// can turn terminal between the servability gate and the download's own
+/// re-read, and that is a withheld read, not a broken registry. Which
+/// failures are refusals, and why the discrimination is on the error, is
+/// `crate::download_refusal`.
+async fn stream_manifest_body(
+    ctx: &Arc<AppContext>,
+    artifact: &Artifact,
+    hash: &ContentHash,
+    media_type: &str,
+    write_authorized_hold_read: bool,
+    actor: Option<&CallerPrincipal>,
+    refused: &RefusedRead<'_>,
+) -> Response {
+    let download_result = if write_authorized_hold_read {
+        ctx.artifact_use_case.download_hold_read(artifact.id).await
+    } else {
+        ctx.artifact_use_case.download(artifact.id, actor).await
+    };
+    let (_a, stream) = match download_result {
+        Ok(r) => r,
+        Err(e) => {
+            return download_refusal::response_for(
+                ctx,
+                &FailedDownload {
+                    error: &e,
+                    artifact_id: artifact.id,
+                    operation: if write_authorized_hold_read {
+                        "manifest_download_hold_read"
+                    } else {
+                        "manifest_download"
+                    },
+                    refused,
+                },
+            )
+            .await;
+        }
+    };
+
+    build_response(
+        artifact,
+        hash,
+        media_type,
+        Some(stream_blob(stream, DEFAULT_STREAM_CAPACITY)),
+    )
 }
 
 // ---------------------------------------------------------------------------
