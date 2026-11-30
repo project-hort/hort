@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client asking for another name gets that verdict's own refusal (`403` for a
   rejection, `503` without a deadline for an indeterminate scan) instead of the
   bytes (#459).
+- An OCI digest written before 0.18.1 is reachable only under the name of its
+  first push; pulling it under a name that never pushed it answers `404` (#459).
 - A referrer is now listed in the OCI Referrers response under the media type its
   own document declares rather than the one its `PUT` carried; referrers pushed
   before this keep the type recorded for them (#464).

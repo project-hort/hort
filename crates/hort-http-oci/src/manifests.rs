@@ -80,7 +80,6 @@ use hort_domain::entities::mutable_ref::RefTarget;
 use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::{ApiActor, RejectionReason};
-use hort_domain::oci::{legacy_oci_artifact_path, OciArtifactRole};
 use hort_domain::ports::constituent_status::TerminalConstituent;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::types::ContentHash;
@@ -298,12 +297,7 @@ async fn resolve_manifest_artifact(
     let coords = oci_manifest_coords(name, &hash);
     let artifact = match ctx
         .artifact_use_case
-        .find_visible_by_path_with_fallback(
-            repo_key,
-            &coords.path,
-            &legacy_oci_artifact_path(OciArtifactRole::Manifest, &hash),
-            actor,
-        )
+        .find_visible_by_path(repo_key, &coords.path, actor)
         .await
     {
         Ok((_repo, artifact)) => artifact,
@@ -2417,21 +2411,10 @@ async fn finalise_manifest_pull(
     _write_tag: bool,
 ) -> UpstreamManifestPullOutcome {
     let scoped_path = oci_manifest_coords(name, &content_hash).path;
-    let row = match ctx
+    let row = ctx
         .artifact_use_case
         .find_in_repo_by_path(repo.id, &scoped_path)
-        .await
-    {
-        Ok(None) => {
-            ctx.artifact_use_case
-                .find_in_repo_by_path(
-                    repo.id,
-                    &legacy_oci_artifact_path(OciArtifactRole::Manifest, &content_hash),
-                )
-                .await
-        }
-        row => row,
-    };
+        .await;
     match row {
         Ok(Some(artifact)) => UpstreamManifestPullOutcome::Ingested {
             hash: artifact.sha256_checksum.clone(),
@@ -2769,7 +2752,14 @@ mod tests {
     use hort_http_core::context::AppContext;
     use hort_http_core::test_support::build_mock_ctx;
 
+    use crate::coords::oci_blob_coords;
     use crate::test_tracing::{capture_tracing, CapturedEvent};
+
+    /// The OCI name these tests serve under. Named because a manifest's
+    /// identity path carries it: a row seeded under another name is another
+    /// name's row, which is the whole of what
+    /// [`scoped_manifest_digest_get_does_not_cross_names`] asserts.
+    const SERVED_NAME: &str = "library/nginx";
 
     async fn assert_digest_reference_error(raw: &str, expected_code: &str) {
         let response = resolve_digest_reference(raw).expect_err("digest must be refused");
@@ -2949,8 +2939,9 @@ mod tests {
         .into_bytes()
     }
 
-    /// Seed a manifest artifact at `manifests/sha256:<hex>` with content
-    /// in CAS and an optional `oci_media_type` in the metadata row.
+    /// Seed a manifest artifact at `manifests/<name>/sha256:<hex>` under
+    /// [`SERVED_NAME`] with content in CAS and an optional `oci_media_type`
+    /// in the metadata row.
     ///
     /// Accepts eight arguments because the three mock ports plus the
     /// five per-seed knobs (repo, hex, content, media, status) are all
@@ -2970,7 +2961,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("manifests/sha256:{hex}");
+        a.path = oci_manifest_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -3020,15 +3011,6 @@ mod tests {
                 None,
                 QuarantineStatus::None,
             );
-            let legacy = format!("manifests/sha256:{hex}");
-            let mut artifact = h
-                .artifacts
-                .find_by_path(repo_id, &legacy)
-                .await
-                .unwrap()
-                .unwrap();
-            artifact.path = oci_manifest_coords("library/nginx", &hash).path;
-            h.artifacts.insert(artifact);
             seed_tag(&h.refs, repo_id, "other/thing", "v1", &hash);
             let router = manifest_router(h.ctx.clone());
             let same = router
@@ -3062,7 +3044,7 @@ mod tests {
                 other.status(),
                 tag.status(),
                 h.artifacts
-                    .find_by_path(repo_id, &oci_manifest_coords("library/nginx", &hash).path)
+                    .find_by_path(repo_id, &oci_manifest_coords(SERVED_NAME, &hash).path)
                     .await
                     .unwrap()
                     .unwrap()
@@ -3075,7 +3057,7 @@ mod tests {
         assert_eq!(
             stored_path,
             format!(
-                "manifests/library/nginx/sha256:{}",
+                "manifests/{SERVED_NAME}/sha256:{}",
                 hex::encode(sha2::Sha256::digest(b"{}"))
             )
         );
@@ -4975,7 +4957,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash;
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
@@ -5873,12 +5855,12 @@ mod tests {
                 QuarantineStatus::ScanIndeterminate,
             );
             // The layer, seeded the way `blobs.rs` addresses one: a
-            // separate artifact row at `blobs/sha256:<hex>`, held in the
-            // same state as the manifest that names it.
+            // separate artifact row at `blobs/<name>/sha256:<hex>`, held in
+            // the same state as the manifest that names it.
             let layer_hash: ContentHash = layer_hex.parse().unwrap();
             let mut layer = sample_artifact(QuarantineStatus::None);
             layer.repository_id = repo_id;
-            layer.path = format!("blobs/sha256:{layer_hex}");
+            layer.path = oci_blob_coords(SERVED_NAME, &layer_hash).path;
             layer.sha256_checksum = layer_hash.clone();
             layer.size_bytes = layer_body.len() as i64;
             layer.quarantine_status = QuarantineStatus::ScanIndeterminate;
@@ -6282,47 +6264,64 @@ mod tests {
         });
     }
 
+    /// A row from before the name moved into the identity key does not
+    /// satisfy the post-coalesce read: the pull resolves the asked name's own
+    /// path, so it mints that name's row rather than serving one whose
+    /// namespace is unknown.
+    ///
+    /// The second half is the state
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` leaves — the
+    /// same bytes at the name-carrying path, which the read does resolve — so
+    /// the first half cannot be passing because nothing ever resolves.
     #[test]
-    fn legacy_name_free_manifest_row_satisfies_post_coalesce_read() {
+    fn a_name_free_manifest_row_does_not_satisfy_the_post_coalesce_read() {
         use sha2::Digest;
 
         run(async {
             let (ctx, mocks) = build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
             let repo = oci_repo("myrepo");
             mocks.repositories.insert(repo.clone());
-            let hex = hex::encode(sha2::Sha256::digest(b"legacy-manifest"));
+            let name = "dockerhub/library/nginx";
+            let hex = hex::encode(sha2::Sha256::digest(b"name-free-manifest"));
             let hash: ContentHash = hex.parse().unwrap();
-            let legacy_path = format!("manifests/sha256:{hex}");
-            let mut legacy = sample_artifact(QuarantineStatus::None);
-            legacy.repository_id = repo.id;
-            legacy.path = legacy_path.clone();
-            legacy.sha256_checksum = hash.clone();
-            let legacy_id = legacy.id;
-            mocks.artifacts.insert(legacy);
+            let mut name_free = sample_artifact(QuarantineStatus::None);
+            name_free.repository_id = repo.id;
+            name_free.path = format!("manifests/sha256:{hex}");
+            name_free.sha256_checksum = hash.clone();
+            mocks.artifacts.insert(name_free);
 
+            // No CAS bytes for those contents, so the register the miss falls
+            // through to fails its own `storage.exists` gate — which is the
+            // observable proof the read did NOT resolve the name-free row.
             let outcome = finalise_manifest_pull(
                 &ctx,
                 &repo,
-                "dockerhub/library/nginx",
+                name,
                 &format!("sha256:{hex}"),
-                hash,
+                hash.clone(),
                 false,
             )
             .await;
+            assert!(
+                matches!(outcome, UpstreamManifestPullOutcome::Internal),
+                "a path with no name is not this name's row"
+            );
+
+            let mut rewritten = sample_artifact(QuarantineStatus::None);
+            rewritten.repository_id = repo.id;
+            rewritten.path = oci_manifest_coords(name, &hash).path;
+            rewritten.sha256_checksum = hash.clone();
+            let rewritten_id = rewritten.id;
+            mocks.artifacts.insert(rewritten);
+
+            let outcome =
+                finalise_manifest_pull(&ctx, &repo, name, &format!("sha256:{hex}"), hash, false)
+                    .await;
             assert!(matches!(
                 outcome,
                 UpstreamManifestPullOutcome::Ingested { artifact, .. }
-                    if artifact.id == legacy_id && artifact.path == legacy_path
+                    if artifact.id == rewritten_id
             ));
-            assert!(mocks
-                .artifacts
-                .find_by_path(
-                    repo.id,
-                    &format!("manifests/dockerhub/library/nginx/sha256:{hex}")
-                )
-                .await
-                .unwrap()
-                .is_none());
         });
     }
 

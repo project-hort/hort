@@ -263,8 +263,8 @@ use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::oci::{
     declared_media_type, declared_media_type_contradicts_shape, index_child_descriptors,
-    is_childless_image_index, is_image_index, legacy_oci_artifact_path, oci_artifact_path,
-    ManifestBlobRole, OciArtifactRole, DOCKER_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    is_childless_image_index, is_image_index, oci_artifact_path, ManifestBlobRole, OciArtifactRole,
+    DOCKER_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
 };
 use hort_domain::ports::artifact_repository::ArtifactRepository;
 use hort_domain::ports::content_reference_index::ContentReferenceClaim;
@@ -565,9 +565,9 @@ fn child_blob_coords(name: &str, digest: &ContentHash) -> ArtifactCoords {
     }
 }
 
-/// Find this digest held under the requested name and role, or under the
-/// legacy name-free path. A row holding the same bytes at another path is
-/// not this artifact.
+/// Find this digest held under the requested name and role. A row holding the
+/// same bytes at another path is not this artifact — not another name's row,
+/// and not a row from before the name moved into the identity path.
 async fn find_oci_artifact(
     artifacts: &dyn ArtifactRepository,
     repo_id: Uuid,
@@ -575,12 +575,8 @@ async fn find_oci_artifact(
     name: &str,
     digest: &ContentHash,
 ) -> DomainResult<Option<hort_domain::entities::artifact::Artifact>> {
-    let path = oci_artifact_path(role, name, digest);
-    if let Some(artifact) = artifacts.find_by_path(repo_id, &path).await? {
-        return Ok(Some(artifact));
-    }
     artifacts
-        .find_by_path(repo_id, &legacy_oci_artifact_path(role, digest))
+        .find_by_path(repo_id, &oci_artifact_path(role, name, digest))
         .await
 }
 
@@ -2538,7 +2534,7 @@ mod tests {
         // Deliberately NOT seeded on the proxy: any upstream call would be an
         // unseeded-fixture error and the outcome would not be
         // `already_present`.
-        f.artifacts.insert(held_manifest(f.repo.id, &hash, &digest));
+        f.artifacts.insert(held_manifest(f.repo.id, &hash));
 
         let summary = completed(
             f.handler
@@ -2588,43 +2584,6 @@ mod tests {
         );
     }
 
-    /// The scoped path is what every new row carries, so the short-circuit
-    /// has to hold on it directly rather than only through the expand-window
-    /// fallback. Its legacy-shape sibling above cannot show that: the
-    /// fallback answers for a legacy row whatever the scoped lookup does, so
-    /// a defect in the scoped branch of `find_oci_artifact` would be
-    /// invisible there — and the scoped branch is the only one left once the
-    /// contract step removes the fallback.
-    #[tokio::test]
-    async fn run_with_child_already_held_at_the_scoped_path_makes_no_upstream_request() {
-        let f = fixture(OciMembershipEdgesStubBehaviour::Edges(
-            config_and_layer_refs(1),
-        ))
-        .await;
-        let body = image_manifest_body();
-        let hash: ContentHash = sha256_hex(&body).parse().expect("sha");
-        let digest = format!("sha256:{}", hash.as_ref());
-        // Deliberately NOT seeded on the proxy, as in the sibling: any
-        // upstream call would be an unseeded-fixture error.
-        let mut held = held_manifest(f.repo.id, &hash, &digest);
-        held.path = oci_artifact_path(OciArtifactRole::Manifest, "library/nginx", &hash);
-        f.artifacts.insert(held);
-
-        let summary = completed(
-            f.handler
-                .run(&params(f.repo.id, &digest), make_context())
-                .await
-                .expect("Ok"),
-        );
-        assert_eq!(summary["outcome"], "already_present");
-        assert_eq!(
-            summary["membership_edges_written"], 0,
-            "an already-held child writes nothing — no re-mint, no re-anchor"
-        );
-        assert_eq!(f.refs.entry_count(), 0);
-        assert_no_rows_enqueued(&f.jobs);
-    }
-
     /// The presence check is scoped to the TARGET repository: the same
     /// content held elsewhere is a different row with a different anchor
     /// (ADR 0054) and must not suppress the mint here.
@@ -2637,8 +2596,7 @@ mod tests {
         let body = image_manifest_body();
         let hash: ContentHash = sha256_hex(&body).parse().expect("sha");
         let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
-        f.artifacts
-            .insert(held_manifest(Uuid::new_v4(), &hash, &digest));
+        f.artifacts.insert(held_manifest(Uuid::new_v4(), &hash));
 
         let summary = completed(
             f.handler
@@ -2655,7 +2613,7 @@ mod tests {
         let body = image_manifest_body();
         let hash = body_hash(&body);
         let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
-        let mut other = held_manifest(f.repo.id, &hash, &digest);
+        let mut other = held_manifest(f.repo.id, &hash);
         other.path = oci_artifact_path(OciArtifactRole::Manifest, "other/thing", &hash);
         f.artifacts.insert(other);
         let summary = completed(
@@ -4845,8 +4803,7 @@ mod tests {
         // its manifest coords path plus its body in CAS, so the branch reads
         // the body back and re-derives the blob digests as it does in
         // production.
-        f.artifacts
-            .insert(held_manifest(f.repo.id, &child_hash, &digest));
+        f.artifacts.insert(held_manifest(f.repo.id, &child_hash));
         f.storage.insert_content(child_hash.clone(), body.clone());
         seed_blobs(&f.proxy, &[CONFIG_BLOB]);
         f.artifacts.fail_find_by_path_at(
@@ -5014,12 +4971,15 @@ mod tests {
             sha256_checksum: body_hash(body),
             size_bytes: body.len() as i64,
             content_type: "application/octet-stream".into(),
-            ..held_manifest(repo_id, &body_hash(body), &oci_digest_ref(&body_hash(body)))
+            ..held_manifest(repo_id, &body_hash(body))
         }
     }
 
-    /// Synthesise a manifest row already held in `repo_id` at `hash`.
-    fn held_manifest(repo_id: Uuid, hash: &ContentHash, digest: &str) -> Artifact {
+    /// Synthesise a manifest row already held in `repo_id` at `hash`, at the
+    /// identity path the requested name gives it — [`params`]'s
+    /// `requested_name`, because that is the path the local-presence
+    /// short-circuit resolves. A row at any other path is another name's row.
+    fn held_manifest(repo_id: Uuid, hash: &ContentHash) -> Artifact {
         let now = Utc::now();
         Artifact {
             id: Uuid::new_v4(),
@@ -5027,7 +4987,7 @@ mod tests {
             name: "library/nginx".into(),
             name_as_published: "library/nginx".into(),
             version: None,
-            path: format!("manifests/{digest}"),
+            path: oci_artifact_path(OciArtifactRole::Manifest, "library/nginx", hash),
             size_bytes: 0,
             sha256_checksum: hash.clone(),
             sha1_checksum: None,

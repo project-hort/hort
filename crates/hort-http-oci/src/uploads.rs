@@ -41,7 +41,6 @@ use hort_app::use_cases::repository_access::AccessLevel;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::DomainError;
 use hort_domain::events::ApiActor;
-use hort_domain::oci::{legacy_oci_artifact_path, OciArtifactRole};
 use hort_domain::types::ContentHash;
 use hort_formats::oci::OciFormatHandler;
 
@@ -344,9 +343,8 @@ async fn handle_cross_mount(
     if validate_oci_name(src_name).is_err() {
         return initiate().await;
     }
-    // The scoped arm of this lookup is the ONLY thing that scopes the mount
-    // to `src_name`; the legacy arm admits a name-free row whose name is
-    // unknown during the expand window. The lookup reads redundant beside
+    // This lookup is the ONLY thing that scopes the mount to `src_name`. It
+    // reads redundant beside
     // `register_by_hash`'s own gate — which re-checks the terminal status
     // at registration time, so the status half genuinely is checked twice.
     // The NAME half is not: `register_by_hash` resolves
@@ -354,29 +352,18 @@ async fn handle_cross_mount(
     // name-blind, so deleting this as a duplicate silently restores mounting
     // a blob that lives under a different name in the source repository.
     //
-    // For scoped rows, the window between this check and that registration
-    // is therefore name-only, and it costs nothing: passing the `Read`
+    // The window between this check and that registration is therefore
+    // name-only, and it costs nothing: passing the `Read`
     // resolve above grants the caller every name in the source repository,
     // so a mount resolved from a sibling name is one they could have
     // asked for directly
     // — while the anti-laundering refusal is re-evaluated against whatever
     // row registration actually uses.
-    let scoped_path = oci_blob_coords(src_name, &hash).path;
-    let source = match ctx
+    let source_path = oci_blob_coords(src_name, &hash).path;
+    let source = ctx
         .artifact_use_case
-        .find_in_repo_by_path(src_repo.id, &scoped_path)
-        .await
-    {
-        Ok(None) => {
-            ctx.artifact_use_case
-                .find_in_repo_by_path(
-                    src_repo.id,
-                    &legacy_oci_artifact_path(OciArtifactRole::Blob, &hash),
-                )
-                .await
-        }
-        other => other,
-    };
+        .find_in_repo_by_path(src_repo.id, &source_path)
+        .await;
     match source {
         Ok(Some(artifact)) if !artifact.quarantine_status.is_terminal() => {}
         Ok(_) => return initiate().await,
@@ -1934,18 +1921,23 @@ mod tests {
         assert_eq!(artifact_count, 1);
     }
 
+    /// A `from=` whose source blob row carries no name in its identity path —
+    /// a row from before the name moved into the key, which
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` rewrote — does
+    /// not mount. The `from` names a namespace, and a row whose namespace is
+    /// unknown is not a row in it; the mount therefore falls through to an
+    /// ordinary upload, which is the spec's own answer for a source the
+    /// registry will not mount from.
     #[test]
-    fn cross_mount_legacy_name_free_source_answers_201_during_expand_window() {
-        let content = b"legacy mount source".to_vec();
+    fn cross_mount_name_free_source_falls_through() {
+        let content = b"name-free mount source".to_vec();
         let hex = sha256_of(&content);
-        let (status, target_path) = run(async {
+        let (status, body, artifact_count) = run(async {
             let h = harness();
             let src = oci_repo("src-repo");
             let src_id = src.id;
             h.repositories.insert(src);
-            let target = oci_repo("target-repo");
-            let target_id = target.id;
-            h.repositories.insert(target);
+            h.repositories.insert(oci_repo("target-repo"));
             seed_blob_at_path_with_status(
                 &h.artifacts,
                 &h.storage,
@@ -1966,53 +1958,16 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            let target_path = format!("blobs/other/sha256:{hex}");
-            (
-                resp.status(),
-                h.artifacts
-                    .find_by_path(target_id, &target_path)
-                    .await
-                    .unwrap(),
-            )
-        });
-        assert_eq!(status, StatusCode::CREATED);
-        assert!(target_path.is_some());
-    }
-
-    #[test]
-    fn cross_mount_terminal_legacy_name_free_source_falls_through() {
-        let content = b"rejected legacy mount source".to_vec();
-        let hex = sha256_of(&content);
-        let (status, artifact_count) = run(async {
-            let h = harness();
-            let src = oci_repo("src-repo");
-            let src_id = src.id;
-            h.repositories.insert(src);
-            h.repositories.insert(oci_repo("target-repo"));
-            seed_blob_at_path_with_status(
-                &h.artifacts,
-                &h.storage,
-                src_id,
-                &format!("blobs/sha256:{hex}"),
-                &hex,
-                &content,
-                QuarantineStatus::Rejected,
-            );
-
-            let uri = format!(
-                "/v2/target-repo/other/blobs/uploads/?mount=sha256:{hex}&from=src-repo/nginx"
-            );
-            let resp = router()
-                .with_state(h.ctx)
-                .oneshot(with_principal(
-                    HttpRequest::post(&uri).body(Body::empty()).unwrap(),
-                ))
-                .await
-                .unwrap();
-            (resp.status(), h.artifacts.snapshot_all().len())
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap();
+            (status, body, h.artifacts.snapshot_all().len())
         });
         assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(artifact_count, 1);
+        assert!(body.is_empty());
+        assert_eq!(
+            artifact_count, 1,
+            "the source row is the only one: nothing was mounted into the target"
+        );
     }
 
     #[test]

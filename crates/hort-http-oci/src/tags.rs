@@ -353,7 +353,7 @@ mod tests {
         let hash = hash_of(seed);
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("manifests/sha256:{}", hash.as_ref());
+        a.path = format!("manifests/{NAMESPACE}/sha256:{}", hash.as_ref());
         a.sha256_checksum = hash.clone();
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
@@ -384,7 +384,7 @@ mod tests {
         let hash = hash_of(seed);
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{}", hash.as_ref());
+        a.path = format!("blobs/{NAMESPACE}/sha256:{}", hash.as_ref());
         a.sha256_checksum = hash.clone();
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
