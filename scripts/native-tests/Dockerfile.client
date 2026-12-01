@@ -9,11 +9,12 @@
 # The quarantine + scanning scenarios drive `hort-cli admin ...`. It is a
 # pure-HTTP client crate (no DSN / hort-app / sqlx deps — see crates/hort-cli),
 # so this compiles only its own subgraph, not the whole workspace. Built on
-# rust:1.100-slim-trixie (workspace MSRV) so the binary's glibc matches the trixie
-# final stage — the same builder image the server/worker images pin. cargo needs
-# every member's Cargo.toml for workspace resolution, hence `COPY crates`, but
-# only hort-cli's subgraph is compiled.
-FROM rust:1.100-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS cli-builder
+# rust:1.100.1-slim-trixie (the workspace's pinned toolchain) so the binary's
+# glibc matches the trixie final stage — the same builder image, by digest, that
+# the server/worker images pin. cargo needs every member's Cargo.toml for
+# workspace resolution, hence `COPY crates`, but only hort-cli's subgraph is
+# compiled.
+FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS cli-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 # `.cargo/config.toml` declares the `hort-crates` registry that every
@@ -111,8 +112,8 @@ RUN curl -fsSL -o /usr/local/bin/cosign \
 # so the .gitlab/ path resolves.
 COPY .gitlab/ci/cosign-sign.sh /usr/local/bin/hort-cosign-sign.sh
 RUN chmod +x /usr/local/bin/hort-cosign-sign.sh
-# Rust/cargo — copied from the cli-builder stage (rust:1.100-slim-trixie, the
-# workspace's pinned MSRV) instead of a curl-piped rustup install. Docker's
+# Rust/cargo — copied from the cli-builder stage (rust:1.100.1-slim-trixie, the
+# workspace's pinned toolchain) instead of a curl-piped rustup install. Docker's
 # default RUN shell has no `pipefail`, so `curl ... | sh ...` reports success
 # even when the curl leg fails outright (empty stdin, `sh` exits 0) — the
 # toolchain would silently never land while the build stays green. Copying
