@@ -284,12 +284,21 @@ pub const DEFAULT_UPSTREAM_USER_AGENT: &str = hort_config::DEFAULT_USER_AGENT;
 pub const HORT_UPSTREAM_USER_AGENT_ENV: &str = "HORT_UPSTREAM_USER_AGENT";
 
 /// Is `s` usable as an HTTP `User-Agent` header value? reqwest's
-/// `.user_agent()` defers to [`reqwest::header::HeaderValue::from_str`]
-/// (RFC 7230 field-value: visible ASCII `0x20..=0x7e` + HTAB), so an
-/// override that fails this check would make
+/// `.user_agent()` defers to [`reqwest::header::HeaderValue::from_str`], so
+/// an override that fails this check would make
 /// `Client::builder().build()` error and crash boot. Validating with the
 /// **same predicate the sink applies** guarantees "resolver accepts" ⟺
 /// "client build succeeds" — no charset drift between the lint and reqwest.
+///
+/// The admitted set is HTAB (`0x09`) plus visible ASCII (`0x20..=0x7e`) —
+/// RFC 9110 `field-value` without its deprecated `obs-text` range. So the
+/// C0 controls other than HTAB, DEL, **and every non-ASCII character** are
+/// refused: a `char` above `U+007F` is refused as a character, not because
+/// its UTF-8 encoding falls in `0x80..=0xff` (`HeaderValue::from_bytes`
+/// still accepts those same bytes — it is `from_str` that is ASCII-only).
+/// That set is pinned as a set, rather than as examples, by the
+/// `user_agent_header_predicate_admits_exactly_htab_and_visible_ascii`
+/// test below — the one an upstream re-tightening should fail first.
 fn is_valid_user_agent_header(s: &str) -> bool {
     reqwest::header::HeaderValue::from_str(s).is_ok()
 }
@@ -346,7 +355,7 @@ pub fn user_agent_from_env() -> String {
         tracing::warn!(
             env = HORT_UPSTREAM_USER_AGENT_ENV,
             "configured upstream User-Agent is not a valid HTTP header value \
-             (control characters); using the built-in default"
+             (HTAB and visible ASCII 0x20-0x7e only); using the built-in default"
         );
     }
     ua
@@ -370,8 +379,8 @@ pub fn validate_user_agent_override(raw: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "{HORT_UPSTREAM_USER_AGENT_ENV} is not a valid HTTP header value \
-             (it contains control characters); the server would ignore it and \
-             fall back to the built-in default User-Agent"
+             (HTAB and visible ASCII 0x20-0x7e only); the server would ignore \
+             it and fall back to the built-in default User-Agent"
         ))
     }
 }
@@ -4375,17 +4384,72 @@ mod tests {
     }
 
     #[test]
-    fn resolve_user_agent_keeps_non_ascii_override() {
-        // `HeaderValue::from_str` (and therefore reqwest) ACCEPTS obs-text
-        // (bytes >= 0x80), so a non-ASCII override — e.g. an accented
-        // operator contact name — is a valid header value and is kept
-        // verbatim. The validator matches reqwest exactly: it falls back
-        // ONLY when reqwest would crash (control chars), never on a value
-        // reqwest would have sent. No over-restriction, no drift.
+    fn resolve_user_agent_rejects_non_ascii_override_falls_back_and_reports() {
+        // `HeaderValue::from_str` (and therefore reqwest) REFUSES every
+        // non-ASCII character, so a non-ASCII override — e.g. an accented
+        // operator contact name — is not a valid header value. reqwest
+        // would refuse to send it, so the resolver falls back to the
+        // default rather than crashing boot, and reports the fallback so
+        // `user_agent_from_env` can `warn!`: an operator whose umlaut was
+        // dropped learns it from the log instead of from upstream traffic.
         assert_eq!(
             resolve_user_agent(Some("hort/1.0 (Müller GmbH)".into())),
-            "hort/1.0 (Müller GmbH)"
+            DEFAULT_UPSTREAM_USER_AGENT
         );
+        let (ua, rejected) = resolve_user_agent_reporting(Some("hort/1.0 (Müller GmbH)"));
+        assert_eq!(ua, DEFAULT_UPSTREAM_USER_AGENT);
+        assert!(rejected, "a dropped non-ASCII override must be reported");
+    }
+
+    /// The charset rule itself, stated as the set rather than as examples:
+    /// `is_valid_user_agent_header` admits HTAB plus visible ASCII
+    /// `0x20..=0x7e` and nothing else. The predicate delegates to reqwest,
+    /// so the set moves whenever upstream moves it — and several operator-
+    /// facing sites describe the set in prose while the chart's
+    /// `values.schema.json` `userAgent` pattern re-implements it as a
+    /// character class. An upstream re-tightening must therefore fail
+    /// *here*, at the statement of the set that those sites owe their
+    /// wording to, rather than in whichever example tests happen to
+    /// straddle the new boundary.
+    #[test]
+    fn user_agent_header_predicate_admits_exactly_htab_and_visible_ascii() {
+        // Exhaustive over ASCII: membership in {0x09} ∪ [0x20, 0x7e] is the
+        // whole rule, so every boundary (0x00, 0x08, 0x09, 0x0a, 0x1f,
+        // 0x20, 0x21, 0x7e, 0x7f) is covered by construction.
+        for byte in 0x00u8..=0x7f {
+            let c = char::from(byte);
+            let admitted = byte == 0x09 || (0x20..=0x7e).contains(&byte);
+            assert_eq!(
+                is_valid_user_agent_header(&c.to_string()),
+                admitted,
+                "ASCII {byte:#04x} should be {}",
+                if admitted { "admitted" } else { "refused" }
+            );
+        }
+
+        // Above ASCII nothing is admitted. Spelled as characters, because
+        // that is what the predicate refuses: `from_str` is ASCII-only, and
+        // the UTF-8 bytes of these same characters (0x80..=0xff) are still
+        // accepted by `HeaderValue::from_bytes` — so "obs-text is rejected"
+        // is not the rule, "non-ASCII is rejected" is.
+        for c in ['\u{80}', '\u{ff}', 'ü', '€', '\u{a0}', '\u{10ffff}'] {
+            assert!(
+                !is_valid_user_agent_header(&c.to_string()),
+                "non-ASCII {:?} (U+{:04X}) must be refused",
+                c,
+                c as u32
+            );
+        }
+
+        // And the rule composes per character, which is what lets the
+        // chart express it as a character class at all: a string drawn
+        // only from the admitted set is admitted, and one carrying a
+        // single refused character anywhere is refused.
+        assert!(is_valid_user_agent_header(
+            "acme-proxy/2.0 (ops@example.com)"
+        ));
+        assert!(is_valid_user_agent_header("acme\tproxy/2.0"));
+        assert!(!is_valid_user_agent_header("hort/1.0 (Müller GmbH)"));
     }
 
     #[test]
@@ -4404,13 +4468,13 @@ mod tests {
 
     #[test]
     fn validate_user_agent_override_offline_contract() {
-        // The validate-config offline lint: empty / valid / obs-text pass;
-        // a non-empty value with an interior control char fails so a CI
-        // gate catches a silently-inert custom UA.
+        // The validate-config offline lint: empty / valid pass; a non-empty
+        // value with an interior control char OR a non-ASCII character
+        // fails, so a CI gate catches a silently-inert custom UA.
         assert!(validate_user_agent_override("").is_ok());
         assert!(validate_user_agent_override("   ").is_ok());
         assert!(validate_user_agent_override("acme-proxy/2.0 (ops@example.com)").is_ok());
-        assert!(validate_user_agent_override("hort/1.0 (Müller GmbH)").is_ok());
+        assert!(validate_user_agent_override("hort/1.0 (Müller GmbH)").is_err());
         assert!(validate_user_agent_override("acme/1.0\n").is_ok()); // trailing trimmed
         assert!(validate_user_agent_override("bad\nX-Injected: 1").is_err());
         assert!(validate_user_agent_override("x\u{0}y").is_err());

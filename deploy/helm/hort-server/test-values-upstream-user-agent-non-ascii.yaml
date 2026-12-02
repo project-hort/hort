@@ -1,0 +1,37 @@
+# Regression fixture: a non-ASCII `upstream.userAgent` MUST be rejected at
+# `helm template`.
+#
+# The value becomes the outbound User-Agent, which the binary builds through
+# `HeaderValue::from_str` — admitting HTAB plus visible ASCII 0x20-0x7e and
+# nothing else, so an accented contact name is refused. A refused value is
+# not a boot failure: the binary warns and sends its built-in default
+# instead, which makes this the "accepted at apply, inert at runtime" shape
+# — the operator's UA silently never reaches upstream. So the schema pattern
+# has to refuse it here, while the operator is still looking.
+#
+# An umlaut in a company name is the realistic mistake, and it is the exact
+# value that used to pass both chart lint and schema validation while the
+# binary ignored it.
+#
+# `userAgent` is the only key this fixture sets under `upstream`, so the
+# error can only be about this knob. The pattern asserted by the runner is
+# the key name because the rest of the message differs by helm version.
+publicBaseUrl: https://hort.example.com
+
+auth:
+  provider: oidc
+  oidc:
+    issuerUrl: https://idp.example.com/realms/hort
+    audience: hort-server
+
+postgres:
+  app:
+    existingSecret: hort-postgres-app
+  admin:
+    existingSecret: hort-postgres-admin
+
+storage:
+  backend: filesystem
+
+upstream:
+  userAgent: "hort/1.0 (Müller GmbH)"
