@@ -19,7 +19,7 @@ the result instead.
 | sigstore-protobuf-specs-derive | 0.0.1 | Apache-2.0 | https://github.com/sigstore/protobuf-specs |
 | ring | 0.17.14 | Apache-2.0 | https://github.com/briansmith/ring |
 | zopfli | 0.8.3 | Apache-2.0 | https://github.com/zopfli-rs/zopfli |
-| sketches-ddsketch | 0.3.1 | Apache-2.0 | https://github.com/mheffner/rust-sketches-ddsketch |
+| sketches-ddsketch | 0.4.2 | Apache-2.0 | https://github.com/mheffner/rust-sketches-ddsketch |
 | sigstore | 0.15.1 | Apache-2.0 | https://github.com/sigstore/sigstore-rs |
 | prost-derive | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost-types | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
@@ -32,7 +32,7 @@ the result instead.
 | kube-client | 4.2.1 | Apache-2.0 | https://github.com/kube-rs/kube |
 | kube-core | 4.2.1 | Apache-2.0 | https://github.com/kube-rs/kube |
 | kube | 4.2.1 | Apache-2.0 | https://github.com/kube-rs/kube |
-| metrics-exporter-prometheus | 0.18.3 | Apache-2.0 | https://github.com/metrics-rs/metrics |
+| metrics-exporter-prometheus | 0.19.0 | Apache-2.0 | https://github.com/metrics-rs/metrics |
 | pep440_rs | 0.7.3 | Apache-2.0 | https://github.com/konstin/pep440-rs |
 | rpassword | 7.5.5 | Apache-2.0 | https://github.com/conradkleinespel/rpassword |
 | rtoolbox | 0.0.5 | Apache-2.0 | https://github.com/conradkleinespel/rtoolbox |
@@ -191,7 +191,7 @@ the result instead.
 | digest | 0.11.3 | MIT | https://github.com/RustCrypto/traits |
 | blake2 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
 | bytes | 1.12.2 | MIT | https://github.com/tokio-rs/bytes |
-| rand_xoshiro | 0.7.0 | MIT | https://github.com/rust-random/rngs |
+| rand_xoshiro | 0.8.2 | MIT | https://github.com/rust-random/rngs |
 | smallvec | 1.15.1 | MIT | https://github.com/servo/rust-smallvec |
 | ahash | 0.8.12 | MIT | https://github.com/tkaitchuck/ahash |
 | directories | 6.0.0 | MIT | https://github.com/soc/directories-rs |
@@ -270,9 +270,9 @@ the result instead.
 | const-oid | 0.10.3 | MIT | https://github.com/RustCrypto/formats |
 | der | 0.8.1 | MIT | https://github.com/RustCrypto/formats |
 | pkcs8 | 0.11.0 | MIT | https://github.com/RustCrypto/formats |
-| metrics-exporter-prometheus | 0.18.3 | MIT | https://github.com/metrics-rs/metrics |
-| metrics-util | 0.20.4 | MIT | https://github.com/metrics-rs/metrics |
-| metrics | 0.24.6 | MIT | https://github.com/metrics-rs/metrics |
+| metrics-exporter-prometheus | 0.19.0 | MIT | https://github.com/metrics-rs/metrics |
+| metrics-util | 0.21.0 | MIT | https://github.com/metrics-rs/metrics |
+| metrics | 0.25.1 | MIT | https://github.com/metrics-rs/metrics |
 | crypto-common | 0.1.7 | MIT | https://github.com/RustCrypto/traits |
 | pem-rfc7468 | 0.7.0 | MIT | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
 | pkcs1 | 0.7.5 | MIT | https://github.com/RustCrypto/formats/tree/master/pkcs1 |
@@ -467,7 +467,7 @@ the result instead.
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
 | zip | 9.9.0 | MIT | https://github.com/zip-rs/zip2 |
 | typenum | 1.20.0 | MIT | https://github.com/paholg/typenum |
-| endian-type | 0.1.2 | MIT | https://github.com/Lolirofle/endian-type.git |
+| endian-type | 0.2.0 | MIT | https://github.com/Lolirofle/endian-type.git |
 | base64 | 0.22.1 | MIT | https://github.com/marshallpierce/rust-base64 |
 | aho-corasick | 1.1.4 | MIT | https://github.com/BurntSushi/aho-corasick |
 | byteorder | 1.5.0 | MIT | https://github.com/BurntSushi/byteorder |
@@ -483,7 +483,7 @@ the result instead.
 | strsim | 0.11.1 | MIT | https://github.com/rapidfuzz/strsim-rs |
 | raw-cpuid | 11.6.0 | MIT | https://github.com/gz/rust-cpuid |
 | nibble_vec | 0.1.0 | MIT | https://github.com/michaelsproul/rust_nibble_vec |
-| radix_trie | 0.2.1 | MIT | https://github.com/michaelsproul/rust_radix_trie |
+| radix_trie | 0.3.1 | MIT | https://github.com/michaelsproul/rust_radix_trie |
 | shlex | 2.0.1 | MIT | https://github.com/comex/rust-shlex |
 | security-framework-sys | 2.17.0 | MIT | https://github.com/kornelski/rust-security-framework |
 | security-framework | 3.7.0 | MIT | https://github.com/kornelski/rust-security-framework |
@@ -507,7 +507,6 @@ the result instead.
 | compression-codecs | 0.4.38 | MIT | https://github.com/Nullus157/async-compression |
 | compression-core | 0.4.32 | MIT | https://github.com/Nullus157/async-compression |
 | bstr | 1.12.1 | MIT | https://github.com/BurntSushi/bstr |
-| crossbeam-epoch | 0.9.20 | MIT | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-queue | 0.3.12 | MIT | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-utils | 0.8.21 | MIT | https://github.com/crossbeam-rs/crossbeam |
 | base64 | 0.23.1 | MIT | https://github.com/marshallpierce/rust-base64 |
@@ -1871,7 +1870,7 @@ Repository: https://github.com/zopfli-rs/zopfli
 
 ```
 
-### sketches-ddsketch 0.3.1 — Apache-2.0
+### sketches-ddsketch 0.4.2 — Apache-2.0
 
 Repository: https://github.com/mheffner/rust-sketches-ddsketch
 
@@ -3691,7 +3690,7 @@ limitations under the License.
 
 ```
 
-### metrics-exporter-prometheus 0.18.3 — Apache-2.0
+### metrics-exporter-prometheus 0.19.0 — Apache-2.0
 
 Repository: https://github.com/metrics-rs/metrics
 
@@ -9234,7 +9233,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### rand_xoshiro 0.7.0 — MIT
+### rand_xoshiro 0.8.2 — MIT
 
 Repository: https://github.com/rust-random/rngs
 
@@ -11818,7 +11817,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### metrics-exporter-prometheus 0.18.3 — MIT
+### metrics-exporter-prometheus 0.19.0 — MIT
 
 Repository: https://github.com/metrics-rs/metrics
 
@@ -11845,7 +11844,7 @@ SOFTWARE.
 
 ```
 
-### metrics-util 0.20.4 — MIT
+### metrics-util 0.21.0 — MIT
 
 Repository: https://github.com/metrics-rs/metrics
 
@@ -11872,7 +11871,7 @@ SOFTWARE.
 
 ```
 
-### metrics 0.24.6 — MIT
+### metrics 0.25.1 — MIT
 
 Repository: https://github.com/metrics-rs/metrics
 
@@ -17533,7 +17532,7 @@ SOFTWARE.
 
 ```
 
-### endian-type 0.1.2 — MIT
+### endian-type 0.2.0 — MIT
 
 Repository: https://github.com/Lolirofle/endian-type.git
 
@@ -17999,7 +17998,7 @@ THE SOFTWARE.
 
 ```
 
-### radix_trie 0.2.1 — MIT
+### radix_trie 0.3.1 — MIT
 
 Repository: https://github.com/michaelsproul/rust_radix_trie
 
@@ -18699,41 +18698,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-
-```
-
-### crossbeam-epoch 0.9.20 — MIT
-
-Repository: https://github.com/crossbeam-rs/crossbeam
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2019 The Crossbeam Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ```
 

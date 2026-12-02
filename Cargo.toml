@@ -384,9 +384,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
 
 # Metrics
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
-metrics-util = "0.20"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
+metrics-util = "0.21"
 
 # Error handling
 thiserror = "2.0"
