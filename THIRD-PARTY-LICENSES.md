@@ -173,7 +173,7 @@ the result instead.
 | reqwest | 0.13.5 | MIT | https://github.com/seanmonstar/reqwest |
 | md-5 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
 | sha1 | 0.11.0 | MIT | https://github.com/RustCrypto/hashes |
-| sha2 | 0.11.2 | MIT | https://github.com/RustCrypto/hashes |
+| sha2 | 0.11.3 | MIT | https://github.com/RustCrypto/hashes |
 | digest | 0.10.7 | MIT | https://github.com/RustCrypto/traits |
 | hmac | 0.12.1 | MIT | https://github.com/RustCrypto/MACs |
 | hmac | 0.13.0 | MIT | https://github.com/RustCrypto/MACs |
@@ -8645,7 +8645,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### sha2 0.11.2 — MIT
+### sha2 0.11.3 — MIT
 
 Repository: https://github.com/RustCrypto/hashes
 
