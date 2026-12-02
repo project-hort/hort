@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A non-ASCII `HORT_UPSTREAM_USER_AGENT` / `upstream.userAgent` (an accented
+  contact name, say) is no longer accepted: the built-in default User-Agent is
+  used instead, and the chart now rejects such a value at install time (#20).
+
 - An OCI manifest is now served under the media type its own body declares
   rather than the `Content-Type` it was pushed or pulled under, and a manifest
   whose declared type contradicts its own shape is refused; a client whose

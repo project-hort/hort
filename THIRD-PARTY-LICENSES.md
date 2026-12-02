@@ -184,7 +184,7 @@ the result instead.
 | arc-swap | 1.9.5 | MIT | https://github.com/vorner/arc-swap |
 | bytes-utils | 0.1.4 | MIT | https://github.com/vorner/bytes-utils |
 | h2 | 0.4.16 | MIT | https://github.com/hyperium/h2 |
-| http | 1.5.0 | MIT | https://github.com/hyperium/http |
+| http | 1.6.0 | MIT | https://github.com/hyperium/http |
 | tokio-rustls | 0.26.4 | MIT | https://github.com/rustls/tokio-rustls |
 | signal-hook-registry | 1.4.8 | MIT | https://github.com/vorner/signal-hook |
 | cookie-factory | 0.3.2 | MIT | https://github.com/rust-bakery/cookie-factory |
@@ -9004,7 +9004,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### http 1.5.0 — MIT
+### http 1.6.0 — MIT
 
 Repository: https://github.com/hyperium/http
 

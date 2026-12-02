@@ -38,7 +38,9 @@
 //! - `HORT_UPSTREAM_USER_AGENT` — **optional** outbound User-Agent
 //!   override. Unset/empty ⇒ the server's built-in default (never a
 //!   failure). When set to a value that is **not a valid HTTP header
-//!   value** (control characters), the server silently falls back to the
+//!   value** (HTAB and visible ASCII `0x20..=0x7e` only, so a control
+//!   character *or* any non-ASCII character such as an accented letter
+//!   disqualifies it), the server silently falls back to the
 //!   default at boot — so this command lints it as a **warning** (exit 0
 //!   by default, exit 1 under `--strict`) via the same predicate the
 //!   runtime applies (`hort_adapters_upstream_http::validate_user_agent_override`),
@@ -1469,9 +1471,10 @@ spec:
         assert_eq!(code_str(code), exit(1), "invalid UA under --strict → 1");
     }
 
-    /// A VALID `HORT_UPSTREAM_USER_AGENT` override (incl. obs-text / empty)
-    /// is NOT flagged — exit 0 even under `--strict` on an otherwise-clean
-    /// tree. Proves a legitimate operator UA does not trip the gate.
+    /// A VALID `HORT_UPSTREAM_USER_AGENT` override (visible ASCII, or
+    /// empty/unset) is NOT flagged — exit 0 even under `--strict` on an
+    /// otherwise-clean tree. Proves a legitimate operator UA does not trip
+    /// the gate.
     #[test]
     fn validate_tree_valid_user_agent_is_not_flagged_even_under_strict() {
         let dir = TempDir::new().unwrap();

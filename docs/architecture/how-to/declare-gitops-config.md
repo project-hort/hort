@@ -1782,7 +1782,7 @@ no positional `<dir>` and no config-input flag; the command reads two
 |---|---|---|
 | `HORT_CONFIG_DIR` | the gitops tree to validate (the exact var `serve` reads at boot) | **exit 2** |
 | `HORT_STORAGE_BACKEND` | the storage backend **kind** (`filesystem` \| `s3`), used by the per-repo storage-backend check. **Kind only** — never the S3 bucket / endpoint / credentials, so **no secrets in CI**. **No `filesystem` default** (unlike `serve`): the offline check must not *guess* the backend. | **exit 2** |
-| `HORT_UPSTREAM_USER_AGENT` *(optional)* | the outbound User-Agent override for pull-through fetches. Unset/empty ⇒ the binary's built-in default (no finding). A non-empty value that is **not a valid HTTP header value** (control characters) is linted as a **warning** — the server would silently fall back to the default at boot, so CI surfaces the silently-inert override. | **warning** (exit 1 only under `--strict`) |
+| `HORT_UPSTREAM_USER_AGENT` *(optional)* | the outbound User-Agent override for pull-through fetches. Unset/empty ⇒ the binary's built-in default (no finding). A non-empty value that is **not a valid HTTP header value** — HTAB and visible ASCII `0x20..=0x7e` only, so a control character *or* any non-ASCII character such as an accented contact name disqualifies it — is linted as a **warning**: the server would silently fall back to the default at boot, so CI surfaces the silently-inert override. | **warning** (exit 1 only under `--strict`) |
 
 The only flag is `--strict` (a CI **behaviour** toggle — warnings become
 failures; config inputs stay env-only). `validate-config` reads **no**
