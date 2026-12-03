@@ -374,9 +374,8 @@ const CLEAR_CAPACITY_WAIT_SQL: &str = "UPDATE public.jobs SET\n\
 /// The per-band, per-kind queue-service sample behind
 /// [`JobsRepository::queue_sample_by_band`].
 ///
-/// One pass over `public.jobs` answering five questions per group,
-/// which is why it is one statement with `FILTER` aggregates rather
-/// than three reads: the facts have to describe the same instant, or a
+/// One statement answering five questions per group, which is why it is
+/// not three reads: the facts have to describe the same instant, or a
 /// class could read as "nothing waiting" and "never served" from two
 /// different moments and be reported as neither.
 ///
@@ -402,15 +401,18 @@ const CLEAR_CAPACITY_WAIT_SQL: &str = "UPDATE public.jobs SET\n\
 /// one instant and keeps the coarse answer from disagreeing with the
 /// fine ones.
 ///
-/// Every kind present in the band gets a group, whether or not any
-/// worker has a handler registered for it. That is deliberate and is
-/// the same reason `eligible_pending_by_kind` is unfiltered: a kind
-/// nothing claims is the case the observation most needs to report.
+/// Every kind the five aggregates have a fact about gets a group,
+/// whether or not any worker has a handler registered for it — the
+/// statement filters on no kind at all. That is deliberate and is the
+/// same reason `eligible_pending_by_kind` is unfiltered: a kind nothing
+/// claims is the case the observation most needs to report. (Which
+/// rows count as a fact is below, under *Why it reads two row sets and
+/// not the table*.)
 ///
 /// # Shape
 ///
 /// `unnest(...) WITH ORDINALITY` + `LEFT JOIN` is what keeps every band
-/// in the answer: a band with no rows at all still produces exactly one
+/// in the answer: a band with nothing in it still produces exactly one
 /// group, with a NULL `kind`, zero counts and NULL timestamps — and a
 /// NULL `kind` can only arise that way, because `jobs.kind` is `NOT
 /// NULL`, so it is the unambiguous marker of an empty band. `band.ord`
@@ -419,8 +421,108 @@ const CLEAR_CAPACITY_WAIT_SQL: &str = "UPDATE public.jobs SET\n\
 /// position. The bounds arrive as two `smallint[]` binds — the band is
 /// two numbers here and nothing more, exactly as in
 /// [`CLAIM_PENDING_BY_KINDS_SQL`] (ADR 0066 D6: the class vocabulary
-/// does not travel to SQL, and `j.kind` is grouped on, never compared
-/// against anything).
+/// does not travel to SQL, and `j.kind` is grouped on and used as this
+/// statement's own scan cursor, never compared against anything a
+/// classification would supply).
+///
+/// **The band list is the driving side and the status narrowing is
+/// nowhere near it.** Spelling the narrowing as a `WHERE` on the joined
+/// table would remove the band rows themselves: with one `pending` row
+/// in the table, two of three bands would produce no group at all,
+/// which the reader reports as `DomainError::Invariant` rather than as
+/// a quiet class. Everything the sample reads is narrowed *before* the
+/// join instead, inside `slice`, and the join stays a `LEFT JOIN`
+/// against the full band list.
+///
+/// # Why it reads two row sets and not the table
+///
+/// `jobs` is a seven-day retention window, so its size is a week of
+/// throughput, and the four live aggregates are about a handful of rows
+/// at any instant. Joining the band list straight onto the table made
+/// Postgres materialise every retained row and replay the lot once per
+/// band — the cost of observing the queue tracked *production*, which
+/// is the opposite of what the question needs. So the statement reads
+/// exactly the rows its aggregates read, and nothing else:
+///
+/// - **`slice`'s first branch — the live rows.** `status = 'pending' OR
+///   status = 'running'`, spelled as an `OR` of two equalities and
+///   deliberately **not** as `status IN (...)`. Each branch then
+///   implies one existing partial index's own predicate
+///   (`jobs_claim_idx WHERE status = 'pending'`,
+///   `jobs_abandoned_lease_idx WHERE status = 'running'`), which is
+///   what a partial index requires before the planner may use it at
+///   all, so the two combine under a `BitmapOr` and the read is bounded
+///   by the live rows. An `IN (...)` list becomes one
+///   `= ANY(array)` qual, which implies neither predicate, and the plan
+///   falls back to a scan of the whole table. The two `FILTER`s below
+///   are each a subset of this branch, so narrowing to it changes no
+///   count.
+/// - **`served` — one row per (kind, priority) slice that has ever
+///   completed, carrying that slice's newest `completed_at`.** This is
+///   the only aggregate that needs the history, and it is a recursive
+///   **skip scan**: the anchor takes the first entry of
+///   `jobs_completed_service_idx` (migration 048, `(kind, priority,
+///   completed_at DESC NULLS LAST) WHERE status = 'completed'`), and
+///   each step asks the index for the first entry past the
+///   `(kind, priority)` it last saw. Because the index orders
+///   `completed_at` descending within a slice, that first entry *is*
+///   the slice's newest completion, so each step is one index descent
+///   and the whole branch costs one descent per slice rather than one
+///   read per retained row. `NULLS LAST` in both the index and the
+///   `ORDER BY` is correctness and not taste: `DESC` alone puts NULLs
+///   first, and a `completed` row with a NULL `completed_at` would then
+///   be read as its slice's newest completion where `max()` ignores it.
+///
+/// Two properties of that recursion are worth naming, because both rest
+/// on something outside the statement:
+///
+/// - **It terminates, and quickly.** Each step selects an entry
+///   *strictly* past the cursor it was handed, so the cursor advances
+///   every step; the recursion runs for as many steps as there are
+///   slices and then finds nothing. `jobs.kind` has a `CHECK`ed
+///   vocabulary and `jobs.priority` a `CHECK`ed range, so that count
+///   has a small ceiling whatever the table holds — and both columns
+///   are `NOT NULL` (migration 009), which is what makes the cursor
+///   comparison total. A NULL on either side would make `>` answer
+///   NULL, and the recursion would stop at that slice with every later
+///   one unreported.
+/// - **The descents are still one instant.** A recursive CTE is part of
+///   one statement and so runs under one snapshot, which is what keeps
+///   the "not three reads" argument at the top of this comment true of
+///   a branch that touches the index many times.
+///
+/// The two row sets are `UNION ALL`ed rather than joined because they answer
+/// disjoint halves of the projection, and the live branch projects
+/// `NULL::timestamptz` for `completed_at` on purpose: the outer `max`
+/// is then over the served branch by construction, so it cannot be
+/// re-armed by a live row that happens to carry a `completed_at`.
+/// `MATERIALIZED` is what keeps the band list's replay landing on this
+/// small result instead of re-running both reads once per band.
+///
+/// Measured on a 14-slice corpus of 600 000 retained rows: joining the
+/// band list straight onto the table plans at `cost=79272.63` and
+/// spills its tuplestore to temp files; the shape above plans at
+/// `cost=76.92`, `Heap Fetches: 0`, reading one index entry per slice.
+/// **The statement and migration 048 are one change, not two.** The
+/// index alone leaves the old statement exactly where it was
+/// (`cost=79272.63` — nothing in it can use the index), and this
+/// statement without the index is a *regression* (`cost=2020198.01`):
+/// every descent degrades to a scan, and there are as many descents as
+/// slices. So neither half is separable, and the plan both halves
+/// produce is pinned in
+/// `tests/migration_048_jobs_completed_service_index.rs` against this
+/// very `const`.
+///
+/// **A (band, kind) with neither a live row nor a completion produces
+/// no group**, where joining the whole table produced an all-zero one.
+/// Today that is a kind whose every row is `failed`. All five
+/// aggregates are at their identity for such a group, so it carries no
+/// fact: the verdict over it is `ClassService::Idle` (nothing waiting,
+/// and `evaluate_class_service` does not read `last_served_at` at all
+/// when nothing waits), and both consumers already synthesise exactly
+/// that sample for a kind they do not find — `hort-server`'s gauge loop
+/// walks its own kind list with `unwrap_or(&quiet)`, and the worker's
+/// per-kind pass only logs a finding for a starved kind.
 ///
 /// The three predicates, each of which is a different question:
 ///
@@ -439,39 +541,91 @@ const CLEAR_CAPACITY_WAIT_SQL: &str = "UPDATE public.jobs SET\n\
 ///   re-arm this one. Unbounded on purpose: `NULL` then means "no row
 ///   of this kind and class has ever completed" rather than "none
 ///   completed inside some window a reader would also have to know
-///   about".
-const QUEUE_SAMPLE_BY_BAND_SQL: &str = "SELECT band.ord AS ord,\n\
-                     j.kind AS kind,\n\
-                     count(j.id) FILTER (\n\
-                         WHERE j.status = 'pending'\n\
-                           AND (j.locked_until IS NULL OR j.locked_until < now())\n\
+///   about". A `completed_at > now() - interval` would be the cheap way
+///   to bound it and it is the wrong one — it converts "never served"
+///   into "not served lately", and `jobs-row-retention-sweep` retains
+///   the newest `completed` row per kind precisely so this signal
+///   survives the retention horizon.
+///
+/// `pub` for the same reason
+/// [`crate::constituent_status::STRONGEST_TERMINAL_CONSTITUENT_SQL`]
+/// is: the plan test
+/// (`tests/migration_048_jobs_completed_service_index.rs`) `EXPLAIN`s
+/// exactly this text, so the plan it proves is the plan the sampler
+/// runs — a re-typed copy would be a second definition, free to drift
+/// into a different plan from the one the two sampler processes take
+/// every minute.
+pub const QUEUE_SAMPLE_BY_BAND_SQL: &str =
+    "WITH RECURSIVE served(kind, priority, completed_at) AS (\n\
+                          (SELECT j.kind, j.priority, j.completed_at\n\
+                             FROM public.jobs j\n\
+                            WHERE j.status = 'completed'\n\
+                            ORDER BY j.kind, j.priority, j.completed_at DESC NULLS LAST\n\
+                            LIMIT 1)\n\
+                          UNION ALL\n\
+                          SELECT probe.kind, probe.priority, probe.completed_at\n\
+                            FROM served,\n\
+                                 LATERAL (\n\
+                                     SELECT j.kind, j.priority, j.completed_at\n\
+                                       FROM public.jobs j\n\
+                                      WHERE j.status = 'completed'\n\
+                                        AND (j.kind, j.priority)\n\
+                                            > (served.kind, served.priority)\n\
+                                      ORDER BY j.kind, j.priority,\n\
+                                               j.completed_at DESC NULLS LAST\n\
+                                      LIMIT 1\n\
+                                 ) AS probe\n\
+                      ),\n\
+                      slice AS MATERIALIZED (\n\
+                          SELECT j.kind AS kind,\n\
+                                 j.priority AS priority,\n\
+                                 j.status AS status,\n\
+                                 j.created_at AS created_at,\n\
+                                 j.locked_until AS locked_until,\n\
+                                 j.capacity_waiting_since AS capacity_waiting_since,\n\
+                                 NULL::timestamptz AS completed_at\n\
+                            FROM public.jobs j\n\
+                           WHERE j.status = 'pending' OR j.status = 'running'\n\
+                           UNION ALL\n\
+                          SELECT served.kind,\n\
+                                 served.priority,\n\
+                                 NULL::text,\n\
+                                 NULL::timestamptz,\n\
+                                 NULL::timestamptz,\n\
+                                 NULL::timestamptz,\n\
+                                 served.completed_at\n\
+                            FROM served\n\
+                      )\n\
+                 SELECT band.ord AS ord,\n\
+                     s.kind AS kind,\n\
+                     count(*) FILTER (\n\
+                         WHERE s.status = 'pending'\n\
+                           AND (s.locked_until IS NULL OR s.locked_until < now())\n\
                      ) AS pending_eligible,\n\
-                     min(j.created_at) FILTER (\n\
-                         WHERE j.status = 'pending'\n\
-                           AND (j.locked_until IS NULL OR j.locked_until < now())\n\
+                     min(s.created_at) FILTER (\n\
+                         WHERE s.status = 'pending'\n\
+                           AND (s.locked_until IS NULL OR s.locked_until < now())\n\
                      ) AS oldest_pending_at,\n\
-                     count(j.id) FILTER (\n\
-                         WHERE j.status = 'running'\n\
-                           AND j.capacity_waiting_since IS NOT NULL\n\
-                           AND j.locked_until IS NOT NULL\n\
-                           AND j.locked_until > now()\n\
+                     count(*) FILTER (\n\
+                         WHERE s.status = 'running'\n\
+                           AND s.capacity_waiting_since IS NOT NULL\n\
+                           AND s.locked_until IS NOT NULL\n\
+                           AND s.locked_until > now()\n\
                      ) AS awaiting_capacity,\n\
-                     min(j.capacity_waiting_since) FILTER (\n\
-                         WHERE j.status = 'running'\n\
-                           AND j.capacity_waiting_since IS NOT NULL\n\
-                           AND j.locked_until IS NOT NULL\n\
-                           AND j.locked_until > now()\n\
+                     min(s.capacity_waiting_since) FILTER (\n\
+                         WHERE s.status = 'running'\n\
+                           AND s.capacity_waiting_since IS NOT NULL\n\
+                           AND s.locked_until IS NOT NULL\n\
+                           AND s.locked_until > now()\n\
                      ) AS oldest_capacity_wait_at,\n\
-                     max(j.completed_at) FILTER (\n\
-                         WHERE j.status = 'completed'\n\
-                     ) AS last_served_at\n\
+                     max(s.completed_at) AS last_served_at\n\
                  FROM unnest($1::smallint[], $2::smallint[])\n\
                       WITH ORDINALITY AS band(lowest, highest, ord)\n\
-                 LEFT JOIN public.jobs j\n\
-                      ON j.priority >= band.lowest\n\
-                     AND j.priority <= band.highest\n\
-                 GROUP BY band.ord, j.kind\n\
-                 ORDER BY band.ord, j.kind";
+                 LEFT JOIN slice s\n\
+                      ON s.priority >= band.lowest\n\
+                     AND s.priority <= band.highest\n\
+                 GROUP BY band.ord, s.kind\n\
+                 ORDER BY band.ord, s.kind";
 
 /// Build the statement behind one of the three result writes
 /// ([`JobsRepository::mark_completed`], [`JobsRepository::reschedule`],
@@ -1920,9 +2074,10 @@ impl JobsRepository for PgJobsRepository {
                 answered[index] = true;
                 // `jobs.kind` is NOT NULL (migration 009), so a NULL
                 // here is the `LEFT JOIN`'s own no-match row and means
-                // the band held no rows at all. It carries zero counts
-                // and NULL timestamps, so there is nothing to record —
-                // the band's empty observation is already in place.
+                // the band held nothing the five aggregates read. It
+                // carries zero counts and NULL timestamps, so there is
+                // nothing to record — the band's empty observation is
+                // already in place.
                 let Some(kind) = row
                     .try_get::<Option<String>, _>("kind")
                     .map_err(|e| invariant(&e))?
@@ -1949,9 +2104,10 @@ impl JobsRepository for PgJobsRepository {
                 });
             }
             // Unreachable from the statement as written — `WITH
-            // ORDINALITY` + `LEFT JOIN` + `GROUP BY band.ord, j.kind`
+            // ORDINALITY` + `LEFT JOIN` + `GROUP BY band.ord, s.kind`
             // answer with at least one group per band whether or not
-            // any row falls in it, which
+            // any row falls in it, and the statement narrows the rows
+            // it reads before that join rather than on it, which
             // `queue_sample_by_band_sql_answers_once_per_band` pins —
             // so this is the same kind of defence as the unmappable
             // claimed row above: an invariant stated where it is
@@ -2489,35 +2645,125 @@ mod tests {
         );
     }
 
-    /// The per-band sample answers once per band, for every band, and
-    /// asks the three questions the verdict needs.
+    /// The sample answers once per band, for every band, asks the five
+    /// questions the verdict needs, and reaches each of them through the
+    /// rows that question is about.
     ///
-    /// The `LEFT JOIN` is the load-bearing half: an inner join would
-    /// drop a band with no rows at all, and the result would then be
-    /// shorter than the band list — so every class after the empty one
-    /// would be labelled with its neighbour's facts.
+    /// Three properties, and the first two are the ones a reshaping of
+    /// this statement can quietly lose:
+    ///
+    /// 1. **The band list drives and nothing narrows it.** An inner join
+    ///    — or the status narrowing spelled as a `WHERE` out here rather
+    ///    than inside `slice` — drops a band with no rows of its own,
+    ///    the result is then shorter than the band list, and every class
+    ///    after the empty one is labelled with its neighbour's facts.
+    ///    With one `pending` row in the table that is two bands of
+    ///    three, i.e. a `DomainError::Invariant` on almost every tick.
+    /// 2. **The live half is an `OR` of two equalities.** That spelling
+    ///    is what makes each branch imply one existing partial index's
+    ///    own predicate, which a partial index requires before the
+    ///    planner may use it; one `IN (...)` list is a single
+    ///    `= ANY(array)` qual that implies neither, and the read becomes
+    ///    a scan of a week of retained rows.
+    /// 3. **The service half stays unbounded and keeps its own
+    ///    narrowing.** `status = 'completed'` where the rows are read,
+    ///    no time cutoff anywhere, and the newest-first ordering that
+    ///    makes one index descent per slice answer `max(completed_at)`.
     #[test]
     fn queue_sample_by_band_sql_answers_once_per_band() {
         let sql = QUEUE_SAMPLE_BY_BAND_SQL;
         for token in [
             "unnest($1::smallint[], $2::smallint[])",
             "WITH ORDINALITY AS band(lowest, highest, ord)",
-            "LEFT JOIN public.jobs j",
-            "ON j.priority >= band.lowest",
-            "AND j.priority <= band.highest",
-            "j.kind AS kind",
-            "GROUP BY band.ord, j.kind",
-            "ORDER BY band.ord, j.kind",
+            "LEFT JOIN slice s",
+            "ON s.priority >= band.lowest",
+            "AND s.priority <= band.highest",
+            "s.kind AS kind",
+            "GROUP BY band.ord, s.kind",
+            "ORDER BY band.ord, s.kind",
         ] {
             assert!(
                 sql.contains(token),
                 "queue_sample_by_band SQL missing {token:?}"
             );
         }
+        // (1) Nothing between the band list and the answer narrows the
+        // driving side. Every row the statement reads is narrowed
+        // *before* the join, inside `slice`, so the outer query — from
+        // the band list to the `ORDER BY` — carries no `WHERE` at all.
+        // A `WHERE` here would remove band rows rather than rows of
+        // `jobs`, which is the difference between a degraded metric and
+        // one that errors on nearly every tick.
+        let (_ctes, driving) = sql
+            .split_once("FROM unnest(")
+            .expect("the band list is the statement's own FROM");
+        assert!(
+            !driving.contains("WHERE"),
+            "the band list is the driving side: a `WHERE` out here removes band rows, not \
+             `jobs` rows, and a band that produces no group is a class the reader cannot \
+             tell apart from a quiet one:\n{sql}"
+        );
+        assert_eq!(
+            sql.matches("LEFT JOIN").count(),
+            1,
+            "one join against the band list, and it is the outer one:\n{sql}"
+        );
+        // (2) The live half, spelled as the planner needs it.
+        assert!(
+            sql.contains("WHERE j.status = 'pending' OR j.status = 'running'"),
+            "the live rows are reached through an `OR` of two equalities — the spelling \
+             each of `jobs_claim_idx` and `jobs_abandoned_lease_idx` needs before the \
+             planner may use it:\n{sql}"
+        );
+        assert!(
+            !sql.contains("status IN ("),
+            "an `IN (...)` list is one `= ANY(array)` qual, which implies neither partial \
+             index's predicate, and the live half becomes a scan of the whole table:\n{sql}"
+        );
+        // And the outer `max` is over the served branch by
+        // construction, not by a `FILTER` it could lose: the live branch
+        // projects a NULL into that column.
+        assert!(
+            sql.contains("NULL::timestamptz AS completed_at"),
+            "the live branch must project NULL for `completed_at`, or a live row carrying \
+             one would re-arm the service fact:\n{sql}"
+        );
+        // (3) The service half: its own narrowing, newest-first within a
+        // slice, and one descent per step.
+        assert!(
+            sql.contains("WHERE j.status = 'completed'"),
+            "the service fact reads completed rows and says so where it reads them — a \
+             partial index whose predicate does not match the query's is not usable for \
+             that query at all:\n{sql}"
+        );
+        assert_eq!(
+            sql.matches("j.completed_at DESC NULLS LAST").count(),
+            2,
+            "both the anchor and the step order newest-first within a slice, and \
+             `NULLS LAST` is what keeps a NULL `completed_at` from reading as the newest \
+             completion where `max()` ignores it:\n{sql}"
+        );
+        assert!(
+            sql.contains("(j.kind, j.priority)")
+                && sql.contains("> (served.kind, served.priority)"),
+            "each step asks the index for the first entry past the slice it last saw — \
+             that cursor is what makes the cost one descent per slice instead of one read \
+             per retained row:\n{sql}"
+        );
+        assert_eq!(
+            sql.matches("LIMIT 1").count(),
+            2,
+            "one row per step, or the step stops being a descent:\n{sql}"
+        );
+        assert!(
+            sql.contains("slice AS MATERIALIZED"),
+            "the band list replays `slice`; materialising it is what keeps that replay off \
+             the two reads behind it:\n{sql}"
+        );
         // The pending half mirrors the claim's own eligibility.
         assert!(
-            sql.contains("WHERE j.status = 'pending'")
-                && sql.contains("AND (j.locked_until IS NULL OR j.locked_until < now())"),
+            sql.contains("WHERE s.status = 'pending'")
+                && sql.contains("AND (s.locked_until IS NULL OR s.locked_until < now())"),
             "the pending count must mirror the claim's eligibility predicate:\n{sql}"
         );
         // The capacity half requires a LIVE lease. Without it, a row
@@ -2525,17 +2771,27 @@ mod tests {
         // abandoned-lease sweep gets to it — a different defect wearing
         // this one's label.
         assert!(
-            sql.contains("AND j.capacity_waiting_since IS NOT NULL")
-                && sql.contains("AND j.locked_until > now()"),
+            sql.contains("AND s.capacity_waiting_since IS NOT NULL")
+                && sql.contains("AND s.locked_until > now()"),
             "a row awaiting capacity is one a LIVE worker holds:\n{sql}"
         );
         // And the service half is the newest completion, unbounded, so
         // `NULL` means "never" rather than "not inside some window".
+        // `jobs-row-retention-sweep` retains the newest completed row
+        // per kind so that answer survives the retention horizon; a
+        // cutoff here would convert "never served" into "not served
+        // lately" and spend that retention on nothing.
         assert!(
-            sql.contains("max(j.completed_at) FILTER (")
-                && sql.contains("WHERE j.status = 'completed'"),
-            "the service fact is the newest completed row in the band:\n{sql}"
+            sql.contains("max(s.completed_at) AS last_served_at"),
+            "the service fact is the newest completion in the slice:\n{sql}"
         );
+        for cutoff in ["interval", "now() -", "age(", "current_timestamp -"] {
+            assert!(
+                !sql.contains(cutoff),
+                "`{cutoff}` would bound the service fact in time, and \"never served\" and \
+                 \"not served lately\" are different facts:\n{sql}"
+            );
+        }
         // The statement must not learn what a class is — the bands are
         // two numbers (ADR 0066 D6, `task_class_is_single_sourced`).
         //
@@ -2543,12 +2799,12 @@ mod tests {
         // may not appear here at all. `kind` is a different case and the
         // distinction is the one that guard draws itself: a literal may
         // *project* a column and may not *decide* from it. Grouping by
-        // `j.kind` decides nothing — it splits the band's rows by a
-        // column whose values the statement never compares against
-        // anything — and it is what makes the sample answer at the
-        // granularity the permits are allocated at. So what is
-        // forbidden is a `kind`-valued **predicate**, which is the shape
-        // a copy of the class mapping would take.
+        // `j.kind` decides nothing, and neither does the skip scan's
+        // cursor — it compares the column against a value this statement
+        // read out of that same column one step earlier, never against
+        // anything a classification would supply. So what is forbidden
+        // is a `kind`-valued **predicate**, which is the shape a copy of
+        // the class mapping would take.
         assert!(
             !sql.contains("trigger_source"),
             "the sample keys on the priority band alone; a trigger-source predicate here \
@@ -2575,6 +2831,11 @@ mod tests {
             "now())AS",
             "ordinality AS band(lowest, highest, ord)LEFT",
             "band.ordORDER",
+            "completed'ORDER",
+            "LASTLIMIT",
+            "LIMIT 1)UNION",
+            "served)SELECT",
+            "'running'UNION",
         ] {
             assert!(
                 !sql.contains(pat),
@@ -3954,6 +4215,17 @@ mod tests {
         highest: 19,
     };
 
+    /// A third, disjoint band. Three is the number the production
+    /// callers pass (`class_bands()` is one band per `TaskTier`), and it
+    /// is also the smallest number at which "the band list drives the
+    /// join" has more than one way to be wrong: with three bands and one
+    /// live row, two bands have to come back answered out of something
+    /// other than a live row.
+    const TEST_BAND_C: PriorityBand = PriorityBand {
+        lowest: 20,
+        highest: 29,
+    };
+
     /// A claim-eligible pending row: no lock, `created_at` in the past.
     async fn seed_pending_row(pool: &PgPool, kind: &str, priority: i16, age_secs: i32) -> Uuid {
         sqlx::query_scalar(
@@ -4022,6 +4294,47 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed completed jobs row")
+    }
+
+    /// A `completed` row carrying no `completed_at`.
+    ///
+    /// Nothing in the tree writes one — `mark_completed` is the only
+    /// writer of the column and sets `now()` — but no CHECK forbids it
+    /// either, and the service fact is read out of the index's ordering
+    /// rather than out of `max()`, so what the ordering does with a NULL
+    /// is part of the answer's correctness.
+    async fn seed_completed_row_without_completion_time(
+        pool: &PgPool,
+        kind: &str,
+        priority: i16,
+    ) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO public.jobs \
+               (kind, params, priority, trigger_source, status, created_at, updated_at) \
+             VALUES ($1, '{}'::jsonb, $2, 'cron', 'completed', now(), now()) \
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(priority)
+        .fetch_one(pool)
+        .await
+        .expect("seed completed jobs row with no completion time")
+    }
+
+    /// A `failed` row — terminal, and never completed.
+    async fn seed_failed_row(pool: &PgPool, kind: &str, priority: i16) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO public.jobs \
+               (kind, params, priority, trigger_source, status, created_at, updated_at, \
+                last_error) \
+             VALUES ($1, '{}'::jsonb, $2, 'cron', 'failed', now(), now(), 'seeded failure') \
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(priority)
+        .fetch_one(pool)
+        .await
+        .expect("seed failed jobs row")
     }
 
     /// **The constellation this grouping exists for.** One kind queued
@@ -4143,6 +4456,186 @@ mod tests {
             Some(1),
             "the seeded row is in its own band and nowhere else: {:?}",
             bands[1]
+        );
+    }
+
+    /// **The constellation a `WHERE` on the joined table would break.**
+    /// Three disjoint bands, exactly one live row in the whole table,
+    /// and history in a different band — which is the shape a running
+    /// deployment is in nearly all the time.
+    ///
+    /// The four live aggregates are about `pending`/`running` rows and
+    /// the statement narrows to them, but it narrows *before* the join
+    /// and not on it. Narrowing on the join — `WHERE s.status IN
+    /// (...)` out beside the band list — removes the band rows
+    /// themselves, so two of these three bands would produce no group,
+    /// `answered` would stay false for them, and the reader would
+    /// return `DomainError::Invariant` instead of an observation. That
+    /// is a hard failure of the metric on almost every tick, not a
+    /// degradation of it, which is why it gets a case of its own
+    /// alongside the all-empty one above.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn queue_sample_by_band_answers_for_a_band_whose_rows_are_all_history() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo = PgJobsRepository::new(pool.clone());
+        // The only live row in the table, in band B.
+        seed_pending_row(&pool, "scan", TEST_BAND_B.lowest, 40).await;
+        // Band A holds history and nothing live; band C holds nothing.
+        seed_completed_row(&pool, "prefetch", TEST_BAND_A.lowest, 90).await;
+
+        let bands = repo
+            .queue_sample_by_band(&[TEST_BAND_A, TEST_BAND_B, TEST_BAND_C])
+            .await
+            .expect("every band is answered for, including one with no live row at all");
+        assert_eq!(bands.len(), 3, "three bands in, three observations out");
+
+        let served = bands[0]
+            .kind("prefetch")
+            .expect("a band whose only rows are completed still reports that kind");
+        assert_eq!(
+            (served.pending_eligible, served.awaiting_capacity),
+            (0, 0),
+            "nothing of this band is waiting: {served:?}"
+        );
+        assert!(
+            served.last_served_at.is_some(),
+            "and the service fact is the reason the band is in the answer at all: {served:?}"
+        );
+        assert_eq!(
+            bands[1].kind("scan").map(|s| s.pending_eligible),
+            Some(1),
+            "the live row is in its own band: {:?}",
+            bands[1]
+        );
+        assert!(
+            bands[2].kinds.is_empty(),
+            "the band with neither live rows nor history has no kind rows: {:?}",
+            bands[2]
+        );
+
+        // And the verdict every band produces is the one the facts
+        // support, which is what makes "answered" worth insisting on.
+        use hort_domain::policy::evaluate_class_service;
+        let now = Utc::now();
+        let threshold = Duration::from_secs(300);
+        for (index, observation) in bands.iter().enumerate() {
+            let verdict = evaluate_class_service(&observation.class_wide(), now, threshold);
+            assert!(
+                !verdict.is_starved(),
+                "band {index} has either nothing waiting or a fresh waiter: {verdict:?}"
+            );
+        }
+    }
+
+    /// A kind whose every row is terminal-but-never-completed carries no
+    /// fact, and the statement no longer invents a group for it.
+    ///
+    /// All five aggregates are at their identity over such a group —
+    /// zero waiting, no completion — so the verdict over it is
+    /// `ClassService::Idle`, and `evaluate_class_service` does not read
+    /// `last_served_at` at all when nothing waits. Both consumers
+    /// already synthesise exactly that sample for a kind they do not
+    /// find: `hort-server`'s gauge loop walks its own kind list with
+    /// `unwrap_or(&quiet)`, and the worker's per-kind pass logs only for
+    /// a starved kind. So the group's absence is the same signal its
+    /// presence was, and the statement gets to read only the rows its
+    /// aggregates are about.
+    ///
+    /// The band it is in is still answered for — through the empty-band
+    /// row, which is the case above.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn queue_sample_by_band_omits_a_kind_with_no_live_row_and_no_completion() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo = PgJobsRepository::new(pool.clone());
+        seed_failed_row(&pool, "noop", TEST_BAND_A.lowest).await;
+        seed_pending_row(&pool, "scan", TEST_BAND_A.lowest, 10).await;
+
+        let bands = repo
+            .queue_sample_by_band(&[TEST_BAND_A])
+            .await
+            .expect("queue_sample_by_band");
+        assert!(
+            bands[0].kind("noop").is_none(),
+            "a kind with neither a live row nor a completion carries no fact: {:?}",
+            bands[0]
+        );
+        assert_eq!(
+            bands[0].kind("scan").map(|s| s.pending_eligible),
+            Some(1),
+            "and the kind beside it is unaffected: {:?}",
+            bands[0]
+        );
+        // The verdict the consumers reach for the omitted kind is the
+        // one the all-zero group used to produce, which is the whole
+        // reason the group is safe to leave out.
+        use hort_domain::policy::{evaluate_class_service, ClassService};
+        assert!(matches!(
+            evaluate_class_service(
+                &QueueServiceSample::default(),
+                Utc::now(),
+                Duration::from_secs(300),
+            ),
+            ClassService::Idle
+        ));
+    }
+
+    /// The service fact is the newest **non-NULL** completion of the
+    /// slice, which is what `max(completed_at)` means.
+    ///
+    /// The statement reaches it by asking the index for the first entry
+    /// of each slice rather than by aggregating the slice, so the
+    /// ordering inside the slice *is* the aggregate. `DESC` alone sorts
+    /// NULLs first in Postgres, so without `NULLS LAST` in both the
+    /// index and the `ORDER BY` a `completed` row carrying no
+    /// `completed_at` would be read as its slice's newest completion —
+    /// reported as "never served" while real completions sat behind it,
+    /// and a starvation warning for a class being served.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn queue_sample_by_band_ignores_a_completed_row_with_no_completion_time() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo = PgJobsRepository::new(pool.clone());
+        let newest = seed_completed_row(&pool, "scan", TEST_BAND_A.lowest, 30).await;
+        seed_completed_row(&pool, "scan", TEST_BAND_A.lowest, 600).await;
+        seed_completed_row_without_completion_time(&pool, "scan", TEST_BAND_A.lowest).await;
+
+        let bands = repo
+            .queue_sample_by_band(&[TEST_BAND_A])
+            .await
+            .expect("queue_sample_by_band");
+        let scan = bands[0].kind("scan").expect("the scan rows are grouped");
+        let expected: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT completed_at FROM public.jobs WHERE id = $1")
+                .bind(newest)
+                .fetch_one(&pool)
+                .await
+                .expect("read the seeded completion");
+        assert_eq!(
+            scan.last_served_at, expected,
+            "the newest real completion, not the row that carries none: {scan:?}"
+        );
+
+        // And a slice whose ONLY completed row carries no completion
+        // time reports "never", exactly as `max()` over it would.
+        seed_completed_row_without_completion_time(&pool, "noop", TEST_BAND_A.lowest).await;
+        let bands = repo
+            .queue_sample_by_band(&[TEST_BAND_A])
+            .await
+            .expect("queue_sample_by_band");
+        let noop = bands[0]
+            .kind("noop")
+            .expect("the slice is still in the answer");
+        assert_eq!(
+            noop.last_served_at, None,
+            "no completion time anywhere in the slice is no completion: {noop:?}"
         );
     }
 
