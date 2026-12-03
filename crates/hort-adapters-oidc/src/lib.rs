@@ -1344,7 +1344,9 @@ FtBmFfStik03XAfEPVCRWBMc
         let mut header = Header::new(alg);
         header.kid = Some(kid.into());
         let key = match alg {
-            Algorithm::HS256 => EncodingKey::from_secret(pem.as_bytes()),
+            Algorithm::HS256 => {
+                EncodingKey::from_secret(pem.as_bytes()).expect("non-empty hmac secret")
+            }
             _ => EncodingKey::from_rsa_pem(pem.as_bytes()).expect("valid rsa pem"),
         };
         encode(&header, claims, &key).expect("signing succeeds")
@@ -1926,7 +1928,7 @@ FtBmFfStik03XAfEPVCRWBMc
         let token = encode(
             &header,
             &claims,
-            &EncodingKey::from_secret(b"pretend-this-matches"),
+            &EncodingKey::from_secret(b"pretend-this-matches").expect("non-empty hmac secret"),
         )
         .unwrap();
 
@@ -1956,7 +1958,7 @@ FtBmFfStik03XAfEPVCRWBMc
         let token = encode(
             &header,
             &claims,
-            &EncodingKey::from_secret(b"shared-secret"),
+            &EncodingKey::from_secret(b"shared-secret").expect("non-empty hmac secret"),
         )
         .unwrap();
 
@@ -2006,7 +2008,7 @@ FtBmFfStik03XAfEPVCRWBMc
         let token = encode(
             &header,
             &claims,
-            &EncodingKey::from_secret(b"any-shared-secret"),
+            &EncodingKey::from_secret(b"any-shared-secret").expect("non-empty hmac secret"),
         )
         .expect("hs256 sign succeeds");
 
