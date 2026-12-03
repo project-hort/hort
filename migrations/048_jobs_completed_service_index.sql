@@ -1,0 +1,83 @@
+-- Migration 048 — index for the per-(class, kind) last-served read.
+--
+-- The per-class queue-service sample answers five questions per
+-- (priority band, kind): how much claim-eligible work is pending, how
+-- long the oldest of it has waited, how much is queued behind a run
+-- permit, how long the oldest of those has waited, and — the fifth —
+-- when anything of that slice last completed. Four of the five read
+-- `pending`/`running` rows, which is a handful of rows at any instant.
+-- The fifth is the only one that reads the history, and it is the
+-- reason the sample used to cost what a week of throughput costs:
+-- `jobs` is a seven-day retention window, so a scan of it grows with
+-- production while the question stays the size of the queue.
+--
+-- ## Why it needs an index of its own
+--
+-- No index on `public.jobs` covered `status = 'completed'` or
+-- `completed_at`. The eight that existed key other columns
+-- (`artifact_id`, `target_key`, `idempotency_key`, `locked_until`,
+-- `params->>'artifact_id'`) or are partial on `pending`/`running` —
+-- i.e. partial on the states the overwhelming majority of rows are
+-- *not* in. So every reader of "when did this slice last complete"
+-- sequentially scanned the whole table, and the sample read it once per
+-- band on top of that.
+--
+-- `(kind, priority, completed_at DESC NULLS LAST)` is the key, and all
+-- three columns are load-bearing:
+--
+--   * `kind` leads because the service guarantee is enforced per kind
+--     (ADR 0066 D5) and because the per-kind sibling read
+--     (`JobsRepository::last_completed_at_by_kind`, `kind = $1 AND
+--     status = 'completed'`) can then bound itself to one kind's
+--     entries instead of scanning the table.
+--   * `priority` follows because the sample groups per *(band, kind)*
+--     and a kind's rows carry several ordinals — `scan` alone spans all
+--     three bands — so a key on `kind` alone cannot separate one
+--     band's newest completion from another's.
+--   * `completed_at DESC NULLS LAST` makes the newest completion of a
+--     (kind, priority) slice the FIRST entry in that slice's index
+--     range, so the sample reaches it with one descent per slice rather
+--     than by aggregating over the slice. `NULLS LAST` is correctness,
+--     not taste: `DESC` alone sorts NULLs first, and a `completed` row
+--     with a NULL `completed_at` would then be read as the slice's
+--     newest completion where `max()` ignores it.
+--
+-- Index-only: the sample selects exactly these three columns, so the
+-- scan takes no heap visit at all.
+--
+-- ## The predicate matches the query's, exactly
+--
+-- `WHERE (status = 'completed')` is the read's own row filter. A
+-- partial index whose predicate does not match the query's is not
+-- usable for that query at all, so this is correctness of the plan
+-- rather than a refinement of it — and the whole point is to exclude
+-- the states the four live aggregates read, which reach their own rows
+-- through `jobs_claim_idx` and `jobs_abandoned_lease_idx`.
+--
+-- ## What it costs the writer
+--
+-- `jobs` is the task queue, not an archive: it turns over roughly a
+-- day's production every day, so a write cost here is paid constantly
+-- and has to be stated rather than assumed. It is one leaf insertion
+-- per job, at the single transition that makes the row `completed` — an
+-- enqueue writes a `pending` row the predicate excludes, the claim
+-- moves it to `running`, which the predicate also excludes, and the row
+-- enters this index once and never updates in it again. `status`
+-- already appears in the predicate of six existing indexes on this
+-- table, so a status transition is already not a HOT update and this
+-- index adds no new non-HOT write.
+--
+-- The build runs in the boot migration hook and cannot use
+-- `CONCURRENTLY` (sqlx runs migrations inside a transaction), so it
+-- takes one index build over the retained rows; no operator action
+-- follows from it.
+--
+-- ## Additive
+--
+-- A non-unique index on three pre-existing columns takes nothing away
+-- from any writer and narrows no column's write contract, so it is an
+-- expansion and owes `CONTRACTIONS.toml` no entry.
+
+CREATE INDEX IF NOT EXISTS jobs_completed_service_idx
+    ON public.jobs USING btree (kind, priority, completed_at DESC NULLS LAST)
+    WHERE (status = 'completed');

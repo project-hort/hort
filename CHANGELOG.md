@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The per-class queue-depth sampler no longer reads the job history on every
+  sample, so its cost tracks the queue rather than throughput (#466).
+
 - Digest lookups on the serving path — the download gate, the bulk curator
   reads and the tag-write lock — no longer scan a whole repository, so their
   cost tracks the answer rather than the repository's size (#465).
