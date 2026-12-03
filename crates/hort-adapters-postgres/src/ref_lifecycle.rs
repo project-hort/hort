@@ -161,7 +161,17 @@ async fn lock_target_artifacts(conn: &mut sqlx::PgConnection, r: &MutableRef) ->
                    -- about to act on unlocked on this side.
                      FROM artifacts a
                     WHERE a.repository_id = $1
-                      AND a.checksum_sha256 = $2
+                      -- `$2::character(64)` keeps the cast off the
+                      -- column, which is what lets an index on
+                      -- `checksum_sha256` bound this scan. The parameter
+                      -- is bound as a `&str` and so arrives as `text`;
+                      -- uncast, the comparison reads
+                      -- `(a.checksum_sha256)::text = $2` and the lock
+                      -- scans every live row of the repository to find
+                      -- the one it means to pin — while holding
+                      -- `FOR SHARE`, so the cost is contention on a tag
+                      -- write and not only latency.
+                      AND a.checksum_sha256 = $2::character(64)
                       FOR SHARE"#,
             )
             .bind(r.repository_id)

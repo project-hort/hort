@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Digest lookups on the serving path — the download gate, the bulk curator
+  reads and the tag-write lock — no longer scan a whole repository, so their
+  cost tracks the answer rather than the repository's size (#465).
+
 - A conforming OCI image index that binds no children (`manifests: []`) is no
   longer refused on a hosted `PUT`; it was already accepted through the
   pull-through (#464).
