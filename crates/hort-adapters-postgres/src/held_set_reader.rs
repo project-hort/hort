@@ -181,6 +181,26 @@ const CANDIDATES_CTE: &str = r#"
     -- in-own-right.
     LEFT JOIN content_references cr
            ON cr.repository_id = a.repository_id
+          -- UNCAST-COMPARISON: both operands are stored, indexed columns
+          -- of different types, so there is no side the cast is free on.
+          -- `content_references.target_content_hash` is `text` and
+          -- `artifacts.checksum_sha256` is `character(64)`, so Postgres
+          -- casts the `artifacts` column and a
+          -- `(repository_id, target_content_hash)`-leading index on
+          -- `content_references` still keys the join — measured, an
+          -- index-only scan on `idx_content_references_target_kind`.
+          -- That is the index this plan needs, because `artifacts` is
+          -- the driving side (its own quarantine-status, liveness and
+          -- window predicates select the rows) and `content_references`
+          -- is the looked-up side. Spelling
+          -- `cr.target_content_hash::character(64)` here would move the
+          -- cast onto the *indexed* column of the looked-up table and
+          -- take that index away: measured, the nested loop over
+          -- `idx_content_references_target_kind` becomes a hash join over
+          -- a full sequential scan of `content_references`, and no
+          -- planner setting recovers an index path. Making the two
+          -- columns agree is a schema change under expand/contract
+          -- (ADR 0030), not a cast.
           AND cr.target_content_hash = a.checksum_sha256
     WHERE a.quarantine_status = $4
       -- A soft-deleted artifact is not in the repository's served

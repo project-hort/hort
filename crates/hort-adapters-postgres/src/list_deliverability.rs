@@ -62,6 +62,51 @@
 //! and [`crate::constituent_status`], the same rewrite for the same
 //! reason). Do not "simplify" any of them back.
 //!
+//! # Why `closure.member` is NOT cast to `character(64)`, and what that costs
+//!
+//! `member` is the column both comparisons against
+//! `artifacts.checksum_sha256` go through — the descent's
+//! `parent.checksum_sha256 = cl.member` and the verdict's
+//! `a.checksum_sha256 = cl.member`. The column is `character(64)` and
+//! `member` is `text`, so Postgres puts its implicit cast on the
+//! **column** — `(parent.checksum_sha256)::text = cl.member` — whose
+//! operator is `texteq` from `text_ops` while both indexes on
+//! `checksum_sha256` are `bpchar_ops`. Neither is usable. The descent
+//! therefore hash-joins the repository's whole live slice at every
+//! recursion level and the verdict hashes it once more, so this
+//! statement's cost grows with the repository rather than with the
+//! candidate list. Measured on a 20-repository × 4,000-artifact corpus
+//! for a single candidate: `cost=40958.65` as it stands, against
+//! `cost=1122.39` with `member` cast, where the descent becomes an index
+//! scan keyed on `(repository_id, checksum_sha256)`.
+//!
+//! That is a real cost and it is still the right trade, because the cast
+//! would not be answer-preserving here. `member`'s recursive source is
+//! `content_references.target_content_hash`, which is `text` with **no
+//! length constraint** — unlike every hash this statement's `$2` carries,
+//! whose values are [`ContentHash`] and so exactly 64 lowercase hex
+//! characters. An explicit `::character(64)` on an over-long value
+//! **truncates it silently**: a 65-character edge becomes an exact match
+//! on a different artifact's checksum, so a manifest is withheld from a
+//! listing because some unrelated artifact was rejected. That is a wrong
+//! answer bought with a faster plan, and
+//! `an_overlong_edge_hash_does_not_match_a_terminal_artifact` is the test
+//! that holds the line. Casting only the anchor branch buys nothing: the
+//! `UNION` resolves `member`'s type from both branches, and an uncast
+//! recursive branch makes it `text` again.
+//!
+//! Recovering the plan needs the *column's* write contract tightened —
+//! a length `CHECK` on `target_content_hash`, or narrowing it to
+//! `character(64)` — which is a schema change under expand/contract
+//! (ADR 0030) and a separate decision from this statement's shape. Until
+//! then the comparisons carry `-- UNCAST-COMPARISON:` with that reason,
+//! which is what
+//! `crates/hort-app/tests/checksum_comparisons_are_cast.rs` requires of a
+//! comparison that cannot take the cast. Contrast
+//! [`crate::constituent_status`], whose `wanted` CTE casts freely: every
+//! value reaching it comes from a [`ContentHash`] parameter and never
+//! from a stored column.
+//!
 //! # Why the statement spells out no status
 //!
 //! The terminal vocabulary is bound from
@@ -197,6 +242,19 @@ const NON_DELIVERABLE_IN_SQL: &str = r#"
           FROM unnest($4::text[]) AS t(status)
     ),
     closure AS (
+        -- UNCAST-COMPARISON: `member` stays `text`, so both comparisons
+        -- against `artifacts.checksum_sha256` below cast the column and
+        -- cannot use an index on it. The alternative is worse than slow:
+        -- `member`'s recursive source is
+        -- `content_references.target_content_hash`, which is `text` with
+        -- no length constraint, and an explicit `::character(64)` on an
+        -- over-long value TRUNCATES it silently — a 65-character edge
+        -- becomes an exact match on a different artifact's checksum, so a
+        -- deliverable manifest is withheld on the strength of an
+        -- unrelated artifact's verdict. Casting the anchor alone does
+        -- not help: the `UNION` resolves `member` from both branches,
+        -- and an uncast recursive branch makes it `text` again. Pinned by
+        -- `an_overlong_edge_hash_does_not_match_a_terminal_artifact`.
         SELECT c.content_hash AS candidate, c.content_hash AS member
           FROM candidates c
         UNION
