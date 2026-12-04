@@ -594,7 +594,8 @@ rpassword = "7"
 # tool) shares one resolved version. `default-features = false` here is
 # required so individual consumers can opt back in via `features = [...]`;
 # the v1 consumer (`hort-notifier-nats`) selects `jetstream` +
-# `server_2_10` + `ring`.
+# `server_2_10` + `aws-lc-rs` (the workspace-standard rustls crypto
+# provider).
 async-nats = { version = "0.53", default-features = false }
 
 # RustSec-maintained CVSS v3.x vector parser/scorer. Consumers:

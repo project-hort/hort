@@ -301,20 +301,27 @@ fn build_nats_root_store(anchors: &ExtraTrustAnchors) -> DomainResult<RootCertSt
 
 /// Build the augmented `rustls::ClientConfig` for the extra-CA NATS path.
 ///
-/// The crypto provider is pinned to **ring** explicitly via
-/// `builder_with_provider` rather than the version-implicit `builder()`.
-/// This crate's async-nats `ring` feature selects `tokio-rustls/ring`,
-/// while `hort-adapters-upstream-http` installs `aws_lc_rs` as the
-/// *process-global* default provider. The version-implicit
-/// `ClientConfig::builder()` would resolve against whatever global
-/// default happens to be installed (a cross-crate ordering hazard);
-/// passing the ring provider explicitly makes this path self-contained
-/// and matches the crypto backend async-nats itself uses for the
-/// handshake.
+/// The crypto provider is **`aws_lc_rs`** — the workspace-standard
+/// rustls backend (`hort-adapters-upstream-http`, `-oidc`,
+/// `-provenance-sigstore`, and sqlx via `tls-rustls-aws-lc-rs` all
+/// select it, and the first of those installs it as the process-global
+/// default) — and it is passed explicitly via `builder_with_provider`
+/// rather than taken from the version-implicit `builder()`.
+///
+/// Both halves are load-bearing. Naming the same provider as the rest of
+/// the workspace keeps one process to one crypto backend, so the cipher
+/// suites and key exchange on the NATS leg are the ones every other TLS
+/// surface negotiates. Passing it explicitly keeps the negotiated
+/// backend independent of *which* global default was installed first:
+/// `ClientConfig::builder()` resolves against whatever is installed at
+/// the time of the call, which makes it an ordering question between
+/// crates. The provider named here is also the one async-nats itself
+/// compiled with (`aws-lc-rs` feature in this crate's manifest), so the
+/// explicit config and the client's own handshake machinery agree.
 fn build_nats_rustls_config(anchors: &ExtraTrustAnchors) -> DomainResult<ClientConfig> {
     let roots = build_nats_root_store(anchors)?;
     let config = ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| DomainError::Invariant(format!("nats_connect:rustls provider/versions: {e}")))?
@@ -884,8 +891,10 @@ mod tests {
         let cfg = build_nats_rustls_config(&anchors).expect("client config builds");
         // A `ClientConfig` built for client-auth-none always has an
         // empty client-auth cert resolver; the meaningful assertion is
-        // that construction succeeded with the ring provider (no
-        // global-default-provider dependency / panic).
+        // that construction succeeded with the explicitly-passed
+        // `aws_lc_rs` provider (no global-default-provider dependency /
+        // panic). `tests/tls_handshake.rs` takes the same config through
+        // a real handshake.
         let _ = cfg;
     }
 

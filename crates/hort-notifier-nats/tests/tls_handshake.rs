@@ -1,0 +1,285 @@
+//! Real TLS handshake over the production `tls://` connect path.
+//!
+//! Every other test in this crate stops short of a handshake: the inline
+//! suite asserts that trust anchors *parse* into a `RootCertStore`, and
+//! `tests/jetstream_publish.rs` needs an operator-provided broker on a
+//! plain `nats://` URL. So nothing in the tree executed the code path an
+//! operator with a `tls://` broker runs, and the crypto provider that
+//! path negotiates with was unobserved.
+//!
+//! This suite closes that: it stands up a loopback listener that speaks
+//! just enough of the NATS protocol to reach the TLS upgrade (cleartext
+//! `INFO` with `tls_required`, then the handshake, then `PONG` for the
+//! client's `CONNECT`/`PING`), hands `NatsNotifier::connect` an rcgen CA
+//! through `ExtraTrustAnchors`, and asserts the connect succeeds — our
+//! `rustls::ClientConfig`, async-nats' plumbing, a verified certificate
+//! chain, in-process and with no env-var opt-in.
+//!
+//! The counter-assertion is what makes the positive case mean anything:
+//! the same handshake against a server whose CA is *not* in the bundle
+//! must fail certificate verification (`UnknownIssuer`), not time out and
+//! not fail to connect. Without it the test could not tell a verified
+//! handshake from a listener that accepted anything.
+//!
+//! Scope, stated honestly: this covers the **extra-CA** path
+//! (`NatsTls::Custom`), which is the one that names its crypto provider
+//! explicitly. The no-extra-CA path is a plain `async_nats::connect` whose
+//! provider comes from this crate's async-nats feature selection; a
+//! self-signed CA cannot be made trusted there, so it gets no handshake
+//! test here.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use async_nats::rustls::ServerConfig;
+use hort_config::ExtraTrustAnchors;
+use hort_notifier_nats::NatsNotifier;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_rustls::TlsAcceptor;
+
+/// How long the client gets to complete (or fail) the handshake. Loopback
+/// only — a deadline this generous can only be hit by a hang, and a hang
+/// is a failure the suite must report rather than wait out.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A self-signed CA plus a server leaf it signed.
+struct TestPki {
+    /// PEM of the CA, for `ExtraTrustAnchors::parse_pem`.
+    ca_pem: String,
+    /// The leaf chain the listener presents.
+    leaf_chain: Vec<CertificateDer<'static>>,
+    /// The leaf's private key.
+    leaf_key: PrivateKeyDer<'static>,
+}
+
+/// Generate a CA and a `127.0.0.1` server leaf signed by it. `label`
+/// distinguishes one PKI from another in the subject DNs, so a leaf signed
+/// by one CA is reported `UnknownIssuer` against the other rather than
+/// `BadSignature` — two CAs sharing a DN look to webpki like one issuer
+/// with a bad signature, which would make the counter-assertion's error
+/// depend on the test's naming rather than on trust.
+///
+/// The leaf carries an **IP** SAN rather than a DNS name because
+/// async-nats verifies the certificate against the host as written in the
+/// URL (`Connector::tls_name`): a `tls://127.0.0.1:<port>` URL produces an
+/// `IpAddress` server name, so a DNS-only leaf would fail the name check
+/// for a reason unrelated to trust. An IP SAN also keeps the test off the
+/// resolver — `localhost` can resolve to `::1` while the listener is bound
+/// to `127.0.0.1`.
+fn test_pki(label: &str) -> TestPki {
+    let ca_key = rcgen::KeyPair::generate().expect("generate CA keypair");
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        format!("notifier-nats tls-handshake-test {label} root CA"),
+    );
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_pem = ca_params.self_signed(&ca_key).expect("self-sign CA").pem();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+    let leaf_key = rcgen::KeyPair::generate().expect("generate leaf keypair");
+    let mut leaf_params = rcgen::CertificateParams::default();
+    leaf_params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        format!("notifier-nats tls-handshake-test {label} server"),
+    );
+    leaf_params.subject_alt_names =
+        vec![rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    leaf_params.use_authority_key_identifier_extension = true;
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf = leaf_params
+        .signed_by(&leaf_key, &issuer)
+        .expect("sign leaf with CA");
+
+    TestPki {
+        ca_pem,
+        leaf_chain: vec![leaf.der().clone()],
+        leaf_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    }
+}
+
+/// Server-side rustls config presenting `pki`'s leaf.
+///
+/// `ServerConfig::builder()` takes the provider this crate's async-nats
+/// feature selection compiled rustls with — deliberately, so the listener
+/// cannot drift to a backend the crate does not ship. The *client* side,
+/// `build_nats_rustls_config`, is the half that names its provider
+/// explicitly; a completed handshake means the two interoperated.
+fn server_config(pki: &TestPki) -> ServerConfig {
+    ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(pki.leaf_chain.clone(), pki.leaf_key.clone_key())
+        .expect("server config accepts the rcgen leaf + key")
+}
+
+/// What the fake broker observed on its single connection.
+type ListenerOutcome = Result<(), String>;
+
+/// Bind a loopback listener that speaks enough NATS to reach the TLS
+/// upgrade, and report what the handshake did.
+///
+/// Sequence (the real one): cleartext `INFO` advertising `tls_required`,
+/// the client's TLS upgrade, then `PONG` once the client's `CONNECT`/`PING`
+/// arrives. `version` is held below 2.12.0 because async-nats waits for a
+/// second `INFO` after the first `PONG` from servers at or above that
+/// release.
+///
+/// Port 0 — the assigned port is read back from the bound socket.
+async fn spawn_fake_tls_broker(config: ServerConfig) -> (u16, oneshot::Receiver<ListenerOutcome>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind ephemeral loopback port");
+    let port = listener.local_addr().expect("read assigned port").port();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let (tx, rx) = oneshot::channel();
+
+    tokio::spawn(async move {
+        let outcome = serve_one(&listener, &acceptor, port).await;
+        // The listener stays bound until the task returns, so a client
+        // retry sees a refused port rather than a silent hang.
+        let _ = tx.send(outcome);
+    });
+
+    (port, rx)
+}
+
+async fn serve_one(listener: &TcpListener, acceptor: &TlsAcceptor, port: u16) -> ListenerOutcome {
+    let (mut sock, _peer) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept: {e}"))?;
+
+    // NATS upgrades *after* the first INFO unless the client sets
+    // handshake-first, so this line is cleartext.
+    let info = format!(
+        "INFO {{\"server_id\":\"HORT-TEST\",\"server_name\":\"hort-test\",\
+         \"version\":\"2.10.9\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{port},\
+         \"headers\":true,\"tls_required\":true,\"tls_available\":true,\
+         \"max_payload\":1048576,\"jetstream\":true}}\r\n"
+    );
+    sock.write_all(info.as_bytes())
+        .await
+        .map_err(|e| format!("write INFO: {e}"))?;
+    sock.flush().await.map_err(|e| format!("flush INFO: {e}"))?;
+
+    let mut tls = acceptor
+        .accept(sock)
+        .await
+        .map_err(|e| format!("tls accept: {e}"))?;
+
+    // Inside TLS: the client sends CONNECT then PING and waits for PONG.
+    let mut buf = [0u8; 1024];
+    loop {
+        let read = tls
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("read CONNECT/PING: {e}"))?;
+        if read == 0 {
+            return Err("client closed before PING".to_string());
+        }
+        if buf[..read]
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"PING"))
+        {
+            break;
+        }
+    }
+    tls.write_all(b"PONG\r\n")
+        .await
+        .map_err(|e| format!("write PONG: {e}"))?;
+    tls.flush().await.map_err(|e| format!("flush PONG: {e}"))?;
+    Ok(())
+}
+
+/// One anchor bundle from a PEM CA.
+fn anchors_from(ca_pem: &str) -> ExtraTrustAnchors {
+    ExtraTrustAnchors::parse_pem(ca_pem.as_bytes()).expect("rcgen CA PEM parses")
+}
+
+/// The operator's path, end to end: `HORT_EXTRA_CA_BUNDLE`-shaped trust
+/// anchors reach `NatsNotifier::connect` over `tls://` and the TLS
+/// handshake completes against a server presenting a leaf signed by that
+/// CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_ca_anchors_complete_a_tls_handshake_on_the_connect_path() {
+    let pki = test_pki("broker");
+    let anchors = anchors_from(&pki.ca_pem);
+    let (port, listener_outcome) = spawn_fake_tls_broker(server_config(&pki)).await;
+
+    let connected = tokio::time::timeout(
+        HANDSHAKE_DEADLINE,
+        NatsNotifier::connect(&format!("tls://127.0.0.1:{port}"), Some(&anchors)),
+    )
+    .await
+    .expect("connect resolves within the deadline");
+
+    let server_said = tokio::time::timeout(HANDSHAKE_DEADLINE, listener_outcome)
+        .await
+        .expect("listener reports within the deadline")
+        .expect("listener task does not drop its reporting channel");
+
+    assert_eq!(
+        server_said,
+        Ok(()),
+        "the listener must have completed the TLS handshake and answered PING"
+    );
+    assert!(
+        connected.is_ok(),
+        "connect over tls:// with the signing CA in the bundle must succeed, got {:?}",
+        connected.err()
+    );
+}
+
+/// Counter-assertion: withhold the signing CA (the bundle carries an
+/// unrelated CA instead, so the custom-rustls branch is still the one
+/// under test) and the handshake must fail **certificate verification** —
+/// not connect, not time out. Without this, the positive test could not
+/// distinguish a verified chain from a client that trusts anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withholding_the_signing_ca_fails_certificate_verification() {
+    let pki = test_pki("broker");
+    let unrelated = test_pki("unrelated");
+    let anchors = anchors_from(&unrelated.ca_pem);
+    let (port, listener_outcome) = spawn_fake_tls_broker(server_config(&pki)).await;
+
+    let connected = tokio::time::timeout(
+        HANDSHAKE_DEADLINE,
+        NatsNotifier::connect(&format!("tls://127.0.0.1:{port}"), Some(&anchors)),
+    )
+    .await
+    .expect("connect resolves within the deadline");
+
+    let err = match connected {
+        Ok(_) => panic!("connect must not succeed without the signing CA in the bundle"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("UnknownIssuer"),
+        "expected a certificate-verification failure naming UnknownIssuer, got: {err}"
+    );
+    assert!(
+        err.starts_with("nats_connect:"),
+        "connect errors keep the nats_connect: sentinel (ADR 0010), got: {err}"
+    );
+
+    // The server side must have seen the handshake rejected, which is what
+    // rules out "the client never got that far".
+    let server_said = tokio::time::timeout(HANDSHAKE_DEADLINE, listener_outcome)
+        .await
+        .expect("listener reports within the deadline")
+        .expect("listener task does not drop its reporting channel");
+    let server_err = server_said.expect_err("listener must not report a completed handshake");
+    assert!(
+        server_err.starts_with("tls accept:"),
+        "the failure must occur in the TLS handshake, got: {server_err}"
+    );
+}
