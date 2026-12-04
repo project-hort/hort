@@ -1216,7 +1216,7 @@ yDp6g/51WjALM10lhGCQasE=
     fn sign_hs256<T: Serialize>(claims: &T, kid: &str, secret: &str) -> String {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(kid.into());
-        let key = EncodingKey::from_secret(secret.as_bytes());
+        let key = EncodingKey::from_secret(secret.as_bytes()).expect("non-empty hmac secret");
         encode(&header, claims, &key).expect("signing succeeds")
     }
 

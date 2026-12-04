@@ -29,14 +29,18 @@ hort-app    = { workspace = true }
 reqwest    = { workspace = true }
 serde_json = { workspace = true }
 hex        = { workspace = true }
-# NOT the workspace `sha2` (0.11). `sigstore`'s only public offline-verify
-# entry point, `Verifier::verify_digest(input_digest: Sha256, …)`, takes a
-# `sha2` hasher *by value* and finalizes it itself, so the hasher this crate
-# constructs must be the very same `sha2` major `sigstore` compiles against
-# (`^0.10`). A workspace-major hasher is a different type and does not
-# satisfy the signature. This pin moves only when `sigstore` moves — the
-# same upstream coupling that holds `x509-cert`/`const-oid` below.
-sha2       = "0.10"
+# `sigstore`'s only public offline-verify entry point,
+# `Verifier::verify_digest(input_digest: Sha256, …)`, takes a `sha2` hasher
+# *by value* and finalizes it itself, so the hasher this crate constructs
+# must be the very same `sha2` major `sigstore` compiles against: a hasher
+# of any other major is a different type and does not satisfy the
+# signature. That makes `sha2` one of the majors coupled to `sigstore`'s own
+# (see `x509-cert`/`const-oid` below) rather than a free local choice — it
+# moves when `sigstore` moves, in whichever direction `sigstore` names. It
+# happens to coincide with the workspace pin today; if a future `sigstore`
+# names a different major, this becomes an explicit pin again and the
+# divergence is the coupling, not a drift.
+sha2       = { workspace = true }
 chrono     = { workspace = true }
 # Adapter-layer observability (ADR 0027 §9): a `debug!` records which
 # fail-closed branch a Rekor-inclusion rejection took (never key bytes).
@@ -70,36 +74,43 @@ tracing    = { workspace = true }
 # adds a competing `From<&Array<T, U>> for Box<[T]>`). The keyed cosign
 # adapter's `p256 0.14` stack turns that feature on, so a graph carrying both
 # cannot compile sigstore's sign module at all.
-sigstore = { version = "0.14.0", default-features = false, features = [
+sigstore = { version = "0.15.0", default-features = false, features = [
     "verify",
     "sigstore-trust-root",
     "rustls-tls",
 ] }
 # The bundle / trust-root protobuf types (`Bundle`, the verification-
 # material content oneof, the message-vs-DSSE content oneof) live here.
-# Pinned to the same `0.5` major `sigstore` 0.14 depends on so the
-# `Bundle` type unifies (no duplicate-type mismatch across the boundary).
+# `Bundle` crosses the boundary — this crate parses one and hands it to
+# `Verifier::verify_digest` — so the major here must be the major
+# `sigstore` itself compiles against, or the two `Bundle`s are distinct
+# types and the call does not type-check. The pin therefore tracks
+# `sigstore`'s requirement and is not an independent choice; read it off
+# the `sigstore` release being adopted, never bump it on its own.
 sigstore_protobuf_specs = { version = "0.5", default-features = false }
-# Identity extraction from the verified Fulcio leaf certificate. Pinned to
-# the same majors sigstore 0.14 uses so the `x509_cert::Certificate` types
-# unify (no duplicate-type mismatch).
-#
-# These two majors are NOT independently bumpable, and the constraint is
-# upstream rather than a matter of local adaptation:
-#   * `x509-cert 0.3` — `verifier.rs` implements sigstore's
-#     `bundle::verify::policy::VerificationPolicy`, whose method signature
-#     is `fn verify(&self, cert: &x509_cert::Certificate)` against
-#     sigstore's own `x509-cert ^0.2`. Bumping ours resolves a *second*
-#     `x509-cert` into the graph and the impl stops satisfying the trait
-#     (E0053/E0308 "multiple different versions of crate `x509_cert`").
-#     Only a sigstore release that itself moves to 0.3 unblocks this.
-#   * `const-oid 0.10` — `ObjectIdentifier` gains a `MAX_SIZE` const
-#     generic there, so it no longer unifies with the `ObjectIdentifier`
-#     reached through `x509-cert 0.2` → `der 0.7` → `const-oid 0.9` that
-#     `identity.rs` compares extension OIDs against. It moves only with
-#     `x509-cert`, which moves only with `sigstore`.
-x509-cert = { version = "0.2", default-features = false, features = ["std", "pem"] }
-const-oid = { version = "0.9", default-features = false }
+# Identity extraction from the verified Fulcio leaf certificate. Both pins
+# are **read off the `sigstore` release above, not chosen here**: neither is
+# independently bumpable, in either direction, and the constraint is upstream
+# rather than a matter of local adaptation.
+#   * `x509-cert` — `verifier.rs` implements sigstore's
+#     `bundle::verify::policy::VerificationPolicy`, whose method signature is
+#     `fn verify(&self, cert: &x509_cert::Certificate)` against *sigstore's*
+#     `x509-cert`. The certificate type crosses the boundary, so a major here
+#     that differs from sigstore's resolves a *second* `x509-cert` into the
+#     graph and the impl stops satisfying the trait (E0053/E0308 "multiple
+#     different versions of crate `x509_cert`"). The error arrives whichever
+#     side is ahead, so this pin and sigstore's move in one step.
+#   * `const-oid` — `ObjectIdentifier` carries a `MAX_SIZE` const generic
+#     from 0.10 on, so an `ObjectIdentifier` from one major does not unify
+#     with the one reached through `x509-cert` → `der` → `const-oid` that
+#     `identity.rs` compares extension OIDs against. It therefore moves with
+#     `x509-cert`, which moves with `sigstore`.
+# Changing any one of these four pins (`sigstore`, `sigstore_protobuf_specs`,
+# `x509-cert`, `const-oid` — and `sha2` above) alone does not compile: a
+# dependency-bot MR that touches only `sigstore` is not mergeable, and the
+# unit of work is all five together.
+x509-cert = { version = "0.3", default-features = false, features = ["std", "pem"] }
+const-oid = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }

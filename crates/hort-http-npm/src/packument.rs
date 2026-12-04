@@ -235,6 +235,16 @@ fn projection_cache_key(mapping_id: uuid::Uuid, pkg_name: &str) -> String {
     )
 }
 
+/// The raw mirror key of a package's packument. The fetcher and evictor
+/// use this builder so scoped names address the same mirrored body.
+fn packument_mirror_key(mapping_id: uuid::Uuid, pkg_name: &str) -> String {
+    mirror_key(
+        "npm",
+        &mapping_id.to_string(),
+        &url_encode_npm_name(pkg_name),
+    )
+}
+
 /// The upstream registry path of `pkg_name`'s packument — the single
 /// construction site, so the path we fetch and the path the dedup key
 /// is built from cannot drift apart.
@@ -258,7 +268,7 @@ fn packument_dedup_key(repo_id: uuid::Uuid, pkg_name: &str) -> DedupKey {
 /// `(repo, mapping)`, so the next reader resolves the package from
 /// upstream instead of from what we already hold.
 ///
-/// There are **two** such copies, and leaving either one behind keeps
+/// There are **three** such copies, and leaving any one behind keeps
 /// the document answerable:
 ///
 /// 1. the projection cache row ([`projection_cache_key`]) — up to
@@ -271,9 +281,12 @@ fn packument_dedup_key(repo_id: uuid::Uuid, pkg_name: &str) -> DedupKey {
 ///    `fetch_raw_with_cache` writes the projection it receives straight
 ///    back into the cache row. Dropping (1) alone therefore only
 ///    survives until the next reader re-populates it from (2) with the
-///    same bytes.
+///    same bytes;
+/// 3. the raw metadata mirror entry ([`packument_mirror_key`]) — the
+///    stale-while-error and air-gapped fallback re-projects it when
+///    upstream cannot answer.
 ///
-/// Both drops are best-effort and idempotent: an already-absent row is
+/// All three drops are best-effort and idempotent: an already-absent entry is
 /// success, and an infrastructure failure is warned and swallowed
 /// because the caller's own outcome does not depend on it. Dropping the
 /// dedup record can release a still-running leader's cluster lock, which
@@ -283,6 +296,7 @@ fn packument_dedup_key(repo_id: uuid::Uuid, pkg_name: &str) -> DedupKey {
 pub(crate) async fn evict_packument(
     cache: &dyn EphemeralStore,
     pull_dedup: &PullDedup,
+    mirror: &dyn MetadataMirrorStore,
     repo_id: uuid::Uuid,
     mapping_id: uuid::Uuid,
     pkg_name: &str,
@@ -306,6 +320,11 @@ pub(crate) async fn evict_packument(
             "npm packument pull-dedup window eviction failed (non-fatal); a reader \
              inside the leader-lock window can still be served the evicted document"
         );
+    }
+    let key = packument_mirror_key(mapping_id, pkg_name);
+    if let Err(e) = mirror.delete(&key).await {
+        let consequence = "npm mirror eviction failed (non-fatal); stale packument may be served";
+        tracing::warn!(error = %e, pkg = pkg_name, "{consequence}");
     }
 }
 
@@ -392,10 +411,6 @@ pub async fn fetch_raw_with_cache(
         });
     }
 
-    // The cache key uses the URL-encoded form so scoped (`@types%2fnode`)
-    // and unscoped names occupy distinct cache rows even when the un-
-    // encoded scoped name (`@types/node`) is what the request URL carried.
-    let encoded = url_encode_npm_name(pkg_name);
     // `npm_packument_proj:` prefix: the entry holds the small PROJECTION,
     // not the raw body. The prefix is versioned so a rolling deploy never
     // has new code read a legacy `npm_packument_raw:` entry (its payload
@@ -403,10 +418,9 @@ pub async fn fetch_raw_with_cache(
     // treat it as a miss anyway, but a fresh prefix is cleaner).
     let key = projection_cache_key(mapping.id, pkg_name);
     // The raw body's home is the logical-keyed mirror (separate keyspace
-    // from artifact CAS). The `encoded` package segment matches the
-    // Redis cache key's segment so prefetch / serve / tarball-pull all
-    // compute the same mirror key for the same package.
-    let mkey = mirror_key("npm", &mapping.id.to_string(), &encoded);
+    // from artifact CAS). The cache and mirror builders both encode the
+    // package segment so all readers address the same package.
+    let mkey = packument_mirror_key(mapping.id, pkg_name);
 
     let cached_raw = cache
         .get(&key)
@@ -814,7 +828,7 @@ mod tests {
     use super::*;
 
     /// An `EphemeralStore` whose every operation fails. Drives
-    /// [`evict_packument`]'s two best-effort arms: the eviction of a
+    /// [`evict_packument`]'s cache and dedup arms: the eviction of a
     /// disproved packument is part of a refusal that has already been
     /// decided, so a cache that cannot be reached must not turn it into
     /// a different outcome.
@@ -870,12 +884,58 @@ mod tests {
         }
     }
 
-    /// Both eviction legs failing is logged and swallowed — the refusal
-    /// the eviction belongs to stands either way, and an unreachable
-    /// cache must not change the caller's outcome.
+    struct UnreachableMetadataMirror;
+
+    impl UnreachableMetadataMirror {
+        fn err<T>() -> DomainResult<T> {
+            Err(DomainError::Invariant("metadata mirror unreachable".into()))
+        }
+    }
+
+    impl MetadataMirrorStore for UnreachableMetadataMirror {
+        fn put(
+            &self,
+            _key: &str,
+            _body: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+            _body_digest: hort_domain::types::ContentHash,
+        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<()>> {
+            Box::pin(async { Self::err() })
+        }
+
+        fn get(
+            &self,
+            _key: &str,
+        ) -> hort_domain::ports::BoxFuture<
+            '_,
+            DomainResult<Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>>,
+        > {
+            Box::pin(async { Self::err() })
+        }
+
+        fn delete(&self, _key: &str) -> hort_domain::ports::BoxFuture<'_, DomainResult<()>> {
+            Box::pin(async { Self::err() })
+        }
+    }
+
+    /// All three eviction legs failing is logged and swallowed — the
+    /// refusal the eviction belongs to stands either way.
     #[tokio::test]
-    async fn evict_packument_tolerates_an_unreachable_store_on_both_legs() {
+    async fn evict_packument_tolerates_unreachable_stores_on_all_three_legs() {
+        let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
         let store: Arc<dyn EphemeralStore> = Arc::new(UnreachableEphemeralStore);
+        let mirror = UnreachableMetadataMirror;
+        assert!(mirror.get("unreachable").await.is_err());
+        assert!(mirror
+            .put(
+                "unreachable",
+                Box::new(std::io::Cursor::new(Vec::new())),
+                body_digest(b""),
+            )
+            .await
+            .is_err());
         let dedup = PullDedup::new(
             store.clone(),
             hort_app::pull_dedup::PullDedupConfig::defaults(),
@@ -883,6 +943,7 @@ mod tests {
         evict_packument(
             store.as_ref(),
             &dedup,
+            &mirror,
             Uuid::new_v4(),
             Uuid::new_v4(),
             "@types/node",
@@ -890,7 +951,7 @@ mod tests {
         .await;
     }
 
-    /// The projection-cache key and the pull-dedup key are built from
+    /// The projection-cache, pull-dedup, and mirror keys are built from
     /// the protocol-form name and encode it themselves, so an evictor
     /// handed `@types/node` addresses the same rows the writer wrote
     /// for `@types/node` — the scoped form is where a hand-rolled
@@ -906,6 +967,10 @@ mod tests {
         assert_eq!(
             packument_dedup_key(repo_id, "@types/node").serialised_for_test(),
             format!("pulldedup:meta:npm:{repo_id}:/@types%2fnode")
+        );
+        assert_eq!(
+            packument_mirror_key(mapping_id, "@types/node"),
+            format!("meta-mirror/npm/{mapping_id}/@types%2fnode")
         );
     }
 

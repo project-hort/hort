@@ -31,6 +31,22 @@
 //! withheld" about an artifact hort simply failed to read, and it would
 //! bury the failure under an `info!`/`warn!` nobody pages on.
 //!
+//! # The gate refuses on two counts, so this asks both
+//!
+//! A download is withheld either by the asked row's own status or by a
+//! terminal verdict over its **bytes** — one verdict per content,
+//! strictest winning, folded at read time in
+//! [`ArtifactUseCase::content_verdict`]. The second is why a re-read that
+//! comes back servable is not automatically "nothing was withheld": a
+//! row that is itself `Released` is exactly the row the content fold
+//! refuses, and answering it with the logged `500` would report a
+//! deliberate refusal as a broken registry — the same bug this module
+//! closes for the status, one level out. So the status match below
+//! dispatches both: an arm whose status withholds the row answers in
+//! that status's own envelope, and the servable arm asks the verdict
+//! over the bytes. Neither question is asked on a served read — this
+//! module runs only after a download has already failed.
+//!
 //! # Which envelope, and where it comes from
 //!
 //! The status the download refused on is not on the error — it is on the
@@ -78,11 +94,12 @@ use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 use hort_app::error::AppError;
-use hort_domain::entities::artifact::QuarantineStatus;
+use hort_domain::entities::artifact::{Artifact, QuarantineStatus};
 use hort_domain::error::DomainError;
 use hort_domain::events::RejectionReason;
 use hort_http_core::context::AppContext;
 
+use crate::content_verdict;
 use crate::error::OciError;
 use crate::quarantine;
 use crate::refusal::{log_refused_read, ReadRoute, RefusalReason, RefusedRead};
@@ -184,13 +201,60 @@ async fn refusal_response(ctx: &Arc<AppContext>, failed: &FailedDownload<'_>) ->
             quarantine::check_scan_indeterminate(),
             RefusalReason::ScanIndeterminate,
         ),
-        // Servable now: a second flip, or a download gate that refused on
-        // something the status does not decide. Nothing is being
-        // withheld, so there is no refusal to answer or to record.
-        QuarantineStatus::None | QuarantineStatus::Released => return None,
+        // Servable on its own status — which does not mean nothing was
+        // withheld. The download gate refuses on two counts, and the
+        // second is the verdict over the row's **bytes**, so this arm is
+        // where that question gets asked rather than where the answer
+        // stops. It still ends in [`None`] when nothing terminal binds
+        // them: a second flip, or a gate that refused on something
+        // neither the status nor the content decides.
+        QuarantineStatus::None | QuarantineStatus::Released => {
+            return content_verdict_refusal(ctx, &artifact, failed).await
+        }
     };
     log_refused_read(&response, failed.refused, &reason);
     Some(response)
+}
+
+/// The refusal a **content-level** verdict owes, for a row whose own
+/// status is servable.
+///
+/// The fold the download gate applies is about the bytes, not the row
+/// (`ArtifactUseCase::content_verdict`), so the status that refused this
+/// download is not on the row the re-read just loaded — which is exactly
+/// why this is a second question and not a second reading of the first
+/// one. It is asked only here, on a path that is already refusing: the
+/// gate inside the download is the authority, and a served read never
+/// reaches this module.
+///
+/// [`None`] from the fold means nothing is being withheld after all — a
+/// concurrent release, or a gate that refused on something neither the
+/// status nor the content decides — so there is no refusal to answer and
+/// it stays the logged `500`, exactly as a servable row does.
+async fn content_verdict_refusal(
+    ctx: &Arc<AppContext>,
+    artifact: &Artifact,
+    failed: &FailedDownload<'_>,
+) -> Option<Response> {
+    let verdict = match ctx.artifact_use_case.content_verdict(artifact).await {
+        Ok(Some(verdict)) => verdict,
+        Ok(None) => return None,
+        Err(e) => {
+            // Reported here rather than swallowed, for the same reason
+            // the failed re-read above is: the caller's own `error!`
+            // names the download failure and not this one.
+            tracing::warn!(
+                artifact_id = %artifact.id,
+                operation = failed.operation,
+                error = %e,
+                "OCI read: the download refused this artifact, but the verdict over its \
+                 content could not be re-read, so the refusal cannot be answered in that \
+                 verdict's own envelope"
+            );
+            return None;
+        }
+    };
+    Some(content_verdict::refusal_for(ctx, artifact, &verdict, failed.refused).await)
 }
 
 /// What the `Rejected` envelope names as its `subject`, per route — the
@@ -348,6 +412,7 @@ mod tests {
 
     const DOWNLOAD_FAILED: &str = "the CAS download failed after the artifact was resolved";
     const RE_READ_FAILED: &str = "re-reading its status failed";
+    const CONTENT_RE_READ_FAILED: &str = "the verdict over its content could not be re-read";
 
     // -- the discrimination ----------------------------------------------
 
@@ -578,6 +643,116 @@ mod tests {
         assert!(
             out.mentions(RE_READ_FAILED),
             "the failed re-read is reported in its own right: {:?}",
+            out.events
+        );
+        assert!(out.mentions(DOWNLOAD_FAILED));
+        assert_no_refusal_line(&out.events);
+    }
+
+    // -- the verdict over the bytes --------------------------------------
+
+    /// Seed a second live row over the asked row's bytes, in the same
+    /// repository, carrying `status`. Nothing resolves it; it is only
+    /// what the content fold sees.
+    fn seed_sibling(mocks: &MockPorts, asked: &Artifact, status: QuarantineStatus) -> Artifact {
+        let mut sibling = sample_artifact(status);
+        sibling.repository_id = asked.repository_id;
+        sibling.sha256_checksum = asked.sha256_checksum.clone();
+        sibling.path = format!("other/{}", asked.path);
+        mocks.artifacts.insert(sibling.clone());
+        sibling
+    }
+
+    /// The download gate refuses on two counts, so the re-read asks both:
+    /// a row that is itself servable was refused by the fold over its
+    /// **bytes**, and the envelope it owes is the one that verdict earns
+    /// — not the `500` a status-only re-read would answer, which is the
+    /// shape this module exists to remove one level in.
+    #[test]
+    fn a_servable_row_whose_bytes_are_rejected_answers_that_verdicts_envelope() {
+        let out = answer(ReadRoute::Blob, &forbidden(), |mocks| {
+            let asked = seed_row(mocks, QuarantineStatus::Released);
+            let sibling = seed_sibling(mocks, &asked, QuarantineStatus::Rejected);
+            // The axis lives on the row the verdict is on.
+            seed_axis(mocks, sibling.id, Some(RejectionReason::Scanner));
+            asked.id
+        });
+        assert_eq!(out.status, StatusCode::FORBIDDEN);
+        assert_eq!(out.envelope["code"], "DENIED");
+        assert_eq!(
+            out.envelope["detail"]["subject"],
+            format!("sha256:{DIGEST_HEX}"),
+            "the refusal names the content the verdict is about"
+        );
+        assert!(
+            !out.mentions(DOWNLOAD_FAILED),
+            "a withheld read is not a broken registry: {:?}",
+            out.events
+        );
+        assert_refusal_line(
+            &out.events,
+            &ExpectedRefusal {
+                level: tracing::Level::WARN,
+                route: "blob",
+                repository: "myrepo",
+                name: "library/nginx",
+                reference: &format!("sha256:{DIGEST_HEX}"),
+                digest: DIGEST_HEX,
+                status: 403,
+                reason: "terminal_constituent",
+            },
+        );
+    }
+
+    /// The other terminal verdict over the bytes answers in the other
+    /// envelope — `503` with no deadline to advertise.
+    #[test]
+    fn a_servable_row_whose_bytes_are_indeterminate_answers_503_without_a_deadline() {
+        let out = answer(ReadRoute::Blob, &forbidden(), |mocks| {
+            let asked = seed_row(mocks, QuarantineStatus::Released);
+            seed_sibling(mocks, &asked, QuarantineStatus::ScanIndeterminate);
+            asked.id
+        });
+        assert_eq!(out.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(out.envelope["code"], "UNAVAILABLE");
+        assert!(
+            !out.advertises_a_deadline,
+            "this verdict has no self-resolving deadline"
+        );
+    }
+
+    /// A hold over the bytes is not a verdict about them, so there is
+    /// still nothing to answer and the logged `500` stands — the control
+    /// that keeps the arm above from being "any sibling refuses".
+    #[test]
+    fn a_servable_row_whose_bytes_are_merely_held_stays_a_logged_500() {
+        let out = answer(ReadRoute::Blob, &forbidden(), |mocks| {
+            let asked = seed_row(mocks, QuarantineStatus::Released);
+            seed_sibling(mocks, &asked, QuarantineStatus::Quarantined);
+            asked.id
+        });
+        assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(out.mentions(DOWNLOAD_FAILED));
+        assert_no_refusal_line(&out.events);
+    }
+
+    /// A content re-read that itself fails yields no envelope, for the
+    /// same reason a failed status re-read does: the verdict a refusal
+    /// would answer in is exactly what could not be established.
+    /// Reported at `warn!` in its own right.
+    #[test]
+    fn a_forbidden_whose_content_verdict_re_read_fails_stays_a_logged_500() {
+        let out = answer(ReadRoute::Blob, &forbidden(), |mocks| {
+            let asked = seed_row(mocks, QuarantineStatus::Released);
+            mocks
+                .constituent_status
+                .fail_next(DomainError::Invariant("catalog unavailable".into()));
+            asked.id
+        });
+        assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            out.mentions(CONTENT_RE_READ_FAILED),
+            "the failed content re-read is reported in its own right: {:?}",
             out.events
         );
         assert!(out.mentions(DOWNLOAD_FAILED));

@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-04
+
+### Changed
+
+- A non-ASCII `HORT_UPSTREAM_USER_AGENT` / `upstream.userAgent` (an accented
+  contact name, say) is no longer accepted: the built-in default User-Agent is
+  used instead, and the chart now rejects such a value at install time (#20).
+
+- An OCI manifest is now served under the media type its own body declares
+  rather than the `Content-Type` it was pushed or pulled under, and a manifest
+  whose declared type contradicts its own shape is refused; a client whose
+  `Accept` names only the old, wrong type now gets `406` (#464).
+
+- The OCI pull-through no longer mirrors an upstream manifest whose body hort
+  cannot parse: the pull is refused with `400 UNSUPPORTED` and no artifact row
+  or tag is created, where such a manifest was previously stored and then
+  failed every read (#383).
+
+### Fixed
+
+- The per-class queue-depth sampler no longer reads the job history on every
+  sample, so its cost tracks the queue rather than throughput (#466).
+
+- Digest lookups on the serving path — the download gate, the bulk curator
+  reads and the tag-write lock — no longer scan a whole repository, so their
+  cost tracks the answer rather than the repository's size (#465).
+
+- A conforming OCI image index that binds no children (`manifests: []`) is no
+  longer refused on a hosted `PUT`; it was already accepted through the
+  pull-through (#464).
+
+- A rejected or scan-indeterminate verdict now withholds the content under every
+  name in the repository that binds it, not only the one that was judged; a
+  client asking for another name gets that verdict's own refusal (`403` for a
+  rejection, `503` without a deadline for an indeterminate scan) instead of the
+  bytes (#459).
+- An OCI digest written before 0.18.1 is reachable only under the name of its
+  first push; pulling it under a name that never pushed it answers `404` (#459).
+- A referrer is now listed in the OCI Referrers response under the media type its
+  own document declares rather than the one its `PUT` carried; referrers pushed
+  before this keep the type recorded for them (#464).
+
+- Re-evaluating a rejected artifact without a scan policy now preserves its default
+  observation window, and the curation queue shows the corresponding deadline (#383).
+
+- A proxied npm packument no longer advertises versions with missing or unusable
+  `dist.integrity`; their downloads were already refused, breaking installs that resolved to them (#383).
+
+### Security
+
+- Upgraded `openidconnect` to 4.1.0, moving off the `curve25519-dalek` versions
+  affected by RUSTSEC-2026-0620 and off the `crypto-bigint` version behind
+  RUSTSEC-2026-0387, whose risk acceptance is withdrawn rather than carried (#20).
+
+- An OCI request whose `Authorization` header cannot be used — invalid base64, a
+  Basic payload that is not `username:password`, an unsupported scheme — is now
+  refused with `401` and the usual challenge instead of being served as
+  anonymous, and `/v2/auth` no longer mints an anonymous token for one (#383).
+
 ## [0.18.1] - 2026-11-27
 
 ### Breaking changes

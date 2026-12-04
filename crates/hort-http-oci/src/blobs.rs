@@ -36,12 +36,24 @@
 //! withheld reveals strictly less, and a 404 byte-identical to "no such
 //! blob" removes the one fact that ends the search (ADR 0055).
 //!
+//! A verdict is a statement about the **bytes**, not about the row, so
+//! the gate has a content-level half as well: a terminal verdict against
+//! this blob's content anywhere in the repository withholds it under
+//! every name that binds it. The rule is one fold in the application
+//! layer (`ArtifactUseCase::content_verdict`), asked by both download
+//! gates so it holds for every format; this handler asks it only on the
+//! shapes that reach no download, which is `HEAD`. See
+//! `crate::content_verdict` for where that leaves each answer, and
+//! `crate::download_refusal` for the `GET`.
+//!
 //! One request shape is not a download and answers `200` instead: a
 //! `HEAD` from a principal with *granted* Write authority, the pre-upload
 //! existence probe. It asks whether the bytes must still be sent, not for
 //! the bytes, so it reports existence across all three withholding states
-//! (ADR 0055's 2026-10-21 amendment). The content `GET` is refused on
-//! every one of them, for every caller.
+//! (ADR 0055's 2026-10-21 amendment), and on a verdict against the
+//! content under another name for the same reason: the bytes are here
+//! either way. The content `GET` is refused on every one of them, for
+//! every caller.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,10 +74,10 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::{ApiActor, RejectionReason};
-use hort_domain::oci::{legacy_oci_artifact_path, OciArtifactRole};
 use hort_domain::types::{ByteRange, ContentHash};
 use hort_formats::oci::OciFormatHandler;
 
+use super::content_verdict;
 use super::coords::oci_blob_coords;
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::download_refusal::{self, FailedDownload};
@@ -421,12 +433,7 @@ pub(super) async fn serve(
     let coords = oci_blob_coords(name, &hash);
     let (repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path_with_fallback(
-            repo_key,
-            &coords.path,
-            &legacy_oci_artifact_path(OciArtifactRole::Blob, &hash),
-            actor,
-        )
+        .find_visible_by_path(repo_key, &coords.path, actor)
         .await
     {
         Ok((r, a)) => (r, a),
@@ -612,13 +619,41 @@ pub(super) async fn serve(
     //    (invariant #5) is untouched. Fail closed: ONLY a definitive
     //    granted-Write authorization lifts the refusal; a denied or
     //    errored resolve keeps it.
-    let write_authorized_existence_probe =
-        head && matches!(
+    //
+    //    The flag keys on the row's own status **or** on a terminal
+    //    verdict over its bytes, because the probe's question does not
+    //    distinguish them: "must I still send these bytes?" is answered
+    //    by the bytes being here, and they are here either way. Keying on
+    //    the row alone would refuse exactly the clients that ask first,
+    //    which is the thing D2 settled.
+
+    // The content question is resolved **only for a `HEAD`**. A content
+    // `GET` reaches `ArtifactUseCase::{download, download_range}`, whose
+    // own gate is the authority for every format and whose refusal
+    // `crate::download_refusal` answers in the right envelope; asking
+    // here as well would put a second catalog read on every served pull,
+    // on the registry's hottest path. A `HEAD` reaches neither, so this
+    // is where it is asked — which is also what keeps a `HEAD` from
+    // advertising `200` beside a `GET` that answers `403` (see
+    // `crate::content_verdict`).
+    let bytes_verdict = if head {
+        match content_verdict::bytes_verdict(&ctx, &artifact).await {
+            Ok(verdict) => verdict,
+            // A question hort could not settle is not an answer in the
+            // content's favour (ADR 0007); already logged.
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
+    let write_authorized_existence_probe = head
+        && (matches!(
             artifact.quarantine_status,
             QuarantineStatus::Quarantined
                 | QuarantineStatus::Rejected
                 | QuarantineStatus::ScanIndeterminate
-        ) && ctx
+        ) || bytes_verdict.is_some())
+        && ctx
             .repository_access_use_case
             .resolve_granted_write(repo_key, actor)
             .await
@@ -781,6 +816,26 @@ pub(super) async fn serve(
         }
     }
 
+    // 5b. The same gate asked about the BYTES rather than about the row.
+    //     Step 5 asked whether THIS row's status permits serving it; a
+    //     verdict is a statement about content, so one repository's rows
+    //     over one checksum answer to one verdict and the strictest wins.
+    //     OCI rows are name-scoped, so the same layer bound by two image
+    //     names is two rows with independent statuses — and these bytes
+    //     were served under one name while a verdict stood against them
+    //     under another.
+    //
+    //     Only reachable for `head`: `bytes_verdict` is `None` on every
+    //     other shape by construction (see where it is resolved), and a
+    //     content `GET` is refused by the download's own gate instead.
+    //     The write-authorized existence probe answers "present" here
+    //     exactly as it does on the three row-own withholding states.
+    if let Some(verdict) = bytes_verdict {
+        if !write_authorized_existence_probe {
+            return content_verdict::refusal_for(&ctx, &artifact, &verdict, &refused).await;
+        }
+    }
+
     // 6. Range honour. Parse the Range header AFTER the quarantine /
     //    rejected check so a quarantined blob 503s regardless of
     //    `Range`. Per RFC 7233 §4.4 every unparseable / unsatisfiable
@@ -936,28 +991,20 @@ pub(crate) enum UpstreamPullOutcome {
     Internal,
 }
 
+/// The blob row for these bytes **under the asked name**, after the
+/// single-flight coalesce — one lookup at the one path that name's blob is
+/// stored at. A row holding the same bytes at another path is another name's
+/// row, and answering with it is what minting this name's own row (below)
+/// exists to avoid.
 async fn find_post_coalesce_blob(
     ctx: &Arc<AppContext>,
     repo_id: Uuid,
     name: &str,
     content_hash: &ContentHash,
 ) -> Result<Option<Artifact>, AppError> {
-    let scoped_path = oci_blob_coords(name, content_hash).path;
-    match ctx
-        .artifact_use_case
-        .find_in_repo_by_path(repo_id, &scoped_path)
-        .await?
-    {
-        Some(artifact) => Ok(Some(artifact)),
-        None => {
-            ctx.artifact_use_case
-                .find_in_repo_by_path(
-                    repo_id,
-                    &legacy_oci_artifact_path(OciArtifactRole::Blob, content_hash),
-                )
-                .await
-        }
-    }
+    ctx.artifact_use_case
+        .find_in_repo_by_path(repo_id, &oci_blob_coords(name, content_hash).path)
+        .await
 }
 
 /// On local CAS miss, attempt to fetch the blob from a configured
@@ -1387,6 +1434,12 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    /// The OCI name the seeded-blob tests `GET` under. Named because a blob's
+    /// identity path carries it: a row seeded under another name is another
+    /// name's row, and the 404 that follows is the point of
+    /// [`scoped_blob_get_does_not_cross_names`] rather than a fixture slip.
+    const SERVED_NAME: &str = "nginx";
+
     // ---------------------------------------------------------------------
     // Range-header parser tests
     // ---------------------------------------------------------------------
@@ -1574,7 +1627,8 @@ mod tests {
 
     use hort_app::use_cases::test_support::{
         persisted_artifact_rejected, sample_artifact, sample_repository, MockArtifactRepository,
-        MockEventStore, MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
+        MockConstituentStatusReader, MockEventStore, MockPolicyProjectionRepository,
+        MockRepositoryRepository, MockStoragePort,
     };
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::{Repository, RepositoryFormat};
@@ -1620,6 +1674,12 @@ mod tests {
         /// makes the read-path hydration derive
         /// `Artifact::provenance_hold_indefinite`.
         policy_projections: Arc<MockPolicyProjectionRepository>,
+        /// The content-level verdict read the download gate asks — "is a
+        /// terminal verdict standing against these bytes?". Answers from
+        /// the same seeded `MockArtifactRepository`, so a sibling row is
+        /// seeded like any other row; this handle is for the fail-closed
+        /// arm, where the question itself cannot be resolved.
+        constituent_status: Arc<MockConstituentStatusReader>,
     }
 
     fn harness() -> Harness {
@@ -1632,6 +1692,7 @@ mod tests {
             storage: mocks.storage,
             events: mocks.events,
             policy_projections: mocks.policy_projections,
+            constituent_status: mocks.constituent_status,
         }
     }
 
@@ -1659,7 +1720,9 @@ mod tests {
             .block_on(f)
     }
 
-    /// Seed an artifact at `blobs/sha256:<hex>` with content pre-loaded
+    /// Seed an artifact at `blobs/<name>/sha256:<hex>` under
+    /// [`SERVED_NAME`] — the name these tests `GET` under, because the
+    /// identity path carries it — with content pre-loaded
     /// into CAS. Takes concrete mock handles from [`Harness`] so no
     /// `as_any` / downcast is required.
     fn seed_blob(
@@ -1673,7 +1736,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -1718,7 +1781,7 @@ mod tests {
             let hash: ContentHash = hex.parse().unwrap();
             let mut artifact = h
                 .artifacts
-                .find_by_path(repo_id, &format!("blobs/sha256:{hex}"))
+                .find_by_path(repo_id, &oci_blob_coords(SERVED_NAME, &hash).path)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1780,7 +1843,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -3068,6 +3131,405 @@ mod tests {
         let status = resp.status();
         let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    // -- The verdict over the bytes ----------------------------------------
+    //
+    // A scan verdict is a statement about content, so one repository's
+    // rows over one checksum answer to one verdict, strictest winning.
+    // OCI rows are name-scoped, so the same layer bound by two image
+    // names is two rows with independent statuses — and these bytes were
+    // served under one name while a verdict stood against them under
+    // another. The authoritative refusal is the download gate's, one fold
+    // in the application layer for every format; the arms below are what
+    // this route answers once it fires.
+
+    /// Seed a second live row over the asked blob's bytes, under another
+    /// name, carrying `status`. Nothing resolves it — the asked row is
+    /// still the one the handler loads — so what these arms assert is the
+    /// sibling's verdict reaching the asked read.
+    fn seed_sibling_over_the_same_bytes(
+        artifacts: &MockArtifactRepository,
+        repo_id: Uuid,
+        hex: &str,
+        name: &str,
+        status: QuarantineStatus,
+    ) -> Uuid {
+        let mut a = sample_artifact(QuarantineStatus::None);
+        a.repository_id = repo_id;
+        a.path = oci_blob_coords(
+            name,
+            &hex.parse().expect("the fixture hex is a content hash"),
+        )
+        .path;
+        a.sha256_checksum = hex.parse().unwrap();
+        a.size_bytes = TERMINAL_BLOB_CONTENT.len() as i64;
+        a.quarantine_status = status;
+        let id = a.id;
+        artifacts.insert(a);
+        id
+    }
+
+    /// Drive `serve()` for a blob whose own status is `asked_status` and
+    /// whose bytes carry `sibling_status` under another name.
+    ///
+    /// `axis` seeds the **sibling's** stream, because that is the row the
+    /// verdict is on — a refusal that recovered the axis from the asked
+    /// row would be reading the wrong artifact's history.
+    fn sibling_verdict_response(
+        asked_status: QuarantineStatus,
+        sibling_status: QuarantineStatus,
+        axis: Option<RejectionReason>,
+        head: bool,
+        actor_claim: Option<&str>,
+    ) -> Response {
+        let hex = terminal_blob_hex();
+        run(async move {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            seed_blob(
+                &h.artifacts,
+                &h.storage,
+                repo_id,
+                &hex,
+                TERMINAL_BLOB_CONTENT,
+                asked_status,
+            );
+            let sibling = seed_sibling_over_the_same_bytes(
+                &h.artifacts,
+                repo_id,
+                &hex,
+                "other",
+                sibling_status,
+            );
+            h.events.set_stream(
+                &hort_domain::events::StreamId::artifact(sibling),
+                axis.map(|reason| vec![persisted_artifact_rejected(sibling, reason, 1)])
+                    .unwrap_or_default(),
+            );
+            let ctx = with_provenance_hold_hydration(&write_grant_ctx(
+                &h.ctx,
+                h.repositories.clone(),
+                "ci-pusher",
+            ));
+            let principal = actor_claim.map(principal_with_claim);
+            serve(
+                ctx,
+                "myrepo",
+                "nginx",
+                &format!("sha256:{hex}"),
+                &HeaderMap::new(),
+                head,
+                principal.as_ref(),
+            )
+            .await
+        })
+    }
+
+    /// The case the unit exists for, on the `HEAD` shape: the asked row
+    /// is servable, another name over the same bytes is `Rejected`, and
+    /// the probe is refused `403 DENIED` naming the digest.
+    ///
+    /// `HEAD` matters on its own because it reaches no download: ADR
+    /// 0062's rule is that hort advertises nothing it will not serve, and
+    /// a `HEAD` answering `200` beside a `GET` answering `403` is that
+    /// contradiction in its smallest form.
+    #[test]
+    fn head_blob_is_refused_when_another_name_rejected_the_bytes() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Released,
+            QuarantineStatus::Rejected,
+            Some(RejectionReason::Scanner),
+            /* head = */ true,
+            /* anonymous */ None,
+        );
+        let (status, parsed) = run(refusal_parts(resp));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(parsed["errors"][0]["code"], "DENIED");
+        assert_eq!(
+            parsed["errors"][0]["detail"]["subject"],
+            format!("sha256:{}", terminal_blob_hex()),
+            "the refusal names the content it is about"
+        );
+    }
+
+    /// The content `GET` of the same blob. It is refused by the download
+    /// gate — the authority for every format — and answered in the
+    /// verdict's own envelope rather than as a server fault, which is
+    /// what `crate::download_refusal` is extended to do.
+    #[test]
+    fn get_blob_over_rejected_bytes_answers_the_verdicts_envelope_not_a_500() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Released,
+            QuarantineStatus::Rejected,
+            Some(RejectionReason::Scanner),
+            /* head = */ false,
+            /* anonymous */ None,
+        );
+        let (status, parsed) = run(refusal_parts(resp));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(parsed["errors"][0]["code"], "DENIED");
+        assert_ne!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a deliberately withheld read is not a broken registry"
+        );
+    }
+
+    /// The other terminal verdict, which answers in the other envelope:
+    /// `503 UNAVAILABLE` and no `Retry-After`, because that hold has no
+    /// self-resolving deadline. Asserted on both shapes so the two cannot
+    /// drift apart.
+    #[test]
+    fn an_indeterminate_verdict_on_the_bytes_answers_503_without_a_deadline() {
+        for head in [true, false] {
+            let resp = sibling_verdict_response(
+                QuarantineStatus::Released,
+                QuarantineStatus::ScanIndeterminate,
+                /* no axis: this verdict has none */ None,
+                head,
+                None,
+            );
+            assert!(
+                resp.headers().get("Retry-After").is_none(),
+                "this hold has no deadline to advertise (head={head})"
+            );
+            let (status, parsed) = run(refusal_parts(resp));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "head={head}");
+            assert_eq!(parsed["errors"][0]["code"], "UNAVAILABLE", "head={head}");
+        }
+    }
+
+    /// The positive control. A refusal that fired on every blob would
+    /// pass every arm above; a servable sibling leaves the blob served,
+    /// on both shapes.
+    #[test]
+    fn a_servable_sibling_leaves_the_blob_served() {
+        for head in [true, false] {
+            let resp = sibling_verdict_response(
+                QuarantineStatus::Released,
+                QuarantineStatus::Released,
+                None,
+                head,
+                None,
+            );
+            assert_eq!(resp.status(), StatusCode::OK, "head={head}");
+        }
+    }
+
+    /// A hold on a sibling is not a verdict about the bytes. Propagating
+    /// it would refuse every fresh push and every pull-through whose
+    /// siblings arrive later — ADR 0062's own decision on the manifest
+    /// side, and it holds here for the same reason.
+    #[test]
+    fn a_quarantined_sibling_leaves_the_blob_served() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Released,
+            QuarantineStatus::Quarantined,
+            None,
+            /* head = */ false,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The asked row's own hold still answers in its own shape — the
+    /// `503` with a `Retry-After` — even when a terminal verdict also
+    /// stands against its bytes. This unit adds a refusal over content;
+    /// it changes nothing about the populations already being refused.
+    #[test]
+    fn the_rows_own_hold_still_answers_with_its_own_deadline() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Quarantined,
+            QuarantineStatus::Rejected,
+            Some(RejectionReason::Scanner),
+            /* head = */ false,
+            None,
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            resp.headers().get("Retry-After").is_some(),
+            "the row's own timed hold advertises its own deadline"
+        );
+    }
+
+    /// The pre-upload existence probe answers "present" on a verdict
+    /// against the bytes exactly as it does on one against the row (ADR
+    /// 0055's 2026-10-21 amendment D2): the pusher asks whether it must
+    /// still send these bytes, and the bytes are here either way.
+    /// Refusing would select against precisely the clients that ask
+    /// first.
+    #[test]
+    fn a_write_granted_probe_over_rejected_bytes_still_reports_exists() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Released,
+            QuarantineStatus::Rejected,
+            Some(RejectionReason::Scanner),
+            /* head = */ true,
+            Some("ci-pusher"),
+        );
+        run(assert_probe_reports_exists(resp));
+    }
+
+    /// And the probe's bound: without the Write grant the same `HEAD` is
+    /// refused, so the transparent-proxy contract is untouched.
+    #[test]
+    fn a_probe_without_the_write_grant_is_still_refused_over_rejected_bytes() {
+        let resp = sibling_verdict_response(
+            QuarantineStatus::Released,
+            QuarantineStatus::Rejected,
+            Some(RejectionReason::Scanner),
+            /* head = */ true,
+            Some("some-other-claim"),
+        );
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A ranged `GET` is a read of the same bytes and answers to the same
+    /// verdict — refused by `download_range`'s own gate and shaped by
+    /// `crate::download_refusal`.
+    #[test]
+    fn a_ranged_get_over_rejected_bytes_is_refused() {
+        let hex = terminal_blob_hex();
+        let status = run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            seed_blob(
+                &h.artifacts,
+                &h.storage,
+                repo_id,
+                &hex,
+                TERMINAL_BLOB_CONTENT,
+                QuarantineStatus::Released,
+            );
+            seed_sibling_over_the_same_bytes(
+                &h.artifacts,
+                repo_id,
+                &hex,
+                "other",
+                QuarantineStatus::Rejected,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::RANGE, "bytes=0-3".parse().unwrap());
+            serve(
+                with_provenance_hold_hydration(&h.ctx),
+                "myrepo",
+                "nginx",
+                &format!("sha256:{hex}"),
+                &headers,
+                /* head = */ false,
+                None,
+            )
+            .await
+            .status()
+        });
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Fail closed (ADR 0007): a question hort could not settle is not an
+    /// answer in the content's favour. Asserted on the `HEAD` shape,
+    /// where this route resolves the question itself.
+    #[test]
+    fn a_failing_content_verdict_read_refuses_the_head_with_a_500() {
+        let hex = terminal_blob_hex();
+        let status = run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            seed_blob(
+                &h.artifacts,
+                &h.storage,
+                repo_id,
+                &hex,
+                TERMINAL_BLOB_CONTENT,
+                QuarantineStatus::Released,
+            );
+            h.constituent_status
+                .fail_next(DomainError::Invariant("catalog unavailable".into()));
+            serve(
+                with_provenance_hold_hydration(&h.ctx),
+                "myrepo",
+                "nginx",
+                &format!("sha256:{hex}"),
+                &HeaderMap::new(),
+                /* head = */ true,
+                None,
+            )
+            .await
+            .status()
+        });
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A refused read is recorded, through the same `crate::refusal` line
+    /// as every other withholding arm — the register of what hort
+    /// withheld is no use if the one refusal an operator cannot
+    /// reconstruct is missing from it.
+    #[test]
+    fn a_blob_withheld_for_its_bytes_records_a_refused_read() {
+        let hex = terminal_blob_hex();
+        let (status, events) = capture_tracing(|| {
+            run(async {
+                let h = harness();
+                let repo = oci_repo("myrepo");
+                let repo_id = repo.id;
+                h.repositories.insert(repo);
+                seed_blob(
+                    &h.artifacts,
+                    &h.storage,
+                    repo_id,
+                    &hex,
+                    TERMINAL_BLOB_CONTENT,
+                    QuarantineStatus::Released,
+                );
+                seed_sibling_over_the_same_bytes(
+                    &h.artifacts,
+                    repo_id,
+                    &hex,
+                    "other",
+                    QuarantineStatus::Rejected,
+                );
+                // RBAC-enabled with the Write grant held by a claim this
+                // (anonymous) caller does not carry, so the existence
+                // probe is not in force and the refusal is the answer
+                // under assertion.
+                let ctx = with_provenance_hold_hydration(&write_grant_ctx(
+                    &h.ctx,
+                    h.repositories.clone(),
+                    "ci-pusher",
+                ));
+                serve(
+                    ctx,
+                    "myrepo",
+                    "nginx",
+                    &format!("sha256:{hex}"),
+                    &HeaderMap::new(),
+                    /* head = */ true,
+                    None,
+                )
+                .await
+                .status()
+            })
+        });
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        crate::refusal::assert_refusal_line(
+            &events,
+            &crate::refusal::ExpectedRefusal {
+                level: tracing::Level::WARN,
+                route: "blob",
+                repository: "myrepo",
+                name: "nginx",
+                reference: &format!("sha256:{hex}"),
+                digest: &hex,
+                status: 403,
+                reason: "terminal_constituent",
+            },
+        );
     }
 
     /// The production breakage, inverted into a pin. An OCI client issues
@@ -5550,40 +6012,52 @@ mod tests {
         });
     }
 
+    /// A row from before the name moved into the identity key does not
+    /// satisfy the post-coalesce read: it is reachable at the path it carries
+    /// and at no other, so the pull mints this name's own row instead of
+    /// serving a row whose namespace is unknown.
+    ///
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` is what gives
+    /// such a row its name, and the second half here is the rewritten
+    /// state — the same bytes at the name-carrying path do satisfy the read,
+    /// so the first half cannot be passing because nothing ever resolves.
     #[test]
-    fn legacy_name_free_blob_row_satisfies_post_coalesce_read() {
-        use hort_domain::ports::artifact_repository::ArtifactRepository;
+    fn a_name_free_blob_row_does_not_satisfy_the_post_coalesce_read() {
         use sha2::Digest;
 
         run(async {
             let (ctx, mocks) = build_mock_ctx(handle());
             let repo = oci_repo("myrepo");
             mocks.repositories.insert(repo.clone());
-            let hex = hex::encode(sha2::Sha256::digest(b"legacy-blob"));
+            let name = "dockerhub/library/nginx";
+            let hex = hex::encode(sha2::Sha256::digest(b"name-free-blob"));
             let hash: ContentHash = hex.parse().unwrap();
-            let legacy_path = format!("blobs/sha256:{hex}");
-            let mut legacy = sample_artifact(QuarantineStatus::None);
-            legacy.repository_id = repo.id;
-            legacy.path = legacy_path.clone();
-            legacy.sha256_checksum = hash.clone();
-            let legacy_id = legacy.id;
-            mocks.artifacts.insert(legacy);
+            let mut name_free = sample_artifact(QuarantineStatus::None);
+            name_free.repository_id = repo.id;
+            name_free.path = format!("blobs/sha256:{hex}");
+            name_free.sha256_checksum = hash.clone();
+            mocks.artifacts.insert(name_free);
 
-            let found = find_post_coalesce_blob(&ctx, repo.id, "dockerhub/library/nginx", &hash)
+            assert!(
+                find_post_coalesce_blob(&ctx, repo.id, name, &hash)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a path with no name is not this name's row"
+            );
+
+            let mut rewritten = sample_artifact(QuarantineStatus::None);
+            rewritten.repository_id = repo.id;
+            rewritten.path = oci_blob_coords(name, &hash).path;
+            rewritten.sha256_checksum = hash.clone();
+            let rewritten_id = rewritten.id;
+            mocks.artifacts.insert(rewritten);
+
+            let found = find_post_coalesce_blob(&ctx, repo.id, name, &hash)
                 .await
                 .unwrap()
-                .expect("legacy row remains readable after coalesce");
-            assert_eq!(found.id, legacy_id);
-            assert_eq!(found.path, legacy_path);
-            assert!(mocks
-                .artifacts
-                .find_by_path(
-                    repo.id,
-                    &format!("blobs/dockerhub/library/nginx/sha256:{hex}")
-                )
-                .await
-                .unwrap()
-                .is_none());
+                .expect("the name-carrying path is the one that answers");
+            assert_eq!(found.id, rewritten_id);
         });
     }
 

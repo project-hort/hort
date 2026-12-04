@@ -80,7 +80,7 @@ and into the namespace column beside it.
 | Manifest | `manifests/sha256:<hex>`, the name absent from the key | `manifests/<name>/sha256:<hex>` — identity is scoped to the name |
 | Blob | `blobs/sha256:<hex>`, the name only on the row | `blobs/<name>/sha256:<hex>` — identity is scoped to the name |
 | Tag | `mutable_refs (repository_id, namespace, ref_name)`, `namespace` = the name — **already scoped at the key** | unchanged at the key; its content-hash **target** must resolve inside that name |
-| Referrers | the list is assembled from `oci_subject` edges, which carry no namespace of their own | the list belongs to the name that was asked |
+| Referrers | the list is assembled from `oci_subject` edges, which carry no namespace of their own | the list belongs to the name that was asked, read off each referrer's own identity path |
 | Mount `from=` | read as a hort repository key | an OCI namespace |
 
 Two consequences of the name-free shape are what the model corrects, and they
@@ -100,52 +100,95 @@ names over the same bytes are **two rows and one blob**. Membership in a
 namespace is a row; it is not a copy. This is exactly what content-addressed
 storage is for, and it is why the decision costs no storage.
 
-## The name is recorded at write time or it is lost
+## The name is recorded at write time or it is lost — and it is recorded once
 
-The name is derivable from **no** payload. That distinguishes it from the other
-values the referrers projection carries: a referring manifest's config
-`mediaType` and its annotations are derivable from the manifest bytes, so CAS
-stays their source of truth and storing them is a **cache** — a missing key
-there means *not cached*, and the reader reads through. A missing `name` means
-*unknown*; it never means *none*. Reading the two absences the same way would
-invert the specification's `artifactType` fallback, which turns on
-empty-or-missing versus present.
+The name is derivable from **no** payload: the bytes do not record which OCI
+name they were pushed under. That is what makes the identity path the place it
+lives, and the reason it lives there **only**.
 
-## Legacy data is readable now and rewritten at the contract step
+It distinguishes the name from every value the referrers projection carries. A
+referring manifest's config `mediaType`, its annotations and its own
+`mediaType` are all derivable from the manifest bytes, so CAS stays their source
+of truth and storing them is a **cache**: `projection_version` declares that an
+absent key is genuinely absent, and without that marker the reader reads through
+to the payload. A name has no such fallback, so a copy of it on the edge would
+not be a cache — it would be a second source of truth for one fact, and the only
+one of the two that can disagree with where the row actually lives. So the edge
+records no name and the read takes it from the source artifact's identity path.
 
-Rows written before this model are name-independent. A reader of such a row
-learns that its namespace is **unknown**, not that it has none, and **no read
-upgrades it** — not a same-digest re-push, not a fallback that resolved it. The
-remedy for a namespace that matters before the contract step is to push into
-it.
+The referring manifest's **own** `mediaType` is derivable too, and it is taken
+from the document rather than from the push's `Content-Type`: a consumer
+dispatches on a descriptor's `mediaType` and `artifactType` to decide what a
+referrer is before fetching it, so a header-derived value there tells
+verification tooling to parse bytes one way when the bytes say another. A
+declaration is carried verbatim, including one hort does not recognise;
+otherwise the type the structure implies. A row written before this key existed
+has no declaration to serve, and the read falls back to the OCI single-image
+type.
 
-**The contract step rewrites those paths** (maintainer decision, 2026-11-23).
-The rewrite is a pure function of `(name, old path)`, so it is a single
-`UPDATE` with no lookups. One consequence is not lossless and belongs in the
-release notes rather than in a fix: an artifact that two names pushed exists as
-**one** row under the name of the first push, because the name-free key
-admitted only one. After the rewrite it is reachable under that name alone, so
-a client that had been pulling a digest under a name it never pushed starts
-getting `404`. That cross-name reachability is the defect this model closes,
-not a feature being withdrawn.
+## Legacy data has been rewritten
+
+Rows written before this model were name-independent: the name was on the row,
+in `artifacts.name`, but not in the key.
+`migrations/047_oci_artifact_paths_carry_the_name.sql` moved it into the key.
+The rewrite is a pure function of `(name, old path)` — the role and the digest
+are the old path's two halves and the name is the row's own column — so it is a
+single `UPDATE` with no lookups, and it is idempotent because a rewritten path
+no longer matches the name-free shape.
+
+One consequence is not lossless and belongs in the release notes rather than in
+a fix: an artifact that two names pushed exists as **one** row under the name of
+the first push, because the name-free key admitted only one. After the rewrite
+it is reachable under that name alone, so a client that had been pulling a
+digest under a name it never pushed starts getting `404`. That cross-name
+reachability is the defect this model closes, not a feature being withdrawn.
+
+Two populations keep a name-free path, by a stated rule rather than by
+omission, and a reader has to know which:
+
+- **A name the path grammar cannot carry.** `artifacts.name` is `NOT NULL`, so
+  an absent name is unrepresentable and an empty one is the case the rule
+  answers. The rewrite would give it `manifests//sha256:<hex>`, a path neither
+  the parser nor any writer can produce — and the same holds for any name
+  outside the OCI wire grammar or past hort's 256-byte / 8-component caps. Such
+  a row keeps the identity it has. It is not producible in the first place:
+  every `/v2/` handler runs `validate_oci_name` before the name reaches
+  `Artifact.name`, over the same grammar and the same caps.
+- **A duplicate whose name-carrying twin already holds the target path.**
+  During the release in which both shapes were readable, a re-push of the same
+  digest under the same name minted a new row at the name-carrying path, so a
+  repository can hold both. Rewriting the first onto the second would violate
+  `artifacts_repository_id_path_live_key` — the partial unique index on
+  `(repository_id, path) WHERE deleted_at IS NULL` — and fail the upgrade.
+  Nothing a client sees changes: the twin holds the same bytes under the same
+  name and is the row every read resolves. Removing the duplicate is not a
+  migration's call; an artifact's removal is an event on its stream.
+
+What a row left behind still gets is its **role**: `scan_kind` and
+`is_provenance_constituent` read the role out of a name-free path and keep
+classifying it, because a blob is a blob whichever release wrote its path. What
+it no longer gets is reachability under a name it does not carry.
 
 ## Conformance
 
-The decision is recorded here ahead of the code; this section is the honest
-difference, and it is the part to update as units land (tracked by issue #459).
+The decision is recorded here and the code holds it; this section is the honest
+difference, and it is the part to update as the model changes.
 
-**Held today:** new manifest and blob rows carry the name in the identity path
-(`manifests/<name>/sha256:<hex>` and `blobs/<name>/sha256:<hex>`). Digest
+**Held today:** every manifest and blob row carries the name in the identity
+path (`manifests/<name>/sha256:<hex>` and `blobs/<name>/sha256:<hex>`). Digest
 GET/HEAD and digest DELETE resolve inside that name. A tag's key carries the
-name (`mutable_refs`), and its target resolves through the named manifest path
-for new rows. The referrers list includes only referrers whose identity path
-carries the asked name. The subject's own namespace is deliberately not
-consulted: the `oci_subject` edge targets a content hash, not a namespaced
-artifact row, and a referrer may be pushed before its subject exists here. The
-edge also records a projected name. During the expand window,
-digest reads fall back to name-free legacy rows; those rows still have unknown
-namespace and are not rewritten by a read, so a legacy referrer remains listed
-under every asked name.
+name (`mutable_refs`), and its target resolves through the named manifest path.
+The referrers list includes only referrers whose identity path carries the asked
+name. The subject's own namespace is deliberately not consulted: the
+`oci_subject` edge targets a content hash, not a namespaced artifact row, and a
+referrer may be pushed before its subject exists here.
+
+The edge records **no** name. The source artifact's identity path is the
+authority and the only one; a projected copy would be a second source of truth
+for one fact, and the copy is the half that can disagree with where the row
+actually lives. `projection_version` is `2` — version `1` without that copy —
+and both declare the cache keys, so the read side's read-through still turns on
+the marker being present rather than on its value.
 
 A blob mount's `from` is read as an OCI namespace, `<repository>/<name>`: a
 `from` with no `/`, or whose name half fails the wire grammar, falls through to
@@ -156,20 +199,14 @@ the pushing name. A pull-through resolves the row for the bytes it just fetched
 inside the asked name, so it mints that name's own row rather than serving
 another name's.
 
-Every one of those reads tries the scoped path first and the name-free legacy
-path on a miss, including the mount's source lookup. A legacy row admitted
-through a fallback is admitted with its namespace **unknown**, never as a row
-belonging to the asked name — so the fallback widens what is reachable by one
-case (a row with no name) and never by the case the model exists to close (a
-row with a different name).
+Every one of those reads is one lookup at the asked name's own path. There is no
+fallback behind any of them: a row whose namespace is unknown is not a row in
+the asked name, and reading it as one is the cross-name reachability this model
+exists to close.
 
-**Not yet held:** nothing on the read side. What remains is the contract step,
-which removes the fallbacks and drops the projected name key.
-
-The contract step is **not due yet** and is not scheduled here: per ADR 0030 it
-ships one release after unit 460, which ships in 0.18.1. Expand and contract are
-separated by a release so a rolling upgrade never has the previous release's
-code building name-free paths against rewritten rows.
+**Held in full.** The rewrite shipped one release after the expand half (ADR
+0030), so no rolling upgrade ever had the previous release's code building
+name-free paths against rewritten rows.
 
 ## What this model asks of other records
 
@@ -186,7 +223,8 @@ code building name-free paths against rewritten rows.
   four handlers already have. The trait's method set does not change.
 - **OCI's role classifier reads the path.** `scan_kind` and
   `is_provenance_constituent` (`crates/hort-formats/src/oci.rs`) distinguish a
-  blob from a manifest by the path's prefix. Whatever layout carries the name
-  must keep that role segment findable, or the classifier parses instead of
-  matching a prefix. The choice belongs to the implementing change; this page
-  records that it has to be made.
+  blob from a manifest by the path's role. The role leads the path for exactly
+  this reason — `blobs` and `manifests` are both legal OCI image names, so a
+  name-first layout would make a row's role unreadable without parsing the
+  name — and it is also what lets the classifier keep answering for the
+  name-free rows the rewrite left behind.

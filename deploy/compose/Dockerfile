@@ -9,8 +9,13 @@
 
 # ---------- Stage 1: builder ----------
 # Digest-pinned (B10/INFRA-8); Dependabot (docker ecosystem) bumps tag+digest.
-# rust:1.100-slim-trixie — the same builder image docker/Dockerfile.{hort-server,worker} pin.
-FROM rust:1.100-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2 AS builder
+# rust:1.100.1-slim-trixie — the same builder image, BY DIGEST, that
+# docker/Dockerfile.{hort-server,worker} pin; they spell the tag
+# `rust:${RUST_VERSION}-slim`, which resolves to this same digest.
+# scripts/ci/base-image-refs.sh counts digests, not tags, and asserts one rust
+# reference across the three — so this value and theirs move together or the
+# base-image preflight fails on the count.
+FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 
 WORKDIR /src
 

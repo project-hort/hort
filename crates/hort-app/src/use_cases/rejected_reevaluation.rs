@@ -20,7 +20,7 @@ use hort_domain::entities::artifact::{is_scan_clearable, ProvenanceClearance};
 use hort_domain::entities::scan_policy::{ExclusionProjection, ScanPolicyProjection};
 use hort_domain::events::RejectionReason;
 use hort_domain::policy::{
-    decide_rejected_transition, effective_quarantine_deadline, ReEvaluationOutcome,
+    decide_rejected_transition, effective_quarantine_deadline, DefaultPolicy, ReEvaluationOutcome,
 };
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::types::ArtifactKind;
@@ -140,13 +140,11 @@ pub(crate) async fn derive_rejected_outcome(
         | scan_history::FindingsEvidence::Truncated { .. } => None,
     };
 
-    let quarantine_deadline = policy.and_then(|p| {
-        artifact.quarantine_window_start.map(|anchor| {
-            effective_quarantine_deadline(
-                anchor,
-                chrono::Duration::seconds(p.quarantine_duration_secs),
-            )
-        })
+    let quarantine_deadline = artifact.quarantine_window_start.map(|anchor| {
+        let duration_secs = policy
+            .map(|p| p.quarantine_duration_secs)
+            .unwrap_or_else(DefaultPolicy::quarantine_duration_secs);
+        effective_quarantine_deadline(anchor, chrono::Duration::seconds(duration_secs))
     });
 
     let outcome = decide_rejected_transition(
@@ -169,4 +167,127 @@ pub(crate) async fn derive_rejected_outcome(
             policy.map(|p| p.provenance_mode).unwrap_or_default(),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::use_cases::test_support::{
+        persisted_artifact_rejected, persisted_scan_completed, sample_artifact, MockEventStore,
+        MockStoragePort,
+    };
+    use crate::use_cases::OverCapStream;
+    use hort_domain::entities::artifact::QuarantineStatus;
+    use hort_domain::entities::scan_policy::{
+        NegligibleAction, ProvenanceMode, ScanEnforcement, SeverityThreshold,
+    };
+    use hort_domain::events::{PolicyScope, StreamId};
+    use uuid::Uuid;
+
+    async fn clean_rejection_at(
+        anchor: Option<DateTime<Utc>>,
+        policy: Option<&ScanPolicyProjection>,
+        now: DateTime<Utc>,
+    ) -> (ReEvaluationOutcome, Option<DateTime<Utc>>) {
+        let mut artifact = sample_artifact(QuarantineStatus::Rejected);
+        artifact.quarantine_window_start = anchor;
+        let events = MockEventStore::new();
+        events.set_stream(
+            &StreamId::artifact(artifact.id),
+            vec![
+                persisted_scan_completed(artifact.id, 0, 0),
+                persisted_artifact_rejected(artifact.id, RejectionReason::Scanner, 1),
+            ],
+        );
+        let paired = ArtifactAtVersion::pair(&events, artifact, OverCapStream::Refuse)
+            .await
+            .expect("pair clean scan and rejection");
+        let storage: Arc<dyn StoragePort> = Arc::new(MockStoragePort::new());
+        match derive_rejected_outcome(
+            &paired,
+            &storage,
+            policy,
+            &[],
+            ArtifactKind::NpmTarball,
+            now,
+        )
+        .await
+        .expect("derive clean rejection")
+        {
+            RejectedDerivation::Determined {
+                outcome,
+                quarantine_deadline,
+                ..
+            } => (outcome, quarantine_deadline),
+            _ => panic!("clean scan and scan rejection must yield a verdict"),
+        }
+    }
+
+    fn policy(duration_secs: i64) -> ScanPolicyProjection {
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+        ScanPolicyProjection {
+            policy_id: Uuid::new_v4(),
+            name: "test-policy".into(),
+            scope: PolicyScope::Global,
+            severity_threshold: SeverityThreshold::Critical,
+            quarantine_duration_secs: duration_secs,
+            require_approval: false,
+            provenance_mode: ProvenanceMode::VerifyIfPresent,
+            provenance_backends: vec!["cosign".into()],
+            provenance_identities: Vec::new(),
+            max_artifact_age_secs: None,
+            license_policy: serde_json::json!({}),
+            archived: false,
+            scan_backends: vec!["trivy".into()],
+            rescan_interval_hours: 24,
+            negligible_action: NegligibleAction::Ignore,
+            enforcement: ScanEnforcement::Reject,
+            stream_version: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_policy_uses_default_window_for_rejected_reevaluation() {
+        let anchor = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+        let deadline =
+            anchor + chrono::Duration::seconds(DefaultPolicy::quarantine_duration_secs());
+        assert_eq!(
+            clean_rejection_at(Some(anchor), None, deadline - chrono::Duration::seconds(1)).await,
+            (ReEvaluationOutcome::ResetToQuarantined, Some(deadline))
+        );
+        assert_eq!(
+            clean_rejection_at(Some(anchor), None, deadline).await,
+            (ReEvaluationOutcome::ResetToReleased, Some(deadline))
+        );
+        assert_eq!(
+            clean_rejection_at(Some(anchor), None, deadline + chrono::Duration::seconds(1)).await,
+            (ReEvaluationOutcome::ResetToReleased, Some(deadline))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_anchor_still_has_no_deadline() {
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+        assert_eq!(
+            clean_rejection_at(None, None, now).await,
+            (ReEvaluationOutcome::ResetToReleased, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_policy_duration_and_zero_override_default_window() {
+        let anchor = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+        let now = anchor + chrono::Duration::hours(1);
+        let two_hours = anchor + chrono::Duration::hours(2);
+        assert_eq!(
+            clean_rejection_at(Some(anchor), Some(&policy(7_200)), now).await,
+            (ReEvaluationOutcome::ResetToQuarantined, Some(two_hours))
+        );
+        assert_eq!(
+            clean_rejection_at(Some(anchor), Some(&policy(0)), now).await,
+            (ReEvaluationOutcome::ResetToReleased, Some(anchor))
+        );
+    }
 }

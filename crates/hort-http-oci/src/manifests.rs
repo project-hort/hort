@@ -25,7 +25,10 @@
 //! ## Content negotiation
 //!
 //! `Accept` header must include the manifest's stored media-type (read
-//! from `artifact_metadata.metadata.oci_media_type`, set at push time), `*/*`, or a `<type>/*` subtype-wildcard matching the media-
+//! from `artifact_metadata.metadata.oci_media_type`, which every write
+//! site derives from the manifest document's own `mediaType` — or, when
+//! it declares none, from its structure — rather than from the
+//! `Content-Type` it arrived under), `*/*`, or a `<type>/*` subtype-wildcard matching the media-
 //! type's type half (e.g. `application/*`). A missing `Accept` header
 //! is treated as `*/*` per RFC 9110 §12.5.1. Any other non-matching
 //! type returns 406 `MANIFEST_UNKNOWN` with `detail.media_type`. The
@@ -77,12 +80,12 @@ use hort_domain::entities::mutable_ref::RefTarget;
 use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::{ApiActor, RejectionReason};
-use hort_domain::oci::{legacy_oci_artifact_path, OciArtifactRole};
 use hort_domain::ports::constituent_status::TerminalConstituent;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::types::ContentHash;
 use hort_formats::oci::OciFormatHandler;
 
+use super::content_verdict;
 use super::coords::oci_manifest_coords;
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::download_refusal::{self, FailedDownload};
@@ -95,7 +98,13 @@ use hort_http_core::context::AppContext;
 /// Default OCI manifest media-type served when the artifact's metadata
 /// row is absent or missing the `oci_media_type` field. Matches what
 /// Docker clients expect for single-image manifests.
-const DEFAULT_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+///
+/// The domain's constant rather than a re-typed literal, because
+/// `hort_domain::oci::stored_manifest_media_type` resolves a document that
+/// declares no `mediaType` and is not index-shaped to the same type: an
+/// absent declaration and an absent metadata row must land a client on one
+/// answer, and two literals are two answers waiting to diverge.
+const DEFAULT_MEDIA_TYPE: &str = hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
 
 /// Ceiling on the CAS read that derives a coalesced follower's
 /// membership claims (see [`follower_manifest_bytes`]).
@@ -124,10 +133,95 @@ pub(super) async fn serve(
     head: bool,
     actor: Option<&CallerPrincipal>,
 ) -> Response {
-    // 1. Resolve + visibility-check repo through the use case.
-    //    Missing OR invisible private repo collapses to NAME_UNKNOWN
-    //    (anti-enumeration, ADR 0008).
-    let repo = match ctx
+    // 1. Which repository, and may this caller read it?
+    let repo = match resolve_readable_repository(&ctx, repo_key, name, reference, head, actor).await
+    {
+        Ok(repo) => repo,
+        Err(response) => return *response,
+    };
+
+    // 2 + 3. Which stored artifact does `reference` name? One phase,
+    //        because the upstream pull-through a tag miss falls back to
+    //        and the one a digest miss falls back to are the same fetch.
+    let (hash, artifact) =
+        match resolve_manifest_artifact(&ctx, &repo, repo_key, name, reference, headers, actor)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(response) => return *response,
+        };
+
+    // Which read the refusal sites below record when they refuse. Bound
+    // once rather than per arm: it is four borrows and a discriminant,
+    // every field is already resolved by here, and a copy per site would
+    // be that many places for one of them to go stale.
+    let refused = RefusedRead {
+        route: ReadRoute::Manifest,
+        repo_key,
+        name,
+        reference,
+        digest: &hash,
+    };
+
+    // 4, 4b, 4c. May this manifest be served at all — on its own
+    //            quarantine status, on the status of everything it binds,
+    //            and on the verdict standing over its own bytes?
+    let write_authorized_hold_read =
+        match resolve_servability(&ctx, &repo, &artifact, &refused, head, actor).await {
+            Ok(hold_read) => hold_read,
+            Err(response) => return *response,
+        };
+
+    // 5. Media-type + content negotiation. The stored type comes from
+    //    `ArtifactMetadata.metadata.oci_media_type`;
+    //    fall back to the OCI v1 single-image default when absent.
+    let media_type = resolve_media_type(&ctx, artifact.id).await;
+    if !accept_matches(headers, &media_type) {
+        return not_acceptable_response(repo_key, name, reference, headers, media_type);
+    }
+
+    // 6. Happy path. HEAD short-circuits the stream but keeps the
+    //    header set bit-identical (spec: HEAD-before-GET parity).
+    if head {
+        return build_response(&artifact, &hash, &media_type, /* body = */ None);
+    }
+    stream_manifest_body(
+        &ctx,
+        &artifact,
+        &hash,
+        &media_type,
+        write_authorized_hold_read,
+        actor,
+        &refused,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Repository resolution
+// ---------------------------------------------------------------------------
+
+/// Step 1 of [`serve`]: the repository this read is against, or the
+/// response the caller is owed instead.
+///
+/// A missing repository and an invisible private one collapse to the same
+/// answer (anti-enumeration, ADR 0008), and which answer that is depends
+/// on the caller: an anonymous one is challenged (401 + a mode-aware
+/// `WWW-Authenticate`), an authenticated one is anti-enumerated to
+/// `NAME_UNKNOWN` 404 (D1/D2, ADR 0021).
+///
+/// The refusal is a boxed `Response` for the reason
+/// [`resolve_digest_reference`] gives: `http::Response<Body>` is > 128
+/// bytes and `clippy::result_large_err` flags it at workspace level.
+async fn resolve_readable_repository(
+    ctx: &AppContext,
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> Result<Repository, Box<Response>> {
+    match ctx
         .repository_access_use_case
         .resolve(
             repo_key,
@@ -136,20 +230,17 @@ pub(super) async fn serve(
         )
         .await
     {
-        Ok(r) => r,
+        Ok(repo) => Ok(repo),
         Err(AppError::Domain(DomainError::NotFound { .. })) => {
-            // Repo-level read denial: challenge an anonymous caller (401 +
-            // mode-aware WWW-Authenticate), anti-enumerate an authenticated
-            // one to NAME_UNKNOWN 404 (D1/D2, ADR 0021).
             let method = if head {
                 axum::http::Method::HEAD
             } else {
                 axum::http::Method::GET
             };
             let path = format!("/v2/{repo_key}/{name}/manifests/{reference}");
-            return crate::middleware::oci_auth::read_denied_response(
-                &ctx, actor, &method, &path, repo_key,
-            );
+            Err(Box::new(crate::middleware::oci_auth::read_denied_response(
+                ctx, actor, &method, &path, repo_key,
+            )))
         }
         Err(e) => {
             tracing::error!(
@@ -157,345 +248,228 @@ pub(super) async fn serve(
                 error = %e,
                 "repo lookup failed during OCI manifest pull"
             );
-            return OciError::Internal.into_response();
+            Err(Box::new(OciError::Internal.into_response()))
         }
-    };
+    }
+}
 
-    // 2. Resolve the manifest hash. Branch on reference shape:
-    //    - digest (`sha256:<hex>`): parse, surface DIGEST_INVALID /
-    //      UNSUPPORTED on parse failure (no pull-through can fix a
-    //      malformed digest). The artifact lookup in step 3 may
-    //      still try upstream pull-through if the digest parsed but
-    //      no local artifact exists.
-    //    - tag: look up via RefUseCase. Three outcomes:
-    //        Resolved(hash) → continue with hash.
-    //        NotFound       → try upstream pull-through (the new
-    //                         path; mirror discovery flow).
-    //        Failed(resp)   → surface verbatim. This carries the
-    //                         RefTarget::Version 500 (data
-    //                         integrity bug — must NOT be masked
-    //                         behind a 404 from upstream pull).
-    let (hash, prefetched_artifact) = if reference.contains(':') {
-        match resolve_digest_reference(reference) {
-            Ok(h) => (h, None),
-            Err(e) => return *e,
-        }
-    } else {
-        // Tag branch. Validate the tag against the OCI Distribution Spec
-        // grammar `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}` BEFORE the
-        // `RefUseCase::get` lookup or any upstream pull-through URL
-        // construction. The digest branch above is already validated by
-        // `parse_digest`; this is its tag-branch sibling. An out-of-grammar
-        // tag is a malformed reference — 400 `MANIFEST_INVALID` via the
-        // shared `tag_invalid_response` (the same mapping the PUT / DELETE
-        // tag branches use); the reason never echoes the offending bytes
-        // (log-injection defence; mirrors `validate_oci_name`).
-        if let Err(e) = super::tag::validate_oci_tag(reference) {
-            return super::tag_invalid_response(e);
-        }
-        match resolve_tag_reference(&ctx, &repo.id, name, reference).await {
-            TagResolveOutcome::Resolved(h) => (h, None),
-            TagResolveOutcome::Failed(resp) => return *resp,
-            TagResolveOutcome::NotFound => {
-                // Tag missing locally → try the upstream.
-                match try_upstream_manifest_pull(
-                    &ctx,
-                    &repo,
-                    name,
-                    reference,
-                    accept_values(headers),
-                )
-                .await
-                {
-                    UpstreamManifestPullOutcome::Ingested { artifact, hash, .. } => {
-                        (hash, Some(artifact))
-                    }
-                    other => return upstream_pull_failure_response(&other, reference),
-                }
-            }
-        }
-    };
+// ---------------------------------------------------------------------------
+// Artifact identity — which bytes is this read about
+// ---------------------------------------------------------------------------
 
-    // 3. Look up the manifest artifact by its path inside THIS repo
-    //    via the visibility-aware artifact use case. Repo visibility
-    //    has already been confirmed in step 1; we re-use the same
-    //    enforcement here to keep the call shape uniform across the
-    //    crate (direct port access is a compile error per ADR 0008).
-    //
-    //    The tag-pull-through branch above already returned the
-    //    freshly-ingested `Artifact` — skip the round-trip and use
-    //    it directly. Digest-addressed pulls and locally-resolved
-    //    tag pulls fall through to the lookup as before.
+/// Steps 2 + 3 of [`serve`]: the content hash `reference` names, and the
+/// stored artifact holding it.
+///
+/// One phase rather than two, because the fallback both halves take is the
+/// same one: a tag with no local mapping and a digest with no local row
+/// are the same cache miss seen from two sides, and both reach
+/// [`pull_through_manifest`].
+///
+/// The hash returned is always the one `reference` resolved to, never a
+/// second one the upstream reported. On the tag branch the upstream's
+/// discovered digest *is* what the tag resolved to; on the digest branch
+/// the ingested hash matches the requested digest by construction
+/// (`declared_sha256` is set in the ingest request), so the freshly
+/// ingested artifact is used with the hash already in hand.
+async fn resolve_manifest_artifact(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+    actor: Option<&CallerPrincipal>,
+) -> Result<(ContentHash, Artifact), Box<Response>> {
+    let (hash, prefetched_artifact) =
+        resolve_manifest_reference(ctx, repo, name, reference, headers).await?;
+    // The tag-pull-through branch already returned the freshly-ingested
+    // `Artifact` — skip the round-trip and use it directly.
+    // Digest-addressed pulls and locally-resolved tag pulls fall through
+    // to the lookup as before.
+    if let Some(artifact) = prefetched_artifact {
+        return Ok((hash, *artifact));
+    }
+    // Look up the manifest artifact by its path inside THIS repo via the
+    // visibility-aware artifact use case. Repo visibility has already
+    // been confirmed by `resolve_readable_repository`; we re-use the same
+    // enforcement here to keep the call shape uniform across the crate
+    // (direct port access is a compile error per ADR 0008).
     let coords = oci_manifest_coords(name, &hash);
-    let artifact: Artifact = if let Some(a) = prefetched_artifact {
-        *a
-    } else {
-        match ctx
-            .artifact_use_case
-            .find_visible_by_path_with_fallback(
-                repo_key,
-                &coords.path,
-                &legacy_oci_artifact_path(OciArtifactRole::Manifest, &hash),
-                actor,
-            )
-            .await
-        {
-            Ok((_repo, a)) => a,
-            Err(AppError::Domain(DomainError::NotFound { .. })) => {
-                // Digest reference resolved (parsed cleanly) but
-                // no local artifact. Try the upstream by digest.
-                // The Ingested.hash matches the request digest by
-                // construction (`declared_sha256` is set in the
-                // IngestRequest); use the returned artifact directly.
-                match try_upstream_manifest_pull(
-                    &ctx,
-                    &repo,
-                    name,
-                    reference,
-                    accept_values(headers),
-                )
-                .await
-                {
-                    UpstreamManifestPullOutcome::Ingested { artifact, .. } => *artifact,
-                    other => return upstream_pull_failure_response(&other, reference),
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    repo_key = %repo_key,
-                    hash = %hash,
-                    error = %e,
-                    "manifest artifact lookup failed"
-                );
-                return OciError::Internal.into_response();
-            }
+    let artifact = match ctx
+        .artifact_use_case
+        .find_visible_by_path(repo_key, &coords.path, actor)
+        .await
+    {
+        Ok((_repo, artifact)) => artifact,
+        // Digest reference resolved (parsed cleanly) but no local
+        // artifact. Try the upstream by digest.
+        Err(AppError::Domain(DomainError::NotFound { .. })) => {
+            *pull_through_manifest(ctx, repo, name, reference, headers)
+                .await?
+                .0
+        }
+        Err(e) => {
+            tracing::error!(
+                repo_key = %repo_key,
+                hash = %hash,
+                error = %e,
+                "manifest artifact lookup failed"
+            );
+            return Err(Box::new(OciError::Internal.into_response()));
         }
     };
+    Ok((hash, artifact))
+}
 
-    // 4. Quarantine / terminal verdict. Same shape as blob pull:
-    //    quarantined → 503 + Retry-After via the shared helper; a
-    //    terminal verdict refuses with its own envelope — `403 DENIED`
-    //    naming the client's reference and the rejection axis, or the
-    //    `503 UNAVAILABLE` an indeterminate scan answers with — built
-    //    inline here because the subject is route-specific.
-    //
-    //    Two exemptions live below, and they are deliberately separate
-    //    predicates rather than one widened `matches!`, because what they
-    //    release is not the same thing.
-    //
-    //    (a) `write_authorized_hold_read` — the push-then-sign exception
-    //    (ADR 0039 §10, generalised by ADR 0055): a caller whose identity
-    //    holds *granted* Write authority may read a held MANIFEST — the
-    //    existence check (`HEAD`) AND the body (`GET`) — so a held
-    //    subject image can be signed. Under `provenance_mode: Required`
-    //    the subject is held `Quarantined` until a signature arrives, and
-    //    keyed `cosign sign` resolves the subject manifest by `GET`
-    //    before attaching the signature. Hence no `head` term: the body
-    //    is the point.
-    //
-    //    It covers both holds *pending a verdict*. `ScanIndeterminate`
-    //    is one: `QuarantineEvent::SupersedeAbsentVerdict` admits it and
-    //    reaches `Quarantined`, so a verdict arriving later supersedes
-    //    the absent one and the artifact rejoins the ordinary timed
-    //    hold. The two holds differ in what is known about the artifact,
-    //    not in whether the publisher may finish publishing it — a
-    //    publisher that could sign an artifact held by the timed
-    //    quarantine but not one held for want of a verdict would be
-    //    blocked by the same unreachable precondition this exemption
-    //    exists to remove.
-    //
-    //    (b) `write_authorized_existence_probe` — the pre-upload
-    //    existence probe on a verdict already reached, which is
-    //    `Rejected` and only `Rejected` (ADR 0055's 2026-10-21 amendment
-    //    D2, as amended 2026-11-11). `head`-bound, and that bound is the
-    //    whole difference: a hold means "not yet", so serving its
-    //    manifest lets the publisher complete a workflow that resolves
-    //    it, while a reached verdict is final and no workflow makes it
-    //    deliverable. Widening (a) to cover it would serve a rejected
-    //    manifest's BODY, which the amendment refuses outright. What the
-    //    probe answers is "must I still send these bytes?" — the caller
-    //    already holds them, the answer leads to no download, and the
-    //    `GET` on this same route keeps refusing with its axis for every
-    //    caller.
-    //
-    //    Both key on GRANTED write authority (`resolve_granted_write`:
-    //    the grants leg alone, cap ignored), not the presented token's
-    //    cap: standard OCI clients scope a subject read as `pull`, so
-    //    under native tokens the capability JWT carries a read-only cap
-    //    while the principal's grants carry Write. The read itself stays
-    //    cap-gated — a pull-scoped token satisfies the step-1
-    //    `resolve(Read)` normally; only the held-visibility decision
-    //    consults identity-level authority (bounded ADR 0036 exception,
-    //    recorded in ADR 0039 §10).
-    //
-    //    A manifest is a routing document (config + layer digests), not
-    //    runnable content; the real bytes are the layer blobs, and
-    //    `blobs.rs` keeps its existence probe `HEAD`-only, so a held
-    //    layer's bytes are never served — the image cannot be pulled or
-    //    run. The refusal stays in force for every read caller whose
-    //    identity lacks the Write grant (non-writers / anonymous / proxy
-    //    read scopes) and for every layer blob. So no runnable content
-    //    leaves quarantine (only the metadata manifest, only to a
-    //    write-granted principal), the transparent-proxy contract
-    //    (quarantine invariant #5) is untouched, and a `Rejected`
-    //    manifest's body is served to nobody. Fail closed on both: ONLY
-    //    a definitive granted-Write authorization lifts the refusal — a
-    //    denied or errored resolve keeps it. The two status sets are
-    //    disjoint, so at most one `resolve_granted_write` ever fires, and
-    //    only on the narrow withheld-manifest path — the hot read path is
-    //    unaffected.
-    //
-    //    (a) asks `HeldVisibility::exemption_covers` rather than
-    //    spelling the pair again here: that type carries the hold-read's
-    //    status set for every consumer, and a route that re-states it
-    //    locally is a copy that can answer a status differently from the
-    //    rule it is enforcing.
-    let write_authorized_hold_read = HeldVisibility::exemption_covers(artifact.quarantine_status)
-        && ctx
-            .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
-            .await
-            .is_ok();
-    let write_authorized_existence_probe = head
-        && matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
-        && ctx
-            .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
-            .await
-            .is_ok();
-    // Which read the arms below record when they refuse. Bound once
-    // rather than per arm: it is four borrows and a discriminant, every
-    // field is already resolved by here, and three copies of the literal
-    // would be three places for one of them to go stale.
-    let refused = RefusedRead {
-        route: ReadRoute::Manifest,
-        repo_key,
-        name,
-        reference,
-        digest: &hash,
-    };
-    // Exhaustive match (issue #92) — no wildcard arm, so a future
-    // `QuarantineStatus` variant is a compile error here, not a
-    // fall-through 500/200. `None` / `Released` continue to the happy
-    // path below; every other arm returns.
-    //
-    // Every arm that refuses records the refusal before returning it (see
-    // `crate::refusal`): the served read is audited as an
-    // `ArtifactDownloaded` event further down, so without this the only
-    // reads hort could account for were the ones it granted.
-    match artifact.quarantine_status {
-        QuarantineStatus::None | QuarantineStatus::Released => {}
-        QuarantineStatus::Quarantined => {
-            if !write_authorized_hold_read {
-                let response = quarantine::check_quarantine(
-                    &artifact,
-                    repo_key,
-                    ctx.quarantine_retry_after_floor_secs,
-                );
-                log_refused_read(&response, &refused, &RefusalReason::hold(&artifact));
-                return response;
-            }
-            // else: ADR 0039 §10 write-authorized hold-read — fall
-            // through to serve the manifest (HEAD and GET alike). The
-            // `ScanIndeterminate` arm below reaches the same
-            // fall-through through the same predicate.
+/// Step 2 of [`serve`]: `reference` → the manifest's content hash.
+///
+/// Branches on reference shape:
+/// - digest (`sha256:<hex>`): parse, surface DIGEST_INVALID /
+///   UNSUPPORTED on parse failure (no pull-through can fix a malformed
+///   digest). The artifact lookup in step 3 may still try upstream
+///   pull-through if the digest parsed but no local artifact exists.
+/// - tag: look up via `RefUseCase`. Three outcomes:
+///     - `Resolved(hash)` → continue with hash.
+///     - `NotFound` → try upstream pull-through (mirror discovery flow).
+///     - `Failed(resp)` → surface verbatim. This carries the
+///       `RefTarget::Version` 500 (data integrity bug — must NOT be
+///       masked behind a 404 from upstream pull).
+///
+/// The second element is the artifact an upstream pull-through has
+/// already ingested, which only the tag branch can produce; `None` leaves
+/// the catalog lookup to the caller.
+async fn resolve_manifest_reference(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+) -> Result<(ContentHash, Option<Box<Artifact>>), Box<Response>> {
+    if reference.contains(':') {
+        return Ok((resolve_digest_reference(reference)?, None));
+    }
+    // Tag branch. Validate the tag against the OCI Distribution Spec
+    // grammar `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}` BEFORE the
+    // `RefUseCase::get` lookup or any upstream pull-through URL
+    // construction. The digest branch above is already validated by
+    // `parse_digest`; this is its tag-branch sibling. An out-of-grammar
+    // tag is a malformed reference — 400 `MANIFEST_INVALID` via the
+    // shared `tag_invalid_response` (the same mapping the PUT / DELETE
+    // tag branches use); the reason never echoes the offending bytes
+    // (log-injection defence; mirrors `validate_oci_name`).
+    if let Err(e) = super::tag::validate_oci_tag(reference) {
+        return Err(Box::new(super::tag_invalid_response(e)));
+    }
+    match resolve_tag_reference(ctx, &repo.id, name, reference).await {
+        TagResolveOutcome::Resolved(hash) => Ok((hash, None)),
+        TagResolveOutcome::Failed(response) => Err(response),
+        // Tag missing locally → try the upstream.
+        TagResolveOutcome::NotFound => {
+            let (artifact, hash) =
+                pull_through_manifest(ctx, repo, name, reference, headers).await?;
+            Ok((hash, Some(artifact)))
         }
-        QuarantineStatus::Rejected => {
-            if !write_authorized_existence_probe {
-                // Same decision as the blob arm: a caller the read gate
-                // admitted would have received the manifest itself, so
-                // the reason it is withheld reveals strictly less (ADR
-                // 0055's 2026-10-12 clarification). The
-                // `MANIFEST_UNKNOWN` 404 this replaces was byte-identical
-                // to "no such tag", which cost the reporter days of
-                // distinguishing a blocked image from a broken registry.
-                // A caller the gate refuses never reaches here — step 1's
-                // repository challenge / `NAME_UNKNOWN` (ADR 0021 / 0045)
-                // is unchanged.
-                //
-                // Resolvability is NOT what changes. The manifest still
-                // never resolves to bytes, for anyone, publisher
-                // included: the hold-read exemption serves a body held
-                // *pending a verdict* and stops short of a verdict
-                // reached, and the probe exemption that does reach this
-                // arm is `head`-bound. So every `GET` lands here,
-                // whatever the caller's grants.
-                // What the write-granted caller gains is the diagnosis,
-                // which they are owed for the same reason every admitted
-                // reader is: they certainly pass the read gate.
-                //
-                // The axis is a plain field — derived by
-                // `ArtifactUseCase` from the artifact's own
-                // `ArtifactRejected` event during the load, because the
-                // `artifacts` projection carries no such column and a
-                // format crate must not read a stream (ADR 0008).
-                let axis = artifact
-                    .rejection_reason
-                    .as_ref()
-                    .map(RejectionReason::wire_kind);
-                if axis.is_none() {
-                    // Refuse naming the subject and no axis: never an
-                    // `unknown` token, which would make an inconsistency
-                    // look like a verdict. `Rejected` with no rejection on
-                    // the record is the illegal state ADR 0039 D6 names —
-                    // the status is a projection, the stream is the
-                    // record — and the use-case layer distinguishes "read
-                    // the stream, no `ArtifactRejected` there" (`error!`)
-                    // from "could not read it" (`warn!`) in its own log.
-                    tracing::error!(
-                        artifact_id = %artifact.id,
-                        reference = %reference,
-                        "refusing a Rejected manifest with no rejection axis to report"
-                    );
-                }
-                let response = OciError::ArtifactRejected {
-                    subject: reference.to_string(),
-                    axis,
-                }
-                .into_response();
-                log_refused_read(&response, &refused, &RefusalReason::Rejected);
-                return response;
-            }
-            // else: the `head`-bound existence probe (ADR 0055's
-            // 2026-10-21 amendment D2). It reports that the reference
-            // resolves to bytes already held, so a pusher need not send
-            // them again; it never yields the body, because step 6 below
-            // short-circuits every `head` request before the download
-            // and the flag cannot be set without `head`. The axis is
-            // deliberately not derived here — a writer learns "present",
-            // never "rejected".
-            //
-            // The exemption keys on the STATUS and on nothing else. A
-            // `Rejected` row with no `ArtifactRejected` behind it is the
-            // illegal state ADR 0039 D6 names, and it is exactly the
-            // population a pusher collides with, so a predicate that
-            // required a recoverable axis would miss the rows this
-            // exemption exists for.
-        }
-        QuarantineStatus::ScanIndeterminate => {
-            if !write_authorized_hold_read {
-                // A hold pending a verdict, refused to every caller that
-                // has not established granted Write on this repository —
-                // the same gate and the same predicate the `Quarantined`
-                // arm above applies, because an arriving verdict leads
-                // out of this state too
-                // (`QuarantineEvent::SupersedeAbsentVerdict` reaches
-                // `Quarantined`), so the publisher workflow the exemption
-                // exists for stays reachable here. No `Retry-After`,
-                // which is where the two holds still differ: this one
-                // advertises no deadline, because its exit is an arriving
-                // verdict or an operator, never elapsed time.
-                let response = quarantine::check_scan_indeterminate();
-                log_refused_read(&response, &refused, &RefusalReason::ScanIndeterminate);
-                return response;
-            }
-            // else: the same write-authorized hold-read as the
-            // `Quarantined` arm — fall through and serve, HEAD and GET
-            // alike. Bytes are untouched: a layer blob of this artifact
-            // stays `503` for every caller (`blobs.rs` keeps its
-            // existence probe `HEAD`-only), so what leaves the hold is
-            // the resolution document and nothing else.
-        }
+    }
+}
+
+/// The manifest an upstream holds, ingested locally — or the response
+/// this cache miss owes the client.
+///
+/// Both misses that reach the upstream come through here, the tag with no
+/// local mapping (step 2) and the digest with no local row (step 3), so
+/// every non-`Ingested` outcome maps onto the wire in one place rather
+/// than two.
+async fn pull_through_manifest(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+) -> Result<(Box<Artifact>, ContentHash), Box<Response>> {
+    match try_upstream_manifest_pull(ctx, repo, name, reference, accept_values(headers)).await {
+        UpstreamManifestPullOutcome::Ingested { artifact, hash } => Ok((artifact, hash)),
+        other => Err(Box::new(upstream_pull_failure_response(&other, reference))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Servability — may this manifest be served at all
+// ---------------------------------------------------------------------------
+
+/// Steps 4, 4b and 4c of [`serve`]: three questions, asked in this order,
+/// each able to end the read — the manifest's OWN quarantine status
+/// ([`quarantine_status_refusal`]), the status of everything it binds
+/// ([`constituent_deliverability_refusal`]), and the verdict standing over
+/// its own bytes ([`content_verdict_refusal`]).
+///
+/// `Ok` admits the read and carries the one piece of the decision the
+/// happy path still needs: `true` means the push-then-sign hold-read
+/// exemption is what admitted it, so the body comes from
+/// `download_hold_read` rather than the audited `download` (see
+/// [`stream_manifest_body`]). `Err` carries the refusal, already
+/// recorded.
+///
+/// # The two write-authorized exemptions
+///
+/// [`hold_read_authorized`] and [`existence_probe_authorized`] are
+/// deliberately separate predicates rather than one widened `matches!`,
+/// because what they release is not the same thing — a hold means "not
+/// yet" and a reached verdict is final.
+///
+/// Both key on GRANTED write authority (`resolve_granted_write`: the
+/// grants leg alone, cap ignored), not the presented token's cap:
+/// standard OCI clients scope a subject read as `pull`, so under native
+/// tokens the capability JWT carries a read-only cap while the
+/// principal's grants carry Write. The read itself stays cap-gated — a
+/// pull-scoped token satisfies step 1's `resolve(Read)` normally; only
+/// the held-visibility decision consults identity-level authority
+/// (bounded ADR 0036 exception, recorded in ADR 0039 §10).
+///
+/// A manifest is a routing document (config + layer digests), not
+/// runnable content; the real bytes are the layer blobs, and `blobs.rs`
+/// keeps its existence probe `HEAD`-only, so a held layer's bytes are
+/// never served — the image cannot be pulled or run. The refusal stays in
+/// force for every read caller whose identity lacks the Write grant
+/// (non-writers / anonymous / proxy read scopes) and for every layer
+/// blob. So no runnable content leaves quarantine (only the metadata
+/// manifest, only to a write-granted principal), the transparent-proxy
+/// contract (quarantine invariant #5) is untouched, and a `Rejected`
+/// manifest's body is served to nobody. Fail closed on both: ONLY a
+/// definitive granted-Write authorization lifts the refusal — a denied or
+/// errored resolve keeps it. Both predicates short-circuit before the
+/// authorization call on the status they key on, so `resolve_granted_write`
+/// only ever fires on the narrow withheld-manifest path — the hot read
+/// path is unaffected.
+async fn resolve_servability(
+    ctx: &Arc<AppContext>,
+    repo: &Repository,
+    artifact: &Artifact,
+    refused: &RefusedRead<'_>,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> Result<bool, Box<Response>> {
+    let write_authorized_hold_read =
+        hold_read_authorized(ctx, refused.repo_key, artifact, actor).await;
+    let bytes_verdict = bytes_verdict_for_head(ctx, artifact, head).await?;
+    let write_authorized_existence_probe = existence_probe_authorized(
+        ctx,
+        refused.repo_key,
+        artifact,
+        bytes_verdict.is_some(),
+        head,
+        actor,
+    )
+    .await;
+
+    // 4. The manifest's own status.
+    if let Some(response) = quarantine_status_refusal(
+        ctx,
+        artifact,
+        refused,
+        write_authorized_hold_read,
+        write_authorized_existence_probe,
+    ) {
+        return Err(Box::new(response));
     }
 
     // 4b. Constituent deliverability (ADR 0062). Step 4 asked whether
@@ -528,88 +502,301 @@ pub(super) async fn serve(
     //     manifest hash, so it cannot name the image the client asked
     //     for; see the `refusal` module doc for why the two records are
     //     not one incident twice.
-    if let Some(refusal) = constituent_deliverability_refusal(&ctx, &repo, &hash, &refused).await {
-        return refusal;
+    if let Some(refusal) =
+        constituent_deliverability_refusal(ctx, repo, refused.digest, refused).await
+    {
+        return Err(Box::new(refusal));
     }
 
-    // 5. Media-type + content negotiation. The stored type comes from
-    //    `ArtifactMetadata.metadata.oci_media_type`;
-    //    fall back to the OCI v1 single-image default when absent.
-    let media_type = resolve_media_type(&ctx, artifact.id).await;
-    if !accept_matches(headers, &media_type) {
-        // Tracing on the 406 branch: logging both sides of the
-        // comparison makes future operator bug-reports self-describing.
-        let accept_header = headers
-            .get(ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("<absent>");
-        tracing::warn!(
-            repo_key = %repo_key,
-            name = %name,
-            reference = %reference,
-            stored_media_type = %media_type,
-            request_accept = %accept_header,
-            "OCI manifest accept negotiation failed"
-        );
-        return OciError::ManifestNotAcceptable { media_type }.into_response();
-    }
-
-    // 6. Happy path. HEAD short-circuits the stream but keeps the
-    //    header set bit-identical (spec: HEAD-before-GET parity).
-    if head {
-        return build_response(&artifact, &hash, &media_type, /* body = */ None);
-    }
-
-    // A held manifest served under the write-authorized hold-read exemption
-    // (ADR 0039 §10) streams via `download_hold_read`: the audited `download`
-    // path refuses a held artifact (`is_downloadable()` is false), so it
-    // cannot serve the held subject keyed `cosign sign` resolves by GET.
-    // `download_hold_read` gates on `HeldVisibility::exemption_covers` too,
-    // so the two halves ask one question rather than agreeing by hand: a
-    // status the gate above admits is one that read serves, and a future
-    // one is decided in that predicate alone. An admitted status refused
-    // there would arrive here as the `OciError::Internal` below — a `500`
-    // on a read this route already decided was allowed.
-    // Otherwise (a released / `None` artifact) thread the resolved principal
-    // through the audited `download` for opt-in download-audit attribution
-    // (ADR 0020). No per-handler auth code.
-    let download_result = if write_authorized_hold_read {
-        ctx.artifact_use_case.download_hold_read(artifact.id).await
-    } else {
-        ctx.artifact_use_case.download(artifact.id, actor).await
-    };
-    // A refusal from either call is answered in the refused status's own
-    // envelope and recorded, rather than reported as a server fault: the
-    // row can turn terminal between step 4's gate and the download's own
-    // re-read, and that is a withheld read, not a broken registry. Which
-    // failures are refusals, and why the discrimination is on the error,
-    // is `crate::download_refusal`.
-    let (_a, stream) = match download_result {
-        Ok(r) => r,
-        Err(e) => {
-            return download_refusal::response_for(
-                &ctx,
-                &FailedDownload {
-                    error: &e,
-                    artifact_id: artifact.id,
-                    operation: if write_authorized_hold_read {
-                        "manifest_download_hold_read"
-                    } else {
-                        "manifest_download"
-                    },
-                    refused: &refused,
-                },
-            )
-            .await;
-        }
-    };
-
-    build_response(
-        &artifact,
-        &hash,
-        &media_type,
-        Some(stream_blob(stream, DEFAULT_STREAM_CAPACITY)),
+    // 4c. And the same question about this document's OWN bytes.
+    if let Some(refusal) = content_verdict_refusal(
+        ctx,
+        artifact,
+        bytes_verdict.as_ref(),
+        write_authorized_hold_read || write_authorized_existence_probe,
+        refused,
     )
+    .await
+    {
+        return Err(Box::new(refusal));
+    }
+
+    Ok(write_authorized_hold_read)
+}
+
+/// Whether this caller may read a **held** manifest — the push-then-sign
+/// exception (ADR 0039 §10, generalised by ADR 0055).
+///
+/// A caller whose identity holds *granted* Write authority may read a
+/// held MANIFEST — the existence check (`HEAD`) AND the body (`GET`) — so
+/// a held subject image can be signed. Under `provenance_mode: Required`
+/// the subject is held `Quarantined` until a signature arrives, and keyed
+/// `cosign sign` resolves the subject manifest by `GET` before attaching
+/// the signature. Hence no `head` term: the body is the point.
+///
+/// It covers both holds *pending a verdict*. `ScanIndeterminate` is one:
+/// `QuarantineEvent::SupersedeAbsentVerdict` admits it and reaches
+/// `Quarantined`, so a verdict arriving later supersedes the absent one
+/// and the artifact rejoins the ordinary timed hold. The two holds differ
+/// in what is known about the artifact, not in whether the publisher may
+/// finish publishing it — a publisher that could sign an artifact held by
+/// the timed quarantine but not one held for want of a verdict would be
+/// blocked by the same unreachable precondition this exemption exists to
+/// remove.
+///
+/// Asks `HeldVisibility::exemption_covers` rather than spelling the pair
+/// again here: that type carries the hold-read's status set for every
+/// consumer, and a route that re-states it locally is a copy that can
+/// answer a status differently from the rule it is enforcing.
+async fn hold_read_authorized(
+    ctx: &AppContext,
+    repo_key: &str,
+    artifact: &Artifact,
+    actor: Option<&CallerPrincipal>,
+) -> bool {
+    HeldVisibility::exemption_covers(artifact.quarantine_status)
+        && ctx
+            .repository_access_use_case
+            .resolve_granted_write(repo_key, actor)
+            .await
+            .is_ok()
+}
+
+/// Whether this caller may be told that bytes under a **reached** verdict
+/// are already held — the pre-upload existence probe (ADR 0055's
+/// 2026-10-21 amendment D2, as amended 2026-11-11).
+///
+/// `head`-bound, and that bound is the whole difference from
+/// [`hold_read_authorized`]: a hold means "not yet", so serving its
+/// manifest lets the publisher complete a workflow that resolves it,
+/// while a reached verdict is final and no workflow makes it deliverable.
+/// Widening the hold-read to cover it would serve a rejected manifest's
+/// BODY, which the amendment refuses outright. What the probe answers is
+/// "must I still send these bytes?" — the caller already holds them, the
+/// answer leads to no download, and the `GET` on this same route keeps
+/// refusing with its axis for every caller.
+///
+/// A verdict is a statement about the document's BYTES, not about this
+/// row, so the predicate keys on the row's own `Rejected` **or** on a
+/// terminal verdict over those bytes (`bytes_verdict_reached`): the
+/// probe's question does not distinguish them, because the bytes are here
+/// either way, and keying on the row alone would refuse exactly the
+/// clients that ask first.
+async fn existence_probe_authorized(
+    ctx: &AppContext,
+    repo_key: &str,
+    artifact: &Artifact,
+    bytes_verdict_reached: bool,
+    head: bool,
+    actor: Option<&CallerPrincipal>,
+) -> bool {
+    head && (matches!(artifact.quarantine_status, QuarantineStatus::Rejected)
+        || bytes_verdict_reached)
+        && ctx
+            .repository_access_use_case
+            .resolve_granted_write(repo_key, actor)
+            .await
+            .is_ok()
+}
+
+/// The terminal verdict standing over this document's OWN bytes,
+/// resolved **only for a `HEAD`**.
+///
+/// A `GET` reaches `ArtifactUseCase::download`, whose own gate is the
+/// authority for every format and whose refusal
+/// `crate::download_refusal` answers in the right envelope, so asking
+/// here as well would put a second catalog read on every served manifest
+/// pull. A `HEAD` reaches neither — which is also what keeps it from
+/// advertising `200` beside a `GET` that answers `403` (see
+/// `crate::content_verdict`).
+///
+/// A question hort could not settle is not an answer in the document's
+/// favour (ADR 0007): the resolution's own fail-closed response comes
+/// back as the error, already logged.
+async fn bytes_verdict_for_head(
+    ctx: &Arc<AppContext>,
+    artifact: &Artifact,
+    head: bool,
+) -> Result<Option<TerminalConstituent>, Box<Response>> {
+    if !head {
+        return Ok(None);
+    }
+    content_verdict::bytes_verdict(ctx, artifact).await
+}
+
+/// Step 4 of [`serve`]: the response this manifest's own quarantine
+/// status owes the caller, or [`None`] when that status admits the read.
+///
+/// A quarantined manifest answers `503` + `Retry-After` via the shared
+/// helper; a terminal verdict refuses with its own envelope — `403
+/// DENIED` naming the client's reference and the rejection axis, or the
+/// `503 UNAVAILABLE` an indeterminate scan answers with — built here
+/// because the subject is route-specific.
+///
+/// Exhaustive match with no wildcard arm, so a future `QuarantineStatus`
+/// variant is a compile error here, not a fall-through 500/200. `None` /
+/// `Released` admit the read; every other arm decides.
+///
+/// Every arm that refuses records the refusal before returning it (see
+/// `crate::refusal`): the served read is audited as an
+/// `ArtifactDownloaded` event on the happy path, so without this the only
+/// reads hort could account for were the ones it granted.
+fn quarantine_status_refusal(
+    ctx: &AppContext,
+    artifact: &Artifact,
+    refused: &RefusedRead<'_>,
+    write_authorized_hold_read: bool,
+    write_authorized_existence_probe: bool,
+) -> Option<Response> {
+    match artifact.quarantine_status {
+        QuarantineStatus::None | QuarantineStatus::Released => None,
+        QuarantineStatus::Quarantined => {
+            if !write_authorized_hold_read {
+                let response = quarantine::check_quarantine(
+                    artifact,
+                    refused.repo_key,
+                    ctx.quarantine_retry_after_floor_secs,
+                );
+                log_refused_read(&response, refused, &RefusalReason::hold(artifact));
+                return Some(response);
+            }
+            // else: ADR 0039 §10 write-authorized hold-read — admit the
+            // read and serve the manifest (HEAD and GET alike). The
+            // `ScanIndeterminate` arm below admits it through the same
+            // predicate.
+            None
+        }
+        QuarantineStatus::Rejected => {
+            if !write_authorized_existence_probe {
+                return Some(rejected_manifest_refusal(artifact, refused));
+            }
+            // else: the `head`-bound existence probe (ADR 0055's
+            // 2026-10-21 amendment D2). It reports that the reference
+            // resolves to bytes already held, so a pusher need not send
+            // them again; it never yields the body, because `serve`'s
+            // step 6 short-circuits every `head` request before the
+            // download and the flag cannot be set without `head`. The
+            // axis is deliberately not derived here — a writer learns
+            // "present", never "rejected".
+            //
+            // The exemption keys on the STATUS and on nothing else. A
+            // `Rejected` row with no `ArtifactRejected` behind it is the
+            // illegal state ADR 0039 D6 names, and it is exactly the
+            // population a pusher collides with, so a predicate that
+            // required a recoverable axis would miss the rows this
+            // exemption exists for.
+            None
+        }
+        QuarantineStatus::ScanIndeterminate => {
+            if !write_authorized_hold_read {
+                // A hold pending a verdict, refused to every caller that
+                // has not established granted Write on this repository —
+                // the same gate and the same predicate the `Quarantined`
+                // arm above applies, because an arriving verdict leads
+                // out of this state too
+                // (`QuarantineEvent::SupersedeAbsentVerdict` reaches
+                // `Quarantined`), so the publisher workflow the exemption
+                // exists for stays reachable here. No `Retry-After`,
+                // which is where the two holds still differ: this one
+                // advertises no deadline, because its exit is an arriving
+                // verdict or an operator, never elapsed time.
+                let response = quarantine::check_scan_indeterminate();
+                log_refused_read(&response, refused, &RefusalReason::ScanIndeterminate);
+                return Some(response);
+            }
+            // else: the same write-authorized hold-read as the
+            // `Quarantined` arm — admit the read and serve, HEAD and GET
+            // alike. Bytes are untouched: a layer blob of this artifact
+            // stays `503` for every caller (`blobs.rs` keeps its
+            // existence probe `HEAD`-only), so what leaves the hold is
+            // the resolution document and nothing else.
+            None
+        }
+    }
+}
+
+/// The refusal a `Rejected` manifest owes a caller the existence probe
+/// does not cover.
+///
+/// Same decision as the blob arm: a caller the read gate admitted would
+/// have received the manifest itself, so the reason it is withheld
+/// reveals strictly less (ADR 0055's 2026-10-12 clarification). The
+/// `MANIFEST_UNKNOWN` 404 this replaces was byte-identical to "no such
+/// tag", which cost the reporter days of distinguishing a blocked image
+/// from a broken registry. A caller the gate refuses never reaches here —
+/// step 1's repository challenge / `NAME_UNKNOWN` (ADR 0021 / 0045) is
+/// unchanged.
+///
+/// Resolvability is NOT what changes. The manifest still never resolves
+/// to bytes, for anyone, publisher included: the hold-read exemption
+/// serves a body held *pending a verdict* and stops short of a verdict
+/// reached, and the probe exemption that admits this arm is `head`-bound.
+/// So every `GET` lands here, whatever the caller's grants. What the
+/// write-granted caller gains is the diagnosis, which they are owed for
+/// the same reason every admitted reader is: they certainly pass the read
+/// gate.
+fn rejected_manifest_refusal(artifact: &Artifact, refused: &RefusedRead<'_>) -> Response {
+    // The axis is a plain field — derived by `ArtifactUseCase` from the
+    // artifact's own `ArtifactRejected` event during the load, because
+    // the `artifacts` projection carries no such column and a format
+    // crate must not read a stream (ADR 0008).
+    let axis = artifact
+        .rejection_reason
+        .as_ref()
+        .map(RejectionReason::wire_kind);
+    if axis.is_none() {
+        // Refuse naming the subject and no axis: never an `unknown`
+        // token, which would make an inconsistency look like a verdict.
+        // `Rejected` with no rejection on the record is the illegal state
+        // ADR 0039 D6 names — the status is a projection, the stream is
+        // the record — and the use-case layer distinguishes "read the
+        // stream, no `ArtifactRejected` there" (`error!`) from "could not
+        // read it" (`warn!`) in its own log.
+        tracing::error!(
+            artifact_id = %artifact.id,
+            reference = %refused.reference,
+            "refusing a Rejected manifest with no rejection axis to report"
+        );
+    }
+    let response = OciError::ArtifactRejected {
+        subject: refused.reference.to_string(),
+        axis,
+    }
+    .into_response();
+    log_refused_read(&response, refused, &RefusalReason::Rejected);
+    response
+}
+
+/// Step 4c of [`serve`]: the refusal a terminal verdict over this
+/// document's OWN bytes owes the caller.
+///
+/// [`constituent_deliverability_refusal`] asked about everything the
+/// manifest *binds*; its own hash is not in its own closure, so a
+/// manifest `Released` under one name and `Rejected` under another — two
+/// name-scoped rows over one digest — was advertised by whichever name
+/// had not been judged. The authoritative refusal is the download gate's,
+/// one fold in the application layer for every format; this is the `HEAD`
+/// answer, which reaches no download, so `bytes_verdict` is `None` for
+/// every `GET` (see [`bytes_verdict_for_head`]) and this returns `None`.
+///
+/// Not asked when a write-authorized exemption is in force
+/// (`write_authorized_exemption`): the hold-read caller's `GET` is served
+/// by `ArtifactUseCase::download_hold_read`, which is not one of the two
+/// gates the fold reaches, so refusing their `HEAD` would make the two
+/// disagree in the opposite direction. The existence probe answers
+/// "present" here exactly as it does on the row's own reached verdict.
+async fn content_verdict_refusal(
+    ctx: &AppContext,
+    artifact: &Artifact,
+    bytes_verdict: Option<&TerminalConstituent>,
+    write_authorized_exemption: bool,
+    refused: &RefusedRead<'_>,
+) -> Option<Response> {
+    let verdict = bytes_verdict?;
+    if write_authorized_exemption {
+        return None;
+    }
+    Some(content_verdict::refusal_for(ctx, artifact, verdict, refused).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -648,9 +835,9 @@ async fn constituent_deliverability_refusal(
         .await
     {
         Ok(ManifestDeliverability::Deliverable) => None,
-        Ok(ManifestDeliverability::TerminalConstituent(constituent)) => {
-            Some(terminal_constituent_response(ctx, repo, &constituent, refused).await)
-        }
+        Ok(ManifestDeliverability::TerminalConstituent(constituent)) => Some(
+            terminal_constituent_response(ctx, repo.id, &repo.key, &constituent, refused).await,
+        ),
         Err(e) => {
             tracing::error!(
                 repo_key = %repo.key,
@@ -703,9 +890,17 @@ async fn constituent_deliverability_refusal(
 /// the match, so the third arm is untouched: it is not a refusal, and a
 /// shared call it had to opt out of would be a line it could come to
 /// emit by someone else's edit.
-async fn terminal_constituent_response(
-    ctx: &Arc<AppContext>,
-    repo: &Repository,
+///
+/// `repo_id` + `repo_key` rather than the `Repository` itself, because
+/// the other caller — the content-level verdict over the bytes a read
+/// *is* (`crate::content_verdict`) — reaches this mapping from a refusal
+/// path that holds the row and the client's repository key and never
+/// loaded the repository entity. The two fields are everything the
+/// mapping used.
+pub(crate) async fn terminal_constituent_response(
+    ctx: &AppContext,
+    repo_id: Uuid,
+    repo_key: &str,
     constituent: &TerminalConstituent,
     refused: &RefusedRead<'_>,
 ) -> Response {
@@ -713,7 +908,7 @@ async fn terminal_constituent_response(
     match constituent.status {
         QuarantineStatus::Rejected => {
             let axis =
-                terminal_constituent_axis(ctx, repo.id, &constituent.content_hash, &repo.key).await;
+                terminal_constituent_axis(ctx, repo_id, &constituent.content_hash, repo_key).await;
             let response = OciError::ArtifactRejected { subject, axis }.into_response();
             log_refused_read(&response, refused, &RefusalReason::TerminalConstituent);
             response
@@ -739,7 +934,7 @@ async fn terminal_constituent_response(
         // this arm's record.
         QuarantineStatus::None | QuarantineStatus::Quarantined | QuarantineStatus::Released => {
             tracing::error!(
-                repo_key = %repo.key,
+                repo_key = %repo_key,
                 constituent = %constituent.content_hash,
                 constituent_status = %constituent.status,
                 "OCI manifest: the deliverability resolution reported a non-terminal \
@@ -920,6 +1115,15 @@ async fn resolve_tag_reference(
 /// artifacts that pre-date the metadata write (migration path) and for
 /// the adapter returning an error (we degrade gracefully rather than
 /// 500 the pull).
+///
+/// One field, read once, and that has not changed — what changed is what the
+/// field holds. Every write site now stores
+/// `hort_domain::oci::stored_manifest_media_type` over the manifest's own
+/// bytes (the document's `mediaType`, else the type its structure implies)
+/// instead of the transport `Content-Type` it arrived under. So this value is
+/// a statement the manifest makes about itself, which is what a client
+/// dispatching on the served type needs it to be. Rows written before that
+/// derivation keep the header they were stored with; there is no migration.
 async fn resolve_media_type(ctx: &AppContext, artifact_id: Uuid) -> String {
     match stored_media_type(ctx, artifact_id).await {
         Ok(Some(media_type)) => media_type,
@@ -1082,6 +1286,32 @@ fn is_manifest_pair_sibling(accept_entry: &str, stored_media_type: &str) -> bool
     )
 }
 
+/// The `406` a stored media-type the request's `Accept` does not admit
+/// earns, built once with both sides of the comparison logged.
+///
+/// Tracing on the 406 branch: logging both sides makes future operator
+/// bug-reports self-describing.
+fn not_acceptable_response(
+    repo_key: &str,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+    media_type: String,
+) -> Response {
+    let accept_header = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("<absent>");
+    tracing::warn!(
+        repo_key = %repo_key,
+        name = %name,
+        reference = %reference,
+        stored_media_type = %media_type,
+        request_accept = %accept_header,
+        "OCI manifest accept negotiation failed"
+    );
+    OciError::ManifestNotAcceptable { media_type }.into_response()
+}
 // ---------------------------------------------------------------------------
 // Response builder
 // ---------------------------------------------------------------------------
@@ -1116,6 +1346,72 @@ fn build_response(
     (StatusCode::OK, headers, body).into_response()
 }
 
+/// Step 6 of [`serve`]: the manifest's bytes, from whichever download the
+/// servability gate's verdict names.
+///
+/// A held manifest served under the write-authorized hold-read exemption
+/// (ADR 0039 §10) streams via `download_hold_read`: the audited
+/// `download` path refuses a held artifact (`is_downloadable()` is
+/// false), so it cannot serve the held subject keyed `cosign sign`
+/// resolves by GET. `download_hold_read` gates on
+/// `HeldVisibility::exemption_covers` too, so the two halves ask one
+/// question rather than agreeing by hand: a status the gate admits is one
+/// that read serves, and a future one is decided in that predicate alone.
+/// An admitted status refused there would arrive here as the
+/// `OciError::Internal` the refusal mapping ends on — a `500` on a read
+/// this route already decided was allowed.
+/// Otherwise (a released / `None` artifact) thread the resolved principal
+/// through the audited `download` for opt-in download-audit attribution
+/// (ADR 0020). No per-handler auth code.
+///
+/// A refusal from either call is answered in the refused status's own
+/// envelope and recorded, rather than reported as a server fault: the row
+/// can turn terminal between the servability gate and the download's own
+/// re-read, and that is a withheld read, not a broken registry. Which
+/// failures are refusals, and why the discrimination is on the error, is
+/// `crate::download_refusal`.
+async fn stream_manifest_body(
+    ctx: &Arc<AppContext>,
+    artifact: &Artifact,
+    hash: &ContentHash,
+    media_type: &str,
+    write_authorized_hold_read: bool,
+    actor: Option<&CallerPrincipal>,
+    refused: &RefusedRead<'_>,
+) -> Response {
+    let download_result = if write_authorized_hold_read {
+        ctx.artifact_use_case.download_hold_read(artifact.id).await
+    } else {
+        ctx.artifact_use_case.download(artifact.id, actor).await
+    };
+    let (_a, stream) = match download_result {
+        Ok(r) => r,
+        Err(e) => {
+            return download_refusal::response_for(
+                ctx,
+                &FailedDownload {
+                    error: &e,
+                    artifact_id: artifact.id,
+                    operation: if write_authorized_hold_read {
+                        "manifest_download_hold_read"
+                    } else {
+                        "manifest_download"
+                    },
+                    refused,
+                },
+            )
+            .await;
+        }
+    };
+
+    build_response(
+        artifact,
+        hash,
+        media_type,
+        Some(stream_blob(stream, DEFAULT_STREAM_CAPACITY)),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Manifest pull-through
 // ---------------------------------------------------------------------------
@@ -1124,11 +1420,13 @@ fn build_response(
 /// distinct caller response in [`serve`]'s miss arms.
 pub(super) enum UpstreamManifestPullOutcome {
     /// Upstream fetch + ingest succeeded. `hash` is the freshly-
-    /// ingested manifest's content digest. The media-type the
-    /// upstream sent is persisted in the artifact's metadata row
-    /// via `payload_metadata.oci_media_type`; `serve`'s step 5
-    /// reads it back through `resolve_media_type` — same path the
-    /// local PUT writers use.
+    /// ingested manifest's content digest. The **document's own**
+    /// media type — `hort_domain::oci::stored_manifest_media_type`
+    /// over the mirrored bytes, not the upstream's `Content-Type`
+    /// header — is persisted in the artifact's metadata row via
+    /// `payload_metadata.oci_media_type`; `serve`'s step 5 reads it
+    /// back through `resolve_media_type` — same path the local PUT
+    /// writers use, which derive it the same way.
     Ingested {
         artifact: Box<Artifact>,
         hash: ContentHash,
@@ -1173,19 +1471,33 @@ pub(super) enum UpstreamManifestPullOutcome {
     /// the generic [`Self::UpstreamUnavailable`] envelope — operators see
     /// the exact numbers they need to size the knob.
     ManifestTooLarge { bytes_read: u64, cap: u64 },
-    /// The upstream manifest declares a composition the composite scan could
-    /// never assess — more constituents than the whole-image budget allows, or
-    /// more bytes. Surfaces as 400 `UNSUPPORTED`.
+    /// The upstream manifest's composition is one hort will not assess, so
+    /// the manifest is not mirrored at all. Surfaces as 400 `UNSUPPORTED`.
     ///
-    /// **An upstream image above the bound cannot be mirrored, and that is the
-    /// accepted cost rather than an oversight**: accepting it would mint a row
-    /// whose composite verdict is permanently absent, so the release authority
-    /// never arrives and the hold carries no deadline — a state only a curator
-    /// override leaves. The consequence is documented where an operator
+    /// Five cases, one outcome, because they share the property that decides
+    /// it — hort will not mirror a document it would then have to stand
+    /// behind and cannot: more constituents than the whole-image budget
+    /// allows, more bytes than it allows, a descriptor declaring no readable
+    /// `size` (REQUIRED by the image spec), a **body hort cannot parse at
+    /// all** — not JSON, an index whose children do not enumerate, or an
+    /// image manifest with no `config.digest` — and a document whose **own
+    /// `mediaType` contradicts its own structure**, which hort reads
+    /// perfectly well and which does not say what it claims to say.
+    ///
+    /// **An upstream manifest in any of those states cannot be mirrored, and
+    /// that is the accepted cost rather than an oversight.** Accepting one
+    /// past the bound would mint a row whose composite verdict is permanently
+    /// absent, so the release authority never arrives and the hold carries no
+    /// deadline — a state only a curator override leaves. Accepting one that
+    /// does not parse would mint a row the serve path refuses for as long as
+    /// it exists (a manifest's constituents live nowhere but its own bytes, so
+    /// ADR 0062's deliverability resolution has nothing to answer from), with
+    /// a tag resolving onto it on the tag leg and no GC claim on anything it
+    /// references. The bound's consequence is documented where an operator
     /// configures an upstream
     /// (`docs/architecture/how-to/declare-gitops-config.md`).
     ///
-    /// Carries nothing: the actual and the bound came out of an upstream
+    /// Carries nothing: every one of those specifics came out of an upstream
     /// response body, so they are logged where the refusal is decided and the
     /// wire gets a fixed message — the sanitisation discipline
     /// `DomainError::UpstreamMetadataInvalid` established.
@@ -1413,39 +1725,43 @@ async fn try_upstream_manifest_pull_by_digest(
             // for the path again, so dropping it now also stops an ingest
             // failure from leaving it behind.
             hort_app::project::remove_cached_body(cache_handle).await;
-            // The admission gate, before the mint: hort must not accept an
-            // artifact it can never answer about, and a manifest the
-            // composition can never assemble is refused deterministically
-            // before its config is even read — so its composite verdict is
-            // permanently absent, the release authority never arrives, and the
-            // hold has no deadline. Decided from the manifest's own
-            // declarations, so no blob is fetched to reach it.
-            if let Err(reason) =
-                crate::manifests_write::refuse_past_assessment_budget(&manifest_bytes)
-            {
-                tracing::warn!(
-                    repo_id = %blob_repo_id,
-                    manifest_digest = %blob_upstream_digest,
-                    refusal = %reason,
-                    "OCI pull-through: upstream manifest declares a composition the composite \
-                     scan cannot assess; refusing to mirror it"
-                );
-                return Err(AppError::External(
-                    UNASSESSABLE_COMPOSITION_SENTINEL.to_string(),
-                ));
-            }
-            let async_read: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-                Box::new(std::io::Cursor::new(manifest_bytes.clone()));
-            // Derived before the mint so the claims ride the manifest's own
+            // The admission gate, before the mint, and the claim derivation
+            // in the same call: hort must not accept an artifact it can never
+            // answer about. A composition the composite scan can never
+            // assemble is refused before its config is even read — otherwise
+            // its composite verdict is permanently absent, the release
+            // authority never arrives and the hold has no deadline — and so is
+            // a body hort cannot parse, whose constituents are knowable from
+            // nothing but these bytes and which the serve path therefore
+            // refuses for as long as the row exists. Decided from the
+            // manifest's own declarations, so no blob is fetched to reach it.
+            //
+            // The success value IS the claim set that rides the mint's own
             // transition. `blob_upstream_digest` is the digest the ingest
             // verifies against and mints under, so it is the right identity
             // for the derivation's diagnostics.
-            let claims = crate::manifests_write::pull_membership_claims(
+            let claims = match crate::manifests_write::pull_admission_claims(
                 blob_repo_id,
                 &blob_upstream_digest,
                 &media_type,
                 &manifest_bytes,
-            );
+            ) {
+                Ok(claims) => claims,
+                Err(reason) => {
+                    tracing::warn!(
+                        repo_id = %blob_repo_id,
+                        manifest_digest = %blob_upstream_digest,
+                        refusal = %reason,
+                        "OCI pull-through: upstream manifest refused at admission; \
+                         nothing is mirrored"
+                    );
+                    return Err(AppError::External(
+                        UNASSESSABLE_COMPOSITION_SENTINEL.to_string(),
+                    ));
+                }
+            };
+            let async_read: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
+                Box::new(std::io::Cursor::new(manifest_bytes.clone()));
             let request = VerifiedIngestRequest::ProtocolNative {
                 repository_id: blob_repo_id,
                 coords: oci_manifest_coords(name, &blob_upstream_digest),
@@ -1457,7 +1773,16 @@ async fn try_upstream_manifest_pull_by_digest(
                     "oci_source": "upstream",
                     "oci_upstream_url": blob_upstream_url,
                     "oci_upstream_name": blob_upstream_name,
-                    "oci_media_type": media_type,
+                    // The DOCUMENT's media type, derived from the bytes the
+                    // ingest is about to verify — not the `media_type` header
+                    // above, which is a statement about one HTTP response.
+                    // This is the field `resolve_media_type` serves back and
+                    // negotiates `Accept` against, so storing the header made
+                    // hort re-declare an upstream's mislabelling under its own
+                    // name. `content_type` beside it keeps the transport
+                    // record.
+                    "oci_media_type":
+                        hort_domain::oci::stored_manifest_media_type(&manifest_bytes),
                 }),
                 upstream_digest: blob_upstream_digest,
                 upstream_published_at,
@@ -1730,30 +2055,33 @@ async fn try_upstream_manifest_pull_by_tag(
             // for the path again, so dropping it now also stops an ingest
             // failure from leaving it behind.
             hort_app::project::remove_cached_body(cache_handle).await;
-            // The admission gate — see the digest-ref leg for why a manifest
-            // the composite scan cannot assess must not be minted at all.
-            if let Err(reason) =
-                crate::manifests_write::refuse_past_assessment_budget(&manifest_bytes)
-            {
-                tracing::warn!(
-                    repo_id = %meta_repo_id,
-                    manifest_digest = %upstream_digest,
-                    refusal = %reason,
-                    "OCI pull-through: upstream manifest declares a composition the composite \
-                     scan cannot assess; refusing to mirror it"
-                );
-                return Err(AppError::External(
-                    UNASSESSABLE_COMPOSITION_SENTINEL.to_string(),
-                ));
-            }
-            let async_read: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-                Box::new(std::io::Cursor::new(manifest_bytes.clone()));
-            let claims = crate::manifests_write::pull_membership_claims(
+            // The admission gate and the claim derivation in one call — see
+            // the digest-ref leg for why a manifest the composite scan cannot
+            // assess, or whose body does not parse, must not be minted at all.
+            // On this leg the refusal also precedes the tag write below, so no
+            // tag is published onto a row that would never serve.
+            let claims = match crate::manifests_write::pull_admission_claims(
                 meta_repo_id,
                 &upstream_digest,
                 &media_type,
                 &manifest_bytes,
-            );
+            ) {
+                Ok(claims) => claims,
+                Err(reason) => {
+                    tracing::warn!(
+                        repo_id = %meta_repo_id,
+                        manifest_digest = %upstream_digest,
+                        refusal = %reason,
+                        "OCI pull-through: upstream manifest refused at admission; \
+                         nothing is mirrored and no tag is written"
+                    );
+                    return Err(AppError::External(
+                        UNASSESSABLE_COMPOSITION_SENTINEL.to_string(),
+                    ));
+                }
+            };
+            let async_read: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
+                Box::new(std::io::Cursor::new(manifest_bytes.clone()));
             let request = VerifiedIngestRequest::ProtocolNative {
                 repository_id: meta_repo_id,
                 coords: oci_manifest_coords(&meta_name, &upstream_digest),
@@ -1765,7 +2093,10 @@ async fn try_upstream_manifest_pull_by_tag(
                     "oci_source": "upstream",
                     "oci_upstream_url": meta_upstream_url,
                     "oci_upstream_name": meta_upstream_name,
-                    "oci_media_type": media_type,
+                    // The DOCUMENT's media type — see the digest-ref leg for
+                    // why the transport header is not the statement to keep.
+                    "oci_media_type":
+                        hort_domain::oci::stored_manifest_media_type(&manifest_bytes),
                 }),
                 upstream_digest: upstream_digest.clone(),
                 upstream_published_at,
@@ -2013,6 +2344,18 @@ fn map_manifest_tag_pull_error(
 /// fallback here is safe — the byte-identical row it would have found is
 /// what `resolve_media_type` also defaults, and it is strictly better
 /// than the previous unconditional single-image label.
+///
+/// **This reads the leader's row and deliberately does not derive its own
+/// answer from the bytes**, which the follower does hold (it reads them for
+/// its own admission gate). Following the leader *is* the derivation for
+/// every row this registry mints: the dedup key is the content digest, so
+/// the leader's row carries
+/// `hort_domain::oci::stored_manifest_media_type` over byte-identical
+/// content. The two can differ only for a leader row minted before that
+/// derivation existed, which still stores the header it was handed — and
+/// there the leader's value is the better answer anyway, because two rows
+/// for one content address must not serve two different `Content-Type`s.
+/// Correcting such a row is a migration decision of its own.
 async fn follower_media_type_for_hash(ctx: &Arc<AppContext>, content_hash: &ContentHash) -> String {
     let source = match ctx.artifact_use_case.find_by_checksum(content_hash).await {
         Ok(Some(a)) => a,
@@ -2043,10 +2386,12 @@ async fn follower_media_type_for_hash(ctx: &Arc<AppContext>, content_hash: &Cont
 /// upstream-verified (ADR 0006). The follower registers its own row via
 /// `register_existing_cas_blob`. Coords are reconstructed from `(name, content_hash)` —
 /// `oci_manifest_coords` is exactly what the leader's closure used, and
-/// the claims derived by [`follower_manifest_bytes`] ride that row's own
-/// transition, so a row minted here carries the same `content_references`
-/// membership edges the ingesting leg's does and is never structurally
-/// weaker than it.
+/// the claims derived from the bytes [`follower_manifest_bytes`] reads ride
+/// that row's own transition, so a row minted here carries the same
+/// `content_references` membership edges the ingesting leg's does and is
+/// never structurally weaker than it. That extends to the admission gate:
+/// those bytes go through `pull_admission_claims` exactly as the ingesting
+/// leg's do, and a body it refuses registers no row here either.
 ///
 /// The follower's content_type is resolved via
 /// [`follower_media_type_for_hash`] — the leader's cross-repo row carries
@@ -2066,21 +2411,10 @@ async fn finalise_manifest_pull(
     _write_tag: bool,
 ) -> UpstreamManifestPullOutcome {
     let scoped_path = oci_manifest_coords(name, &content_hash).path;
-    let row = match ctx
+    let row = ctx
         .artifact_use_case
         .find_in_repo_by_path(repo.id, &scoped_path)
-        .await
-    {
-        Ok(None) => {
-            ctx.artifact_use_case
-                .find_in_repo_by_path(
-                    repo.id,
-                    &legacy_oci_artifact_path(OciArtifactRole::Manifest, &content_hash),
-                )
-                .await
-        }
-        row => row,
-    };
+        .await;
     match row {
         Ok(Some(artifact)) => UpstreamManifestPullOutcome::Ingested {
             hash: artifact.sha256_checksum.clone(),
@@ -2089,23 +2423,44 @@ async fn finalise_manifest_pull(
         Ok(None) => {
             let media_type = follower_media_type_for_hash(ctx, &content_hash).await;
             // Read the manifest out of CAS BEFORE the row that will claim
-            // its constituents exists, and derive that row's membership
-            // claims from it — see [`follower_manifest_bytes`]. An absent
-            // or over-ceiling read yields no claims and no enqueue; the
-            // register below then fails its own `storage.exists` gate if
-            // the bytes genuinely are not there.
+            // its constituents exists, and put those bytes through the SAME
+            // admission gate the ingesting leg uses — see
+            // [`follower_manifest_bytes`]. A follower must not register a row
+            // the leader's own admission would have refused: the row it mints
+            // is a per-repository row of its own, with its own tag resolution
+            // and its own GC claims, so a body the serve path cannot resolve
+            // is as unmirrorable here as it is there. The bytes being already
+            // CAS-resident does not make them servable, and nothing about this
+            // leg is a weaker gate than the one that fetched them.
+            //
+            // An absent or over-ceiling read is a different case and keeps its
+            // posture: no claims, no enqueue, and the register below then
+            // fails its own `storage.exists` gate if the bytes genuinely are
+            // not there. Not having read the body is not the same as having
+            // read one that does not parse.
             let manifest_bytes = follower_manifest_bytes(ctx, repo, reference, &content_hash).await;
-            let claims = manifest_bytes
-                .as_deref()
-                .map(|body| {
-                    crate::manifests_write::pull_membership_claims(
-                        repo.id,
-                        &content_hash,
-                        &media_type,
-                        body,
-                    )
-                })
-                .unwrap_or_default();
+            let claims = match manifest_bytes.as_deref() {
+                Some(body) => match crate::manifests_write::pull_admission_claims(
+                    repo.id,
+                    &content_hash,
+                    &media_type,
+                    body,
+                ) {
+                    Ok(claims) => claims,
+                    Err(reason) => {
+                        tracing::warn!(
+                            repo_key = %repo.key,
+                            reference = %reference,
+                            hash = %content_hash,
+                            refusal = %reason,
+                            "OCI pull-through: the coalesced follower's manifest bytes are \
+                             refused at admission; no row is registered for this repository"
+                        );
+                        return UpstreamManifestPullOutcome::UnassessableComposition;
+                    }
+                },
+                None => Vec::new(),
+            };
             match ctx
                 .ingest_use_case
                 .register_existing_cas_blob(
@@ -2222,12 +2577,15 @@ async fn finalise_manifest_pull(
 /// upstream-verified (ADR 0006) by the leg that fetched them.
 ///
 /// `None` on a read failure, and the caller then mints with no membership
-/// claims and skips the child enqueue. That is the same warn-and-continue
-/// posture the derivation itself takes, for the same reason: the bytes
-/// match their digest and the manifest is legitimately servable, so a
-/// failure to re-derive its projection must not refuse the pull. What is
-/// no longer warn-and-continue is the edge *write* — that rides the
-/// transition now and a failure takes the whole register with it.
+/// claims and skips the child enqueue. That posture is about **not having
+/// the bytes**, and it is deliberately not the posture for bytes that were
+/// read and do not parse: a read failure says nothing about the document,
+/// and the register's own `storage.exists` gate is what decides whether
+/// there is anything to register at all. A body that parses no better here
+/// than it would on the ingesting leg is refused outright by the caller's
+/// admission gate instead. What is no longer warn-and-continue is the edge
+/// *write* — that rides the transition now and a failure takes the whole
+/// register with it.
 async fn follower_manifest_bytes(
     ctx: &Arc<AppContext>,
     repo: &Repository,
@@ -2339,11 +2697,17 @@ fn upstream_pull_failure_response(
         // valid index this registry cannot store. The specifics stay in the
         // leader's `warn!` (upstream-derived text).
         //
-        // One message for all three admission refusals, and worded over what
+        // One message for all five admission refusals, and worded over what
         // they share rather than over the byte and count bounds alone: the
-        // third is a descriptor declaring no readable `size`, and telling that
-        // operator the composition was "larger than this registry can assess"
-        // would send them to size a bound that is not what refused them.
+        // third is a descriptor declaring no readable `size`, the fourth a
+        // body that does not parse and the fifth a document whose own
+        // `mediaType` contradicts its structure, and telling any of those
+        // operators the composition was "larger than this registry can
+        // assess" would send them to size a bound that is not what refused
+        // them. "Cannot assess" is true of all five — reading the composition
+        // is the first part of assessing it, and a document that disagrees
+        // with itself about what it is leaves nothing to read it as — and
+        // which one it was is in the leader's `warn!`.
         UpstreamManifestPullOutcome::UnassessableComposition => OciError::Unsupported {
             message: "upstream manifest declares a composition this registry cannot \
                       assess, so it is not mirrored"
@@ -2388,7 +2752,14 @@ mod tests {
     use hort_http_core::context::AppContext;
     use hort_http_core::test_support::build_mock_ctx;
 
+    use crate::coords::oci_blob_coords;
     use crate::test_tracing::{capture_tracing, CapturedEvent};
+
+    /// The OCI name these tests serve under. Named because a manifest's
+    /// identity path carries it: a row seeded under another name is another
+    /// name's row, which is the whole of what
+    /// [`scoped_manifest_digest_get_does_not_cross_names`] asserts.
+    const SERVED_NAME: &str = "library/nginx";
 
     async fn assert_digest_reference_error(raw: &str, expected_code: &str) {
         let response = resolve_digest_reference(raw).expect_err("digest must be refused");
@@ -2501,8 +2872,76 @@ mod tests {
             .block_on(f)
     }
 
-    /// Seed a manifest artifact at `manifests/sha256:<hex>` with content
-    /// in CAS and an optional `oci_media_type` in the metadata row.
+    /// A single-image manifest body the pull-through **admission gate**
+    /// admits. `config.digest` is REQUIRED by the OCI image spec and a body
+    /// without it is refused before the mint, so a fixture that only needs
+    /// "some manifest bytes" for an unrelated assertion still has to carry
+    /// one — and the hosted `PUT` path has always refused the same body.
+    ///
+    /// `marker` rides in an annotation so each fixture's bytes, and so its
+    /// content hash, stay distinct from its neighbours'.
+    fn admissible_manifest_body(marker: &str) -> Vec<u8> {
+        format!(
+            "{{\"schemaVersion\":2,\
+             \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"config\":{{\
+             \"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7}},\
+             \"layers\":[],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}",
+            "c".repeat(64)
+        )
+        .into_bytes()
+    }
+
+    /// An image-index body the admission gate admits: `manifests[]` with at
+    /// least one addressable child.
+    ///
+    /// An **empty** `manifests[]` is admitted too — the image spec makes
+    /// `manifests` REQUIRED and says its size MAY be zero, and
+    /// `pull_admission_claims` reads it as an index binding nothing
+    /// (`childless_index_body` below is the fixture for that, and
+    /// `pull_through_mirrors_an_index_that_binds_no_children` pins it). It is
+    /// still not what the callers of *this* helper want: each of them stands
+    /// on a body a real multi-arch upstream would serve, where the children
+    /// are the point of the document being an index at all.
+    ///
+    /// The hosted `PUT` reaches the same verdict over the same bytes — its
+    /// header cross-check asks `hort_domain::oci::is_index_shaped`, the pair
+    /// of "binds children" and "binds nothing", so an index `Content-Type`
+    /// over an empty `manifests[]` agrees with it
+    /// (`manifests_write::tests::put_admits_an_index_that_binds_no_children`).
+    /// It once did not, which is what made a document's classification depend
+    /// on which door it arrived through.
+    fn admissible_index_body(media_type: &str, child_hex: &str) -> Vec<u8> {
+        format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"{media_type}\",\
+             \"manifests\":[{{\
+             \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"digest\":\"sha256:{child_hex}\",\"size\":7,\
+             \"platform\":{{\"architecture\":\"amd64\",\"os\":\"linux\"}}}}]}}"
+        )
+        .into_bytes()
+    }
+
+    /// An image-index body that binds **no** children — the spec-valid
+    /// `manifests: []` the pull-through admission gate admits with an empty
+    /// claim set.
+    ///
+    /// `marker` rides in an annotation so each fixture's bytes, and so its
+    /// content hash, stay distinct from its neighbours'.
+    fn childless_index_body(media_type: &str, marker: &str) -> Vec<u8> {
+        format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"{media_type}\",\
+             \"manifests\":[],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}"
+        )
+        .into_bytes()
+    }
+
+    /// Seed a manifest artifact at `manifests/<name>/sha256:<hex>` under
+    /// [`SERVED_NAME`] with content in CAS and an optional `oci_media_type`
+    /// in the metadata row.
     ///
     /// Accepts eight arguments because the three mock ports plus the
     /// five per-seed knobs (repo, hex, content, media, status) are all
@@ -2522,7 +2961,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("manifests/sha256:{hex}");
+        a.path = oci_manifest_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -2572,15 +3011,6 @@ mod tests {
                 None,
                 QuarantineStatus::None,
             );
-            let legacy = format!("manifests/sha256:{hex}");
-            let mut artifact = h
-                .artifacts
-                .find_by_path(repo_id, &legacy)
-                .await
-                .unwrap()
-                .unwrap();
-            artifact.path = oci_manifest_coords("library/nginx", &hash).path;
-            h.artifacts.insert(artifact);
             seed_tag(&h.refs, repo_id, "other/thing", "v1", &hash);
             let router = manifest_router(h.ctx.clone());
             let same = router
@@ -2614,7 +3044,7 @@ mod tests {
                 other.status(),
                 tag.status(),
                 h.artifacts
-                    .find_by_path(repo_id, &oci_manifest_coords("library/nginx", &hash).path)
+                    .find_by_path(repo_id, &oci_manifest_coords(SERVED_NAME, &hash).path)
                     .await
                     .unwrap()
                     .unwrap()
@@ -2627,7 +3057,7 @@ mod tests {
         assert_eq!(
             stored_path,
             format!(
-                "manifests/library/nginx/sha256:{}",
+                "manifests/{SERVED_NAME}/sha256:{}",
                 hex::encode(sha2::Sha256::digest(b"{}"))
             )
         );
@@ -4527,7 +4957,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
         a.sha256_checksum = hash;
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
@@ -4612,6 +5042,116 @@ mod tests {
             "the refusal names the offending constituent, not the reference: {parsed}"
         );
         assert_eq!(parsed["errors"][0]["detail"]["axis"], "scanner");
+    }
+
+    // -- The verdict over the document's OWN bytes -------------------------
+
+    /// Step 4b asks about everything a manifest *binds*; its own hash is
+    /// not in its own closure. OCI rows are name-scoped, so a manifest
+    /// `Released` under one name and `Rejected` under another is two rows
+    /// over one digest — and whichever name had not been judged went on
+    /// advertising it.
+    ///
+    /// Asserted on `GET` **and** `HEAD`: the `GET` is refused by the
+    /// download gate (one fold in the application layer, for every
+    /// format) and shaped by `crate::download_refusal`; the `HEAD`
+    /// reaches no download, so the handler asks the same question itself.
+    /// A `HEAD` answering `200` beside that `GET` is exactly the
+    /// advertise-what-you-will-not-serve contradiction ADR 0062 removes.
+    #[test]
+    fn a_manifest_rejected_under_another_name_is_withheld_on_both_methods() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(h, repo, &hex, QuarantineStatus::Rejected);
+            },
+            // RBAC-enabled with the Write grant on a claim this
+            // (anonymous) caller does not carry, so neither
+            // write-authorized exemption is in force.
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            /* anonymous */ None,
+        );
+        assert_get_and_head_agree(&get, &head, "a manifest rejected under another name");
+        assert_eq!(get.status, StatusCode::FORBIDDEN);
+        let parsed = get.json();
+        assert_eq!(parsed["errors"][0]["code"], "DENIED");
+        assert_eq!(
+            parsed["errors"][0]["detail"]["subject"],
+            format!("sha256:{hex}"),
+            "the refusal names the content the verdict is about: {parsed}"
+        );
+    }
+
+    /// The other terminal verdict over the document's own bytes answers
+    /// in the other envelope — `503`, no `Retry-After`.
+    #[test]
+    fn a_manifest_left_indeterminate_under_another_name_is_withheld_without_a_deadline() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(
+                    h,
+                    repo,
+                    &hex,
+                    QuarantineStatus::ScanIndeterminate,
+                );
+            },
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            None,
+        );
+        assert_get_and_head_agree(
+            &get,
+            &head,
+            "a manifest left indeterminate under another name",
+        );
+        assert_eq!(get.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(get.retry_after, None, "this verdict advertises no deadline");
+    }
+
+    /// The positive control: a servable second name leaves the manifest
+    /// served on both methods, so a fold that refused everything would
+    /// fail here.
+    #[test]
+    fn a_servable_second_name_leaves_the_manifest_served() {
+        let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
+        let hex = sha256_hex(&body);
+        let (get, head) = serve_both_methods(
+            body,
+            |h, repo| {
+                seed_constituent(h, repo, CONFIG_HEX, QuarantineStatus::Released, None);
+                seed_constituent(h, repo, LAYER_HEX, QuarantineStatus::Released, None);
+                seed_sibling_name_over_the_same_manifest(h, repo, &hex, QuarantineStatus::Released);
+            },
+            |h| write_grant_ctx(&h.ctx, h.repositories.clone(), "ci-pusher"),
+            None,
+        );
+        assert_eq!(get.status, StatusCode::OK);
+        assert_eq!(head.status, StatusCode::OK);
+    }
+
+    /// Give the manifest's own bytes a second live row in `repo` under
+    /// another name, carrying `status`. Nothing resolves it — the asked
+    /// row is still the one the handler loads — so what the arms above
+    /// assert is that row's verdict reaching this read.
+    fn seed_sibling_name_over_the_same_manifest(
+        h: &Harness,
+        repo: Uuid,
+        hex: &str,
+        status: QuarantineStatus,
+    ) {
+        let mut sibling = sample_artifact(status);
+        sibling.repository_id = repo;
+        sibling.path = format!("other/manifests/sha256:{hex}");
+        sibling.sha256_checksum = hex.parse().unwrap();
+        h.artifacts.insert(sibling);
     }
 
     /// The **config** blob, which is the shape the production population
@@ -5315,12 +5855,12 @@ mod tests {
                 QuarantineStatus::ScanIndeterminate,
             );
             // The layer, seeded the way `blobs.rs` addresses one: a
-            // separate artifact row at `blobs/sha256:<hex>`, held in the
-            // same state as the manifest that names it.
+            // separate artifact row at `blobs/<name>/sha256:<hex>`, held in
+            // the same state as the manifest that names it.
             let layer_hash: ContentHash = layer_hex.parse().unwrap();
             let mut layer = sample_artifact(QuarantineStatus::None);
             layer.repository_id = repo_id;
-            layer.path = format!("blobs/sha256:{layer_hex}");
+            layer.path = oci_blob_coords(SERVED_NAME, &layer_hash).path;
             layer.sha256_checksum = layer_hash.clone();
             layer.size_bytes = layer_body.len() as i64;
             layer.quarantine_status = QuarantineStatus::ScanIndeterminate;
@@ -5630,7 +6170,7 @@ mod tests {
             seed_upstream_mapping(&mocks, repo.id);
 
             let media = "application/vnd.oci.image.manifest.v1+json";
-            let content = br#"{"schemaVersion":2,"upstream":"shared"}"#.to_vec();
+            let content = admissible_manifest_body("upstream-shared");
             let hex = hex::encode(sha2::Sha256::digest(&content));
             let hash: ContentHash = hex.parse().unwrap();
             let digest = format!("sha256:{hex}");
@@ -5724,47 +6264,64 @@ mod tests {
         });
     }
 
+    /// A row from before the name moved into the identity key does not
+    /// satisfy the post-coalesce read: the pull resolves the asked name's own
+    /// path, so it mints that name's row rather than serving one whose
+    /// namespace is unknown.
+    ///
+    /// The second half is the state
+    /// `migrations/047_oci_artifact_paths_carry_the_name.sql` leaves — the
+    /// same bytes at the name-carrying path, which the read does resolve — so
+    /// the first half cannot be passing because nothing ever resolves.
     #[test]
-    fn legacy_name_free_manifest_row_satisfies_post_coalesce_read() {
+    fn a_name_free_manifest_row_does_not_satisfy_the_post_coalesce_read() {
         use sha2::Digest;
 
         run(async {
             let (ctx, mocks) = build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
             let repo = oci_repo("myrepo");
             mocks.repositories.insert(repo.clone());
-            let hex = hex::encode(sha2::Sha256::digest(b"legacy-manifest"));
+            let name = "dockerhub/library/nginx";
+            let hex = hex::encode(sha2::Sha256::digest(b"name-free-manifest"));
             let hash: ContentHash = hex.parse().unwrap();
-            let legacy_path = format!("manifests/sha256:{hex}");
-            let mut legacy = sample_artifact(QuarantineStatus::None);
-            legacy.repository_id = repo.id;
-            legacy.path = legacy_path.clone();
-            legacy.sha256_checksum = hash.clone();
-            let legacy_id = legacy.id;
-            mocks.artifacts.insert(legacy);
+            let mut name_free = sample_artifact(QuarantineStatus::None);
+            name_free.repository_id = repo.id;
+            name_free.path = format!("manifests/sha256:{hex}");
+            name_free.sha256_checksum = hash.clone();
+            mocks.artifacts.insert(name_free);
 
+            // No CAS bytes for those contents, so the register the miss falls
+            // through to fails its own `storage.exists` gate — which is the
+            // observable proof the read did NOT resolve the name-free row.
             let outcome = finalise_manifest_pull(
                 &ctx,
                 &repo,
-                "dockerhub/library/nginx",
+                name,
                 &format!("sha256:{hex}"),
-                hash,
+                hash.clone(),
                 false,
             )
             .await;
+            assert!(
+                matches!(outcome, UpstreamManifestPullOutcome::Internal),
+                "a path with no name is not this name's row"
+            );
+
+            let mut rewritten = sample_artifact(QuarantineStatus::None);
+            rewritten.repository_id = repo.id;
+            rewritten.path = oci_manifest_coords(name, &hash).path;
+            rewritten.sha256_checksum = hash.clone();
+            let rewritten_id = rewritten.id;
+            mocks.artifacts.insert(rewritten);
+
+            let outcome =
+                finalise_manifest_pull(&ctx, &repo, name, &format!("sha256:{hex}"), hash, false)
+                    .await;
             assert!(matches!(
                 outcome,
                 UpstreamManifestPullOutcome::Ingested { artifact, .. }
-                    if artifact.id == legacy_id && artifact.path == legacy_path
+                    if artifact.id == rewritten_id
             ));
-            assert!(mocks
-                .artifacts
-                .find_by_path(
-                    repo.id,
-                    &format!("manifests/dockerhub/library/nginx/sha256:{hex}")
-                )
-                .await
-                .unwrap()
-                .is_none());
         });
     }
 
@@ -5799,7 +6356,7 @@ mod tests {
         use hort_domain::ports::ref_registry::RefRegistryPort;
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"upstream":"yes"}"#.to_vec();
+        let content = admissible_manifest_body("upstream-yes");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -5860,7 +6417,7 @@ mod tests {
     fn pull_through_by_digest_ingests_and_serves() {
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"by":"digest"}"#.to_vec();
+        let content = admissible_manifest_body("by-digest");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -6121,6 +6678,847 @@ mod tests {
         assert_eq!(
             scan_enqueues, 0,
             "and no scan job whose verdict could never arrive"
+        );
+    }
+
+    /// **The fourth admission refusal: an upstream manifest hort cannot
+    /// parse is not mirrored at all.**
+    ///
+    /// Asserted on **both** request-path legs and over each arm of the
+    /// parse — a body that is not JSON, an image manifest declaring no
+    /// `config.digest` (REQUIRED by the image spec), and an index whose
+    /// children the domain refuses to enumerate.
+    ///
+    /// What the refusal buys, and why mirroring it was not a tolerance: a
+    /// manifest's constituents exist nowhere but in its own bytes, so a body
+    /// that does not parse has no resolvable closure and the serve path
+    /// refuses it for as long as the row exists. Storing it published a row
+    /// that answers nothing, a tag on the tag leg that resolves onto that
+    /// row, and a constituent set with no claim against the storage GC.
+    ///
+    /// Same `400 UNSUPPORTED` and the same fixed message as the other three
+    /// admission refusals: the client did not send this manifest and the
+    /// upstream answered correctly — hort is the one refusing — and which arm
+    /// refused it stays in the leader's `warn!`, because every specific in it
+    /// came out of an upstream response body.
+    ///
+    /// Positive controls, so a gate firing on everything cannot pass this
+    /// vacuously: `pull_through_by_digest_ingests_and_serves` (digest leg,
+    /// `200` + the body served back) and
+    /// `pull_through_by_tag_ingests_and_writes_tag_mapping` (tag leg, `200` +
+    /// the `tag → digest` mapping written).
+    #[test]
+    fn pull_through_refuses_a_manifest_whose_body_does_not_parse() {
+        use hort_domain::ports::ref_registry::RefRegistryPort;
+        use hort_domain::ports::upstream_proxy::ManifestFetch;
+
+        // One past the domain's per-index child cap, which is private there.
+        let over_cap_children: Vec<serde_json::Value> = (0..1_025u32)
+            .map(|i| {
+                serde_json::json!({
+                    "digest": format!("sha256:{i:016x}{}", "0".repeat(48)),
+                    "size": 7,
+                })
+            })
+            .collect();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("not json at all", b"<html>404 not found</html>".to_vec()),
+            (
+                "an image manifest with no config.digest",
+                br#"{"schemaVersion":2,"layers":[]}"#.to_vec(),
+            ),
+            (
+                "an index whose children do not enumerate",
+                serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": over_cap_children,
+                }))
+                .expect("fixture serialises"),
+            ),
+        ];
+
+        let media = "application/vnd.oci.image.manifest.v1+json";
+        for (case, content) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let (status, body, minted, edges, tag_write) = run(async {
+                    let handle = PrometheusBuilder::new().build_recorder().handle();
+                    let (ctx, mocks) = build_mock_ctx(handle);
+                    let repo = oci_repo("myrepo");
+                    let repo_id = repo.id;
+                    mocks.repositories.insert(repo);
+
+                    seed_upstream_mapping(&mocks, repo_id);
+                    mocks.upstream_proxy.insert_manifest(
+                        UP_PREFIX,
+                        UP_NAME,
+                        reference,
+                        ManifestFetch {
+                            bytes: content.clone(),
+                            media_type: media.into(),
+                            declared_digest: Some(digest_ref.clone()),
+                            last_modified: None,
+                        },
+                    );
+
+                    let router = manifest_router(ctx);
+                    let uri = format!("/v2/myrepo/{UP_PREFIX}{UP_NAME}/manifests/{reference}");
+                    let resp = router
+                        .oneshot(
+                            Request::get(&uri)
+                                .header(ACCEPT, media)
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
+                    let minted = mocks
+                        .artifacts
+                        .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                        .await
+                        .expect("the artifact lookup answers");
+                    let ns = format!("{UP_PREFIX}{UP_NAME}");
+                    let tag_write = mocks.refs.find(repo_id, &ns, "v1").await.ok();
+                    (
+                        status,
+                        body,
+                        minted.is_some(),
+                        mocks.content_references.entry_count(),
+                        tag_write.is_some(),
+                    )
+                });
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{leg}/{case}: a manifest hort cannot parse is not mirrored"
+                );
+                let envelope: serde_json::Value =
+                    serde_json::from_slice(&body).expect("an OCI error envelope is JSON");
+                assert_eq!(
+                    envelope["errors"][0]["code"], "UNSUPPORTED",
+                    "{leg}/{case}: {envelope}"
+                );
+                assert!(
+                    !minted,
+                    "{leg}/{case}: the refusal is before the mint, so there is no row"
+                );
+                assert_eq!(
+                    edges, 0,
+                    "{leg}/{case}: and no content_references row — not even the \
+                     manifest's own primary_content edge"
+                );
+                assert!(
+                    !tag_write,
+                    "{leg}/{case}: and no tag resolving onto a row that would never serve"
+                );
+            }
+        }
+    }
+
+    /// **The boundary on the other side of the same gate: an index that binds
+    /// no children is mirrored.** Both request legs, because the tag leg also
+    /// writes a tag and a refusal there is the one a client feels.
+    ///
+    /// `manifests: []` is a valid index — the image spec makes `manifests`
+    /// REQUIRED and says "the size of the array MAY be zero" (ADR 0011) — and
+    /// hort reads it: its closure is empty, so the serve path answers
+    /// `Deliverable` over it. Refusing it would make a proxy answer `400`
+    /// where the upstream answers `200`, which is the failure an admission
+    /// gate is least likely to be noticed introducing;
+    /// `pull_through_refuses_a_manifest_whose_body_does_not_parse` is the
+    /// negative control, and a gate that fired on everything declaring
+    /// `manifests` would fail it.
+    ///
+    /// Zero membership edges is the point rather than an omission: the
+    /// document binds nothing, so there is no edge for it to be missing.
+    #[test]
+    fn pull_through_mirrors_an_index_that_binds_no_children() {
+        use hort_domain::ports::ref_registry::RefRegistryPort;
+        use hort_domain::ports::upstream_proxy::ManifestFetch;
+
+        // Both index media types, since the body is the same under either and
+        // the gate must not reach for the header to decide.
+        for media in [
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+        ] {
+            let content = childless_index_body(media, "childless");
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let (status, served, minted, members, tag_write) = run(async {
+                    let handle = PrometheusBuilder::new().build_recorder().handle();
+                    let (ctx, mocks) = build_mock_ctx(handle);
+                    let repo = oci_repo("myrepo");
+                    let repo_id = repo.id;
+                    mocks.repositories.insert(repo);
+
+                    seed_upstream_mapping(&mocks, repo_id);
+                    mocks.upstream_proxy.insert_manifest(
+                        UP_PREFIX,
+                        UP_NAME,
+                        reference,
+                        ManifestFetch {
+                            bytes: content.clone(),
+                            media_type: media.into(),
+                            declared_digest: Some(digest_ref.clone()),
+                            last_modified: None,
+                        },
+                    );
+
+                    let router = manifest_router(ctx);
+                    let uri = format!("/v2/myrepo/{UP_PREFIX}{UP_NAME}/manifests/{reference}");
+                    let resp = router
+                        .oneshot(
+                            Request::get(&uri)
+                                .header(ACCEPT, media)
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let served = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
+                    let minted = mocks
+                        .artifacts
+                        .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                        .await
+                        .expect("the artifact lookup answers");
+                    let members = minted
+                        .as_ref()
+                        .map(|a| {
+                            mocks.content_references.closure_targets_of(
+                                repo_id,
+                                a.id,
+                                &["oci_index_member", "oci_config", "oci_layer"],
+                            )
+                        })
+                        .unwrap_or_default();
+                    let ns = format!("{UP_PREFIX}{UP_NAME}");
+                    let tag_write = mocks.refs.find(repo_id, &ns, "v1").await.ok();
+                    (status, served, minted.is_some(), members, tag_write)
+                });
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{leg}/{media}: an index declaring zero children is a valid document \
+                     the upstream answers 200 for"
+                );
+                assert_eq!(
+                    served, content,
+                    "{leg}/{media}: and the mirrored bytes are served back"
+                );
+                assert!(
+                    minted,
+                    "{leg}/{media}: the gate admits it, so the row is minted"
+                );
+                assert!(
+                    members.is_empty(),
+                    "{leg}/{media}: a document binding nothing claims nothing, got \
+                     {members:?}"
+                );
+                if leg == "tag" {
+                    assert!(
+                        tag_write.is_some(),
+                        "{leg}/{media}: the tag resolves onto a row that serves, so it is \
+                         written"
+                    );
+                } else {
+                    assert!(
+                        tag_write.is_none(),
+                        "{leg}/{media}: a digest-ref pull writes no tag"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **The third body between the two: `config` + `layers` + an empty
+    /// `manifests[]`.** It is admitted — it parses, and the hybrid is not a
+    /// document hort refuses — but it is admitted as the **image manifest the
+    /// serve path reads it as**, carrying its config and layer claims. Not
+    /// with the zero claims a "declares an empty `manifests[]`" reading would
+    /// have minted it with.
+    ///
+    /// That reading was the defect: `hort_domain::oci::is_image_index` is
+    /// `false` over these bytes, so `node_constituents` takes the single-image
+    /// arm and `manifest_blob_refs` returns config + layers — the closure is
+    /// **not** empty. Admitting it as a childless index would have had
+    /// admission say "binds nothing" while the read says "binds config and
+    /// layers", leaving both blobs with no membership claim from the manifest
+    /// that references them, against a storage GC that re-derives no tree
+    /// edge. Admission and the serve path must classify the same bytes the
+    /// same way, which is why `is_childless_image_index` requires the absence
+    /// of `config` and `layers` and this body falls to the single-image parse.
+    ///
+    /// Both request legs, because each mints through its own call site.
+    #[test]
+    fn pull_through_mirrors_an_empty_manifests_array_beside_config_as_an_image() {
+        use hort_domain::ports::upstream_proxy::ManifestFetch;
+
+        let config_hex = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        let layer_hex = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+        let image_media = "application/vnd.oci.image.manifest.v1+json";
+        // The hybrid: every member of the single-image shape, plus an empty
+        // `manifests[]`. It is an image manifest — a body carrying `config`
+        // and `layers` is one whatever else it declares — so admission must
+        // derive the same closure the serve path reads out of these bytes.
+        let content = format!(
+            "{{\"schemaVersion\":2,\
+             \"mediaType\":\"{image_media}\",\
+             \"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{config_hex}\",\"size\":0}},\
+             \"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\
+             \"digest\":\"sha256:{layer_hex}\",\"size\":0}}],\
+             \"manifests\":[]}}"
+        )
+        .into_bytes();
+        assert!(
+            !hort_domain::oci::is_childless_image_index(&content),
+            "the fixture's whole point: the predicate must not claim this body"
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let digest_ref = format!("sha256:{hex}");
+
+        for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "latest")] {
+            let (status, served, manifest_id, config_rows, layer_rows, member_rows) = run(async {
+                let handle = PrometheusBuilder::new().build_recorder().handle();
+                let (ctx, mocks) = build_mock_ctx(handle);
+                let repo = oci_repo("myrepo");
+                let repo_id = repo.id;
+                mocks.repositories.insert(repo);
+
+                seed_upstream_mapping(&mocks, repo_id);
+                mocks.upstream_proxy.insert_manifest(
+                    UP_PREFIX,
+                    UP_NAME,
+                    reference,
+                    ManifestFetch {
+                        bytes: content.clone(),
+                        media_type: image_media.into(),
+                        declared_digest: Some(digest_ref.clone()),
+                        last_modified: None,
+                    },
+                );
+
+                let router = manifest_router(ctx);
+                let uri = format!("/v2/myrepo/{UP_PREFIX}{UP_NAME}/manifests/{reference}");
+                let resp = router
+                    .oneshot(
+                        Request::get(&uri)
+                            .header(ACCEPT, image_media)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let served = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
+                let manifest_id = mocks
+                    .artifacts
+                    .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                    .await
+                    .expect("the artifact lookup answers")
+                    .map(|a| a.id);
+                let config_hash: ContentHash = config_hex.parse().unwrap();
+                let layer_hash: ContentHash = layer_hex.parse().unwrap();
+                let config_rows = mocks
+                    .content_references
+                    .find_by_target(repo_id, &config_hash, Some("oci_config"))
+                    .await
+                    .unwrap();
+                let layer_rows = mocks
+                    .content_references
+                    .find_by_target(repo_id, &layer_hash, Some("oci_layer"))
+                    .await
+                    .unwrap();
+                let member_rows = manifest_id
+                    .map(|id| {
+                        mocks.content_references.closure_targets_of(
+                            repo_id,
+                            id,
+                            &["oci_index_member"],
+                        )
+                    })
+                    .unwrap_or_default();
+                (
+                    status,
+                    served,
+                    manifest_id,
+                    config_rows,
+                    layer_rows,
+                    member_rows,
+                )
+            });
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{leg}: the body parses, so the gate admits it"
+            );
+            assert_eq!(served, content, "{leg}: and the mirrored bytes come back");
+            let manifest_id = manifest_id.expect("the gate admits it, so the row is minted");
+            assert_eq!(
+                config_rows.len(),
+                1,
+                "{leg}: minted WITH its config claim, not with zero claims"
+            );
+            assert_eq!(
+                layer_rows.len(),
+                1,
+                "{leg}: and with its layer claim — the closure the serve path \
+                 derives over these same bytes"
+            );
+            assert_eq!(config_rows[0].source_artifact_id, manifest_id, "{leg}");
+            assert_eq!(layer_rows[0].source_artifact_id, manifest_id, "{leg}");
+            assert!(
+                member_rows.is_empty(),
+                "{leg}: and no membership edge — the empty `manifests[]` binds \
+                 nothing, which is the one thing the hybrid reading got right, \
+                 got {member_rows:?}"
+            );
+        }
+    }
+
+    // -------- the served media type is the document's own --------
+
+    /// A single-image body that declares `declared` as its own `mediaType`.
+    /// `marker` rides in an annotation so each fixture's bytes, and so its
+    /// content hash, stay distinct from its neighbours'.
+    fn image_body_declaring(declared: Option<&str>, marker: &str) -> Vec<u8> {
+        let media = declared
+            .map(|d| format!("\"mediaType\":\"{d}\","))
+            .unwrap_or_default();
+        format!(
+            "{{\"schemaVersion\":2,{media}\
+             \"config\":{{\
+             \"mediaType\":\"application/vnd.oci.image.config.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7}},\
+             \"layers\":[],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}",
+            "c".repeat(64)
+        )
+        .into_bytes()
+    }
+
+    /// An index body binding one child that declares `declared` as its own
+    /// `mediaType` (or none at all).
+    fn index_body_declaring(declared: Option<&str>, marker: &str) -> Vec<u8> {
+        let media = declared
+            .map(|d| format!("\"mediaType\":\"{d}\","))
+            .unwrap_or_default();
+        format!(
+            "{{\"schemaVersion\":2,{media}\
+             \"manifests\":[{{\
+             \"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\
+             \"digest\":\"sha256:{}\",\"size\":7,\
+             \"platform\":{{\"architecture\":\"amd64\",\"os\":\"linux\"}}}}],\
+             \"annotations\":{{\"org.hort.fixture\":\"{marker}\"}}}}",
+            "d".repeat(64)
+        )
+        .into_bytes()
+    }
+
+    /// What one pull-through GET of `content` produced: the client-visible
+    /// status and `Content-Type`, and whether a row was minted.
+    struct PullOutcome {
+        status: StatusCode,
+        content_type: Option<String>,
+        body: Vec<u8>,
+        minted: bool,
+        edges: usize,
+        tag_written: bool,
+    }
+
+    /// Drive one pull-through leg end to end: the upstream serves `content`
+    /// under the `upstream_header` `Content-Type`, the client sends `accept`.
+    ///
+    /// `reference` selects the leg — a `sha256:` reference takes the
+    /// digest-ref branch, anything else the tag branch, which also writes the
+    /// `tag → digest` mapping and so is the leg a refusal is felt on twice.
+    fn pull_through_once(
+        content: &[u8],
+        upstream_header: &str,
+        reference: &str,
+        accept: &str,
+    ) -> PullOutcome {
+        use hort_domain::ports::ref_registry::RefRegistryPort;
+        use hort_domain::ports::upstream_proxy::ManifestFetch;
+
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(content))
+        };
+        run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            mocks.repositories.insert(repo);
+
+            seed_upstream_mapping(&mocks, repo_id);
+            mocks.upstream_proxy.insert_manifest(
+                UP_PREFIX,
+                UP_NAME,
+                reference,
+                ManifestFetch {
+                    bytes: content.to_vec(),
+                    media_type: upstream_header.into(),
+                    declared_digest: Some(format!("sha256:{hex}")),
+                    last_modified: None,
+                },
+            );
+
+            let router = manifest_router(ctx);
+            let uri = format!("/v2/myrepo/{UP_PREFIX}{UP_NAME}/manifests/{reference}");
+            let resp = router
+                .oneshot(
+                    Request::get(&uri)
+                        .header(ACCEPT, accept)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .map(|v| v.to_str().unwrap().to_string());
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            let minted = mocks
+                .artifacts
+                .find_by_checksum(&hex.parse().expect("the fixture digest parses"))
+                .await
+                .expect("the artifact lookup answers")
+                .is_some();
+            let ns = format!("{UP_PREFIX}{UP_NAME}");
+            let tag_written = mocks.refs.find(repo_id, &ns, reference).await.is_ok();
+            PullOutcome {
+                status,
+                content_type,
+                body,
+                minted,
+                edges: mocks.content_references.entry_count(),
+                tag_written,
+            }
+        })
+    }
+
+    /// **The defect, closed: the served media type is the document's own, not
+    /// the transport header's.**
+    ///
+    /// The upstream labels an image manifest as a Docker manifest list. The
+    /// body's own `mediaType` is honest, so hort mirrors it and serves the
+    /// document's statement — the bytes that were hashed and digest-verified
+    /// are what say what they are. Before this, hort stored the header and
+    /// re-declared the mislabelling under its own name, so a client that
+    /// dispatched on the `Content-Type` it was handed parsed for
+    /// `manifests[]` and found `config` + `layers`.
+    ///
+    /// The second half is the accepted cost, asserted rather than implied: a
+    /// client whose `Accept` names **only** the header's wrong type now gets
+    /// `406` instead of a mislabelled `200`. The pair chosen here is
+    /// cross-vendor on purpose — `accept_matches`'s manifest-pair leniency
+    /// relates an OCI manifest to an OCI index and a Docker manifest to a
+    /// Docker list, so a same-vendor mislabel would have been negotiated
+    /// through and proved nothing about the stored type.
+    #[test]
+    fn pull_through_serves_the_documents_media_type_over_a_lying_header() {
+        let honest = hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE;
+        let lying_header = hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE;
+        let content = image_body_declaring(Some(honest), "header-lies");
+
+        for (leg, reference) in [("digest-ref", None), ("tag", Some("v1"))] {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            let reference = reference.unwrap_or(&digest_ref);
+
+            // A client that accepts anything sees the document's own type.
+            let wide = pull_through_once(&content, lying_header, reference, "*/*");
+            assert_eq!(wide.status, StatusCode::OK, "{leg}");
+            assert!(wide.minted, "{leg}: an honest document is mirrored");
+            assert_eq!(
+                wide.content_type.as_deref(),
+                Some(honest),
+                "{leg}: the served Content-Type is the document's own mediaType, not the \
+                 upstream header"
+            );
+            assert_eq!(
+                wide.body, content,
+                "{leg}: and the mirrored bytes come back"
+            );
+
+            // A client that names only the header's type is refused, because
+            // that is not what this manifest is.
+            let narrow = pull_through_once(&content, lying_header, reference, lying_header);
+            assert_eq!(
+                narrow.status,
+                StatusCode::NOT_ACCEPTABLE,
+                "{leg}: an Accept naming only the header's wrong type must not be \
+                 answered with a mislabelled 200"
+            );
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&narrow.body).expect("an OCI error envelope is JSON");
+            assert_eq!(envelope["errors"][0]["code"], "MANIFEST_UNKNOWN");
+            assert_eq!(
+                envelope["errors"][0]["detail"]["media_type"], honest,
+                "{leg}: and the 406 names the type hort does hold"
+            );
+            // A client naming the honest type gets it — the 406 above is
+            // negotiation, not a broken row.
+            let right = pull_through_once(&content, lying_header, reference, honest);
+            assert_eq!(right.status, StatusCode::OK, "{leg}");
+            assert_eq!(right.content_type.as_deref(), Some(honest), "{leg}");
+        }
+    }
+
+    /// **A document whose own `mediaType` contradicts its own structure is
+    /// refused, and nothing is minted** — both directions of the
+    /// contradiction, on both request legs, because each leg mints through
+    /// its own call site and the tag leg also publishes a tag.
+    ///
+    /// Such a document does not say what it claims to say: the type tells a
+    /// client how to parse the bytes, and these bytes are not that shape.
+    /// Mirroring it would make hort the author of the mislabelling for every
+    /// later pull.
+    ///
+    /// The positive controls for this gate, on these same two legs, are
+    /// `pull_through_serves_the_documents_media_type_over_a_lying_header`,
+    /// `pull_through_stores_the_structures_type_when_the_document_declares_none`
+    /// and `pull_through_stores_an_unrecognised_declaration_verbatim` — a gate
+    /// that refused every document carrying a `mediaType` would pass this
+    /// test and fail all three.
+    #[test]
+    fn pull_through_refuses_a_document_whose_media_type_contradicts_its_shape() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "an index type declared over a config/layers body",
+                image_body_declaring(
+                    Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                    "index-type-image-body",
+                ),
+            ),
+            (
+                "a manifest-list type declared over a config/layers body",
+                image_body_declaring(
+                    Some(hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE),
+                    "list-type-image-body",
+                ),
+            ),
+            (
+                "an image type declared over a body binding children",
+                index_body_declaring(
+                    Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+                    "image-type-index-body",
+                ),
+            ),
+            (
+                "a Docker v2 manifest type declared over a body binding children",
+                index_body_declaring(
+                    Some(hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE),
+                    "docker-image-type-index-body",
+                ),
+            ),
+        ];
+
+        for (case, content) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                // `*/*` so the refusal cannot be mistaken for content
+                // negotiation on either side of the comparison.
+                let out = pull_through_once(&content, "*/*", reference, "*/*");
+                assert_eq!(
+                    out.status,
+                    StatusCode::BAD_REQUEST,
+                    "{leg}/{case}: a self-contradicting document is not mirrored"
+                );
+                let envelope: serde_json::Value =
+                    serde_json::from_slice(&out.body).expect("an OCI error envelope is JSON");
+                assert_eq!(
+                    envelope["errors"][0]["code"], "UNSUPPORTED",
+                    "{leg}/{case}: the refusal is the admission answer this leg already \
+                     has, not a new code: {envelope}"
+                );
+                assert!(
+                    !out.minted,
+                    "{leg}/{case}: the refusal is before the mint, so there is no row"
+                );
+                assert_eq!(
+                    out.edges, 0,
+                    "{leg}/{case}: and no content_references row — not even the \
+                     manifest's own primary_content edge"
+                );
+                assert!(
+                    !out.tag_written,
+                    "{leg}/{case}: and no tag resolving onto a row that would never serve"
+                );
+            }
+        }
+    }
+
+    /// **A document declaring no `mediaType` is admitted and stored with the
+    /// type its structure implies.** `mediaType` is SHOULD in both the
+    /// image-manifest and image-index specs, so a body without one is
+    /// conformant and refusing it would make a proxy answer `400` where the
+    /// upstream answers `200` (ADR 0011 — the spec outranks the
+    /// implementation).
+    ///
+    /// Structure cannot tell an OCI document from a Docker one, so the OCI
+    /// type is the only honest answer on each side, and it is what the serve
+    /// path already defaults to for a manifest with no stored type at all.
+    /// The upstream header here declares the *other* shape in each case, so
+    /// the assertion cannot pass by the header being copied.
+    #[test]
+    fn pull_through_stores_the_structures_type_when_the_document_declares_none() {
+        let cases = [
+            (
+                "image-shaped",
+                image_body_declaring(None, "no-declaration-image"),
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+            ),
+            (
+                "index-shaped",
+                index_body_declaring(None, "no-declaration-index"),
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                hort_domain::oci::DOCKER_MANIFEST_V2_MEDIA_TYPE,
+            ),
+        ];
+        for (case, content, expected, misleading_header) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let out = pull_through_once(&content, misleading_header, reference, "*/*");
+                assert_eq!(out.status, StatusCode::OK, "{leg}/{case}");
+                assert!(
+                    out.minted,
+                    "{leg}/{case}: a conformant document is mirrored"
+                );
+                assert_eq!(
+                    out.content_type.as_deref(),
+                    Some(expected),
+                    "{leg}/{case}: with the type its structure implies"
+                );
+            }
+        }
+    }
+
+    /// **A `mediaType` hort does not recognise is admitted and stored as the
+    /// document wrote it.** The spec says nothing about a declaration this
+    /// registry has never heard of, so a future type is not a contradiction
+    /// hort can assert — and substituting hort's own structural guess for a
+    /// statement it cannot evaluate would be the same mislabelling one source
+    /// further in.
+    ///
+    /// Both shapes, so neither arm of the derivation can be the one being
+    /// exercised; and the upstream header is the honest structural type in
+    /// each case, so a stored header would read as a pass.
+    #[test]
+    fn pull_through_stores_an_unrecognised_declaration_verbatim() {
+        let future = "application/vnd.example.future.manifest+json";
+        let cases = [
+            (
+                "image-shaped",
+                image_body_declaring(Some(future), "future-image"),
+                hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            ),
+            (
+                "index-shaped",
+                index_body_declaring(Some(future), "future-index"),
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            ),
+        ];
+        for (case, content, structural_header) in cases {
+            let hex = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(&content))
+            };
+            let digest_ref = format!("sha256:{hex}");
+            for (leg, reference) in [("digest-ref", digest_ref.as_str()), ("tag", "v1")] {
+                let out = pull_through_once(&content, structural_header, reference, future);
+                assert_eq!(
+                    out.status,
+                    StatusCode::OK,
+                    "{leg}/{case}: a type hort cannot judge is not a type it refuses"
+                );
+                assert!(out.minted, "{leg}/{case}");
+                assert_eq!(
+                    out.content_type.as_deref(),
+                    Some(future),
+                    "{leg}/{case}: stored verbatim, so a client that understands the \
+                     type gets it back"
+                );
+                assert_ne!(
+                    out.content_type.as_deref(),
+                    Some(structural_header),
+                    "{leg}/{case}: and hort's own structural guess does not displace the \
+                     document's statement"
+                );
+            }
+        }
+    }
+
+    /// The header disagreement is still **observed** — it stopped deciding,
+    /// it did not stop being a fact about the upstream. An operator
+    /// diagnosing why a mirrored manifest serves a different type than the
+    /// upstream sent has exactly one line to find.
+    #[test]
+    fn pull_through_still_logs_a_header_that_disagrees_with_the_body() {
+        let content = image_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+            "header-warn",
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (_, events) = capture_tracing(|| {
+            let out = pull_through_once(
+                &content,
+                hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE,
+                &format!("sha256:{hex}"),
+                "*/*",
+            );
+            assert_eq!(out.status, StatusCode::OK);
+        });
+        let disagreements: Vec<&CapturedEvent> = events
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::WARN
+                    && e.fields
+                        .contains("media type disagrees with the manifest body")
+            })
+            .collect();
+        assert!(
+            !disagreements.is_empty(),
+            "the upstream-header disagreement must still be logged; got {:?}",
+            events.iter().map(|e| &e.fields).collect::<Vec<_>>()
         );
     }
 
@@ -7781,7 +9179,7 @@ mod tests {
         use chrono::DateTime;
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"by":"digest-lm"}"#.to_vec();
+        let content = admissible_manifest_body("by-digest-lm");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -7850,7 +9248,7 @@ mod tests {
     fn manifest_upstream_published_at_none_when_last_modified_absent() {
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"by":"digest-no-lm"}"#.to_vec();
+        let content = admissible_manifest_body("by-digest-no-lm");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -7972,8 +9370,8 @@ mod tests {
         // Ask for digest_a but ship body_b. The helper sets
         // declared_sha256 = digest_a; the ingest computes sha256(body_b)
         // and rejects on Conflict.
-        let body_a = br#"{"schemaVersion":2,"a":true}"#.to_vec();
-        let body_b = br#"{"schemaVersion":2,"b":true}"#.to_vec();
+        let body_a = admissible_manifest_body("mismatch-a");
+        let body_b = admissible_manifest_body("mismatch-b");
         let hex_a = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&body_a))
@@ -8046,7 +9444,8 @@ mod tests {
         // Synthetic image-index payload — skopeo only inspects the
         // bytes after we serve them back; we just need the SHA-256
         // for the digest header check.
-        let content = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#.to_vec();
+        let content =
+            admissible_index_body("application/vnd.oci.image.index.v1+json", &"a".repeat(64));
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -8132,7 +9531,8 @@ mod tests {
     fn pull_through_oci_index_served_to_single_manifest_accept() {
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#.to_vec();
+        let content =
+            admissible_index_body("application/vnd.oci.image.index.v1+json", &"a".repeat(64));
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -8207,7 +9607,10 @@ mod tests {
     fn pull_through_docker_manifest_list_served_to_v2_manifest_accept() {
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[]}"#.to_vec();
+        let content = admissible_index_body(
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            &"a".repeat(64),
+        );
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -8271,7 +9674,7 @@ mod tests {
     fn pull_through_disjoint_accept_still_returns_406() {
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2}"#.to_vec();
+        let content = admissible_manifest_body("disjoint-accept");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))
@@ -8631,7 +10034,15 @@ mod tests {
 
             // Manifest bytes are content-addressed; the leader's stored
             // `oci_media_type` is authoritative for exactly these bytes.
-            let content = format!(r#"{{"schemaVersion":2,"mt":"{leader_media}"}}"#).into_bytes();
+            // The body is built to the shape the leader declared, so the
+            // fixture states the truth about the bytes the follower's own
+            // admission gate reads back — and the leader media rides in it,
+            // so each case's bytes and hash stay distinct.
+            let content = if crate::manifests_write::is_index_media_type(leader_media) {
+                admissible_index_body(leader_media, &"b".repeat(64))
+            } else {
+                admissible_manifest_body(leader_media)
+            };
             let hex = {
                 use sha2::Digest;
                 hex::encode(sha2::Sha256::digest(&content))
@@ -8815,7 +10226,7 @@ mod tests {
             h.repositories.insert(leader_repo.clone());
             h.repositories.insert(follower_repo.clone());
 
-            let content = br#"{"schemaVersion":2,"no-metadata":true}"#.to_vec();
+            let content = admissible_manifest_body("no-metadata");
             let hex = {
                 use sha2::Digest;
                 hex::encode(sha2::Sha256::digest(&content))
@@ -8856,6 +10267,324 @@ mod tests {
         );
     }
 
+    /// **The coalesced-follower leg refuses what the ingesting leg would
+    /// have refused.** The follower mints a per-repository row of its own —
+    /// with its own tag resolution and its own GC claims — so a body whose
+    /// closure the serve path cannot resolve is no more mirrorable here than
+    /// it is on the leg that fetched it. The bytes already being CAS-resident
+    /// does not make them servable.
+    ///
+    /// Reachable rather than theoretical: the leader's row may have been
+    /// minted before this gate existed, or by a pod still running the
+    /// previous release during a rolling upgrade. The follower is then the
+    /// only thing standing between those bytes and a second unservable row.
+    ///
+    /// Positive control for this leg: `follower_reregister_single_image_is_unchanged`
+    /// and `coalesced_follower_enqueues_child_ingest_for_its_own_repository`,
+    /// both of which take this same branch over an admissible body and get
+    /// their row.
+    #[test]
+    fn coalesced_follower_refuses_bytes_whose_body_does_not_parse() {
+        let content = b"<html>this was never a manifest</html>".to_vec();
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let (outcome, follower_row, edges) = run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            mocks.repositories.insert(leader_repo.clone());
+            mocks.repositories.insert(follower_repo.clone());
+
+            // Only the LEADER's row exists — the state a row minted before
+            // this gate existed leaves — so `finalise_manifest_pull` takes
+            // its cross-repo follower branch for `follower_repo`.
+            seed_manifest(
+                &mocks.artifacts,
+                &mocks.storage,
+                &mocks.artifact_metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some(DEFAULT_MEDIA_TYPE),
+                QuarantineStatus::None,
+            );
+
+            let content_hash: ContentHash = hex.parse().unwrap();
+            let outcome = finalise_manifest_pull(
+                &ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash.clone(),
+                /*write_tag=*/ false,
+            )
+            .await;
+            let follower_row = mocks
+                .artifacts
+                .find_by_repo_and_checksum(follower_repo.id, &content_hash)
+                .await
+                .expect("the artifact lookup answers");
+            (
+                manifest_outcome_variant_name(&outcome).to_string(),
+                follower_row.is_some(),
+                mocks.content_references.entry_count(),
+            )
+        });
+        assert_eq!(
+            outcome, "UnassessableComposition",
+            "the follower answers the same admission refusal the leader would"
+        );
+        assert!(
+            !follower_row,
+            "and registers no row of its own for a body it cannot parse"
+        );
+        assert_eq!(edges, 0, "and claims nothing on its behalf");
+    }
+
+    /// **The follower takes the leader's stored type and does not derive its
+    /// own.** Verified rather than assumed, because the follower holds the
+    /// bytes — it reads them for its own admission gate — so deriving would
+    /// have been available to it.
+    ///
+    /// Following the leader IS the derivation for every row this registry
+    /// mints today: the dedup key is the content digest, so the leader's row
+    /// holds `hort_domain::oci::stored_manifest_media_type` over byte-
+    /// identical content. Where the two answers can differ is a leader row
+    /// minted before that derivation existed, which is the case pinned here:
+    /// its stored type is the upstream header it was given, while the
+    /// document's own `mediaType` says something else. The follower stays
+    /// with the leader's, so **two rows for the same digest agree about what
+    /// those bytes are** — deriving here would have made one repository
+    /// serve a different `Content-Type` than another for one content
+    /// address, which is worse than the stale label it would have corrected.
+    /// Rewriting the stale rows is a migration decision of its own.
+    #[test]
+    fn follower_reregister_takes_the_leaders_stored_type_without_deriving() {
+        // Index-shaped bytes whose own `mediaType` is the OCI index type …
+        let content = index_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+            "follower-follows-leader",
+        );
+        // … and a leader row carrying the OTHER vendor's index type, the
+        // shape a header-derived row has.
+        let leader_stored = hort_domain::oci::DOCKER_MANIFEST_LIST_MEDIA_TYPE;
+        assert_ne!(
+            hort_domain::oci::stored_manifest_media_type(&content),
+            leader_stored,
+            "the fixture's whole point: the two answers must differ, or the \
+             assertion below cannot tell them apart"
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let stored = run(async {
+            let h = harness();
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            h.repositories.insert(leader_repo.clone());
+            h.repositories.insert(follower_repo.clone());
+            seed_manifest(
+                &h.artifacts,
+                &h.storage,
+                &h.metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some(leader_stored),
+                QuarantineStatus::None,
+            );
+            let content_hash: ContentHash = hex.parse().unwrap();
+            match finalise_manifest_pull(
+                &h.ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash,
+                /*write_tag=*/ false,
+            )
+            .await
+            {
+                UpstreamManifestPullOutcome::Ingested { artifact, .. } => {
+                    assert_eq!(
+                        artifact.repository_id, follower_repo.id,
+                        "follower must register its own per-repo row"
+                    );
+                    artifact.content_type
+                }
+                other => panic!(
+                    "expected Ingested from cross-repo follower re-register; got {}",
+                    manifest_outcome_variant_name(&other)
+                ),
+            }
+        });
+        assert_eq!(
+            stored, leader_stored,
+            "the follower's row carries the leader's stored type for these bytes"
+        );
+    }
+
+    /// **The follower refuses a self-contradicting document too**, through
+    /// the same admission call the ingesting legs make. The row it mints is a
+    /// per-repository row of its own, with its own tag resolution and its own
+    /// GC claims, so a document the leader's gate would have refused is no
+    /// more mirrorable here — and the leader's row may well predate the gate
+    /// or have been minted by a pod still running the previous release.
+    ///
+    /// Positive control for this leg:
+    /// `follower_reregister_takes_the_leaders_stored_type_without_deriving`
+    /// and `follower_reregister_single_image_is_unchanged`, which take this
+    /// same branch over a self-consistent document and get their row.
+    #[test]
+    fn coalesced_follower_refuses_a_self_contradicting_document() {
+        // An image type declared over a body that binds children.
+        let content = index_body_declaring(
+            Some(hort_domain::oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+            "follower-contradiction",
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let (outcome, follower_row, edges) = run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            mocks.repositories.insert(leader_repo.clone());
+            mocks.repositories.insert(follower_repo.clone());
+            seed_manifest(
+                &mocks.artifacts,
+                &mocks.storage,
+                &mocks.artifact_metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some(hort_domain::oci::OCI_IMAGE_INDEX_MEDIA_TYPE),
+                QuarantineStatus::None,
+            );
+            let content_hash: ContentHash = hex.parse().unwrap();
+            let outcome = finalise_manifest_pull(
+                &ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash.clone(),
+                /*write_tag=*/ false,
+            )
+            .await;
+            let follower_row = mocks
+                .artifacts
+                .find_by_repo_and_checksum(follower_repo.id, &content_hash)
+                .await
+                .expect("the artifact lookup answers");
+            (
+                manifest_outcome_variant_name(&outcome).to_string(),
+                follower_row.is_some(),
+                mocks.content_references.entry_count(),
+            )
+        });
+        assert_eq!(
+            outcome, "UnassessableComposition",
+            "the follower answers the same admission refusal the leader would"
+        );
+        assert!(
+            !follower_row,
+            "and registers no row of its own for a document that contradicts itself"
+        );
+        assert_eq!(edges, 0, "and claims nothing on its behalf");
+    }
+
+    /// The follower's own boundary: an index that binds no children gets its
+    /// per-repository row here too, with no membership edge to claim.
+    ///
+    /// The follower decides admission over the same bytes through the same
+    /// call, so a document the ingesting leg mirrors must not be refused on
+    /// the leg that merely registers it — otherwise a second repository
+    /// proxying the same upstream answers `400` for a reference the first one
+    /// serves, which is a difference no client can see a cause for.
+    #[test]
+    fn coalesced_follower_registers_an_index_that_binds_no_children() {
+        let content = childless_index_body(
+            "application/vnd.oci.image.index.v1+json",
+            "follower-childless",
+        );
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+
+        let (outcome, follower_row, members) = run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let leader_repo = oci_repo("leader-mirror");
+            let follower_repo = oci_repo("follower-mirror");
+            assert_ne!(leader_repo.id, follower_repo.id);
+            mocks.repositories.insert(leader_repo.clone());
+            mocks.repositories.insert(follower_repo.clone());
+
+            seed_manifest(
+                &mocks.artifacts,
+                &mocks.storage,
+                &mocks.artifact_metadata,
+                leader_repo.id,
+                &hex,
+                &content,
+                Some("application/vnd.oci.image.index.v1+json"),
+                QuarantineStatus::None,
+            );
+
+            let content_hash: ContentHash = hex.parse().unwrap();
+            let outcome = finalise_manifest_pull(
+                &ctx,
+                &follower_repo,
+                "library/app",
+                &format!("sha256:{hex}"),
+                content_hash.clone(),
+                /*write_tag=*/ false,
+            )
+            .await;
+            let follower_row = mocks
+                .artifacts
+                .find_by_repo_and_checksum(follower_repo.id, &content_hash)
+                .await
+                .expect("the artifact lookup answers");
+            let members = follower_row
+                .as_ref()
+                .map(|a| {
+                    mocks.content_references.closure_targets_of(
+                        follower_repo.id,
+                        a.id,
+                        &["oci_index_member", "oci_config", "oci_layer"],
+                    )
+                })
+                .unwrap_or_default();
+            (
+                manifest_outcome_variant_name(&outcome).to_string(),
+                follower_row.is_some(),
+                members,
+            )
+        });
+        assert_eq!(
+            outcome, "Ingested",
+            "the follower admits what the leader would have admitted"
+        );
+        assert!(follower_row, "and registers its own row for it");
+        assert!(
+            members.is_empty(),
+            "with nothing to claim, because the document binds nothing: {members:?}"
+        );
+    }
+
     /// Concurrent-coalesce test (tag-ref path): spawn two
     /// `tokio::spawn` requests against the same OCI manifest tag.
     /// The wrapped `coalesce_to_hash` call site at the manifest
@@ -8874,7 +10603,7 @@ mod tests {
             mocks.repositories.insert(repo.clone());
             seed_upstream_mapping(&mocks, repo_id);
 
-            let content = br#"{"schemaVersion":2,"coalesce-test":true}"#.to_vec();
+            let content = admissible_manifest_body("coalesce-test");
             let hex = {
                 use sha2::Digest;
                 hex::encode(sha2::Sha256::digest(&content))
@@ -8969,7 +10698,7 @@ mod tests {
         use hort_domain::ports::ephemeral_store::EphemeralStore;
         use hort_domain::ports::upstream_proxy::ManifestFetch;
 
-        let content = br#"{"schemaVersion":2,"hash-broadcast":true}"#.to_vec();
+        let content = admissible_manifest_body("hash-broadcast");
         let hex = {
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(&content))

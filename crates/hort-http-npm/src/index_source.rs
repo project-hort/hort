@@ -14,8 +14,9 @@
 //!   [`crate::packument::fetch_raw_with_cache`] (which streams the body
 //!   through the projector and returns the small `NpmProjection` — the
 //!   raw body goes to the mirror, the projection to Redis), and
-//!   constructs one [`VersionEntry`] per upstream version with status
-//!   hydrated from [`ArtifactUseCase::package_version_status`]. The
+//!   constructs one [`VersionEntry`] per upstream version whose
+//!   `dist.integrity` can verify a pull, with status hydrated from
+//!   [`ArtifactUseCase::package_version_status`]. The
 //!   prefetch trigger also fires from this source on every successful
 //!   fetch, consuming the projection directly
 //!   (see `docs/architecture/explanation/prefetch-pipeline.md`).
@@ -49,6 +50,7 @@
 //! truncation channel to surface).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -60,7 +62,7 @@ use hort_app::use_cases::index_serve::{
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::mutable_ref::RefTarget;
 use hort_domain::entities::repository::{Repository, RepositoryType};
-use hort_formats::npm::NpmFormatHandler;
+use hort_formats::npm::{parse_dist_integrity, NpmFormatHandler};
 use hort_http_core::context::AppContext;
 
 use crate::packument::PackumentFetchError;
@@ -78,6 +80,9 @@ pub(crate) struct IndexSourceOutput {
     /// Per-version entries the source produced — fed verbatim into
     /// the [`crate::serve`] handler's filter pipeline.
     pub entries: Vec<VersionEntry>,
+    /// Versions omitted because their upstream `dist.integrity` cannot verify
+    /// a pull. The serve handler includes them in its existing filter counter.
+    pub unverifiable_versions: usize,
     /// True iff the underlying paginated read hit
     /// [`LIMIT_LIST_MAX_ITEMS`](hort_domain::types::LIMIT_LIST_MAX_ITEMS).
     /// The unified handler emits a `Warning: 299` header when this is
@@ -229,6 +234,7 @@ impl IndexSource for HostedNpmSource {
 
         Ok(IndexSourceOutput {
             entries,
+            unverifiable_versions: 0,
             truncated,
             canonical_name,
             dist_tags,
@@ -524,12 +530,17 @@ impl IndexSource for ProxyNpmSource {
         // surfaces as a `PackumentFetchError` above — it never
         // reaches here as an empty-then-cached body.
         let mut entries: Vec<VersionEntry> = Vec::new();
+        let mut unverifiable_versions = 0;
         // Upstream's whole tag map rides the projection exactly as
         // `versions` does — no separate freshness channel, no TTL of its
         // own. Proxy tag data stays cache/CRUD: hort is not its author,
         // so there is no ref event to emit.
         let dist_tags = projection.dist_tags;
         for v in projection.versions {
+            if parse_dist_integrity(v.integrity.as_deref()).is_err() {
+                unverifiable_versions += 1;
+                continue;
+            }
             // Per-version `name` — validated against the npm allowlist
             // before substitution. A mismatch drops the entry entirely;
             // the unified builder constructs the URL from the payload,
@@ -584,6 +595,7 @@ impl IndexSource for ProxyNpmSource {
 
         Ok(IndexSourceOutput {
             entries,
+            unverifiable_versions,
             truncated: false,
             canonical_name: package_name.to_string(),
             dist_tags,
@@ -622,21 +634,28 @@ impl IndexSource for VirtualNpmSource {
         package_name: &str,
         caller: Option<&CallerPrincipal>,
     ) -> Result<IndexSourceOutput, AppError> {
+        let unverifiable_versions = Arc::new(AtomicUsize::new(0));
         let aggregated = ctx
             .virtual_resolution_use_case
-            .aggregate_virtual_index_tagged(repo, caller, move |member| async move {
-                let output = select_source(&member)
-                    .fetch(ctx, &member, package_name, caller)
-                    .await?;
-                Ok(TaggedIndex {
-                    entries: output.entries,
-                    tags: output.dist_tags,
-                })
+            .aggregate_virtual_index_tagged(repo, caller, |member| {
+                let unverifiable_versions = Arc::clone(&unverifiable_versions);
+                async move {
+                    let output = select_source(&member)
+                        .fetch(ctx, &member, package_name, caller)
+                        .await?;
+                    unverifiable_versions
+                        .fetch_add(output.unverifiable_versions, Ordering::Relaxed);
+                    Ok(TaggedIndex {
+                        entries: output.entries,
+                        tags: output.dist_tags,
+                    })
+                }
             })
             .await?;
 
         Ok(IndexSourceOutput {
             entries: aggregated.entries,
+            unverifiable_versions: unverifiable_versions.load(Ordering::Relaxed),
             // Merged per ADR 0031's name-level pinning: the first
             // surviving member to define a tag name owns it, and a proxy
             // member contributes nothing at all for an owned name.

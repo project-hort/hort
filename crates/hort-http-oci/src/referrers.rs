@@ -116,6 +116,20 @@ const IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 /// `metadata.media_type` field is missing or null. Matches the OCI v1
 /// single-image manifest type — the same fallback the manifest pull
 /// path uses.
+///
+/// **Only a row predating the projection's `media_type` key reaches it.**
+/// Every row the manifest `PUT` records carries the type the referrer's own
+/// document declares, or the one its structure implies when it declares none
+/// (`subject_content_reference_claim`), so a row written today always holds
+/// the value and this default never decides what such a referrer is.
+///
+/// Where it still decides, it can only be wrong one way: it lists a
+/// pre-existing *index* referrer as an image manifest, and `is_index` below
+/// then applies the `config_media_type` fallback for `artifactType` to a
+/// document that has no config. Repairing that is a repair of those rows
+/// rather than a change of this constant — the single-image type is also what
+/// the serve path answers for a manifest with no stored type at all, so both
+/// surfaces say the same thing about the same absent datum.
 const DEFAULT_DESCRIPTOR_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// Serve the referrers list for `(repo_key, name, digest_str)`.
@@ -309,13 +323,19 @@ pub async fn serve(
 
         // `kind` is an indexed column on the edge and was filtered by SQL.
         // The name is absent from that edge: its authority is the hydrated
-        // artifact's identity path, so this filter belongs after hydration.
-        // A legacy name-free path has unknown namespace and is deliberately
-        // listed under every asked name until the expand window closes.
+        // artifact's identity path, so this filter belongs after hydration —
+        // and it is the only authority, which is why the projection no longer
+        // carries a copy.
+        //
+        // A path with no name is a row from before the name moved into the
+        // identity key, which `migrations/047_oci_artifact_paths_carry_the_name.sql`
+        // rewrote and left only where it could not. Its namespace is unknown,
+        // and unknown is not the asked name: listing it under every name is
+        // exactly the cross-name reachability the name-scoped identity closes.
         let Some(path) = parse_oci_artifact_path(&artifact.path) else {
             continue;
         };
-        if path.role != OciArtifactRole::Manifest || path.name.is_some_and(|n| n != name) {
+        if path.role != OciArtifactRole::Manifest || path.name != Some(name) {
             continue;
         }
 
@@ -621,6 +641,12 @@ mod tests {
 
     use hort_http_core::test_support::build_mock_ctx;
 
+    /// The OCI name these tests ask the referrers list for. Named because a
+    /// referrer belongs to the list of the name on its own identity path —
+    /// which is the authority, and the only one, now that the `oci_subject`
+    /// projection carries no copy of it.
+    const ASKED_NAME: &str = "library/nginx";
+
     // -------------------- Harness --------------------
 
     struct Harness {
@@ -726,7 +752,7 @@ mod tests {
         a.repository_id = repo_id;
         a.sha256_checksum = hash.clone();
         a.size_bytes = size;
-        a.path = format!("manifests/sha256:{hex}");
+        a.path = format!("manifests/{ASKED_NAME}/sha256:{hex}");
         let id = a.id;
         artifacts.insert(a);
 
@@ -1016,13 +1042,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_name_free_referrer_stays_listed_under_both_names_during_expand_window() {
+    fn a_name_free_referrer_is_listed_under_no_name() {
         run(async {
             let h = harness();
             let repo = oci_repo("myrepo");
             let repo_id = repo.id;
             h.repositories.insert(repo);
-            seed_referrer(
+            let (id, _hash) = seed_referrer(
                 &h.artifacts,
                 &h.content_references,
                 repo_id,
@@ -1032,15 +1058,24 @@ mod tests {
                 None,
             )
             .await;
+            // A row from before the name moved into the identity key — the
+            // shape `migrations/047_oci_artifact_paths_carry_the_name.sql`
+            // rewrote, and left only where it could not.
+            let mut referrer = h.artifacts.get(id).unwrap();
+            referrer.path = format!("manifests/sha256:{}", referrer.sha256_checksum.as_ref());
+            h.artifacts.insert(referrer);
             seed_subject(&h.artifacts, repo_id, "other/thing");
 
-            assert_eq!(referrers_manifests(h.ctx.clone()).await.len(), 1);
-            assert_eq!(
+            assert!(
+                referrers_manifests(h.ctx.clone()).await.is_empty(),
+                "unknown is not the asked name, so the list it belongs to is no name's"
+            );
+            assert!(
                 referrers_manifests_for_name(h.ctx, "other/thing")
                     .await
-                    .len(),
-                1,
-                "a legacy path has unknown namespace until rewritten"
+                    .is_empty(),
+                "and listing it under every name is the cross-name reachability the \
+                 name-scoped identity closes"
             );
         });
     }
@@ -1655,7 +1690,7 @@ mod tests {
         let hash: ContentHash = hex.parse().expect("valid sha256 hex");
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = format!("blobs/sha256:{hex}");
+        a.path = format!("blobs/{ASKED_NAME}/sha256:{hex}");
         a.sha256_checksum = hash.clone();
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
@@ -1725,7 +1760,7 @@ mod tests {
     }
 
     async fn referrers_manifests(ctx: Arc<AppContext>) -> Vec<serde_json::Value> {
-        referrers_manifests_for_name(ctx, "library/nginx").await
+        referrers_manifests_for_name(ctx, ASKED_NAME).await
     }
 
     /// Ask the **manifest** route for `hex` directly and return

@@ -90,7 +90,7 @@ use axum::response::{IntoResponse, Response};
 use hort_app::use_cases::oci_token_exchange_use_case::OciVerifyOutcome;
 use hort_domain::entities::caller::CallerPrincipal;
 
-use hort_http_core::auth_scheme::{strip_auth_scheme, AuthScheme};
+use hort_http_core::auth_scheme::{classify_authorization, BasicCredentialsResult};
 use hort_http_core::context::{AppContext, AuthContext};
 use hort_http_core::middleware::auth::{
     mint_authenticated_principal_for_format_middleware, AuthenticatedPrincipal,
@@ -155,14 +155,14 @@ pub async fn oci_bearer_auth(
     // mis-attributing it.
     let client_ip = req.extensions().get::<RequestTrust>().map(|t| t.client_ip);
 
-    // Resolve a token from `Authorization`. Bearer or Basic-as-JWT
-    // both supply the same string; absent → anonymous pass-through.
-    let token = extract_token(&req);
+    // Classify before repository resolution. Only absent material may
+    // reach the anonymous read path.
+    let token = classify_authorization(req.headers());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
     let principal: Option<CallerPrincipal> = match token {
-        None => {
+        BasicCredentialsResult::Absent => {
             // Anonymous request (no credential presented). A non-safe
             // method (POST/PUT/PATCH/DELETE) is always a write and always
             // requires auth: challenge here with the same mode-aware
@@ -191,7 +191,11 @@ pub async fn oci_bearer_auth(
             }
             None
         }
-        Some(token) => {
+        BasicCredentialsResult::Bearer(token)
+        | BasicCredentialsResult::Ok {
+            password: token, ..
+        } => {
+            let token = token.trim().to_string();
             let trust = req.extensions().get::<RequestTrust>();
             record_credential_transport(
                 CredentialEntryPoint::OciConsume,
@@ -277,6 +281,19 @@ pub async fn oci_bearer_auth(
                 }
             }
         }
+        rejected => {
+            // Material was presented and cannot be used. Refusing it is
+            // not the same decision as the anonymous arm above: `/v2/*`
+            // reads admit a caller who presents nothing (ADR 0021), so
+            // reading a broken credential as "presents nothing" would
+            // serve it a `200` instead of degrading it to one. The
+            // answer is the challenge this surface already builds for an
+            // unauthenticated caller, emitted here — before any
+            // repository is resolved — so it cannot vary with the
+            // target's existence or visibility.
+            tracing::warn!(reason = rejected.reason(), "authorization header rejected");
+            return unauthorized_response(&ctx, &method, &path);
+        }
     };
 
     // Write the `AuthenticatedPrincipal` newtype, not a bare
@@ -311,50 +328,31 @@ fn is_non_safe_method(method: &axum::http::Method) -> bool {
     )
 }
 
-/// Pull a token out of `Authorization`. Accepts:
-/// - `Bearer <jwt>` — native flow.
-/// - `Basic <b64(user:jwt)>` — legacy clients (twine, docker pre-
-///   OCI-spec, skopeo with `--dest-creds USER:JWT`) embed the
-///   IdP-issued JWT in the password field. Username is informational;
-///   the JWT carries the `sub` claim.
+/// The token carriers the shared classifier accepts — `Bearer <jwt>`
+/// and `Basic <b64(user:jwt)>`, whose password slot legacy clients
+/// (twine, docker pre-OCI-spec, skopeo with `--dest-creds USER:JWT`)
+/// carry an IdP-issued JWT in.
 ///
-/// Returns `None` for missing / malformed / non-Bearer-non-Basic
-/// headers — every absence mode collapses to "no token".
-///
-/// Both scheme tokens are matched by
-/// [`hort_http_core::auth_scheme::strip_auth_scheme`], which folds ASCII
-/// case and the `1*SP` separator per RFC 7235 §2.1.
+/// Not a production path — [`oci_bearer_auth`] matches the
+/// classification itself, because a refusal and an absence are different
+/// answers there and this collapses them. It keeps the per-spelling pins
+/// below stated against the pair of shapes this middleware consumes.
+#[cfg(test)]
 fn extract_token(req: &Request<Body>) -> Option<String> {
-    use base64::Engine as _;
-
-    let header_val = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
-    if let Some(rest) = strip_auth_scheme(header_val, AuthScheme::Bearer) {
-        let token = rest.trim();
-        if token.is_empty() {
-            return None;
-        }
-        return Some(token.to_string());
+    match classify_authorization(req.headers()) {
+        BasicCredentialsResult::Bearer(token)
+        | BasicCredentialsResult::Ok {
+            password: token, ..
+        } => Some(token.trim().to_string()),
+        _ => None,
     }
-    if let Some(encoded) = strip_auth_scheme(header_val, AuthScheme::Basic) {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded.trim())
-            .ok()?;
-        let decoded = String::from_utf8(decoded).ok()?;
-        let (_username, password) = decoded.split_once(':')?;
-        let password = password.trim();
-        if password.is_empty() {
-            return None;
-        }
-        return Some(password.to_string());
-    }
-    None
 }
 
 /// 401 with `WWW-Authenticate: Basic` — the challenge OCI clients
 /// (skopeo, docker, podman) react to by sending `Authorization: Basic
-/// <b64(user:jwt)>` preemptively on subsequent requests. Pairs with
-/// `extract_token`'s Basic-as-JWT path: clients pre-fetch an IdP
-/// token and present it in the password slot.
+/// <b64(user:jwt)>` preemptively on subsequent requests. Pairs with the
+/// Basic-as-JWT carrier [`classify_authorization`] accepts: clients
+/// pre-fetch an IdP token and present it in the password slot.
 ///
 /// Carries `Docker-Distribution-API-Version: registry/2.0` for parity
 /// with the Bearer branch and the `GET /v2/` probe — every `/v2/*`
@@ -1298,6 +1296,32 @@ mod tests {
         assert_eq!(parsed["authenticated"], false);
     }
 
+    #[test]
+    fn empty_credential_material_passes_through_anonymous() {
+        use base64::Engine as _;
+        let empty_basic = base64::engine::general_purpose::STANDARD.encode("user:");
+        run(async {
+            let ctx = enabled_auth_ctx_no_tokens();
+            let router = build_test_router(&ctx);
+            for value in ["Bearer   ".to_string(), format!("Basic {empty_basic}")] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        HttpRequest::get("/v2/probe")
+                            .header(header::AUTHORIZATION, value)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed["authenticated"], false);
+            }
+        });
+    }
+
     /// Under `AuthContext::Disabled` the OCI middleware MUST NOT synthesise
     /// an admin principal. An anonymous request receives the same
     /// `Option<CallerPrincipal>::None` sentinel as under `Enabled`-no-header,
@@ -1479,29 +1503,69 @@ mod tests {
         assert!(www.starts_with("Basic"), "expected Basic challenge: {www}");
     }
 
-    /// Malformed Basic header (invalid base64) collapses to "no
-    /// token" → anonymous, NOT 401. Skopeo / docker emit weird
-    /// Authorization headers on probe requests; treating those as
-    /// anonymous keeps the read path public on public repos.
+    /// Every mode that presents credential material hort cannot use is
+    /// refused on the read path, with the challenge this surface already
+    /// builds for an unauthenticated caller — a `GET` that would be
+    /// served anonymously had the caller presented nothing at all
+    /// (ADR 0021), which is what makes reading these as "nothing" an
+    /// inversion rather than a degradation. The empty-password and
+    /// empty-Bearer absence modes are the sibling test above.
     #[test]
-    fn malformed_basic_header_treated_as_anonymous() {
-        let parsed = run(async {
-            let ctx = enabled_auth_ctx_no_tokens();
-            let router = build_test_router(&ctx);
-            let resp = router
-                .oneshot(
-                    HttpRequest::get("/v2/probe")
-                        .header(header::AUTHORIZATION, "Basic !!!not-base64!!!")
-                        .body(Body::empty())
-                        .unwrap(),
+    fn unusable_credential_material_returns_the_challenge() {
+        use base64::Engine as _;
+
+        let colonless = base64::engine::general_purpose::STANDARD.encode("useronly");
+        let non_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff]);
+        let values = [
+            (
+                "invalid base64",
+                axum::http::HeaderValue::from_static("Basic !!!not-base64!!!"),
+            ),
+            (
+                "no colon in the decoded payload",
+                axum::http::HeaderValue::from_str(&format!("Basic {colonless}")).unwrap(),
+            ),
+            (
+                "decoded bytes are not UTF-8",
+                axum::http::HeaderValue::from_str(&format!("Basic {non_utf8}")).unwrap(),
+            ),
+            (
+                "header value is not visible ASCII",
+                axum::http::HeaderValue::from_bytes(b"Basic \xff").unwrap(),
+            ),
+            (
+                "unsupported scheme",
+                axum::http::HeaderValue::from_static("Digest secret"),
+            ),
+        ];
+        for (mode, value) in values {
+            let (status, challenge) = run(async {
+                let ctx = enabled_auth_ctx_no_tokens();
+                let router = build_test_router(&ctx);
+                let resp = router
+                    .oneshot(
+                        HttpRequest::get("/v2/probe")
+                            .header(header::AUTHORIZATION, value)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                (
+                    resp.status(),
+                    resp.headers().get(header::WWW_AUTHENTICATE).cloned(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap();
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
-        });
-        assert_eq!(parsed["authenticated"], false);
+            });
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{mode} was not refused");
+            assert_eq!(
+                challenge
+                    .expect("a refusal carries the challenge")
+                    .to_str()
+                    .unwrap(),
+                r#"Basic realm="hort""#,
+                "{mode} answered with a different challenge"
+            );
+        }
     }
 
     // -------------------- 5. extract_token -----------------------------

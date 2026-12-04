@@ -1231,6 +1231,34 @@ weighed and leave it held with no verdict — the state these bounds
 exist to prevent. The server log names which descriptor; the client's
 response does not.
 
+**And an upstream manifest hort cannot parse is not mirrored.** A body
+that is not JSON, a body declaring neither `config` nor `manifests`, an
+image manifest declaring no `config.digest`, or an image index whose
+`manifests[]` hort will not enumerate (more than **1024** children) is
+refused with the same `400 UNSUPPORTED` before any row is minted — and
+on a tag pull, before the tag is written. `config` is REQUIRED on an
+image manifest and `manifests` on an index, so such a body is not a
+valid manifest to begin with, and a manifest's constituents exist
+nowhere but in its own bytes: a stored one hort could not parse answered
+`500` on every subsequent `GET` and `HEAD`, published a tag that
+resolved onto it, and gave the blobs it referenced no claim against the
+storage garbage collector. The server log names which parse refused it;
+the client's response does not. The same applies to the eager per-child
+fetch behind an image index — an unparseable child is reported as
+`unparseable_manifest` in the job's `result_summary` and not retried,
+since the retry would fetch the same digest.
+
+An index declaring an **empty** `manifests[]` is **not** in that set: the
+image spec makes `manifests` REQUIRED but permits a zero-length array, so
+such a document is mirrored like any other and served back. It binds no
+children, so it carries no membership edges and queues no per-child
+fetch. That holds for a body which *is* an index and nothing else — one
+declaring `config` or `layers` beside an empty `manifests[]` is mirrored
+as the image manifest hort serves it as, carrying its config and layer
+edges. A direct `PUT` of an empty `manifests[]` is still refused
+(`400 MANIFEST_INVALID`, declared media type does not match manifest
+shape).
+
 The same bounds apply to a direct `PUT` by a pushing client, which gets
 `400 MANIFEST_INVALID`. A bound refusal names its actual count or byte
 sum and the bound — it sent the manifest, so the numbers are its own —
@@ -1754,7 +1782,7 @@ no positional `<dir>` and no config-input flag; the command reads two
 |---|---|---|
 | `HORT_CONFIG_DIR` | the gitops tree to validate (the exact var `serve` reads at boot) | **exit 2** |
 | `HORT_STORAGE_BACKEND` | the storage backend **kind** (`filesystem` \| `s3`), used by the per-repo storage-backend check. **Kind only** — never the S3 bucket / endpoint / credentials, so **no secrets in CI**. **No `filesystem` default** (unlike `serve`): the offline check must not *guess* the backend. | **exit 2** |
-| `HORT_UPSTREAM_USER_AGENT` *(optional)* | the outbound User-Agent override for pull-through fetches. Unset/empty ⇒ the binary's built-in default (no finding). A non-empty value that is **not a valid HTTP header value** (control characters) is linted as a **warning** — the server would silently fall back to the default at boot, so CI surfaces the silently-inert override. | **warning** (exit 1 only under `--strict`) |
+| `HORT_UPSTREAM_USER_AGENT` *(optional)* | the outbound User-Agent override for pull-through fetches. Unset/empty ⇒ the binary's built-in default (no finding). A non-empty value that is **not a valid HTTP header value** — HTAB and visible ASCII `0x20..=0x7e` only, so a control character *or* any non-ASCII character such as an accented contact name disqualifies it — is linted as a **warning**: the server would silently fall back to the default at boot, so CI surfaces the silently-inert override. | **warning** (exit 1 only under `--strict`) |
 
 The only flag is `--strict` (a CI **behaviour** toggle — warnings become
 failures; config inputs stay env-only). `validate-config` reads **no**

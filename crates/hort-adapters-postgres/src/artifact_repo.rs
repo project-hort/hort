@@ -131,9 +131,23 @@ impl ArtifactRepository for PgArtifactRepository {
         let sha256 = sha256.as_ref().to_string();
         Box::pin(async move {
             tracing::debug!(entity = "Artifact", sha256 = %sha256, "find_by_checksum");
+            // `$1::character(64)` puts the cast on the bound value, which
+            // is what leaves `idx_artifacts_checksum` usable: the
+            // parameter is bound as a `String` and so arrives as `text`,
+            // and an uncast comparison casts the **column** instead
+            // (`(checksum_sha256)::text = $1`), which no index on it can
+            // serve. Unscoped by repository, so the leading index column
+            // cannot bound this read either: uncast the plan is a
+            // sequential scan, which the `LIMIT 1` stops at the first
+            // match and which reads every artifact row in the
+            // installation when there is none. See
+            // `crate::constituent_status`'s module docs for why the cast
+            // changes no answer, and
+            // `crates/hort-app/tests/checksum_comparisons_are_cast.rs`
+            // for the guard.
             let sql = format!(
                 "SELECT {SELECT_COLS} FROM artifacts \
-                 WHERE checksum_sha256 = $1 AND deleted_at IS NULL LIMIT 1"
+                 WHERE checksum_sha256 = $1::character(64) AND deleted_at IS NULL LIMIT 1"
             );
             let row: Option<ArtifactRow> = sqlx::query_as(AssertSqlSafe(sql))
                 .bind(&sha256)
@@ -157,9 +171,14 @@ impl ArtifactRepository for PgArtifactRepository {
                 sha256 = %sha256,
                 "find_by_repo_and_checksum"
             );
+            // `$2::character(64)`: the cast belongs on the bound value so
+            // that `idx_artifacts_repo_checksum_status_covering` applies.
+            // Uncast, the digest equality degrades to a filter over every
+            // live row of the repository — the repository's size, not the
+            // answer's. See `crate::constituent_status`'s module docs.
             let sql = format!(
                 "SELECT {SELECT_COLS} FROM artifacts \
-                 WHERE repository_id = $1 AND checksum_sha256 = $2 \
+                 WHERE repository_id = $1 AND checksum_sha256 = $2::character(64) \
                    AND deleted_at IS NULL LIMIT 1"
             );
             let row: Option<ArtifactRow> = sqlx::query_as(AssertSqlSafe(sql))
@@ -195,11 +214,17 @@ impl ArtifactRepository for PgArtifactRepository {
             if wanted.is_empty() {
                 return Ok(Vec::new());
             }
-            // `checksum_sha256` is `character(64) NOT NULL` and the index
-            // on it (`migrations/003_artifacts_cas.sql`) is not
-            // repository-scoped, so the digest equality drives the scan
-            // and `repository_id` filters it. `= ANY($2)` keeps the whole
-            // set in one round trip rather than one per digest.
+            // `= ANY(…)` keeps the whole set in one round trip rather
+            // than one per digest, and the element cast is what makes it
+            // an index condition rather than a post-filter:
+            // `checksum_sha256` is `character(64)` while the bound
+            // `Vec<String>` arrives as `text[]`, so `= ANY($2)` compares
+            // `(checksum_sha256)::text` and no index on the column can
+            // serve it. Spelling the array's element type
+            // `character(64)[]` moves the cast to the value side, and the
+            // digest set then bounds the scan together with
+            // `repository_id`. See `crate::constituent_status`'s module
+            // docs for why it changes no answer.
             //
             // Three narrow columns and no `LIMIT`: the caller distinguishes
             // "one row" from "more than one row" and names the rows it
@@ -210,7 +235,7 @@ impl ArtifactRepository for PgArtifactRepository {
             let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
                 "SELECT checksum_sha256, id, quarantine_status \
                  FROM artifacts \
-                 WHERE repository_id = $1 AND checksum_sha256 = ANY($2) \
+                 WHERE repository_id = $1 AND checksum_sha256 = ANY($2::character(64)[]) \
                    AND deleted_at IS NULL",
             )
             .bind(repository_id)
@@ -254,6 +279,14 @@ impl ArtifactRepository for PgArtifactRepository {
             // `idx_artifacts_checksum` equality range — no new index, no
             // stored projection to keep in step.
             //
+            // That range only exists because of `$1::character(64)`: the
+            // parameter is bound as a `String` and so arrives as `text`,
+            // and an uncast comparison would cast the **column** instead,
+            // leaving the aggregate a sequential scan of every artifact
+            // row in the installation. Unscoped by repository, there is
+            // no other predicate to bound it. See
+            // `crate::constituent_status`'s module docs.
+            //
             // Deleted rows participate; the statement's own
             // `DELETED-INCLUSIVE` comment carries the reason.
             //
@@ -271,7 +304,7 @@ impl ArtifactRepository for PgArtifactRepository {
                     -- later and so shorten an observation window — the
                     -- unsafe direction. Keeping them anchors fail-safe.
                       FROM artifacts
-                     WHERE checksum_sha256 = $1
+                     WHERE checksum_sha256 = $1::character(64)
                     "#,
             )
             .bind(&sha256)

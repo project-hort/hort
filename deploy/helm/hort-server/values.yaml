@@ -446,9 +446,11 @@ upstream:
   # some registries (crates.io returns 403 to requests without one) and
   # others rate-limit anonymous clients harder; set this to add operator
   # contact info, e.g. "hort/1.0 (ops@example.com)". One value for the whole
-  # deployment. Must be a valid HTTP header value — no control characters
-  # (the values.schema.json pattern rejects them at `helm install`/lint, and
-  # `hort-server validate-config` lints it offline); an invalid value is
+  # deployment. Must be a valid HTTP header value: HTAB and visible ASCII
+  # (0x20-0x7e) only, so a control character or ANY non-ASCII character —
+  # an accented contact name like "Müller" included — disqualifies it (the
+  # values.schema.json pattern rejects such a value at `helm install`/lint,
+  # and `hort-server validate-config` lints it offline); an invalid value is
   # ignored by the binary, which falls back to the built-in default.
   userAgent: ""
   # HORT_UPSTREAM_TIMEOUT_SECS — total deadline, in whole seconds, on every

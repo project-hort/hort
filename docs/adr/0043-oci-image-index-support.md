@@ -263,17 +263,16 @@ without a depth bound"): D10 remains right that there is no operator-visible
 knob, and was wrong that there is no bound.
 
 **The media-type asymmetry between the two write paths is deliberate.** Both
-paths decide index-versus-image on the **body's shape** (`is_image_index`), never
-on the declared media type; they differ only in what they do when the two
-disagree. The hosted PUT path **rejects** the manifest —
-`check_declared_media_type_matches_shape` returns 400 `MANIFEST_INVALID` before
-any state change — because the client is present, is the author of the
-disagreement, and can fix its push. The pull-through path **cannot** reject: the
-manifest is already committed to CAS by the time its edges are derived, and the
-upstream is not ours to correct. It therefore resolves the disagreement in favour
-of the bytes — those are what was hashed and stored — and logs it, because an
-upstream serving a structurally-index body under an image-manifest media type
-says something real about that upstream. Note that one digest verification cannot
+paths decide index-versus-image on the **body's shape**, never on the declared
+media type; they differ only in what they do when the two disagree. The hosted
+PUT path **rejects** the manifest — `check_declared_media_type_matches_shape`
+returns 400 `MANIFEST_INVALID` before any state change — because the client is
+present, is the author of the disagreement, and can fix its push. The
+pull-through path **does not** reject over a *transport* disagreement: the
+bytes are the document — what the digest names and what the pull verified — and
+the upstream is not ours to correct. It resolves the disagreement in favour of
+the bytes and logs it, because an upstream serving a structurally-index body
+under an image-manifest media type says something real about that upstream. Note that one digest verification cannot
 catch this case: the bytes match their digest and only the `Content-Type` lies.
 Deciding the pull path on the declared type instead would write no
 `oci_index_member` rows for such an index while its children were ingested
@@ -440,6 +439,31 @@ and the client's own blob fetch already answers it with the deadline), the
 per-artifact fail-closed release predicate (ADR 0007), the provenance cascade
 (ADR 0039 §11), the unknown-blob posture on the write path, and every answer a
 manifest gives about its **own** status.
+
+### The served media type is the document's, not the transport's (issue #464, amended 2026-11-29)
+
+**What hort stores and serves is the document's own `mediaType`**, else the type
+its structure implies; the transport header is not an input. A manifest's media
+type tells a client how to parse the bytes it just received: the header is a
+statement about one HTTP response, while the `mediaType` field is part of the
+bytes that were hashed and digest-verified. Hort had detected a
+header-versus-shape disagreement, logged it, and then re-declared it as its own
+— so a client negotiating for a single-image manifest could receive `200`
+carrying that type and an index body.
+
+**A document whose own `mediaType` contradicts its own structure is refused at
+admission**, on both paths, in the answer each already uses. `mediaType` is
+SHOULD rather than MUST and the specification is silent on a contradiction, so
+this is hort's decision and not a spec mandate: an absent declaration is
+conformant and falls back to the structure, and a declaration hort does not
+recognise — a future type — is admitted and stored **verbatim**, because
+substituting a structural guess for a digest-verified statement hort cannot
+evaluate is the same mislabelling one source further on.
+
+**And the pull-through does reject**, which the paragraph above once denied:
+since the admission gate moved ahead of the mint, a body hort cannot read at all
+is refused with no artifact row (ADR 0062, amendment 2026-11-28), and a
+self-contradicting declaration is refused in the same place.
 
 ## Consequences
 

@@ -77,8 +77,7 @@
 //! - **No new metrics.** The filter pipeline reuses the existing
 //!   `hort_index_versions_filtered_total{format, repository}` counter
 //!   (see `hort_app::use_cases::prefetch_trigger`). This handler emits it once per call across the
-//!   number of versions the filter pipeline dropped (universal +
-//!   mode-specific arms combined).
+//!   number of versions the proxy source or filter pipeline dropped.
 //! - **One `info!` line** carrying `format`, `repository`, `package`,
 //!   `index_source = "hosted" | "proxy"`, and the
 //!   `upstream_versions` / `served_versions` / `filtered_versions`
@@ -252,7 +251,7 @@ async fn resolve_served_versions(
     // Quarantined/Rejected/ScanIndeterminate regardless of mode), then
     // `IndexModeFilter` for the mode-specific never-ingested handling.
     // Future operator-exclusion filters append at the end of this list.
-    let upstream_count = output.entries.len();
+    let upstream_count = output.entries.len() + output.unverifiable_versions;
 
     // ---- Step 1b: what the pipeline is about to withhold --------------
     // Captured before the filters run, and rendered outside the
@@ -295,6 +294,15 @@ async fn resolve_served_versions(
     let served_count = filtered.len();
     let filtered_count = upstream_count.saturating_sub(served_count);
 
+    if output.unverifiable_versions > 0 {
+        tracing::warn!(
+            package = %pkg_name,
+            repository = %repo_key,
+            withheld_versions = output.unverifiable_versions,
+            "npm proxy packument: upstream versions have no verifiable dist.integrity; withheld from served packument",
+        );
+    }
+
     // ---- Step 2b: dist-tags ∩ served set -----------------------------
     // A tag whose target version did not survive the filters is dropped.
     // This is what keeps "never advertise what we won't serve" true for
@@ -303,8 +311,8 @@ async fn resolve_served_versions(
     let dist_tags = intersect_dist_tags(&output.dist_tags, &filtered);
     let dropped_tags = output.dist_tags.len().saturating_sub(dist_tags.len());
 
-    // Emit the per-call filter metric once, summed across the filters
-    // that fired (universal + mode arms). The catalog axis stays
+    // Emit the per-call filter metric once, including source omissions
+    // and the universal + mode filters. The catalog axis stays
     // `{format, repository}`.
     if filtered_count > 0 {
         metrics::counter!(
@@ -1155,7 +1163,7 @@ mod tests {
                     "version": "1.0.0",
                     "dist": {
                         "tarball": "https://registry.npmjs.org/express/-/express-1.0.0.tgz",
-                        "integrity": "sha512-aGVsbG8=",
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
                         "shasum": "abc123",
                     },
                 },
@@ -1194,7 +1202,7 @@ mod tests {
             json["versions"]["1.0.0"]["dist"]["integrity"]
                 .as_str()
                 .unwrap(),
-            "sha512-aGVsbG8="
+            "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
         );
         assert_eq!(
             json["versions"]["1.0.0"]["dist"]["shasum"]
@@ -1583,7 +1591,7 @@ mod tests {
         let mut upstream_version = express_publish_block();
         upstream_version["dist"] = serde_json::json!({
             "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
-            "integrity": "sha512-aGVsbG8=",
+            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
             "shasum": "abc123",
         });
         let upstream = serde_json::json!({
@@ -1675,6 +1683,7 @@ mod tests {
                 "version": v,
                 "dist": {
                     "tarball": format!("https://registry.npmjs.org/pkg/-/pkg-{v}.tgz"),
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
                     "shasum": "abc123",
                 },
             })
@@ -1692,6 +1701,67 @@ mod tests {
                 "2.0.0-beta.4": version("2.0.0-beta.4"),
             },
         })
+    }
+
+    #[tokio::test]
+    async fn proxy_omits_only_versions_the_pull_cannot_verify() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let ctx = with_trust_config(&ctx, trust_config_untrusted_peer_fallback());
+        let repo = insert_proxy_repo(&mocks, "npm-mirror", IndexMode::IncludePending);
+        let good = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let version = |v: &str, integrity: Option<&str>, shasum: Option<&str>| {
+            let mut dist = serde_json::json!({
+                "tarball": format!("https://registry.npmjs.org/pkg/-/pkg-{v}.tgz"),
+            });
+            if let Some(integrity) = integrity {
+                dist["integrity"] = integrity.into();
+            }
+            if let Some(shasum) = shasum {
+                dist["shasum"] = shasum.into();
+            }
+            serde_json::json!({"name": "pkg", "version": v, "dist": dist})
+        };
+        let upstream = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": {"latest": "1.0.0", "legacy": "1.2.0", "mixed": "1.5.0"},
+            "versions": {
+                "1.0.0": version("1.0.0", Some(good), None),
+                "1.1.0": version("1.1.0", None, None),
+                "1.2.0": version("1.2.0", None, Some("abc123")),
+                "1.3.0": version("1.3.0", Some("sha512-!!!"), None),
+                "1.4.0": version("1.4.0", Some("sha384-Zm9v sha256-YmFy"), None),
+                "1.5.0": version("1.5.0", Some(&format!("sha384-Zm9v {good}")), None),
+            }
+        });
+        mocks
+            .upstream_proxy
+            .insert_metadata("", "/pkg", serde_json::to_vec(&upstream).unwrap());
+
+        let source_output = select_source(&repo)
+            .fetch(&ctx, &repo, "pkg", None)
+            .await
+            .expect("proxy source must succeed");
+        assert_eq!(source_output.unverifiable_versions, 4);
+
+        let res = serve_packument_unified(&ctx, "npm-mirror", "pkg", &trust_for_tests(), None)
+            .await
+            .map_err(|_| ())
+            .expect("proxy serve must succeed");
+        let json = body_json(res).await;
+        let versions = json["versions"].as_object().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.contains_key("1.0.0"));
+        assert!(versions.contains_key("1.5.0"));
+        assert_eq!(
+            json["versions"]["1.5.0"]["dist"]["integrity"],
+            upstream["versions"]["1.5.0"]["dist"]["integrity"]
+        );
+        assert!(
+            json.get("hort").is_none(),
+            "terminal checksum refusals are not holds"
+        );
+        assert!(json["dist-tags"].get("legacy").is_none());
+        assert_eq!(json["dist-tags"]["mixed"], "1.5.0");
     }
 
     async fn body_json(res: Response) -> serde_json::Value {

@@ -5948,10 +5948,9 @@ mod tests {
         async fn reevaluate_refuses_the_pair_that_would_cross_the_cap() {
             let (uc, artifacts, events, lifecycle, _policies, _rules, storage) =
                 make_use_case_for_reevaluate();
-            // Clean scan + no policy is the `ResetToReleased` fixture
-            // `resets_to_released_when_no_policy_and_clean` uses, so the
-            // only thing standing between this call and a committed pair
-            // is the cap.
+            // A clean scan with no policy still produces a transition
+            // pair under the default observation window. The cap is the
+            // only thing standing between this call and that commit.
             let artifact_id = seed_rejected_with_scan(&artifacts, &events, &storage, 0);
             let stream_id = StreamId::artifact(artifact_id);
             let mut stream = events.stream_snapshot(&stream_id);
@@ -6313,11 +6312,11 @@ mod tests {
             ));
         }
 
-        /// Clean scan + no active policy (deadline treated as elapsed) →
-        /// `ResetToReleased`, curator-attributed `ArtifactReEvaluated` +
-        /// `ArtifactReleased` committed atomically.
+        /// Clean scan + no active policy keeps the default observation
+        /// window: `ResetToQuarantined`, with curator-attributed
+        /// `ArtifactReEvaluated` + `ArtifactQuarantined` committed atomically.
         #[tokio::test]
-        async fn resets_to_released_when_no_policy_and_clean() {
+        async fn resets_to_quarantined_when_no_policy_and_clean() {
             let (uc, artifacts, events, lifecycle, _policies, _rules, _storage) =
                 make_use_case_for_reevaluate();
             let artifact_id = seed_rejected_with_scan(&artifacts, &events, &_storage, 0);
@@ -6326,26 +6325,26 @@ mod tests {
                 .reevaluate(artifact_id, api_actor(), curator_privileges())
                 .await
                 .expect("clean + no policy is Ok");
-            assert_eq!(outcome.outcome, ReEvaluationOutcome::ResetToReleased);
-            assert_eq!(outcome.new_status, QuarantineStatus::Released);
+            assert_eq!(outcome.outcome, ReEvaluationOutcome::ResetToQuarantined);
+            assert_eq!(outcome.new_status, QuarantineStatus::Quarantined);
 
             let transitions = lifecycle.committed_transitions();
             assert_eq!(transitions.len(), 1);
             let (_saved, batch, _meta) = &transitions[0];
             let mut saw_re_evaluated = false;
-            let mut saw_released = false;
+            let mut saw_quarantined = false;
             for e in &batch.events {
                 match &e.event {
                     DomainEvent::ArtifactReEvaluated(ev) => {
                         saw_re_evaluated = true;
                         assert_eq!(ev.trigger, ReEvaluationTrigger::CuratorRequested);
-                        assert_eq!(ev.new_status, QuarantineStatus::Released);
+                        assert_eq!(ev.new_status, QuarantineStatus::Quarantined);
                     }
-                    DomainEvent::ArtifactReleased(_) => saw_released = true,
+                    DomainEvent::ArtifactQuarantined(_) => saw_quarantined = true,
                     other => panic!("unexpected event {other:?}"),
                 }
             }
-            assert!(saw_re_evaluated && saw_released);
+            assert!(saw_re_evaluated && saw_quarantined);
         }
 
         /// Clean scan, elapsed window, but an active curation `Block`

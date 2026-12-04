@@ -281,3 +281,22 @@ claims, on the grounds that an edge must never name a blob the repository
 cannot deliver, and nothing revisits a refused manifest later to record them.
 A manifest minted this way is therefore a live row whose constituents' bytes
 no claim protects. Closing that is a separate decision, not settled here.
+
+## Amendment, 2026-11-28 — a document this registry cannot read is not admitted
+
+The consequence above stays open for the *refused* path, where the claims are
+withheld deliberately and the publisher has a way back. It is closed for a
+different source of the same state: a **pull-through manifest whose body hort
+cannot parse is not mirrored at all**. The refusal sits before the mint, so no
+artifact row and no tag exist afterwards, and it answers in the admission
+refusal this path already uses.
+
+Two of this ADR's own reasons decide it: such a row can never be served, because
+deliverability is resolved from the document's own bytes and fails closed when
+they do not parse; and on the tag path, storing it writes a tag that resolves and
+then permanently fails — the promise-without-delivery this ADR exists to prevent.
+The specification agrees independently (`config` is REQUIRED on an image
+manifest, `manifests` on an index; ADR 0011).
+
+Decisions 1 to 3 are untouched, and the fail-closed read remains the backstop
+for rows minted before this amendment.

@@ -39,6 +39,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+#[cfg(test)]
 use base64::Engine as _;
 
 use hort_app::error::AppError;
@@ -48,7 +49,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::error::DomainError;
 use hort_domain::ports::identity_provider::OidcValidationError;
 
-use crate::auth_scheme::{strip_auth_scheme, AuthScheme};
+use crate::auth_scheme::{classify_authorization, BasicCredentialsResult};
 use crate::context::{AppContext, AuthContext};
 use crate::error::ApiError;
 use crate::middleware::credential_transport::{
@@ -178,20 +179,19 @@ pub(crate) struct ReadAuthFailed;
 /// Whether this request presents a credential the bearer validators will
 /// spend work on.
 ///
-/// Defined in terms of the same two extractors [`resolve_token`]
-/// composes, so "presents a credential" cannot drift between the auth
+/// Defined in terms of the shared classifier that [`resolve_token`]
+/// maps, so "presents a credential" cannot drift between the auth
 /// layer and the rate limiter — `presents_credential_agrees_with_resolve_token`
 /// pins the agreement over a corpus. A malformed `Basic` header is NOT a
-/// presentation: it collapses to `TokenSource::Absent`, so no validator
+/// presentation: it maps to `TokenSource::Malformed`, so no validator
 /// runs and no Argon2 cost is paid. Calling [`resolve_token`] directly
 /// from the rate limiter would work too, but it emits a `warn!` on that
 /// malformed shape and would double-log it once per request.
 pub(crate) fn presents_credential(req: &Request) -> bool {
-    extract_bearer(req).is_some()
-        || matches!(
-            extract_basic_credentials(req),
-            BasicCredentialsResult::Ok { .. }
-        )
+    matches!(
+        classify_authorization(req.headers()),
+        BasicCredentialsResult::Bearer(_) | BasicCredentialsResult::Ok { .. }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +518,7 @@ pub async fn extract_optional_principal(
     // response cannot express: a credential was presented and rejected.
     let mut credential_failed = false;
     let principal = match resolve_token(&req) {
-        TokenSource::Absent => {
+        TokenSource::Absent | TokenSource::Malformed => {
             emit_attempt_metric(RESULT_MISSING_HEADER);
             tracing::info!(
                 result = RESULT_MISSING_HEADER,
@@ -661,18 +661,17 @@ pub fn req_principal(req: &Request) -> Result<&CallerPrincipal, ApiError> {
 // Response / header helpers
 // ---------------------------------------------------------------------------
 
-/// Classification of `Authorization: Basic <...>` header parsing.
+/// Password-only classification of `Authorization: Basic <...>`.
 ///
-/// Replaces the former `Option<String>` return of
-/// [`extract_basic_password_as_token`] so the middleware can distinguish
-/// "no `Basic` header" (common — many requests use Bearer or are
-/// unauthenticated by design) from "present but malformed" (worth a
-/// `warn!` — possible credential-stuffing / probing).
-// Retained alongside the richer `BasicCredentialsResult` so the
-// pre-existing test suite (`extract_basic_password_as_token_*` /
-// `basic_reason_renders_variants`) can keep pinning the legacy
-// password-only contract. Production callers now use
-// `extract_basic_credentials` via `resolve_token`.
+/// Retained alongside the richer
+/// [`crate::auth_scheme::BasicCredentialsResult`] so the
+/// pre-existing test suite (`extract_basic_password_as_token_*` /
+/// `basic_reason_renders_variants`) can keep pinning the legacy
+/// password-only contract. No production caller remains: every surface
+/// takes its verdict from
+/// [`crate::auth_scheme::classify_authorization`], which
+/// distinguishes "no credential material" from "present but unusable"
+/// for all of them at once.
 #[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum BasicAuthResult {
@@ -729,6 +728,7 @@ enum TokenSource {
         password: String,
     },
     Absent,
+    Malformed,
 }
 
 impl TokenSource {
@@ -739,35 +739,26 @@ impl TokenSource {
     fn as_bearer_token(&self) -> Option<&str> {
         match self {
             Self::Bearer(t) | Self::Basic { password: t, .. } => Some(t.as_str()),
-            Self::Absent => None,
+            Self::Absent | Self::Malformed => None,
         }
     }
 }
 
-/// Look up the token to validate, preferring Bearer over Basic.
-///
-/// `Absent` does NOT distinguish "no Authorization header at all" from
-/// "Basic header present but malformed" — the middleware already emitted
-/// a `warn!` in the latter case via [`classify_basic_auth`] (see
-/// [`extract_basic_credentials`]). The downstream handler just
-/// treats every absence mode uniformly.
+/// Map the shared header classification to the hosted-format token source.
+/// Malformed material remains distinct from a genuinely absent credential.
 fn resolve_token(req: &Request) -> TokenSource {
-    if let Some(tok) = extract_bearer(req) {
-        return TokenSource::Bearer(tok);
-    }
-    match extract_basic_credentials(req) {
+    match classify_authorization(req.headers()) {
+        BasicCredentialsResult::Bearer(token) => TokenSource::Bearer(token),
         BasicCredentialsResult::Ok { username, password } => {
             TokenSource::Basic { username, password }
         }
         BasicCredentialsResult::Absent => TokenSource::Absent,
-        other => {
-            // Header-format failures are logged at warn level here
-            // (scanning / probing is worth flagging), then collapsed
-            // to `Absent` so the rest of the pipeline treats them as
-            // "no credentials" → 401. The metric follows the normal
-            // missing-header path.
-            tracing::warn!(reason = %basic_creds_reason(&other), "basic-auth header rejected");
-            TokenSource::Absent
+        rejected => {
+            // Scanning / probing is worth flagging, and the reason is
+            // what keeps "broken" distinguishable from "none" in
+            // operations now that both are refusals here.
+            tracing::warn!(reason = rejected.reason(), "authorization header rejected");
+            TokenSource::Malformed
         }
     }
 }
@@ -783,88 +774,20 @@ fn basic_reason(result: &BasicAuthResult) -> &'static str {
     }
 }
 
-/// Same shape as [`BasicAuthResult`] but preserves the decoded username
-/// alongside the password. The
-/// username is consumed only by `is_token_carrier_username` for the
-/// deprecated-shape audit log (see [`require_principal`]). The legacy
-/// [`extract_basic_password_as_token`] is preserved for tests that pin
-/// the password-only contract; production callers use this richer
-/// variant via [`resolve_token`].
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum BasicCredentialsResult {
-    Ok { username: String, password: String },
-    MalformedBase64,
-    MissingColon,
-    Absent,
-}
-
-/// Manual `Debug` impl: `password` is the bearer-token-carrying secret
-/// half of a Basic-auth header — a derived `Debug` would print it
-/// verbatim if a `{:?}` consumer ever appears. `username` is not a
-/// secret (see the type's doc comment: it is only ever read for a
-/// shape-classification log line), so it stays visible. Mirrors the
-/// `S3StorageOpts` precedent (`crates/hort-adapters-storage/src/builders.rs`):
-/// variant name and non-secret fields stay visible, the secret payload
-/// becomes `<redacted>`.
-impl std::fmt::Debug for BasicCredentialsResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ok { username, .. } => f
-                .debug_struct("Ok")
-                .field("username", username)
-                .field("password", &"<redacted>")
-                .finish(),
-            Self::MalformedBase64 => write!(f, "MalformedBase64"),
-            Self::MissingColon => write!(f, "MissingColon"),
-            Self::Absent => write!(f, "Absent"),
-        }
-    }
-}
-
-fn basic_creds_reason(result: &BasicCredentialsResult) -> &'static str {
-    match result {
-        BasicCredentialsResult::MalformedBase64 => "malformed_base64",
-        BasicCredentialsResult::MissingColon => "missing_colon",
-        BasicCredentialsResult::Ok { .. } | BasicCredentialsResult::Absent => "",
-    }
-}
-
-/// Extract HTTP Basic credentials preserving BOTH the username and the
-/// password. Mirrors [`extract_basic_password_as_token`] but does NOT
-/// drop the username half.
+/// The Basic half of the shared classification, with the non-Basic
+/// outcomes folded back into `Absent`.
 ///
-/// Empty-password is still folded into `MissingColon` (same as the
-/// legacy helper): it's indistinguishable from "no credential" and
-/// gives a single, operator-readable bucket for probe traffic.
-///
-/// The scheme token is matched by [`strip_auth_scheme`], which folds
-/// ASCII case and the `1*SP` separator per RFC 7235 §2.1.
+/// Not a production path — [`resolve_token`] maps the classification
+/// itself. It keeps the pre-existing Basic pins (case folding, the
+/// `1*SP` run, malformed base64, a missing colon) stated against the
+/// shape this middleware's Basic carrier has.
+#[cfg(test)]
 fn extract_basic_credentials(req: &Request) -> BasicCredentialsResult {
-    let Some(value) = req.headers().get(header::AUTHORIZATION) else {
-        return BasicCredentialsResult::Absent;
-    };
-    let Ok(raw) = value.to_str() else {
-        return BasicCredentialsResult::MalformedBase64;
-    };
-    let Some(encoded) = strip_auth_scheme(raw, AuthScheme::Basic) else {
-        return BasicCredentialsResult::Absent;
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
-        return BasicCredentialsResult::MalformedBase64;
-    };
-    let Ok(decoded_str) = String::from_utf8(decoded) else {
-        return BasicCredentialsResult::MissingColon;
-    };
-    let Some((username, password)) = decoded_str.split_once(':') else {
-        return BasicCredentialsResult::MissingColon;
-    };
-    if password.is_empty() {
-        BasicCredentialsResult::MissingColon
-    } else {
-        BasicCredentialsResult::Ok {
-            username: username.to_string(),
-            password: password.to_string(),
-        }
+    match classify_authorization(req.headers()) {
+        basic @ (BasicCredentialsResult::Ok { .. }
+        | BasicCredentialsResult::MalformedBase64
+        | BasicCredentialsResult::MissingColon) => basic,
+        _ => BasicCredentialsResult::Absent,
     }
 }
 
@@ -887,73 +810,32 @@ fn is_token_carrier_username(username: &str) -> bool {
     username == "__token__"
 }
 
-/// Extract `Authorization: Bearer <token>` into an owned `String`.
-/// Returns `None` for missing, non-UTF-8, non-`Bearer`, or empty-token
-/// variants — the caller treats all absence modes as "no token".
-/// The scheme token is matched by [`strip_auth_scheme`], which folds
-/// ASCII case and the `1*SP` separator per RFC 7235 §2.1.
+/// The Bearer carrier the shared classifier accepts.
+///
+/// Not a production path — [`resolve_token`] maps the classification
+/// itself. It keeps the pre-existing Bearer pins (case folding, the
+/// `1*SP` run, an empty credential) stated as this middleware's "is
+/// there a bearer token?" question. A second implementation here would
+/// be a copy of the rule like any other, so this projects the one
+/// verdict rather than re-reading the header.
+#[cfg(test)]
 fn extract_bearer(req: &Request) -> Option<String> {
-    let value = req.headers().get(header::AUTHORIZATION)?;
-    let s = value.to_str().ok()?;
-    let token = strip_auth_scheme(s, AuthScheme::Bearer)?;
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_string())
+    match classify_authorization(req.headers()) {
+        BasicCredentialsResult::Bearer(token) => Some(token),
+        _ => None,
     }
 }
 
-/// Extract a token from `Authorization: Basic <b64>` by decoding the
-/// password field. The username is ignored — the JWT in the password
-/// position carries the `sub` claim that identifies the principal.
-///
-/// Rationale: clients that cannot emit `Authorization: Bearer` natively
-/// (notably `twine` for PyPI — strictly Basic) wrap a registry- or
-/// IdP-issued JWT in the password field of HTTP Basic. This is the
-/// pattern used by Docker Hub and Artifactory for the same reason.
-///
-/// The username half is ignored entirely — callers typically emit
-/// `__token__` (PyPI convention) or their real username, and both
-/// should work. Verification happens downstream via the JWT signature,
-/// NOT via matching the username.
-///
-/// Returns a structured [`BasicAuthResult`] so callers can log
-/// header-format failures distinctly from a legitimately-absent header.
-///
-/// The scheme token is matched by [`strip_auth_scheme`], which folds
-/// ASCII case and the `1*SP` separator per RFC 7235 §2.1.
-#[allow(dead_code)]
+/// Test view of the Basic carrier accepted by the shared classifier.
+#[cfg(test)]
 fn extract_basic_password_as_token(req: &Request) -> BasicAuthResult {
-    let Some(value) = req.headers().get(header::AUTHORIZATION) else {
-        return BasicAuthResult::Absent;
-    };
-    let Ok(raw) = value.to_str() else {
-        // Non-UTF-8 header value. Could be a probe or a broken client;
-        // callers will classify as malformed.
-        return BasicAuthResult::MalformedBase64;
-    };
-    let Some(encoded) = strip_auth_scheme(raw, AuthScheme::Basic) else {
-        // Authorization present but not Basic (e.g. Bearer handled
-        // separately, or Digest). Not our problem.
-        return BasicAuthResult::Absent;
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
-        return BasicAuthResult::MalformedBase64;
-    };
-    let Ok(decoded_str) = String::from_utf8(decoded) else {
-        // Decoded to non-UTF-8 bytes. Unsalvageable.
-        return BasicAuthResult::MissingColon;
-    };
-    let Some((_username, password)) = decoded_str.split_once(':') else {
-        return BasicAuthResult::MissingColon;
-    };
-    if password.is_empty() {
-        // Empty password half is indistinguishable from "no credential"
-        // — fold it into the missing-colon bucket so the log line
-        // matches the operator's mental model.
-        BasicAuthResult::MissingColon
-    } else {
-        BasicAuthResult::Ok(password.to_string())
+    match classify_authorization(req.headers()) {
+        BasicCredentialsResult::Ok { password, .. } => BasicAuthResult::Ok(password),
+        BasicCredentialsResult::MalformedBase64 | BasicCredentialsResult::InvalidHeader => {
+            BasicAuthResult::MalformedBase64
+        }
+        BasicCredentialsResult::MissingColon => BasicAuthResult::MissingColon,
+        _ => BasicAuthResult::Absent,
     }
 }
 
@@ -2789,14 +2671,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_basic_password_as_token_empty_password_is_missing_colon() {
-        // Empty-password case folds into MissingColon — from an operator
-        // monitoring probes, an empty credential and a malformed payload
-        // classify the same way.
+    fn extract_basic_password_as_token_empty_password_is_absent() {
+        // A valid Basic payload with an empty password carries no token.
         let req = basic_req("user", "");
         assert_eq!(
             extract_basic_password_as_token(&req),
-            BasicAuthResult::MissingColon
+            BasicAuthResult::Absent
         );
     }
 
@@ -2960,18 +2840,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_token_collapses_malformed_basic_to_absent() {
-        // Structural check: a malformed Basic header must not be treated
-        // as "token present" — it must fall into Absent so the caller
-        // returns 401, and the warn! branch in resolve_token fires. We
-        // inspect the outcome directly here; a subscriber-based assertion
-        // for the warn! emission would buy nothing beyond this structural
-        // check.
+    fn resolve_token_keeps_malformed_basic_distinct() {
+        // A malformed Basic header never reaches a validator and stays
+        // distinguishable from a request with no credential material.
         let req: Request<Body> = HttpRequest::get("/")
             .header(header::AUTHORIZATION, "Basic !@#$")
             .body(Body::empty())
             .unwrap();
-        assert!(matches!(resolve_token(&req), TokenSource::Absent));
+        assert!(matches!(resolve_token(&req), TokenSource::Malformed));
     }
 
     #[test]
@@ -4234,14 +4110,11 @@ mod tests {
 
     #[test]
     fn extract_basic_credentials_empty_credential_is_unchanged() {
-        // The scheme-present-but-empty boundary: `Basic ` decodes to an
-        // empty payload with no colon. Pinned as-is — whether a
-        // malformed-but-present credential should be anonymous or a 401 is
-        // a separate question this rule does not touch.
+        // `Basic ` carries no decoded credential material.
         for value in ["Basic ", "basic "] {
             assert_eq!(
                 extract_basic_credentials(&basic_header_req(value)),
-                BasicCredentialsResult::MissingColon,
+                BasicCredentialsResult::Absent,
                 "{value} changed the empty-credential classification"
             );
         }
@@ -4333,7 +4206,7 @@ mod tests {
         for value in ["Basic ", "basic "] {
             assert_eq!(
                 extract_basic_password_as_token(&basic_header_req(value)),
-                BasicAuthResult::MissingColon,
+                BasicAuthResult::Absent,
                 "{value} changed the empty-credential classification"
             );
         }

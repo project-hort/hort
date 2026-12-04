@@ -44,7 +44,7 @@
 # operator who has already understood that Dockerfile sees the same
 # shape here.
 
-ARG RUST_VERSION=1.100.0
+ARG RUST_VERSION=1.100.1
 ARG TRIVY_VERSION=0.76.2
 ARG OSV_SCANNER_VERSION=2.7.1
 
@@ -75,7 +75,7 @@ ARG OSV_SCANNER_SHA256_ARM64=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028
 
 # ---------- Stage 1: builder ----------
 # Digest-pinned (B10/INFRA-7); Dependabot (docker ecosystem) bumps tag+digest.
-FROM rust:${RUST_VERSION}-slim@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2 AS builder
+FROM rust:${RUST_VERSION}-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 
 WORKDIR /src
 

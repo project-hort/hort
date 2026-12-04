@@ -8,7 +8,7 @@
 //! The Fulcio chain → trust root, embedded SCT, signature, and digest
 //! binding are `sigstore`'s `verify_digest`; the **Rekor Merkle inclusion
 //! proof + checkpoint signature** are verified by [`crate::inclusion`]
-//! immediately after `verify_digest` succeeds (sigstore 0.14 does not — see
+//! immediately after `verify_digest` succeeds (`sigstore` does not — see
 //! the crate-level "Rekor inclusion verification" note); the **identity
 //! decision** is the domain's exact-or-bounded-glob
 //! [`SignerIdentityPattern::matches`] applied to the observed `{issuer,
@@ -426,9 +426,10 @@ where
     let tlog_material = TlogInclusionMaterial::from_bundle(&bundle);
 
     // `verify_digest` finalizes this hasher and uses the result as BOTH the
-    // subject digest (compared against the bundle) and the prehash the
-    // signature is verified over (sigstore-0.14 `verifier.rs:127`). It must
-    // therefore be fed the artifact *preimage* so it finalizes to
+    // subject digest (compared against the bundle's in-toto subjects, or the
+    // tlog entry) and the prehash a message signature is verified over — the
+    // finalize happens in `sigstore`'s own `From<Sha256> for ArtifactDigest`.
+    // It must therefore be fed the artifact *preimage* so it finalizes to
     // `sha256(payload) == content_hash`; feeding the content-hash bytes
     // would finalize to `sha256(content_hash)` and could never reach
     // `Verified`. The caller guarantees `sha256(payload) == content_hash`
@@ -444,7 +445,7 @@ where
             // 4) Fulcio chain / SCT / signature / digest-binding passed.
             //    Now verify — fully offline — the Rekor Merkle inclusion
             //    proof + checkpoint signature against the pinned trust
-            //    root's Rekor key (sigstore 0.14's `verify_digest` does
+            //    root's Rekor key (`sigstore`'s own `verify_digest` does
             //    NOT do this; sigstore-rs#285). A bundle whose tlog entry
             //    is not provably in the log can never reach `Verified`.
             //    No extraction / conversion / crypto failure here can
@@ -645,6 +646,33 @@ mod tests {
         BTreeMap::new()
     }
 
+    /// The committed **genuine public-good** `trusted_root.json` (not a
+    /// trimmed one — it carries the real Fulcio CAs, CTFE keys and Rekor
+    /// keys), loaded through the production type.
+    ///
+    /// Both halves the verify path needs come off this one object exactly
+    /// as they do in `ProvenancePort::verify` —
+    /// [`public_good_root_factory`] builds the verifier from it and
+    /// `rekor_keys()` snapshots the inclusion keys — so a test cannot
+    /// pair a verifier with keys from some other root.
+    fn public_good_trust_root() -> crate::trust_root::CachedTrustRoot {
+        crate::trust_root::CachedTrustRoot::from_trusted_root_json(include_bytes!(
+            "../tests/fixtures/sigstore_trusted_root_public_good.json"
+        ))
+        .expect("the committed public-good trusted_root.json parses")
+    }
+
+    /// A `make_verifier` factory over the real public-good trust root,
+    /// built by the production call chain
+    /// (`CachedTrustRoot::build_sigstore_trust_root`, i.e.
+    /// `SigstoreTrustRoot::from_trusted_root_json_unchecked`, feeding
+    /// [`build_verifier`]). The mirror of [`empty_root_factory`]: this
+    /// root carries Fulcio CAs and CTFE keys, so the factory **succeeds**
+    /// and the publisher's chain, SCT and signature are examined for real.
+    fn public_good_root_factory() -> impl Fn() -> DomainResult<Verifier> {
+        || build_verifier(public_good_trust_root().build_sigstore_trust_root()?)
+    }
+
     #[test]
     fn allow_all_policy_accepts_any_cert() {
         // Construct via the real fixture leaf so we exercise the policy on
@@ -825,6 +853,125 @@ mod tests {
             BundleVerify::Rejected(reason) => panic!(
                 "the chain was never examined — a verifier that cannot be built proves \
                  nothing about it: {reason:?}"
+            ),
+        }
+    }
+
+    /// The suite's **positive** assertion, and the only one it has: real
+    /// keyless material, the real public-good trust root, the real signed
+    /// bytes — `Verified`.
+    ///
+    /// It is the counter-assertion to every negative in this module. Those
+    /// prove the verifier refuses; without this one, a verifier that
+    /// refused *everything* — a chain check wired to a root nothing can
+    /// satisfy, an inclusion step that always failed closed — would pass
+    /// the whole file. The one thing this adapter exists to do had no test
+    /// at all.
+    ///
+    /// Every gate runs for real, and offline:
+    /// - **Fulcio chain** — the leaf chains to the committed
+    ///   `sigstore-intermediate` → `sigstore` root, verified at the leaf's
+    ///   own `not_before`;
+    /// - **embedded SCT** — against the committed `ctfe.sigstore.dev/2022`
+    ///   CT-log key;
+    /// - **signature + digest binding** — `verify_digest` verifies the
+    ///   DSSE signature over the envelope's PAE bytes and then requires the
+    ///   hash of `payload` to appear among the in-toto subjects;
+    /// - **Rekor Merkle inclusion + checkpoint signature** — hort's own
+    ///   [`verify_inclusion`], against the Rekor key the real root carries
+    ///   for this entry's `logID`;
+    /// - **identity** — the domain's bounded-glob matcher on the
+    ///   `{issuer, san}` read out of the verified leaf.
+    ///
+    /// Nothing here rots: `sigstore` judges certificate expiry against the
+    /// entry's Rekor **integrated time**, not the wall clock (its only
+    /// wall-clock comparison rejects a certificate issued in the
+    /// *future*), so a committed bundle stays verifiable indefinitely.
+    #[tokio::test]
+    async fn real_bundle_against_the_real_trust_root_verifies() {
+        let bundle_json = include_str!("../tests/fixtures/cosign_bundle_v03_kubewarden.json");
+        // The preimage of the bundle's single in-toto subject — the
+        // kubewarden OCI image index these bytes were signed over.
+        // `verify_one` hashes exactly these bytes and `verify_digest`
+        // requires the result among the envelope's subject digests, so the
+        // content hash under test is **derived from the fixture**: a
+        // hard-coded digest could drift from the bytes sitting beside it,
+        // and the drift would read as a crypto failure.
+        let payload = include_bytes!("../tests/fixtures/kubewarden_signed_manifest.json");
+
+        // The certificate's real issuer, exact; its real SAN with only the
+        // release tag globbed. A bounded glob rather than a full literal on
+        // purpose: a `*`-free pattern degrades to equality, which
+        // `sigstore`'s own exact-literal `Identity` policy could have
+        // decided too, so it would not exercise the one identity decision
+        // that is ours — the domain matcher [`AllowAllPolicy`] exists to
+        // keep reachable. The observed `{issuer, san}` the verdict carries
+        // is asserted in full below, so globbing the tag pins no less.
+        let pat = SignerIdentityPattern::new(
+            "https://token.actions.githubusercontent.com",
+            "https://github.com/kubewarden/kubewarden-controller/\
+             .github/workflows/release.yml@refs/tags/*",
+        )
+        .expect("the real issuer / SAN pattern is a valid pattern");
+
+        // The real root's Rekor keys, snapshotted off the same trust root
+        // the factory builds its verifier from — this is what reaches
+        // `verify_inclusion`, and the empty map `no_rekor_keys()` hands the
+        // negatives is what makes them hold short of it.
+        let rekor_keys = public_good_trust_root()
+            .rekor_keys()
+            .expect("the public-good root's Rekor keys read");
+        assert!(
+            !rekor_keys.is_empty(),
+            "the real trust root must carry a Rekor key, or the inclusion step \
+             below would hold on our provisioning instead of verifying"
+        );
+
+        let v = verify_one(
+            &public_good_root_factory(),
+            payload,
+            bundle_json.as_bytes(),
+            &[pat],
+            &rekor_keys,
+        )
+        .await;
+
+        match v {
+            BundleVerify::Verified {
+                signer,
+                predicate_type,
+            } => {
+                // The observed identity is read out of the *verified* leaf,
+                // so these are the values the crypto established and not
+                // just the ones the pattern admitted.
+                assert_eq!(signer.issuer, "https://token.actions.githubusercontent.com");
+                assert_eq!(
+                    signer.san,
+                    "https://github.com/kubewarden/kubewarden-controller/\
+                     .github/workflows/release.yml@refs/tags/v1.34.0"
+                );
+                assert_eq!(
+                    predicate_type.as_deref(),
+                    Some("application/vnd.in-toto+json"),
+                    "the DSSE payloadType is the predicate type on the audit record"
+                );
+            }
+            // Each arm names the gate that would have had to fail, because
+            // the finding is the verdict and not the assertion: this
+            // adapter failing on genuine public-good material matters far
+            // more than this test does.
+            BundleVerify::Rejected(reason) => panic!(
+                "genuine public-good material was condemned — the chain, SCT, \
+                 signature/digest bind, Rekor inclusion or identity gate refused \
+                 real Sigstore output: {reason:?}"
+            ),
+            BundleVerify::Indeterminate(reason) => panic!(
+                "the real public-good trust root was treated as unusable — it builds a \
+                 verifier and carries a Rekor key for this entry's log: {reason:?}"
+            ),
+            BundleVerify::Unreadable => panic!(
+                "the real keyless fixture is readable — it parses, carries a leaf cert, \
+                 yields an identity and carries a v0.3 inclusion proof"
             ),
         }
     }
