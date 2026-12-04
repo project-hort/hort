@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Outbound TLS — including the NATS leg, now on the same crypto provider as
+  every other TLS surface — offers a post-quantum hybrid key exchange first and
+  prefers P-384 over X25519 and P-256; an operator enforcing a curve policy or
+  inspecting TLS at a middlebox should confirm those exchanges are permitted
+  (#468).
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed

@@ -25,9 +25,14 @@ hort-config = { workspace = true }
 # `websockets` features that the default bundle pulls in. `jetstream`
 # is the only feature this adapter exercises; `server_2_10` keeps the
 # wire compatibility floor at the same NATS server release line the
-# v1 deploy targets. `ring` selects the same TLS crypto provider the
-# rest of the workspace uses via `rustls`.
-async-nats = { workspace = true, default-features = false, features = ["jetstream", "server_2_10", "ring"] }
+# v1 deploy targets. `aws-lc-rs` selects the workspace-standard TLS
+# crypto provider (`hort-adapters-upstream-http`, `-oidc`,
+# `-provenance-sigstore` and sqlx's `tls-rustls-aws-lc-rs` all name it),
+# so one process holds one provider; it also turns on
+# `tokio-rustls/aws-lc-rs`, which is what makes
+# `async_nats::rustls::crypto::aws_lc_rs` reachable for the explicit
+# provider the TLS path in `src/lib.rs` passes to rustls.
+async-nats = { workspace = true, default-features = false, features = ["jetstream", "server_2_10", "aws-lc-rs"] }
 
 chrono     = { workspace = true }
 uuid       = { workspace = true }
@@ -72,3 +77,11 @@ url = { workspace = true }
 # `hort-notifier-webhook` / `hort-adapters-upstream-http` test suites.
 # rcgen is test-only; production paths never construct certificates.
 rcgen = "0.14"
+# Server side of the loopback TLS handshake test (`tests/tls_handshake.rs`):
+# `TlsAcceptor` has no equivalent in async-nats' re-export surface, which
+# only exposes `rustls`. Pinned to the same `0.26` line async-nats depends
+# on so Cargo unifies the two into one crate instance — the rustls types in
+# the test are taken from `async_nats::rustls` (== `tokio_rustls::rustls`)
+# for the same reason the production path does, and a resolution that split
+# the instance would fail to type-check at `TlsAcceptor::from`.
+tokio-rustls = { version = "0.26", default-features = false }
