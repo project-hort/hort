@@ -1842,25 +1842,8 @@ fn paren_end(bytes: &[u8], open: usize) -> Option<usize> {
 fn in_pattern_position(bytes: &[u8], start: usize, end: usize) -> bool {
     let (mut s, mut e) = (start, end);
     for _ in 0..16 {
-        if let Some(p) = prev_sig(bytes, s) {
-            if is_ident_byte(bytes[p]) && ident_ending_at(bytes, p).1 == "let" {
-                return true;
-            }
-        }
-        if let Some(n) = next_sig(bytes, e) {
-            let rest = &bytes[n..];
-            if rest.starts_with(b"=>") {
-                return true;
-            }
-            if rest.starts_with(b"if") && rest.get(2).is_some_and(|b| !is_ident_byte(*b)) {
-                return true;
-            }
-            if rest[0] == b'|' && rest.get(1) != Some(&b'|') {
-                return true;
-            }
-            if rest[0] == b'=' && !matches!(rest.get(1), Some(b'=' | b'>')) {
-                return true;
-            }
+        if bound_by_let(bytes, s) || followed_by_pattern_delimiter(bytes, e) {
+            return true;
         }
         // Climb to the innermost unmatched `(` or `[` before `s`.
         let Some(open) = enclosing_group(bytes, s) else {
@@ -1870,39 +1853,67 @@ fn in_pattern_position(bytes: &[u8], start: usize, end: usize) -> bool {
         let Some(close) = group_end(bytes, open, bytes[open], close_byte) else {
             return false;
         };
-        // `matches!(scrutinee, PATTERN)`.
-        if bytes[open] == b'(' {
-            if let Some(bang) = prev_sig(bytes, open) {
-                if bytes[bang] == b'!' {
-                    if let Some(m) = prev_sig(bytes, bang) {
-                        if is_ident_byte(bytes[m]) && ident_ending_at(bytes, m).1 == "matches" {
-                            return true;
-                        }
-                    }
-                }
-            }
+        if is_matches_macro_group(bytes, open) {
+            return true;
         }
-        // The group's own head, if it is a call or variant name.
-        s = match prev_sig(bytes, open) {
-            Some(h) if is_ident_byte(bytes[h]) => {
-                let mut head = ident_ending_at(bytes, h).0;
-                while let Some(b) = prev_sig(bytes, head) {
-                    if b > 0 && bytes[b] == b':' && bytes[b - 1] == b':' {
-                        match prev_sig(bytes, b - 1).filter(|q| is_ident_byte(bytes[*q])) {
-                            Some(q) => head = ident_ending_at(bytes, q).0,
-                            None => break,
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                head
-            }
-            _ => open,
-        };
+        s = group_head(bytes, open);
         e = close + 1;
     }
     false
+}
+
+/// `let PATTERN` — the keyword immediately before the span.
+fn bound_by_let(bytes: &[u8], s: usize) -> bool {
+    prev_sig(bytes, s)
+        .is_some_and(|p| is_ident_byte(bytes[p]) && ident_ending_at(bytes, p).1 == "let")
+}
+
+/// A token that can only follow a pattern: a match arm's `=>`, an arm
+/// guard's `if`, an or-pattern's `|` (never `||`), or a single `=` (a
+/// destructuring assignment, never `==` or `=>`).
+fn followed_by_pattern_delimiter(bytes: &[u8], e: usize) -> bool {
+    let Some(n) = next_sig(bytes, e) else {
+        return false;
+    };
+    let rest = &bytes[n..];
+    rest.starts_with(b"=>")
+        || (rest.starts_with(b"if") && rest.get(2).is_some_and(|b| !is_ident_byte(*b)))
+        || (rest[0] == b'|' && rest.get(1) != Some(&b'|'))
+        || (rest[0] == b'=' && !matches!(rest.get(1), Some(b'=' | b'>')))
+}
+
+/// The group opened at `open` is `matches!(…)`'s argument list, whose
+/// second argument is a pattern.
+fn is_matches_macro_group(bytes: &[u8], open: usize) -> bool {
+    if bytes[open] != b'(' {
+        return false;
+    }
+    let Some(bang) = prev_sig(bytes, open).filter(|b| bytes[*b] == b'!') else {
+        return false;
+    };
+    prev_sig(bytes, bang)
+        .is_some_and(|m| is_ident_byte(bytes[m]) && ident_ending_at(bytes, m).1 == "matches")
+}
+
+/// The start of the group's own head — the call or variant name in front
+/// of it, with any `::`-qualified prefix folded in — or `open` itself
+/// when the group has no head. Climbing to the head is what lets the
+/// caller ask about `Some(E(x))` after asking about `E(x)`.
+fn group_head(bytes: &[u8], open: usize) -> usize {
+    let Some(h) = prev_sig(bytes, open).filter(|h| is_ident_byte(bytes[*h])) else {
+        return open;
+    };
+    let mut head = ident_ending_at(bytes, h).0;
+    while let Some(b) = prev_sig(bytes, head) {
+        if !(b > 0 && bytes[b] == b':' && bytes[b - 1] == b':') {
+            break;
+        }
+        match prev_sig(bytes, b - 1).filter(|q| is_ident_byte(bytes[*q])) {
+            Some(q) => head = ident_ending_at(bytes, q).0,
+            None => break,
+        }
+    }
+    head
 }
 
 /// The innermost unmatched `(` or `[` before `at`, stopping at an
