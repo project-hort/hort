@@ -1,6 +1,6 @@
 use crate::error::DomainResult;
 use crate::oci::{ImageLayout, ImageLayoutLayer};
-use crate::types::{ArtifactCoords, ArtifactKind, ContentHash, Finding, Sbom};
+use crate::types::{ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, Sbom};
 
 use super::BoxFuture;
 
@@ -297,8 +297,9 @@ pub struct ScanTarget<'a> {
     /// What hort's own manifests declare about this row's place in a
     /// composed image (ADR 0064 D6) — see [`LayerRole`].
     ///
-    /// Meaningful for a row whose [`ArtifactKind::is_composition_constituent`]
-    /// is true, which today is the OCI blob and nothing else. Every other
+    /// Meaningful for a row whose
+    /// [`CompositionRole`](crate::types::CompositionRole) is a constituent,
+    /// which today is the OCI blob and nothing else. Every other
     /// row carries [`LayerRole::Unknown`], which is not a placeholder but
     /// the literal answer: hort's manifests say nothing about the layer
     /// role of a Java archive, and no materialisation asks.
@@ -508,7 +509,7 @@ pub enum NotAnalysable {
     /// obligation moves rather than being dropped.
     ///
     /// On every other row it gates as before: a manifest is not a
-    /// constituent ([`ArtifactKind::is_composition_constituent`]), so
+    /// constituent ([`CompositionRole::is_constituent`]), so
     /// where a manifest row does reach this value — including the
     /// orchestrator's inert-pairing record and the composite empty-set
     /// fallback — there is nothing above it for the obligation to move
@@ -565,7 +566,7 @@ impl NotAnalysable {
     ///
     /// [`Self::UnsupportedContainer`] and [`Self::NoAnalyzerMatched`] are
     /// the arms whose answer depends on the artifact rather than only on
-    /// the refusal, and `kind` is what that depends on (ADR 0064 D2).
+    /// the refusal, and `role` is what that depends on (ADR 0064 D2).
     /// What puts them together is the criterion D2 states: whether what
     /// the scan says is about *the bytes* or about *the resulting
     /// filesystem*, which governs the **absence** of an assessment
@@ -584,7 +585,7 @@ impl NotAnalysable {
     /// assessment, so it has nothing above it to hand the obligation to.
     ///
     /// **The composite verdict is the only verdict** (ADR 0064 D2), so
-    /// `kind` is the whole input: the obligation moves to the composition
+    /// `role` is the whole input: the obligation moves to the composition
     /// for every constituent, not only where an operator had granted the
     /// composed verdict authority. This arm used to take a second input —
     /// the resolved per-policy posture — and an absence of that grant left
@@ -593,21 +594,24 @@ impl NotAnalysable {
     /// exists to prevent reached through the one case it does not
     /// propagate.
     ///
-    /// "Which rows are constituents?" is
-    /// [`ArtifactKind::is_composition_constituent`]'s answer rather than a
-    /// match here, so an absent assessment and a
+    /// "Does this row hand its filesystem to a composition?" is
+    /// [`CompositionRole::is_constituent`]'s answer rather than a match
+    /// here, so an absent assessment and a
     /// [`Finding`](crate::types::Finding) over the same surface cannot
-    /// disagree about whether the row is a constituent.
+    /// disagree about whether the row is a constituent. And a row can only
+    /// *be* one where its format's composite capability also supplies the
+    /// composition ([`CompositionRole::of`]): a format without that
+    /// capability has no constituents, so on every row of it these two
+    /// arms hold, and the obligation never moves to a composition that
+    /// does not exist.
     ///
     /// Exhaustive over the variants with no wildcard arm, so a future one
     /// has to state its answer rather than inheriting one.
     #[must_use]
-    pub fn gates_release(&self, kind: ArtifactKind) -> bool {
+    pub fn gates_release(&self, role: CompositionRole) -> bool {
         match self {
             Self::NotApplicable => false,
-            Self::UnsupportedContainer | Self::NoAnalyzerMatched(_) => {
-                !kind.is_composition_constituent()
-            }
+            Self::UnsupportedContainer | Self::NoAnalyzerMatched(_) => !role.is_constituent(),
             Self::UnusableArchive | Self::IncompleteComposition => true,
         }
     }
@@ -995,25 +999,25 @@ mod tests {
 
     #[test]
     fn abstention_gate_table_is_independent_of_no_analyzer_cause() {
-        for (kind, constituent) in [
-            (ArtifactKind::OciBlob, true),
-            (ArtifactKind::OciManifest, false),
-            (ArtifactKind::NpmTarball, false),
+        for (role, constituent) in [
+            (CompositionRole::Constituent, true),
+            (CompositionRole::Composition, false),
+            (CompositionRole::Neither, false),
         ] {
-            assert!(!NotAnalysable::NotApplicable.gates_release(kind));
+            assert!(!NotAnalysable::NotApplicable.gates_release(role));
             assert_eq!(
-                NotAnalysable::UnsupportedContainer.gates_release(kind),
+                NotAnalysable::UnsupportedContainer.gates_release(role),
                 !constituent
             );
             for cause in EVERY_CAUSE {
                 assert_eq!(
-                    NotAnalysable::NoAnalyzerMatched(cause).gates_release(kind),
+                    NotAnalysable::NoAnalyzerMatched(cause).gates_release(role),
                     !constituent,
-                    "{kind} {cause:?}"
+                    "{role:?} {cause:?}"
                 );
             }
-            assert!(NotAnalysable::UnusableArchive.gates_release(kind));
-            assert!(NotAnalysable::IncompleteComposition.gates_release(kind));
+            assert!(NotAnalysable::UnusableArchive.gates_release(role));
+            assert!(NotAnalysable::IncompleteComposition.gates_release(role));
         }
     }
 
@@ -1044,43 +1048,43 @@ mod tests {
         }
     }
 
-    /// Every kind for which nothing has moved — which is every kind but
+    /// Every role for which nothing has moved — which is every role but
     /// a constituent. Over all five abstentions, so "a non-constituent
     /// row is byte-for-byte unchanged" is asserted rather than reasoned
     /// about.
-    const UNMOVED: [ArtifactKind; 2] = [
+    const UNMOVED: [CompositionRole; 2] = [
         // The composition itself, which carries its own verdict and so
         // has nothing above it for the obligation to move to.
-        ArtifactKind::OciManifest,
-        // A format ADR 0064 leaves undecided.
-        ArtifactKind::NpmTarball,
+        CompositionRole::Composition,
+        // Every row of a format without the composite capability.
+        CompositionRole::Neither,
     ];
 
     /// The split the release gate rests on: only the absence of a
     /// surface is releasable; an unassessed surface still holds.
     ///
-    /// Asserted on every kind for which nothing has moved, because the
+    /// Asserted on every role for which nothing has moved, because the
     /// answers below are what every non-constituent row must keep
     /// getting.
     #[test]
     fn only_not_applicable_does_not_gate_release() {
-        for kind in UNMOVED {
-            assert!(!NotAnalysable::NotApplicable.gates_release(kind));
-            assert!(NotAnalysable::UnusableArchive.gates_release(kind));
+        for role in UNMOVED {
+            assert!(!NotAnalysable::NotApplicable.gates_release(role));
+            assert!(NotAnalysable::UnusableArchive.gates_release(role));
             assert!(
                 NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport)
-                    .gates_release(kind)
+                    .gates_release(role)
             );
             // An image that was never assembled is an image whose
             // filesystem went unassessed — the one answer that must not
             // be the non-gating one.
-            assert!(NotAnalysable::IncompleteComposition.gates_release(kind));
+            assert!(NotAnalysable::IncompleteComposition.gates_release(role));
             // Asserted again below as a pair with `UnusableArchive`,
             // which is the form that makes the day one of them stops a
             // deliberate edit rather than a line disappearing unnoticed.
             assert!(
-                NotAnalysable::UnsupportedContainer.gates_release(kind),
-                "{kind}: nothing has moved for this row"
+                NotAnalysable::UnsupportedContainer.gates_release(role),
+                "{role:?}: nothing has moved for this row"
             );
         }
     }
@@ -1098,14 +1102,14 @@ mod tests {
     /// defect this moves.
     #[test]
     fn a_constituent_does_not_gate_on_a_missing_decoder_but_does_on_a_hostile_archive() {
-        let kind = ArtifactKind::OciBlob;
+        let role = CompositionRole::Constituent;
         assert!(
-            !NotAnalysable::UnsupportedContainer.gates_release(kind),
+            !NotAnalysable::UnsupportedContainer.gates_release(role),
             "a missing decoder is a statement about hort, not about the layer; \
              the composition that reads these bytes carries the verdict"
         );
         assert!(
-            NotAnalysable::UnusableArchive.gates_release(kind),
+            NotAnalysable::UnusableArchive.gates_release(role),
             "an extraction bound tripped, or an entry that tried to escape the \
              workspace, is about these bytes and holds them wherever their \
              filesystem verdict lives"
@@ -1128,50 +1132,45 @@ mod tests {
     /// `UnusableArchive` is about the bytes.
     #[test]
     fn a_constituent_does_not_gate_on_an_unmatched_analyzer_but_does_on_the_composition() {
-        let kind = ArtifactKind::OciBlob;
+        let role = CompositionRole::Constituent;
         assert!(
-            !NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport).gates_release(kind),
+            !NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport).gates_release(role),
             "no analyzer claiming this layer is an absence of analysis, not a claim \
              about the bytes; the composition that is assessed carries it"
         );
         assert!(
-            NotAnalysable::IncompleteComposition.gates_release(kind),
+            NotAnalysable::IncompleteComposition.gates_release(role),
             "an image that was never assembled is the composition's own absent \
              assessment — there is nothing above it for the obligation to move to"
         );
         assert!(
-            NotAnalysable::UnusableArchive.gates_release(kind),
+            NotAnalysable::UnusableArchive.gates_release(role),
             "an extraction bound tripped is about these bytes and keeps holding them"
         );
     }
 
     /// And the cells that moved are the only ones: every variant over
-    /// every kind.
+    /// every role.
     ///
     /// Two refusal families state an absence of analysis rather than a
     /// fact about the bytes — a container with no decoder and a tree no
-    /// analyzer claimed — and both only stop gating an OCI blob. Every
+    /// analyzer claimed — and both only stop gating a constituent. Every
     /// cause of the second family has the same answer.
     ///
-    /// The exhaustive form is what scopes the loosening. ADR 0064 decides
-    /// the OCI image and says of every other format "not decided here";
-    /// a kind drifting onto the moved side would hand an npm tarball a
+    /// The exhaustive form is what scopes the loosening. Only a format's
+    /// composite capability makes a row a constituent, and ADR 0064 says
+    /// of every format without it "not decided here"; the composition or a
+    /// non-composing row drifting onto the moved side would hand it a
     /// decision nobody took, and it would do so silently — the refusal
     /// would simply stop holding. The same is true one axis over: a third
     /// abstention joining `MOVED_REFUSALS` would release a layer on a
     /// statement that is about its bytes.
     #[test]
     fn only_absent_analysis_refusals_stop_gating_a_constituent() {
-        const EVERY_KIND: [ArtifactKind; 9] = [
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PyWheel,
-            ArtifactKind::PySdist,
-            ArtifactKind::OciBlob,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
+        const EVERY_ROLE: [CompositionRole; 3] = [
+            CompositionRole::Constituent,
+            CompositionRole::Composition,
+            CompositionRole::Neither,
         ];
         /// The abstentions ADR 0064 D2 places with the composition: each
         /// says an assessment is *absent*, neither says anything about the
@@ -1185,10 +1184,10 @@ mod tests {
         ];
         let mut moved = 0usize;
         for refusal in EVERY_ABSTENTION {
-            for kind in EVERY_KIND {
-                let gates = refusal.gates_release(kind);
+            for role in EVERY_ROLE {
+                let gates = refusal.gates_release(role);
                 let is_moved_cell =
-                    MOVED_REFUSALS.contains(&refusal) && kind == ArtifactKind::OciBlob;
+                    MOVED_REFUSALS.contains(&refusal) && role == CompositionRole::Constituent;
                 if is_moved_cell {
                     moved += 1;
                     assert!(!gates, "{refusal}: a moved cell must not gate");
@@ -1197,7 +1196,7 @@ mod tests {
                 } else {
                     assert!(
                         gates,
-                        "{refusal} on {kind} must gate exactly as it did before \
+                        "{refusal} on {role:?} must gate exactly as it did before \
                          ADR 0064 D2's loosening"
                     );
                 }
@@ -1239,8 +1238,8 @@ mod tests {
             "the log line and the metric label are the same string"
         );
         assert_eq!(
-            NotAnalysable::UnusableArchive.gates_release(ArtifactKind::OciManifest),
-            NotAnalysable::UnsupportedContainer.gates_release(ArtifactKind::OciManifest),
+            NotAnalysable::UnusableArchive.gates_release(CompositionRole::Composition),
+            NotAnalysable::UnsupportedContainer.gates_release(CompositionRole::Composition),
             "splitting the reason changed no outcome on its own; what separates \
              the two is the constituent asserted above"
         );
@@ -1324,12 +1323,12 @@ mod tests {
             // `gates_release` is an exhaustive match, so this call is
             // what proves the arm was given an answer rather than
             // falling through a wildcard.
-            let _ = refusal.gates_release(ArtifactKind::NpmTarball);
+            let _ = refusal.gates_release(CompositionRole::Neither);
         }
         assert_eq!(
             EVERY_ABSTENTION
                 .iter()
-                .filter(|r| !r.gates_release(ArtifactKind::NpmTarball))
+                .filter(|r| !r.gates_release(CompositionRole::Neither))
                 .count(),
             1,
             "exactly one arm is the absence of a surface rather than an unassessed one"

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::entities::scan_policy::SeverityThreshold;
 use crate::error::{DomainError, DomainResult};
 use crate::events::SeveritySummary;
-use crate::types::ArtifactKind;
+use crate::types::CompositionRole;
 
 /// Per-finding length caps. Bytes, not chars. Each is
 /// validated in [`Finding::validate`]; violators surface as
@@ -190,7 +190,7 @@ pub struct Finding {
     /// the same constituent a fresh scan over the same findings had just
     /// let through. Whose filesystem the claim is about is
     /// **not** stored, because it is derivable from the row's
-    /// [`ArtifactKind`] at any time; see [`FindingStatement`] on why the
+    /// [`CompositionRole`] at any time; see [`FindingStatement`] on why the
     /// composition of the two is not a variant.
     ///
     /// `#[serde(default, skip_serializing_if = …)]` on the `Unstated`
@@ -435,8 +435,8 @@ impl ComponentRelation {
 /// and **"a claim about the filesystem one constituent of a composition
 /// makes in isolation" is deliberately not among them** — that is the
 /// composition of two facts, the producer's half and the
-/// [`ArtifactKind`] of the row the finding was found on, and storing a
-/// composition is storing a conclusion. The row's kind is derivable from
+/// [`CompositionRole`] of the row the finding was found on, and storing a
+/// composition is storing a conclusion. The row's role is derivable from
 /// the artifact at any time; the producer's half is not. So only the
 /// producer's half is a field, and
 /// [`Finding::may_condemn_artifact`] composes the two where it decides,
@@ -465,7 +465,7 @@ pub enum FindingStatement {
     /// `.crate` — it is the artifact's own, and for a constituent of a
     /// composition hort assesses as one unit it is a tree nothing runs.
     /// [`Finding::may_condemn_artifact`] resolves that against the row's
-    /// [`ArtifactKind`]; see the type docs.
+    /// [`CompositionRole`]; see the type docs.
     Filesystem,
     /// No producer stated a side. The `Default`, and what a record
     /// written before this field existed reads as.
@@ -933,19 +933,29 @@ impl Finding {
     /// exactly as they always have.
     ///
     /// So the [`FindingStatement::Filesystem`] arm is where the row's half
-    /// — `kind` — is spent, and it is spent **here** rather than stored on
+    /// — `role` — is spent, and it is spent **here** rather than stored on
     /// the finding: the producer's half is a fact nothing downstream can
     /// recover, the row's half is derivable from the artifact whenever it
     /// is wanted, and a field holding the two already joined would be a
     /// stored conclusion (ADR 0040). The same input, answering the same
     /// question, is what
     /// [`NotAnalysable::gates_release`](crate::ports::scanner::NotAnalysable::gates_release)
-    /// spends for an *absent* assessment of that same surface — and
-    /// "which rows are constituents?" is
-    /// [`ArtifactKind::is_composition_constituent`]'s single answer in
-    /// both, so a finding and an absence cannot disagree about one row.
+    /// spends for an *absent* assessment of that same surface — and what a
+    /// role means for release is [`CompositionRole::is_constituent`]'s
+    /// single answer in both, so a finding and an absence cannot disagree
+    /// about one row.
     ///
-    /// **The composite verdict is the only verdict**, which is why `kind`
+    /// **The obligation moves only to a composition that exists.** A
+    /// constituent sheds its filesystem findings because the composition
+    /// above it answers for that filesystem. `role` is reachable as
+    /// [`CompositionRole::Constituent`] only through the row's format's
+    /// composite capability, which cannot be implemented without naming the
+    /// composition ([`CompositionRole::of`]); a format without the
+    /// capability has no constituents, so on its rows this arm always
+    /// condemns. A role a format could declare apart from that capability
+    /// would let it shed the obligation with nowhere for it to go.
+    ///
+    /// **The composite verdict is the only verdict**, which is why `role`
     /// is the whole input. This arm used to take a second one — the
     /// resolved per-policy composite-verdict posture — so that the
     /// loosening only applied where an operator had granted the composed
@@ -967,12 +977,13 @@ impl Finding {
     /// a new relation, or a new kind of statement, is a compile error
     /// until it is given release authority or denied it here.
     ///
-    /// `kind` is what the artifact's own format handler says its bytes
-    /// are, resolved by the application caller through the handler
-    /// registry — never from a path prefix, and never a per-finding field:
-    /// a finding carrying its own copy of the row's role could disagree
-    /// with the row.
-    pub fn may_condemn_artifact(&self, kind: ArtifactKind) -> bool {
+    /// `role` is the row's part in a composition, resolved by the
+    /// application caller from the artifact's own format handler
+    /// ([`CompositionRole::of`] over that handler's
+    /// [`scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind))
+    /// — never from a path prefix, and never a per-finding field: a finding
+    /// carrying its own copy of the row's role could disagree with the row.
+    pub fn may_condemn_artifact(&self, role: CompositionRole) -> bool {
         let carries_the_component = match self.component_relation {
             ComponentRelation::Subject => true,
             ComponentRelation::Contained => true,
@@ -982,7 +993,7 @@ impl Finding {
         let decides_this_artifact = match self.statement {
             FindingStatement::Bytes => true,
             FindingStatement::Unstated => true,
-            FindingStatement::Filesystem => !kind.is_composition_constituent(),
+            FindingStatement::Filesystem => !role.is_constituent(),
         };
         carries_the_component && decides_this_artifact
     }
@@ -1081,20 +1092,15 @@ mod tests {
         ]
     }
 
-    /// Every [`ArtifactKind`] — one constituent and every non-constituent
-    /// — so the kind axis of the predicate's matrix is swept rather than
-    /// sampled.
-    fn every_kind() -> [ArtifactKind; 9] {
+    /// Every [`CompositionRole`], written out rather than iterated, so the
+    /// role axis of the predicate's matrix is swept rather than sampled and
+    /// a fourth role is a compile error in [`CompositionRole::is_constituent`]
+    /// before it can be missing here.
+    fn every_role() -> [CompositionRole; 3] {
         [
-            ArtifactKind::OciBlob,
-            ArtifactKind::OciManifest,
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PyWheel,
-            ArtifactKind::PySdist,
-            ArtifactKind::Other,
+            CompositionRole::Constituent,
+            CompositionRole::Composition,
+            CompositionRole::Neither,
         ]
     }
 
@@ -1294,7 +1300,7 @@ mod tests {
 
     /// There is no variant for "a constituent's filesystem", and that is
     /// the design rather than an omission: it is the composition of the
-    /// producer's half with the row's [`ArtifactKind`], and a composition
+    /// producer's half with the row's [`CompositionRole`], and a composition
     /// is a conclusion (ADR 0040). So a *stored* finding cannot carry one
     /// — which this asserts the only way a wire form can be asserted, by
     /// refusing the token.
@@ -2196,10 +2202,10 @@ mod tests {
 
     // ----- may_condemn_artifact --------------------------------------------
 
-    /// A kind that is never a constituent, for the relation-axis tests —
+    /// A role that is never a constituent, for the relation-axis tests —
     /// they are about the component half and must not be answered by the
     /// role half.
-    const NON_CONSTITUENT: ArtifactKind = ArtifactKind::NpmTarball;
+    const NON_CONSTITUENT: CompositionRole = CompositionRole::Neither;
 
     /// The case that must not regress. A finding about the artifact's own
     /// subject component keeps full release authority; an over-broad
@@ -2242,9 +2248,10 @@ mod tests {
 
     // -- the statement axis (ADR 0064 D2) ----------------------------------
 
-    /// **The pair the loosening is.** Over the same artifact — an OCI
-    /// layer: a claim about the filesystem this constituent composes in
-    /// isolation does not condemn it, and a claim about its bytes does.
+    /// **The pair the loosening is.** Over the same artifact — a
+    /// constituent, an OCI layer today: a claim about the filesystem it
+    /// composes in isolation does not condemn it, and a claim about its
+    /// bytes does.
     ///
     /// Asserted together because either half alone is satisfied by a rule
     /// that is wrong. "Nothing moves" passes the second assertion; "every
@@ -2261,39 +2268,39 @@ mod tests {
         bytes.statement = FindingStatement::Bytes;
 
         assert!(
-            !filesystem.may_condemn_artifact(ArtifactKind::OciBlob),
+            !filesystem.may_condemn_artifact(CompositionRole::Constituent),
             "a constituent's isolated package set is evidence; the composition \
              that binds it carries the verdict"
         );
         assert!(
-            bytes.may_condemn_artifact(ArtifactKind::OciBlob),
+            bytes.may_condemn_artifact(CompositionRole::Constituent),
             "a leaked key or a malware signature is in those bytes however \
              they are composed, so it keeps gating its own artifact"
         );
     }
 
-    /// And the whole matrix — every statement × every kind — so "a
-    /// non-constituent format is untouched" is a property of this one
-    /// predicate rather than of each caller: exactly one cell of the
-    /// twenty-seven withholds authority.
+    /// And the whole matrix — every statement × every role — so "a
+    /// non-constituent row is untouched" is a property of this one
+    /// predicate rather than of each caller: exactly one cell of the nine
+    /// withholds authority.
     ///
     /// The expectation is spelled out from the two facts rather than read
     /// back off the predicate, so a change to the rule shows up here as a
     /// failure instead of moving both sides at once.
     #[test]
-    fn exactly_one_statement_and_kind_pair_withholds_authority() {
+    fn exactly_one_statement_and_role_pair_withholds_authority() {
         let mut cells = 0;
         let mut withheld = 0;
         for statement in every_statement() {
-            for kind in every_kind() {
+            for role in every_role() {
                 let mut f = valid_finding();
                 f.statement = statement;
-                let moved =
-                    statement == FindingStatement::Filesystem && kind == ArtifactKind::OciBlob;
+                let moved = statement == FindingStatement::Filesystem
+                    && role == CompositionRole::Constituent;
                 assert_eq!(
-                    f.may_condemn_artifact(kind),
+                    f.may_condemn_artifact(role),
                     !moved,
-                    "{statement} on a {kind} must {} condemn",
+                    "{statement} on a {role:?} must {} condemn",
                     if moved { "not" } else { "still" }
                 );
                 cells += 1;
@@ -2302,12 +2309,12 @@ mod tests {
         }
         // Counter-assertion: the matrix is real and the rule is not
         // "nothing moves" — which every `!moved` assertion above would
-        // also pass if `every_kind()` ever stopped yielding `OciBlob`.
-        assert!(cells >= 9, "the matrix shrank to {cells} cells");
+        // also pass if `every_role()` ever stopped yielding `Constituent`.
+        assert_eq!(cells, 9, "the matrix shrank to {cells} cells");
         assert_eq!(withheld, 1, "exactly one cell withholds authority");
     }
 
-    /// **The kind is what spends the rule, and it is spent narrowly.**
+    /// **The role is what spends the rule, and it is spent narrowly.**
     /// Taking the row's role out of the predicate would move the
     /// obligation for every format ADR 0064 leaves undecided, and for the
     /// composition itself — which is the row that *carries* the composite
@@ -2318,14 +2325,67 @@ mod tests {
         f.statement = FindingStatement::Filesystem;
 
         assert!(
-            f.may_condemn_artifact(ArtifactKind::NpmTarball),
+            f.may_condemn_artifact(CompositionRole::Neither),
             "the composite verdict carrying authority must not disarm an npm \
              estate: the tarball's materialised tree is the artifact's own"
         );
         assert!(
-            f.may_condemn_artifact(ArtifactKind::OciManifest),
+            f.may_condemn_artifact(CompositionRole::Composition),
             "the composition is not a constituent of itself, so the row that \
              carries the composite verdict keeps its own filesystem findings"
+        );
+    }
+
+    /// **A filesystem obligation moves only to a composition of the same
+    /// format — never to nothing.** This is the fail-open case ADR 0064's
+    /// 2026-12-05 amendment closes, stated against the predicate it ran
+    /// through: had a format been able to call a row a constituent while
+    /// having no composition, a filesystem finding on that row would
+    /// condemn nothing anywhere, and the obligation would simply vanish.
+    ///
+    /// Swept over every shape for every format double, including one whose
+    /// capability calls *every* shape a constituent. For each row whose
+    /// filesystem finding does not condemn it, the same format must have a
+    /// row on which that same finding does — and that row must be the
+    /// composition. A format without the capability must shed nothing. The
+    /// counter-assertion keeps the sweep honest: it has to have found rows
+    /// that shed, or it proved nothing.
+    #[test]
+    fn a_filesystem_obligation_moves_only_to_a_composition_of_the_same_format() {
+        use crate::types::composition_role::doubles::{every_double, every_kind};
+
+        let mut f = valid_finding();
+        f.statement = FindingStatement::Filesystem;
+
+        let mut shed = 0;
+        for format in every_double() {
+            let roles: Vec<CompositionRole> = every_kind()
+                .into_iter()
+                .map(|kind| CompositionRole::of(format, kind))
+                .collect();
+            let shedding = roles
+                .iter()
+                .filter(|role| !f.may_condemn_artifact(**role))
+                .count();
+            if format.composite_format().is_none() {
+                assert_eq!(shedding, 0, "a format that does not compose sheds nothing");
+                continue;
+            }
+            shed += shedding;
+            let holders = roles
+                .iter()
+                .filter(|role| f.may_condemn_artifact(**role))
+                .filter(|role| **role == CompositionRole::Composition)
+                .count();
+            assert!(
+                shedding == 0 || holders == 1,
+                "{shedding} row shape(s) shed a filesystem finding, so exactly one \
+                 composition row of the same format must hold it: {roles:?}"
+            );
+        }
+        assert!(
+            shed > 0,
+            "no double ever shed a finding; the sweep proved nothing"
         );
     }
 
@@ -2338,7 +2398,7 @@ mod tests {
         f.component_relation = ComponentRelation::NotContained;
         f.statement = FindingStatement::Bytes;
         assert!(
-            !f.may_condemn_artifact(ArtifactKind::OciBlob),
+            !f.may_condemn_artifact(CompositionRole::Constituent),
             "a component the artifact does not carry never condemns, whatever \
              the statement is about"
         );
@@ -2346,7 +2406,7 @@ mod tests {
         f.component_relation = ComponentRelation::Subject;
         f.statement = FindingStatement::Filesystem;
         assert!(
-            !f.may_condemn_artifact(ArtifactKind::OciBlob),
+            !f.may_condemn_artifact(CompositionRole::Constituent),
             "a subject relation does not win back the authority the moved \
              obligation took away"
         );
@@ -2374,11 +2434,11 @@ mod tests {
             let rehydrated: Finding = serde_json::from_str(&raw).unwrap();
             assert_eq!(rehydrated.statement, statement);
 
-            for kind in every_kind() {
+            for role in every_role() {
                 assert_eq!(
-                    rehydrated.may_condemn_artifact(kind),
-                    stored.may_condemn_artifact(kind),
-                    "{statement} on a {kind}: a stored finding must not answer \
+                    rehydrated.may_condemn_artifact(role),
+                    stored.may_condemn_artifact(role),
+                    "{statement} on a {role:?}: a stored finding must not answer \
                      differently from the one that was stored"
                 );
             }

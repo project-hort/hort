@@ -1018,19 +1018,21 @@ const INVENTORY: &[Decision] = &[
                vocabulary they share.",
         owner: "The composing format.",
         disposition: Exclusion(
-            "A capability that lets a format declare itself composed would \
-                                decide, for every format, the question ADR 0064 leaves open on \
-                                purpose. A composing format is an ADR 0064 question; the contract \
-                                excludes it until that is decided.",
+            "Which part a row plays in a composition is answered through the \
+                                format's composite capability, and only OCI implements it — a \
+                                fact the format crate pins. What remains here is the machinery \
+                                that assembles and assesses a composition, which ADR 0064's \
+                                2026-12-05 amendment keeps in OCI's implementation on purpose: \
+                                an interface fitted to one example is fitted to that example's \
+                                accidents, so the contract excludes it until a second composing \
+                                format gives it a second shape.",
         ),
         sites: r#"
         hort-app/src/lint/static_validate.rs
-            COMPOSED_FORMAT: const:COMPOSED_FORMAT
             LinterRule::metric_rule: LinterRule::OciRepositoryRequiresScanBackends
             RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS:
                 const:RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS
             collect_oci_scan_waiver: fn LinterRule::OciRepositoryRequiresScanBackends
-                const:COMPOSED_FORMAT
         hort-app/src/task_handlers/oci_index_child_ingest.rs
             <module>: module:oci_index_child_ingest
             ChildOutcome::as_str: ChildOutcome::{AlreadyPresent HardFailure Ingested
@@ -1077,7 +1079,7 @@ const INVENTORY: &[Decision] = &[
         hort-app/src/use_cases/apply_config_use_case.rs
             PRE_WRITE_REJECT_ROWS: LinterRule::OciRepositoryRequiresScanBackends
         hort-app/src/use_cases/composite_scan.rs
-            CompositeScan::run: ArtifactKind::OciManifest LayerRole::Unknown ScanUnit::Image
+            CompositeScan::run: LayerRole::Unknown ScanUnit::Image
             classify_config_refusal: ConfigRefusal::{DiffIdArity NotParseable RootfsNotLayers
                 UnsupportedLayer}
             classify_manifest_refusal: fn ManifestRefusal::{MalformedDescriptor NoLayers
@@ -1112,7 +1114,7 @@ const INVENTORY: &[Decision] = &[
                 SELF_REFERENTIAL_KINDS}
             is_referenced_tree_descendant: const:SELF_REFERENTIAL_KINDS
         hort-app/src/use_cases/scan_orchestration.rs
-            ScanOrchestrationUseCase::run_scan: ArtifactKind::OciManifest ScanUnit::Blob
+            ScanOrchestrationUseCase::run_scan: ScanUnit::Blob
         hort-domain/src/oci.rs
             <module>: module:oci
             DOCKER_MANIFEST_LIST_MEDIA_TYPE: const:DOCKER_MANIFEST_LIST_MEDIA_TYPE
@@ -1189,9 +1191,6 @@ const INVENTORY: &[Decision] = &[
             LayerRole::permits_rootfs_materialisation: LayerRole::{ImageLayer NotAnImageLayer
                 Unknown}
             ScanUnit::subject_hash: ScanUnit::{Blob Image}
-        hort-domain/src/types/artifact_kind.rs
-            ArtifactKind::is_composition_constituent: ArtifactKind::{CargoCrate MavenJar MavenPom
-                NpmTarball OciBlob OciManifest Other PySdist PyWheel}
         "#,
     },
     Decision {
@@ -1204,8 +1203,10 @@ const INVENTORY: &[Decision] = &[
         ),
         sites: r#"
         hort-domain/src/ports/format_handler.rs
+            CompositeFormat: member:composition_kind member:is_constituent_kind
             FormatHandler: member:build_artifact_logical_path member:classify_group_member
-                member:collision_key member:extract_metadata_summary member:extract_sbom
+                member:collision_key member:composite_format member:extract_metadata_summary
+                member:extract_sbom
                 member:format_key member:is_provenance_constituent
                 member:metadata_expected_max_bytes member:metadata_strategy member:normalize_name
                 member:parse_download_path member:parse_upstream_checksum
@@ -2205,18 +2206,6 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         ),
         (
             Axis::StringKeyed,
-            "hort-app/src/lint/static_validate.rs",
-            "COMPOSED_FORMAT",
-            "const:COMPOSED_FORMAT",
-        ),
-        (
-            Axis::StringKeyed,
-            "hort-app/src/lint/static_validate.rs",
-            "collect_oci_scan_waiver",
-            "const:COMPOSED_FORMAT",
-        ),
-        (
-            Axis::StringKeyed,
             "hort-app/src/provenance.rs",
             "TIER1_PROVENANCE_CAPABLE_FORMATS",
             "lit:oci",
@@ -2277,9 +2266,9 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         ),
         (
             Axis::Variant,
-            "hort-app/src/use_cases/composite_scan.rs",
-            "CompositeScan::run",
-            "ArtifactKind::OciManifest",
+            "hort-app/src/use_cases/scan_kind_resolution.rs",
+            "scan_kind_of",
+            "ArtifactKind::Other",
         ),
         (
             Axis::Variant,

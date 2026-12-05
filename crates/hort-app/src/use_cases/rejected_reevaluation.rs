@@ -23,7 +23,7 @@ use hort_domain::policy::{
     decide_rejected_transition, effective_quarantine_deadline, DefaultPolicy, ReEvaluationOutcome,
 };
 use hort_domain::ports::storage::StoragePort;
-use hort_domain::types::ArtifactKind;
+use hort_domain::types::CompositionRole;
 
 use crate::error::AppResult;
 use crate::use_cases::release_clearance::provenance_clearance_from;
@@ -82,9 +82,10 @@ pub(crate) enum RejectedDerivation {
 /// fail that append rather than be overwritten by this derivation — see
 /// [`ArtifactAtVersion`]'s contract.
 ///
-/// `kind` is what the artifact's own format handler says its bytes are,
-/// resolved by the caller through
-/// [`scan_kind_of`](crate::use_cases::scan_kind_resolution::scan_kind_of)
+/// `role` is the part the artifact plays in a composition, as its own
+/// format's composite capability answers it, resolved by the caller
+/// through
+/// [`composition_role_of`](crate::use_cases::scan_kind_resolution::composition_role_of)
 /// — the role half of ADR 0064 D2's line.
 ///
 /// `Err` only when the paired stream breached the event cap, so the
@@ -95,7 +96,7 @@ pub(crate) async fn derive_rejected_outcome(
     storage: &Arc<dyn StoragePort>,
     policy: Option<&ScanPolicyProjection>,
     exclusions: &[ExclusionProjection],
-    kind: ArtifactKind,
+    role: CompositionRole,
     now: DateTime<Utc>,
 ) -> AppResult<RejectedDerivation> {
     let artifact = paired.artifact();
@@ -149,7 +150,7 @@ pub(crate) async fn derive_rejected_outcome(
 
     let outcome = decide_rejected_transition(
         artifact,
-        kind,
+        role,
         &last_snapshot.summary,
         last_findings,
         policy,
@@ -208,7 +209,7 @@ mod tests {
             &storage,
             policy,
             &[],
-            ArtifactKind::NpmTarball,
+            CompositionRole::Neither,
             now,
         )
         .await

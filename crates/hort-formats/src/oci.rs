@@ -6,7 +6,7 @@ use std::io::Read;
 use hort_domain::entities::artifact::Artifact;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::oci::{parse_oci_artifact_path, ManifestBlobRef, OciArtifactRole};
-use hort_domain::ports::format_handler::{FormatHandler, GroupMembership};
+use hort_domain::ports::format_handler::{CompositeFormat, FormatHandler, GroupMembership};
 use hort_domain::types::{ArtifactCoords, ArtifactKind};
 
 /// Upper bound on the manifest bytes [`OciFormatHandler::extract_oci_manifest_blob_refs`]
@@ -78,6 +78,15 @@ impl FormatHandler for OciFormatHandler {
             Some(OciArtifactRole::Manifest) => ArtifactKind::OciManifest,
             None => ArtifactKind::Other,
         }
+    }
+
+    /// OCI composes: an image is assembled from the blobs a manifest names,
+    /// and the composed image is the unit of filesystem assessment
+    /// (ADR 0064). The capability is this handler itself, so the roles it
+    /// gives are answered by the same implementation that gives the shapes
+    /// they are answered for — see the [`CompositeFormat`] impl below.
+    fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        Some(self)
     }
 
     /// OCI image names are canonical as uploaded — the spec's name grammar
@@ -185,9 +194,51 @@ impl FormatHandler for OciFormatHandler {
     }
 }
 
+/// The composition an OCI repository's rows make (ADR 0064 D1–D4), over
+/// the shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl CompositeFormat for OciFormatHandler {
+    /// A manifest row is the composed image — the row the composite
+    /// verdict lives on (ADR 0064 D4).
+    fn composition_kind(&self) -> ArtifactKind {
+        ArtifactKind::OciManifest
+    }
+
+    /// An OCI blob is a constituent: its bytes are one step in building a
+    /// root filesystem, and the package set of the filesystem they end up
+    /// in is not a function of the package sets its layers report on their
+    /// own. A later layer adds packages an earlier one cannot be read for,
+    /// and removes packages it carries. So a statement about what is
+    /// *installed* in a layer's isolated tree is a statement about a tree
+    /// nothing runs, and ADR 0064 D2 places it with the composition. A
+    /// config blob shares the shape — the row cannot tell the two apart,
+    /// see `scan_kind` — and carries no package surface, so answering for
+    /// it moves nothing it has.
+    ///
+    /// The manifest is **not** a constituent: it is the composition, and
+    /// answering `true` for it would move the verdict off the only row
+    /// that holds one. A row `scan_kind` does not claim (`Other`) is
+    /// neither, and no OCI row has any other shape. Exhaustive with no
+    /// wildcard arm, so a new shape has to state which side of the line
+    /// it is on here, where the format that produces it decides.
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool {
+        match kind {
+            ArtifactKind::OciBlob => true,
+            ArtifactKind::OciManifest
+            | ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::Other => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
+    use hort_domain::types::CompositionRole;
 
     use super::*;
 
@@ -464,5 +515,56 @@ mod tests {
             h.scan_kind(&artifact_at("referrers/sha256:abc")),
             ArtifactKind::Other
         );
+    }
+
+    // -- composite_format ----------------------------------------------------
+
+    /// OCI composes, and every row it serves answers the role its shape
+    /// gives it: a blob is a constituent, a manifest the composition, an
+    /// unclaimed path neither. Read through `CompositionRole::of` — the
+    /// one place the two answers combine — over rows this handler
+    /// classified itself, so the test is about the roles the scan path
+    /// actually reads.
+    #[test]
+    fn every_oci_row_answers_the_role_its_shape_gives_it() {
+        let h = handler();
+        assert!(h.composite_format().is_some(), "OCI is a composing format");
+        let hex = "d".repeat(64);
+        for (path, role) in [
+            (
+                format!("blobs/library/nginx/sha256:{hex}"),
+                CompositionRole::Constituent,
+            ),
+            (
+                format!("manifests/sha256:{hex}"),
+                CompositionRole::Composition,
+            ),
+            ("manifests/v1.2.3".to_string(), CompositionRole::Neither),
+        ] {
+            let kind = h.scan_kind(&artifact_at(&path));
+            assert_eq!(CompositionRole::of(&h, kind), role, "{path} ({kind})");
+        }
+    }
+
+    /// Every shape outside OCI's two is neither — including the ones other
+    /// formats produce, which an OCI handler never gives a row but which
+    /// the exhaustive match still has to place.
+    #[test]
+    fn no_shape_but_an_oci_blob_is_an_oci_constituent() {
+        let h = handler();
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert!(!h.is_constituent_kind(kind), "{kind}");
+        }
+        assert!(h.is_constituent_kind(ArtifactKind::OciBlob));
+        assert_eq!(h.composition_kind(), ArtifactKind::OciManifest);
     }
 }

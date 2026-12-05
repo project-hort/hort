@@ -136,7 +136,8 @@ use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::types::{
-    severity_summary_from_findings, ArtifactCoords, ArtifactKind, ContentHash, Finding, Sbom,
+    severity_summary_from_findings, ArtifactCoords, ArtifactKind, CompositionRole, ContentHash,
+    Finding, Sbom,
 };
 
 use crate::error::AppError;
@@ -561,12 +562,12 @@ fn classify_config_refusal(refusal: &ConfigRefusal) -> CompositeResolution {
 /// and keeps gating.
 fn assembled_composition_absence(
     abstentions: &[(String, NotAnalysable)],
-    kind: ArtifactKind,
+    role: CompositionRole,
 ) -> NotAnalysable {
     abstentions
         .iter()
         .map(|(_, why)| *why)
-        .find(|why| why.gates_release(kind))
+        .find(|why| why.gates_release(role))
         .or_else(|| abstentions.first().map(|(_, why)| *why))
         .unwrap_or(NotAnalysable::NoAnalyzerMatched(
             NoAnalyzerCause::EmptyCompositionAbstentions,
@@ -844,9 +845,17 @@ pub(crate) struct CompositeScan<'a> {
     pub(crate) format: &'a str,
     /// The artifact's coordinates, as the primary target carries them.
     pub(crate) coords: &'a ArtifactCoords,
-    /// What the format handler says the row's bytes are. The composite
-    /// path applies to an image manifest and to nothing else.
+    /// What the format handler says the row's bytes are — the shape the
+    /// composite target is handed, and nothing else: whether this path
+    /// applies is `role`'s question.
     pub(crate) kind: ArtifactKind,
+    /// The part the row plays in a composition, as its own format's
+    /// composite capability answers it
+    /// ([`CompositionRole::of`]). The composite path applies to the
+    /// composition and to nothing else, so a format without the
+    /// capability — every one of whose rows answers *neither* — never
+    /// reaches it.
+    pub(crate) role: CompositionRole,
     /// The backends the resolved policy named, in declared order — the
     /// same list the primary scan used, so the shadow cannot assess an
     /// image with a backend the operator did not configure.
@@ -891,11 +900,12 @@ impl CompositeScan<'_> {
     /// are the caller's to act on — the [`CompositeDisposition`] request,
     /// which it is free to decline, and the [`CompositeVerdict`].
     pub(crate) async fn run(self) -> CompositeOutcome {
-        // Only an image manifest has a composition. Returning without a
-        // log line is deliberate: every artifact in every format reaches
-        // this call, and a `debug!` here would say nothing about any of
-        // them.
-        if self.kind != ArtifactKind::OciManifest {
+        // Only the composition has a composition to assess — the row its
+        // format's composite capability names, and no other. Returning
+        // without a log line is deliberate: every artifact in every
+        // format reaches this call, and a `debug!` here would say
+        // nothing about any of them.
+        if self.role != CompositionRole::Composition {
             return CompositeOutcome {
                 disposition: CompositeDisposition::Settled,
                 verdict: CompositeVerdict::Withheld,
@@ -1119,7 +1129,7 @@ impl CompositeScan<'_> {
                         manifest = %image.manifest(),
                         layers = image.layers().len(),
                         reason = why.as_str(),
-                        gates_release = why.gates_release(self.kind),
+                        gates_release = why.gates_release(self.role),
                         "composite scan: no composite verdict from this backend",
                     );
                     abstentions.push((backend.clone(), why));
@@ -1194,7 +1204,7 @@ impl CompositeScan<'_> {
                     // and all three are false — so the absence comes from
                     // what the backends actually said, which is not the
                     // same question as whether the composition was built.
-                    assembled_composition_absence(&abstentions, self.kind),
+                    assembled_composition_absence(&abstentions, self.role),
                 )
             },
         };
@@ -1400,14 +1410,14 @@ impl CompositeScan<'_> {
     ) -> GateDecision {
         GateDecision::of(&evaluate_scan_result(
             self.coords,
-            // The manifest row's own kind, for both sides of the
-            // observation: the composite column is the verdict over the
-            // composed image, which `ArtifactKind::OciManifest` is the
-            // artifact *of* (ADR 0064 D4), and the primary column is that
-            // same row's own findings. A manifest is not a constituent, so
-            // neither column's filesystem claims have a composition above
-            // them for the claim to move to.
-            self.kind,
+            // The row's own role, for both sides of the observation: the
+            // composite column is the verdict over the composed image,
+            // which the composition row is the artifact *of* (ADR 0064
+            // D4), and the primary column is that same row's own
+            // findings. The composition is not a constituent, so neither
+            // column's filesystem claims have a composition above them
+            // for the claim to move to.
+            self.role,
             findings,
             self.policy,
             exclusions,
@@ -1436,7 +1446,7 @@ mod tests {
     use hort_domain::oci::{DescriptorProblem, ImageDescriptorSlot};
     use hort_domain::ports::scanner::NotAnalysable;
     use hort_domain::ports::BoxFuture;
-    use hort_domain::types::ArtifactKind;
+    use hort_domain::types::{ArtifactKind, CompositionRole};
 
     use crate::use_cases::test_support::{
         oci_image_config_bytes, oci_image_manifest_bytes, MockCompositeScanObservationRepository,
@@ -1841,12 +1851,12 @@ mod tests {
         scanners: &HashMap<String, Arc<dyn ScannerPort>>,
         artifact: &Artifact,
         format: &str,
-        kind: ArtifactKind,
+        role: CompositionRole,
         backends: &[String],
         fixture: &Fixture,
     ) -> CompositeDisposition {
         outcome_of(
-            storage, proxy, resolver, scanners, artifact, format, kind, backends, fixture,
+            storage, proxy, resolver, scanners, artifact, format, role, backends, fixture,
         )
         .await
         .disposition
@@ -1854,6 +1864,11 @@ mod tests {
 
     /// The same run, returning everything it produced — for the tests
     /// about what a manifest row receives, where the verdict is the subject.
+    ///
+    /// The row's shape is always an image manifest's and only `role`
+    /// varies, so a test handing a manifest-shaped row any role but the
+    /// composition proves the path is reached by the role and not by the
+    /// shape.
     #[allow(clippy::too_many_arguments)]
     async fn outcome_of(
         storage: &Arc<dyn StoragePort>,
@@ -1862,7 +1877,7 @@ mod tests {
         scanners: &HashMap<String, Arc<dyn ScannerPort>>,
         artifact: &Artifact,
         format: &str,
-        kind: ArtifactKind,
+        role: CompositionRole,
         backends: &[String],
         fixture: &Fixture,
     ) -> CompositeOutcome {
@@ -1875,7 +1890,8 @@ mod tests {
             artifact,
             format,
             coords: &coords,
-            kind,
+            kind: ArtifactKind::OciManifest,
+            role,
             backends,
             sbom: None,
             observations: &fixture.sink,
@@ -1917,7 +1933,7 @@ mod tests {
             &registry(vec![scanner.clone() as Arc<dyn ScannerPort>]),
             artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             fixture,
         )
@@ -2084,7 +2100,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -2956,11 +2972,13 @@ mod tests {
         }
     }
 
-    /// A kind other than an image manifest never reaches a resolution —
+    /// A row that is not the composition never reaches a resolution —
     /// asserted with storage that panics on any read, so it is a property
-    /// of the code rather than of an empty fixture.
+    /// of the code rather than of an empty fixture. The row is
+    /// manifest-shaped throughout; only its role varies, so what keeps it
+    /// out is the role its format's capability gave it.
     #[tokio::test]
-    async fn a_non_manifest_kind_costs_no_read_and_no_invocation() {
+    async fn a_row_that_is_not_the_composition_costs_no_read_and_no_invocation() {
         struct NoReads;
         impl StoragePort for NoReads {
             fn put(
@@ -2974,7 +2992,7 @@ mod tests {
                 _hash: &ContentHash,
             ) -> BoxFuture<'_, DomainResult<Box<dyn tokio::io::AsyncRead + Send + Unpin>>>
             {
-                panic!("a non-manifest kind must not cost a CAS read")
+                panic!("a row that is not the composition must not cost a CAS read")
             }
             fn get_range(
                 &self,
@@ -2988,7 +3006,7 @@ mod tests {
                 Box::pin(async { unreachable!() })
             }
             fn size_of(&self, _hash: &ContentHash) -> BoxFuture<'_, DomainResult<u64>> {
-                panic!("a non-manifest kind must not cost a presence probe")
+                panic!("a row that is not the composition must not cost a presence probe")
             }
             fn delete(&self, _hash: &ContentHash) -> BoxFuture<'_, DomainResult<()>> {
                 Box::pin(async { unreachable!() })
@@ -2998,12 +3016,7 @@ mod tests {
         let scanner = RecordingScanner::new("trivy", Ok(ScanAnalysis::clean()));
         let artifact = manifest_artifact(hash_of('a'));
         let (proxy, resolver) = hosted();
-        for kind in [
-            ArtifactKind::OciBlob,
-            ArtifactKind::MavenJar,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::Other,
-        ] {
+        for role in [CompositionRole::Constituent, CompositionRole::Neither] {
             shadow(
                 &storage,
                 &proxy,
@@ -3011,7 +3024,7 @@ mod tests {
                 &registry(vec![scanner.clone()]),
                 &artifact,
                 "oci",
-                kind,
+                role,
                 &["trivy".to_string()],
                 &Fixture::new(),
             )
@@ -3087,7 +3100,7 @@ mod tests {
             &registry(vec![sbom_backend.clone(), payload_backend.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             // `grype` is not registered; `osv` reads the BOM.
             &["grype".to_string(), "osv".to_string(), "trivy".to_string()],
             &Fixture::new(),
@@ -3109,7 +3122,7 @@ mod tests {
             &registry(vec![other_format.clone()]),
             &artifact,
             "npm",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &Fixture::new(),
         )
@@ -3346,7 +3359,7 @@ mod tests {
             &registry(vec![broken.clone(), working.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string(), "grype".to_string()],
             &Fixture::new(),
         )
@@ -4023,7 +4036,7 @@ mod tests {
             &registry(vec![sbom_backend.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["osv".to_string()],
             &fixture,
         )
@@ -4191,11 +4204,11 @@ mod tests {
         assert_eq!(row.severity_summary.low as usize, overflow);
     }
 
-    /// A row shape with no composition never reaches the projection
-    /// either — the shadow is about image manifests and says nothing
+    /// A row that is not the composition never reaches the projection
+    /// either — the shadow is about the composition and says nothing
     /// about anything else.
     #[tokio::test]
-    async fn a_non_manifest_kind_writes_no_observation() {
+    async fn a_row_that_is_not_the_composition_writes_no_observation() {
         let img = TwoLayerImage::new();
         let storage: Arc<dyn StoragePort> = img.warm_storage();
         let artifact = manifest_artifact(img.manifest.clone());
@@ -4210,7 +4223,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciBlob,
+            CompositionRole::Constituent,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4238,7 +4251,7 @@ mod tests {
             &registry(vec![scanner]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4332,7 +4345,7 @@ mod tests {
             &registry(vec![abstaining]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4413,7 +4426,7 @@ mod tests {
             &registry(vec![not_applicable]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4429,7 +4442,7 @@ mod tests {
              it; that is a completed fact about the image, not an unassessed one"
         );
         assert!(
-            !why.gates_release(ArtifactKind::OciManifest),
+            !why.gates_release(CompositionRole::Composition),
             "a hold here would never lift: the composition exists, every analyzer read it, \
              and no later attempt can answer differently"
         );
@@ -4490,7 +4503,7 @@ mod tests {
             &registry(vec![not_applicable, gating]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string(), "grype".to_string()],
             &fixture,
         )
@@ -4501,6 +4514,63 @@ mod tests {
             "a surface one backend could not assess is still unassessed, whatever a \
              sibling that found nothing to look at reported"
         );
+    }
+
+    /// Every `gates_release` field a captured event carries, in order.
+    #[derive(Clone, Default)]
+    struct GatesReleaseCapture(Arc<Mutex<Vec<bool>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GatesReleaseCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            // Every typed `record_*` falls through to `record_debug`, so the
+            // one method sees the bool field as well as every other.
+            struct Gates(Option<bool>);
+            impl tracing::field::Visit for Gates {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "gates_release" {
+                        self.0 = Some(format!("{value:?}") == "true");
+                    }
+                }
+            }
+            let mut gates = Gates(None);
+            event.record(&mut gates);
+            self.0.lock().unwrap().extend(gates.0);
+        }
+    }
+
+    /// The warning a composite abstention earns says whether it holds the
+    /// composition, and says it from the role the run carries — so an
+    /// operator reading the line reads the answer the fold acts on.
+    /// `UnsupportedContainer` is the abstention whose answer depends on the
+    /// role: it would not hold a constituent, and it holds the composition.
+    #[tokio::test]
+    async fn a_composite_abstention_logs_whether_it_holds_the_composition() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let capture = GatesReleaseCapture::default();
+        let seen = capture.0.clone();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture));
+        tracing::callsite::rebuild_interest_cache();
+
+        for (why, holds) in [
+            (NotAnalysable::NotApplicable, false),
+            (NotAnalysable::UnsupportedContainer, true),
+        ] {
+            let img = TwoLayerImage::new();
+            let storage: Arc<dyn StoragePort> = img.warm_storage();
+            let artifact = manifest_artifact(img.manifest.clone());
+            let (proxy, resolver) = hosted();
+            let scanner = RecordingScanner::new("trivy", Ok(ScanAnalysis::NothingAnalysable(why)));
+            shadow_oci(&storage, &proxy, &resolver, &scanner, &artifact).await;
+            assert_eq!(seen.lock().unwrap().pop(), Some(holds), "{why:?}");
+        }
     }
 
     /// A composition nobody was configured to assess reaches the same
@@ -4524,7 +4594,7 @@ mod tests {
             &registry(vec![sbom_only.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["osv".to_string()],
             &fixture,
         )
@@ -4569,7 +4639,7 @@ mod tests {
             &registry(vec![scanner]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4615,7 +4685,7 @@ mod tests {
             &registry(vec![scanner]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4662,12 +4732,12 @@ mod tests {
         );
     }
 
-    /// **A non-manifest row is withheld without the policy being
-    /// consulted.** Every artifact in every format reaches this call,
-    /// and only an image manifest has a composition — so a policy
-    /// governing an npm repository changes nothing about it.
+    /// **A row that is not the composition is withheld without the
+    /// policy being consulted.** Every artifact in every format reaches
+    /// this call, and only the composition has a composite verdict — so
+    /// a policy governing an npm repository changes nothing about it.
     #[tokio::test]
-    async fn a_non_manifest_kind_is_withheld() {
+    async fn a_row_that_is_not_the_composition_is_withheld() {
         let img = TwoLayerImage::new();
         let storage: Arc<dyn StoragePort> = img.warm_storage();
         let artifact = manifest_artifact(img.manifest.clone());
@@ -4682,7 +4752,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciBlob,
+            CompositionRole::Constituent,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4735,7 +4805,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4784,7 +4854,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )
@@ -4851,7 +4921,7 @@ mod tests {
             &registry(vec![scanner.clone()]),
             &artifact,
             "oci",
-            ArtifactKind::OciManifest,
+            CompositionRole::Composition,
             &["trivy".to_string()],
             &fixture,
         )

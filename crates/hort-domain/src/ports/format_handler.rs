@@ -718,6 +718,60 @@ pub trait PayloadSbom: Send + Sync {
     ) -> DomainResult<PayloadSbomExtraction>;
 }
 
+/// Composing stored rows into one unit of assessment — the **composite**
+/// capability (ADR 0064, amended 2026-12-05).
+///
+/// A format that has it is one whose artifacts are composed before they are
+/// assessed: some of its rows are steps in building a composition, and the
+/// composition, not any one of them, is what a filesystem verdict is about.
+/// OCI is the only such format today — a layer blob is a constituent and the
+/// image manifest is the composition.
+///
+/// # Both answers, or neither
+///
+/// The trait has two members and neither has a default, because a format
+/// that answers one of them must answer the other. A constituent's filesystem
+/// findings do not condemn it: the obligation moves to the composition
+/// (ADR 0064 D2, D4). A constituent with no composition to move to is a row
+/// whose filesystem findings never condemn anything and whose unassessed
+/// surface never holds anything — the obligation would not move, it would
+/// disappear. Requiring the composition beside the constituent question is
+/// what makes that unreachable: no implementation can make a row a
+/// constituent without also naming the row its obligation goes to.
+///
+/// The two answers are combined in exactly one place,
+/// [`CompositionRole::of`](crate::types::CompositionRole::of), which asks the
+/// composition first. An implementation answers questions about its own
+/// shapes; it never hands back a role.
+///
+/// # What this stage does not carry
+///
+/// Only the role. Assembling a composition, ordering its constituents and
+/// deciding whether it is complete stay where they live for OCI and are
+/// reached through its implementation: extracting them into this trait from a
+/// single implementor would fit the interface to that implementor's accidents
+/// (ADR 0005's realisation lesson, recorded in ADR 0064's amendment).
+pub trait CompositeFormat: Send + Sync {
+    /// The shape of the row that **is** a composition: assessed as one unit,
+    /// and the row the composite verdict is carried on (ADR 0064 D4).
+    ///
+    /// Required, and a value rather than a predicate, so that a format with
+    /// the capability always has a composition for its constituents'
+    /// obligation to move to. It must be a shape this format's own
+    /// [`FormatHandler::scan_kind`] produces for a real row — a composition
+    /// no row has is no composition — which `hort-formats`' scan-kind
+    /// classification tests pin for every registered implementor.
+    fn composition_kind(&self) -> ArtifactKind;
+
+    /// Whether a row of shape `kind` is a **constituent** of a composition —
+    /// one step in building it, whose filesystem is assessed only as part of
+    /// the whole (ADR 0064 D1).
+    ///
+    /// Never consulted for [`Self::composition_kind`]: the composition is not
+    /// a constituent of itself, whatever this answers for it.
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool;
+}
+
 /// Outbound port for format-specific artifact parsing.
 ///
 /// Synchronous and stateless — a pure strategy pattern, not an I/O port.
@@ -1087,6 +1141,33 @@ pub trait FormatHandler: Send + Sync {
     fn scan_kind(&self, artifact: &crate::entities::artifact::Artifact) -> ArtifactKind {
         let _ = artifact;
         ArtifactKind::Other
+    }
+
+    /// `Some` iff this format has the [`CompositeFormat`] capability — its
+    /// artifacts are composed before they are assessed. Default `None`.
+    ///
+    /// The same accessor shape as [`version_discovery`](Self::version_discovery),
+    /// and for the reason recorded there: the accessor makes the declaration
+    /// and the implementation the same fact, so `None` is not a default that
+    /// lies, it is the honest answer. Here it carries more than a
+    /// participation flag would. A row's composition role is reachable only
+    /// through this accessor
+    /// ([`CompositionRole::of`](crate::types::CompositionRole::of)), so
+    /// `None` means **no composition roles at all** — not a format that
+    /// declared *neither*, but one with nothing to declare — and a filesystem
+    /// finding on any of its rows decides that row.
+    ///
+    /// There is deliberately no boolean beside this accessor and no role a
+    /// format can return on its own: a role declared apart from the
+    /// capability is how a format would make a row a constituent with no
+    /// composition for its obligation to move to (see [`CompositeFormat`]).
+    ///
+    /// OCI returns `Some(self)`. Every other format inherits this default.
+    /// `hort-formats/tests/composite_format_participation.rs` pins the
+    /// participating set against an exhaustive `RepositoryFormat` match, so
+    /// "only OCI today" is measured rather than remembered.
+    fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        None
     }
 
     /// Extract a deterministic SBOM from the ingested payload.
@@ -2074,6 +2155,23 @@ mod tests {
         // returning `Some` here would silently opt every non-
         // participating handler into the whole capability group.
         assert!(DefaultsOnlyHandler.version_discovery().is_none());
+    }
+
+    /// A handler that does not compose inherits `None`, and with it no
+    /// composition role for any row: every shape it could report resolves
+    /// to `Neither`, so a filesystem finding on any of its rows decides that
+    /// row. `Some` as a default would hand every format a composition it
+    /// cannot assess.
+    #[test]
+    fn default_composite_format_is_none_and_leaves_no_role() {
+        use crate::types::CompositionRole;
+        assert!(DefaultsOnlyHandler.composite_format().is_none());
+        for kind in crate::types::composition_role::doubles::every_kind() {
+            assert_eq!(
+                CompositionRole::of(&DefaultsOnlyHandler, kind),
+                CompositionRole::Neither
+            );
+        }
     }
 
     #[test]

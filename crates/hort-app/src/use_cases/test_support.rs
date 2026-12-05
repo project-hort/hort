@@ -64,7 +64,8 @@ use hort_domain::ports::event_store::{
     SubscribeFrom,
 };
 use hort_domain::ports::format_handler::{
-    DependencySpec, FormatHandler, GroupMembership, MetadataStrategy, VersionDiscovery,
+    CompositeFormat, DependencySpec, FormatHandler, GroupMembership, MetadataStrategy,
+    VersionDiscovery,
 };
 use hort_domain::ports::identity_provider::{IdentityProvider, IdpClaims, OidcValidationError};
 use hort_domain::ports::jobs_repository::{
@@ -100,7 +101,8 @@ use hort_domain::ports::user_repository::UserRepository;
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::sbom::SbomComponent;
 use hort_domain::types::{
-    ArtifactCoords, ByteRange, ContentHash, IdempotencyKey, LimitedList, Page, PageRequest,
+    ArtifactCoords, ArtifactKind, ByteRange, ContentHash, IdempotencyKey, LimitedList, Page,
+    PageRequest,
 };
 
 use crate::metrics::UpstreamFetchError;
@@ -5503,6 +5505,33 @@ pub fn write_privileges(repo_ids: Vec<Uuid>) -> CallerPrivileges {
         is_reviewer: false,
         is_curator: false,
         writable_repository_ids: repo_ids,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LayeredComposite
+// ---------------------------------------------------------------------------
+
+/// A composite capability shaped like a layered image: a manifest-shaped
+/// row is the composition and a blob-shaped row is one of its
+/// constituents.
+///
+/// This is a test double's own answer, handed to a handler double that is
+/// meant to compose. It is not a copy of a shipped format's answer — that
+/// one is pinned by the format crate's own tests. A test that needs a row
+/// to be a constituent says so by wiring a handler that carries this
+/// capability. A handler double without it answers *neither* for every
+/// shape, exactly as a shipped format without the capability does, so a
+/// test cannot reach a constituent by naming a shape alone.
+pub struct LayeredComposite;
+
+impl CompositeFormat for LayeredComposite {
+    fn composition_kind(&self) -> ArtifactKind {
+        ArtifactKind::OciManifest
+    }
+
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool {
+        kind == ArtifactKind::OciBlob
     }
 }
 

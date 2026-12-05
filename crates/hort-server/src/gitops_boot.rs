@@ -424,6 +424,13 @@ async fn apply_inner(
         // any format the moment its handler starts declaring the
         // capability.
         Arc::new(crate::format_capabilities::version_discovery_capable_formats()),
+        // Row 18 — the formats whose artifacts are composed before they
+        // are assessed, so an empty `scanBackends` over one of them
+        // waives the only assessment its artifacts get. Required for the
+        // capability set's reason above, and derived from the same
+        // compiled-in registry the scan path resolves a row's role
+        // through (`crate::format_capabilities`).
+        Arc::new(crate::format_capabilities::composite_capable_formats()),
         // The event-sourced retention apply slot. A required argument,
         // not an opt-in builder, for the same reason as the capability
         // set above: this composition root inherited its way past the

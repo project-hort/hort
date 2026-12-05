@@ -93,7 +93,7 @@ use chrono::{DateTime, Utc};
 use crate::entities::artifact::Artifact;
 use crate::entities::scan_policy::{ExclusionProjection, ScanPolicyProjection};
 use crate::events::SeveritySummary;
-use crate::types::{severity_summary_from_findings, ArtifactCoords, ArtifactKind, Finding};
+use crate::types::{severity_summary_from_findings, ArtifactCoords, CompositionRole, Finding};
 
 use super::exclusion::filter_excluded_findings;
 use super::scan::{evaluate_scan_summary, ScanOutcome};
@@ -224,10 +224,12 @@ pub enum ReEvaluationOutcome {
 /// `now` is the current wall-clock; passed in by the caller for the
 /// same reason.
 ///
-/// `kind` is what the artifact's own format handler says its bytes are,
-/// resolved by the application caller through the handler registry (never
-/// from a path prefix, which would be a second copy of `scan_kind`). It
-/// is the role half of ADR 0064 D2's line — see
+/// `role` is the part the artifact plays in a composition, as its own
+/// format's composite capability answers it
+/// ([`CompositionRole::of`]) — resolved by the application caller through
+/// the handler registry, never from a path prefix or a format key, either
+/// of which would be a second copy of the capability's answer. It is the
+/// role half of ADR 0064 D2's line — see
 /// [`crate::types::Finding::may_condemn_artifact`].
 ///
 /// See module rustdoc for the boundary semantics
@@ -235,7 +237,7 @@ pub enum ReEvaluationOutcome {
 #[allow(clippy::too_many_arguments)]
 pub fn decide_rejected_transition(
     artifact: &Artifact,
-    kind: ArtifactKind,
+    role: CompositionRole,
     last_scan_summary: &SeveritySummary,
     last_findings: Option<&[Finding]>,
     policy: Option<&ScanPolicyProjection>,
@@ -304,16 +306,16 @@ pub fn decide_rejected_transition(
             // `hort-app/tests/condemning_rule_is_single_sourced.rs`
             // rejects.
             //
-            // `kind` is the input the predicate's second question needs
+            // `role` is the input the predicate's second question needs
             // (ADR 0064 D2): what each finding's statement is about
             // depends on the row's role as well as on what the producer
-            // read. It arrives from the caller, resolved from the
-            // artifact's own format handler — the same value
+            // read. It arrives from the caller, resolved through the
+            // artifact's own format handler's capability — the same value
             // `evaluate_scan_result` is handed, so the two verdict
             // functions narrow identically. See the module docs.
             let filtered = filter_excluded_findings(findings, updated_exclusions, &coords, now);
             let mut condemning = filtered.remaining_findings;
-            condemning.retain(|f| f.may_condemn_artifact(kind));
+            condemning.retain(|f| f.may_condemn_artifact(role));
             severity_summary_from_findings(&condemning)
         }
         // No readable per-finding evidence. The recorded aggregate is
@@ -367,11 +369,11 @@ mod tests {
 
     const VALID_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-    /// The kind every test below hands the predicate unless it is about
+    /// The role every test below hands the predicate unless it is about
     /// the role half of ADR 0064 D2's line: a row that is **not** a
     /// composition constituent, so nothing in the statement axis can be
     /// what produced the outcome being asserted.
-    const TEST_KIND: ArtifactKind = ArtifactKind::NpmTarball;
+    const TEST_ROLE: CompositionRole = CompositionRole::Neither;
 
     fn ts(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0)
@@ -464,7 +466,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             None, // last_findings: the aggregate-summary arm
             None,
@@ -496,7 +498,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-Y")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             None, // the findings blob did not resolve
             None,
@@ -524,7 +526,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-X")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -547,7 +549,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-Y")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -566,7 +568,7 @@ mod tests {
         let policy = projection(SeverityThreshold::High);
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             None,
             Some(&policy),
@@ -591,7 +593,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -611,7 +613,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &rejected_artifact("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -631,7 +633,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &rejected_artifact("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -652,7 +654,7 @@ mod tests {
         let now = ts(2_000_000);
         let outcome = decide_rejected_transition(
             &rejected_artifact("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -673,7 +675,7 @@ mod tests {
         let summary = summary(0, 0, 0, 0);
         let outcome = decide_rejected_transition(
             &rejected_artifact("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             None,
             None,
@@ -689,7 +691,7 @@ mod tests {
         let summary = summary(0, 0, 0, 0);
         let outcome = decide_rejected_transition(
             &rejected_artifact("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             None,
             None,
@@ -725,7 +727,7 @@ mod tests {
         let policy = projection_with_enforcement(SeverityThreshold::High, ScanEnforcement::Record);
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -747,7 +749,7 @@ mod tests {
         let policy = projection_with_enforcement(SeverityThreshold::High, ScanEnforcement::Record);
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -769,7 +771,7 @@ mod tests {
         let policy = projection_with_enforcement(SeverityThreshold::High, ScanEnforcement::Reject);
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -800,7 +802,7 @@ mod tests {
         };
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -820,7 +822,7 @@ mod tests {
         let findings = vec![finding("CVE-REAL", SeverityThreshold::Critical)];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -879,7 +881,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -960,8 +962,8 @@ mod tests {
 
         let outcome = decide_rejected_transition(
             &artifact,
-            // A constituent — the one kind whose filesystem claim moves.
-            ArtifactKind::OciBlob,
+            // A constituent — the one role whose filesystem claim moves.
+            CompositionRole::Constituent,
             &summary,
             Some(&stored),
             Some(&policy),
@@ -983,7 +985,7 @@ mod tests {
         // not reach.
         let fresh_scan = evaluate_scan_result(
             &coords_of(&artifact),
-            ArtifactKind::OciBlob,
+            CompositionRole::Constituent,
             &stored,
             Some(&policy),
             &[],
@@ -996,7 +998,7 @@ mod tests {
         );
     }
 
-    /// And the kind still scopes it: a re-evaluation of a **non**-
+    /// And the role still scopes it: a re-evaluation of a **non**-
     /// constituent row over the same stored filesystem finding keeps the
     /// rejection. What moved is a constituent's claim about a tree that
     /// belongs to the composition above it; a row with no composition
@@ -1013,7 +1015,7 @@ mod tests {
 
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&stored),
             Some(&policy),
@@ -1058,7 +1060,7 @@ mod tests {
         }];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -1086,7 +1088,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-UNRELATED")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             None,
@@ -1142,7 +1144,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-UNRELATED")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -1174,7 +1176,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-UNRELATED")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -1201,7 +1203,7 @@ mod tests {
         let exclusions = vec![exclusion("CVE-A")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&[]),
             None,
@@ -1271,7 +1273,7 @@ mod tests {
         let findings = vec![subject_critical("CVE-SUBJECT")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             Some(&findings),
             None,
@@ -1299,7 +1301,7 @@ mod tests {
         )];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             Some(&findings),
             None,
@@ -1324,7 +1326,7 @@ mod tests {
         )];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             Some(&findings),
             None,
@@ -1348,7 +1350,7 @@ mod tests {
         let findings = vec![not_contained_critical("CVE-ELSEWHERE")];
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             Some(&findings),
             None,
@@ -1395,7 +1397,7 @@ mod tests {
 
         let fresh_scan = evaluate_scan_result(
             &coords_of(&artifact),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             None,
             &exclusions,
@@ -1409,7 +1411,7 @@ mod tests {
 
         let re_evaluated = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(2, 0, 0, 0),
             Some(&findings),
             None,
@@ -1442,7 +1444,7 @@ mod tests {
 
         let fresh_scan = evaluate_scan_result(
             &coords_of(&artifact),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             None,
             &[],
@@ -1450,7 +1452,7 @@ mod tests {
         );
         let re_evaluated = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 1, 0, 0),
             Some(&findings),
             None,
@@ -1487,7 +1489,7 @@ mod tests {
         let policy = projection_with_negligible(SeverityThreshold::High, NegligibleAction::Block);
         let outcome = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary,
             Some(&findings),
             Some(&policy),
@@ -1517,7 +1519,7 @@ mod tests {
 
         let with_findings = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             Some(&findings),
             None,
@@ -1527,7 +1529,7 @@ mod tests {
         );
         let blob_unhydratable = decide_rejected_transition(
             &artifact,
-            TEST_KIND,
+            TEST_ROLE,
             &summary(1, 0, 0, 0),
             None,
             None,

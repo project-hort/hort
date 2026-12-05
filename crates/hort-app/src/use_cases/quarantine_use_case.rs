@@ -42,7 +42,7 @@ use hort_domain::types::sbom::Sbom;
 use hort_domain::types::task_tier::queue_priority;
 use hort_domain::types::{
     highest_severity, largest_fitting_prefix, ordered_most_severe_first, severity_label,
-    severity_summary_from_findings, ArtifactCoords, ArtifactKind, ContentHash, Finding,
+    severity_summary_from_findings, ArtifactCoords, CompositionRole, ContentHash, Finding,
 };
 use tokio::io::AsyncReadExt;
 
@@ -1330,15 +1330,16 @@ impl QuarantineUseCase {
     /// (e.g. an opaque format with no manifest), and stale-row
     /// cleanup for retired SBOMs is a future concern.
     ///
-    /// **`kind` parameter.** What the artifact's own format handler said
-    /// its bytes are, resolved by the scan run that produced `findings`
-    /// and carried here on its `ScanRunOutcome`. An assessment input, not
-    /// an audit label: [`evaluate_scan_result`] spends it on ADR 0064
-    /// D2's role half, deciding whether a finding's filesystem claim is
-    /// about this row or about the composition above it. Taken from the
-    /// caller rather than re-resolved here so the kind the scanner
-    /// materialised the payload under and the kind the verdict is taken
-    /// under cannot differ for one run.
+    /// **`role` parameter.** The part the artifact plays in a
+    /// composition, as its own format's composite capability answered it
+    /// — resolved by the scan run that produced `findings` and carried
+    /// here on its `ScanRunOutcome`. An assessment input, not an audit
+    /// label: [`evaluate_scan_result`] spends it on ADR 0064 D2's role
+    /// half, deciding whether a finding's filesystem claim is about this
+    /// row or about the composition above it. Taken from the caller
+    /// rather than re-resolved here so the role the run gated its
+    /// abstentions under and the role the verdict is taken under cannot
+    /// differ for one run.
     ///
     /// **`assessment` parameter.** Lands verbatim on
     /// `ScanCompleted.assessment`. [`ScanAssessment::NotApplicable`]
@@ -1356,7 +1357,7 @@ impl QuarantineUseCase {
         scanner: String,
         findings: Vec<Finding>,
         assessment: ScanAssessment,
-        kind: ArtifactKind,
+        role: CompositionRole,
         sbom: Option<&Sbom>,
     ) -> AppResult<()> {
         let stream_id = StreamId::artifact(artifact_id);
@@ -1481,7 +1482,7 @@ impl QuarantineUseCase {
 
         // Step 4 — evaluate per-finding outcome.
         let outcome =
-            evaluate_scan_result(&coords, kind, &findings, policy.as_ref(), &exclusions, now);
+            evaluate_scan_result(&coords, role, &findings, policy.as_ref(), &exclusions, now);
 
         let prior_findings = match prior.as_ref() {
             Some((event, _ts)) => self.hydrate_prior_findings(event).await?,
@@ -2959,12 +2960,11 @@ mod tests {
 
     use crate::use_cases::test_support::MockArtifactLifecycle;
 
-    /// The kind every test below records a scan result under unless it is
+    /// The role every test below records a scan result under unless it is
     /// about ADR 0064 D2's role half: a row that is **not** a composition
     /// constituent, so no stored statement can be what produced the
-    /// verdict being asserted. The constituent cases name
-    /// [`ArtifactKind::OciBlob`] literally.
-    const TEST_SCAN_KIND: ArtifactKind = ArtifactKind::NpmTarball;
+    /// verdict being asserted.
+    const TEST_SCAN_ROLE: CompositionRole = CompositionRole::Neither;
 
     // -- Metric helpers -------------------------------------------------------
 
@@ -3914,7 +3914,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4046,7 +4046,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4102,7 +4102,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4138,7 +4138,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4190,7 +4190,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4230,7 +4230,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4273,7 +4273,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4320,7 +4320,7 @@ mod tests {
             "trivy".into(),
             one_critical_finding(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4379,7 +4379,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4448,7 +4448,7 @@ mod tests {
                 "trivy".into(),
                 Vec::new(),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -4491,7 +4491,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4506,7 +4506,7 @@ mod tests {
             "trivy".into(),
             findings.into_iter().rev().collect(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4550,7 +4550,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4569,7 +4569,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4613,7 +4613,7 @@ mod tests {
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4631,7 +4631,7 @@ mod tests {
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4677,7 +4677,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4695,7 +4695,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4742,7 +4742,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4756,7 +4756,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4803,7 +4803,7 @@ mod tests {
                     "trivy".into(),
                     Vec::new(),
                     ScanAssessment::Analysed,
-                    TEST_SCAN_KIND,
+                    TEST_SCAN_ROLE,
                     None,
                 )
                 .await
@@ -4971,7 +4971,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -4981,7 +4981,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5051,7 +5051,7 @@ mod tests {
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5084,7 +5084,7 @@ mod tests {
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5096,7 +5096,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5133,7 +5133,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5182,7 +5182,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5250,7 +5250,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5320,7 +5320,7 @@ mod tests {
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5422,7 +5422,7 @@ mod tests {
                 "trivy".into(),
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -5472,7 +5472,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5559,7 +5559,7 @@ mod tests {
                 "trivy".into(),
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await;
@@ -5615,7 +5615,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5666,7 +5666,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5719,7 +5719,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5768,7 +5768,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5808,7 +5808,7 @@ mod tests {
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5857,7 +5857,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5903,7 +5903,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -5952,7 +5952,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6003,7 +6003,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6047,7 +6047,7 @@ mod tests {
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6109,7 +6109,7 @@ mod tests {
             "trivy".into(),
             findings,
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6214,7 +6214,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6254,7 +6254,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6298,7 +6298,7 @@ spec:
                 big_scanner,
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -6324,7 +6324,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6359,7 +6359,7 @@ spec:
                 "trivy".into(),
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -6400,7 +6400,7 @@ spec:
                 "trivy".into(),
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -6457,7 +6457,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6549,7 +6549,7 @@ spec:
                     "trivy".into(),
                     Vec::new(),
                     ScanAssessment::Analysed,
-                    TEST_SCAN_KIND,
+                    TEST_SCAN_ROLE,
                     None,
                 )
                 .await
@@ -6628,7 +6628,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6666,7 +6666,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6752,7 +6752,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             Some(&sbom),
         )
         .await
@@ -6785,7 +6785,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -6825,7 +6825,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             Some(&sbom),
         )
         .await
@@ -6914,7 +6914,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -7000,7 +7000,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -7061,7 +7061,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -7886,7 +7886,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -8050,7 +8050,7 @@ spec:
                 "trivy".into(),
                 findings_from_summary(&high_only),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -8060,7 +8060,7 @@ spec:
                 "trivy".into(),
                 Vec::new(),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -8139,7 +8139,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&high_only),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -8248,7 +8248,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -8718,7 +8718,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&row.findings),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -8769,7 +8769,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&row.findings),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -8905,7 +8905,7 @@ spec:
                 "trivy".into(),
                 one_critical_finding(),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -10968,7 +10968,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::NotApplicable,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11026,7 +11026,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11112,7 +11112,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::NotApplicable,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11199,7 +11199,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::NotApplicable,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11275,7 +11275,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::NotApplicable,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11354,7 +11354,7 @@ spec:
             "trivy".into(),
             Vec::new(),
             ScanAssessment::NotApplicable,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -11568,7 +11568,7 @@ spec:
                     "trivy".into(),
                     findings_from_summary(&severity),
                     ScanAssessment::Analysed,
-                    TEST_SCAN_KIND,
+                    TEST_SCAN_ROLE,
                     None,
                 )
                 .await
@@ -11628,7 +11628,7 @@ spec:
                     "trivy".into(),
                     findings_from_summary(&severity),
                     ScanAssessment::Analysed,
-                    TEST_SCAN_KIND,
+                    TEST_SCAN_ROLE,
                     None,
                 )
                 .await
@@ -11839,7 +11839,7 @@ spec:
                     "trivy".into(),
                     one_critical_finding(),
                     ScanAssessment::Analysed,
-                    TEST_SCAN_KIND,
+                    TEST_SCAN_ROLE,
                     None,
                 )
                 .await
@@ -11930,7 +11930,7 @@ spec:
                 "trivy".into(),
                 findings_from_summary(&severity),
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -12104,7 +12104,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12138,7 +12138,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12183,7 +12183,7 @@ spec:
             "trivy".into(),
             findings_from_summary(&severity),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12248,7 +12248,7 @@ spec:
             "trivy".into(),
             vec![],
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12484,7 +12484,7 @@ spec:
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12544,7 +12544,7 @@ spec:
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12589,7 +12589,7 @@ spec:
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12660,7 +12660,7 @@ spec:
             "trivy".into(),
             findings.clone(),
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12718,7 +12718,7 @@ spec:
                 "trivy".into(),
                 vec![huge],
                 ScanAssessment::Analysed,
-                TEST_SCAN_KIND,
+                TEST_SCAN_ROLE,
                 None,
             )
             .await
@@ -12834,7 +12834,7 @@ spec:
             "trivy".into(),
             vec![bulky_finding(42, SeverityThreshold::High, Some(7.5))],
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
@@ -12881,7 +12881,7 @@ spec:
             "trivy".into(),
             vec![bulky_finding(42, SeverityThreshold::High, Some(7.5))],
             ScanAssessment::Analysed,
-            TEST_SCAN_KIND,
+            TEST_SCAN_ROLE,
             None,
         )
         .await
