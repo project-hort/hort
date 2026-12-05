@@ -9,39 +9,90 @@
 //! handlers — never a maintained format-name list, so a format that
 //! starts (or stops) declaring `VersionDiscovery` changes the derived set
 //! with no edit at either call site.
+//!
+//! [`composite_capable_formats`] is the same kind of fact for the
+//! composite capability (ADR 0064's 2026-12-05 amendment), which row 18
+//! of the same linter needs: the formats whose artifacts are composed
+//! before they are assessed, so a scan waiver over one of them removes
+//! the assessment of the artifact itself.
 
 use std::collections::HashSet;
 
-use hort_domain::ports::format_handler::FormatHandler;
-use hort_formats::cargo::CargoFormatHandler;
-use hort_formats::maven::MavenFormatHandler;
-use hort_formats::npm::NpmFormatHandler;
-use hort_formats::oci::OciFormatHandler;
-use hort_formats::pypi::PyPiFormatHandler;
-
-/// The `format_key()` of every compiled-in `FormatHandler` whose
+/// The registry key of every compiled-in `FormatHandler` whose
 /// `version_discovery()` declares the group — today `npm`, `cargo`,
-/// `pypi`, `maven`. OCI is instantiated here too, alongside the
-/// participating formats, so the set stays correct the moment it starts
-/// declaring the group, with no second edit at any call site.
+/// `pypi`, `maven`.
+///
+/// Read off [`hort_formats::compiled_in_format_handlers`], the one place
+/// a compiled-in handler is registered, so a format that starts (or
+/// stops) declaring the group changes the derived set with no edit here.
+/// A hand-written handler list beside the registry would be a second
+/// statement of which handlers exist: a format registered there and
+/// forgotten here declares the group and is told by row 6b that it does
+/// not, about its own capability, with the trigger it asked for refused.
+///
+/// Keyed by the registry key rather than `format_key()` — the two agree
+/// for every shipped handler, and the key is what row 6b compares: a
+/// repository's declared `format:` is the key its handler is registered
+/// under.
 pub fn version_discovery_capable_formats() -> HashSet<String> {
-    let handlers: Vec<Box<dyn FormatHandler>> = vec![
-        Box::new(NpmFormatHandler),
-        Box::new(CargoFormatHandler),
-        Box::new(PyPiFormatHandler),
-        Box::new(MavenFormatHandler),
-        Box::new(OciFormatHandler),
-    ];
-    handlers
+    hort_formats::compiled_in_format_handlers()
         .into_iter()
-        .filter(|h| h.version_discovery().is_some())
-        .map(|h| h.format_key().to_string())
+        .filter(|(_, h)| h.version_discovery().is_some())
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// The registry key of every compiled-in `FormatHandler` whose
+/// `composite_format()` carries the capability — today `oci` alone.
+///
+/// Read off [`hort_formats::compiled_in_format_handlers`], the registry
+/// the scan run and both re-evaluation paths resolve a row's role
+/// through, so row 18 rejects a waiver exactly where the scan path would
+/// compose. Keyed by the registry key rather than `format_key()` because
+/// a repository's declared `format:` IS that key; the two agree for
+/// every shipped handler.
+pub fn composite_capable_formats() -> HashSet<String> {
+    hort_formats::compiled_in_format_handlers()
+        .into_iter()
+        .filter(|(_, h)| h.composite_format().is_some())
+        .map(|(key, _)| key)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both sets name registry keys and nothing else. A set derived from
+    /// a handler list written out beside the registry can hold a key the
+    /// registry does not have — a repository format whose capability was
+    /// decided by a list no composition root reads — and that is the
+    /// failure this catches; the per-set assertions below say what each
+    /// one holds today.
+    #[test]
+    fn both_capability_sets_name_registered_handlers() {
+        let registered: HashSet<String> = hort_formats::compiled_in_format_handlers()
+            .into_keys()
+            .collect();
+        for set in [
+            version_discovery_capable_formats(),
+            composite_capable_formats(),
+        ] {
+            assert!(!set.is_empty());
+            assert!(
+                set.is_subset(&registered),
+                "{:?} is not registered",
+                &set - &registered
+            );
+        }
+    }
+
+    #[test]
+    fn oci_is_the_one_composing_format() {
+        let set = composite_capable_formats();
+        assert!(set.contains("oci"));
+        assert_eq!(set.len(), 1, "{set:?}");
+    }
 
     #[test]
     fn npm_cargo_pypi_maven_declare_version_discovery() {

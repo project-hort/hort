@@ -83,11 +83,12 @@ pub(crate) mod stream_helpers;
 /// because every binary that needs it needs *the same* one. The scan
 /// run, both directions of the policy re-evaluation pass and the
 /// curator's single-artifact re-evaluation all resolve an artifact's
-/// `ArtifactKind` through this map, and that kind decides whether a
-/// stored filesystem finding gates the row it was found on (ADR 0064
-/// D2). Two registries free to drift would let a verdict re-taken over
-/// stored findings read a different role for one row than the scan run
-/// read.
+/// composition role through this map — its handler's `scan_kind` read
+/// through that handler's composite capability — and that role decides
+/// whether a stored filesystem finding gates the row it was found on
+/// (ADR 0064 D2). Two registries free to drift would let a verdict
+/// re-taken over stored findings read a different role for one row than
+/// the scan run read.
 ///
 /// Constructing it opens nothing: every handler is a unit struct.
 #[must_use]
@@ -151,6 +152,12 @@ mod scan_kind_classification_tests {
     //!    never claim a container the adapter has no extraction for — the
     //!    long-tail PyPI sdist containers (`.zip`, `.tar.bz2`, `.egg`) are
     //!    the live case, and they must classify as `Other`.
+    //! 4. **A constituent is reachable only beside its composition, over
+    //!    real rows.** The shapes the handlers give their own stored rows
+    //!    are what `CompositionRole::of` reads on the scan path, so the
+    //!    fail-open case — a constituent whose format supplies no
+    //!    composition — is asserted unreachable over those rows and every
+    //!    registered handler, not only over test doubles.
 
     use crate::cargo::CargoFormatHandler;
     use crate::maven::MavenFormatHandler;
@@ -159,7 +166,7 @@ mod scan_kind_classification_tests {
     use crate::pypi::PyPiFormatHandler;
     use crate::test_support::artifact_row_at;
     use hort_domain::ports::format_handler::FormatHandler;
-    use hort_domain::types::ArtifactKind;
+    use hort_domain::types::{ArtifactKind, CompositionRole};
 
     fn handler(key: &str) -> Box<dyn FormatHandler> {
         match key {
@@ -359,6 +366,87 @@ mod scan_kind_classification_tests {
         assert_eq!(
             NoOverrides.scan_kind(&artifact_row_at("anything/at/all.jar")),
             ArtifactKind::Other
+        );
+    }
+
+    /// **The fail-open case, unreachable over the rows hort stores.** For
+    /// every handler the composition roots register, each representative
+    /// row it classifies is given the role the scan path would give it —
+    /// `CompositionRole::of` over the handler's own `scan_kind`. Wherever
+    /// a row comes out a constituent, the same handler must carry the
+    /// composite capability **and** give one of its own rows the role
+    /// *composition*: a constituent whose obligation has nowhere to go is
+    /// the hole this capability exists to close. A handler without the
+    /// capability gives every row *neither*.
+    ///
+    /// Counter-asserted, so a registry or a row table that stopped
+    /// producing a constituent cannot make the sweep vacuously green.
+    #[test]
+    fn every_registered_handler_reaches_a_constituent_only_beside_its_composition() {
+        let mut constituents = 0;
+        for (key, h) in crate::compiled_in_format_handlers() {
+            let roles: Vec<CompositionRole> = ALL_KINDS
+                .iter()
+                .map(|kind| representative_row(*kind))
+                .filter(|(row_key, _)| *row_key == key)
+                .map(|(_, path)| {
+                    CompositionRole::of(h.as_ref(), h.scan_kind(&artifact_row_at(path)))
+                })
+                .collect();
+            if h.composite_format().is_none() {
+                assert!(
+                    roles.iter().all(|r| *r == CompositionRole::Neither),
+                    "{key} composes nothing, so none of its rows has a role: {roles:?}"
+                );
+                continue;
+            }
+            let here = roles
+                .iter()
+                .filter(|r| **r == CompositionRole::Constituent)
+                .count();
+            assert!(
+                here == 0 || roles.contains(&CompositionRole::Composition),
+                "{key} gives a row the role constituent and none of its rows the role \
+                 composition — the constituent's filesystem obligation would move to \
+                 nothing: {roles:?}"
+            );
+            constituents += here;
+        }
+        assert_eq!(
+            constituents, 1,
+            "the shipped registry has one constituent shape (the OCI blob)"
+        );
+    }
+
+    /// Every composing handler's named composition is a shape that handler
+    /// actually gives one of its own rows, and that row answers
+    /// *composition*. Without this a capability could name a composition
+    /// its format never stores, which reopens the fail-open case by the
+    /// other door: the obligation would move to a row that cannot exist.
+    #[test]
+    fn every_composing_handler_gives_its_own_rows_its_composition_shape() {
+        let mut composing = 0;
+        for (key, h) in crate::compiled_in_format_handlers() {
+            let Some(composite) = h.composite_format() else {
+                continue;
+            };
+            composing += 1;
+            let composition = composite.composition_kind();
+            let (row_key, path) = representative_row(composition);
+            assert_eq!(
+                row_key, key,
+                "{key} names {composition} as its composition, which no row of its own carries"
+            );
+            let kind = h.scan_kind(&artifact_row_at(path));
+            assert_eq!(kind, composition, "{key} at {path}");
+            assert_eq!(
+                CompositionRole::of(h.as_ref(), kind),
+                CompositionRole::Composition
+            );
+        }
+        assert_eq!(
+            composing, 1,
+            "the shipped registry has one composing handler"
         );
     }
 }

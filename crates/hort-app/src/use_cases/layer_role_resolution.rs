@@ -101,7 +101,7 @@ use hort_domain::ports::artifact_repository::ArtifactRepository;
 use hort_domain::ports::content_reference_index::ContentReferenceIndex;
 use hort_domain::ports::scanner::LayerRole;
 use hort_domain::ports::storage::StoragePort;
-use hort_domain::types::{ArtifactKind, ContentHash};
+use hort_domain::types::{CompositionRole, ContentHash};
 
 use crate::use_cases::cas_bounded_read::read_cas_bounded;
 use crate::use_cases::composite_scan::MAX_COMPOSITION_DOCUMENT_BYTES;
@@ -142,8 +142,9 @@ const MAX_NOMINATING_MANIFESTS: usize = 16;
 /// composed image.
 ///
 /// Answers [`LayerRole::Unknown`] without a single read for any row whose
-/// kind is not a composition constituent (ADR 0064 D1) — which is every
-/// format but OCI, and within OCI every manifest row. The kind is the
+/// role is not a composition constituent (ADR 0064 D1) — every row of a
+/// format without the composite capability, and within a composing format
+/// every row its capability does not name a constituent. The role is the
 /// same one `Finding::may_condemn_artifact` and
 /// `NotAnalysable::gates_release` are scoped by, so "whose filesystem
 /// belongs to a composition" has one answer across the verdict, the
@@ -161,9 +162,9 @@ pub(crate) async fn resolve_layer_role(
     artifacts: &dyn ArtifactRepository,
     storage: &dyn StoragePort,
     artifact: &Artifact,
-    kind: ArtifactKind,
+    role: CompositionRole,
 ) -> LayerRole {
-    if !kind.is_composition_constituent() {
+    if !role.is_constituent() {
         return LayerRole::Unknown;
     }
 
@@ -511,8 +512,8 @@ mod tests {
             .expect("mock insert");
         }
 
-        async fn resolve(&self, blob: &Artifact, kind: ArtifactKind) -> LayerRole {
-            resolve_layer_role(&*self.refs, &*self.artifacts, &*self.storage, blob, kind).await
+        async fn resolve(&self, blob: &Artifact, role: CompositionRole) -> LayerRole {
+            resolve_layer_role(&*self.refs, &*self.artifacts, &*self.storage, blob, role).await
         }
     }
 
@@ -532,7 +533,7 @@ mod tests {
             image_manifest_documents(&[(OCI_GZIP_LAYER_MEDIA_TYPE, &blob.sha256_checksum)]);
         h.seed_manifest(&manifest, &config, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::ImageLayer
         );
     }
@@ -556,7 +557,7 @@ mod tests {
             artifact_manifest_documents(&[(OCI_GZIP_LAYER_MEDIA_TYPE, &blob.sha256_checksum)]);
         h.seed_manifest(&manifest, &config, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::NotAnImageLayer
         );
     }
@@ -597,7 +598,7 @@ mod tests {
                 image_manifest_documents(&[(media_type, &blob.sha256_checksum)]);
             h.seed_manifest(&manifest, &config, &blob.sha256_checksum);
             assert_eq!(
-                h.resolve(&blob, ArtifactKind::OciBlob).await,
+                h.resolve(&blob, CompositionRole::Constituent).await,
                 LayerRole::NotAnImageLayer,
                 "no manifest declaring a {media_type} layer composes an image from these \
                  bytes, so presenting them as a root filesystem would be a statement about \
@@ -629,7 +630,7 @@ mod tests {
         ]);
         h.seed_manifest(&manifest, &config, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::ImageLayer
         );
     }
@@ -650,7 +651,7 @@ mod tests {
             image_manifest_documents(&[(OCI_GZIP_LAYER_MEDIA_TYPE, &blob.sha256_checksum)]);
         h.seed_manifest(&image_manifest, &image_config, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::ImageLayer
         );
     }
@@ -666,7 +667,7 @@ mod tests {
     async fn a_blob_no_manifest_names_has_an_unknown_role() {
         let blob = layer_blob();
         let h = Harness::new();
-        let role = h.resolve(&blob, ArtifactKind::OciBlob).await;
+        let role = h.resolve(&blob, CompositionRole::Constituent).await;
         assert_eq!(role, LayerRole::Unknown);
         assert!(
             role.permits_rootfs_materialisation(),
@@ -693,7 +694,7 @@ mod tests {
         }))
         .expect("mock insert");
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown
         );
     }
@@ -707,7 +708,7 @@ mod tests {
         let h = Harness::new();
         h.claim_layer(Uuid::new_v4(), &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown
         );
     }
@@ -729,7 +730,7 @@ mod tests {
         h.artifacts.insert(manifest_row);
         h.claim_layer(id, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown,
             "the same fixture answers NotAnImageLayer once its bytes are readable, \
              so this pins the degradation and not the fixture"
@@ -753,7 +754,7 @@ mod tests {
         h.storage.insert_content(manifest_hash, manifest);
         h.claim_layer(id, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown
         );
     }
@@ -770,7 +771,7 @@ mod tests {
         h.refs
             .fail_next_find_by_target(DomainError::Invariant("projection down".into()));
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown,
             "the same fixture answers NotAnImageLayer when the lookup works, so this \
              pins the degradation and not the fixture"
@@ -793,7 +794,7 @@ mod tests {
         h.storage.insert_content(manifest_hash, manifest);
         h.claim_layer(id, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::NotAnImageLayer
         );
     }
@@ -818,7 +819,7 @@ mod tests {
             .insert_content(real_sha256(&config), config.clone());
         h.claim_layer(id, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::NotAnImageLayer
         );
     }
@@ -844,42 +845,37 @@ mod tests {
             h.claim_layer(id, &blob.sha256_checksum);
         }
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::Unknown
         );
     }
 
     /// **The scoping, asserted positively.** A row that is not a
-    /// composition constituent asks the registry nothing — the kind gate
+    /// composition constituent asks the registry nothing — the role gate
     /// is what keeps a Java archive's scan from paying a lookup, and it is
-    /// the same kind `gates_release` and `may_condemn_artifact` are scoped
+    /// the same role `gates_release` and `may_condemn_artifact` are scoped
     /// by.
     ///
     /// Driven with an edge set that *would* answer `ImageLayer`, so the
     /// assertion is about the gate and not about an empty fixture.
     #[tokio::test]
-    async fn a_non_constituent_kind_asks_the_registry_nothing() {
+    async fn a_non_constituent_role_asks_the_registry_nothing() {
         let blob = layer_blob();
         let h = Harness::new();
         let (manifest, config) =
             image_manifest_documents(&[(OCI_GZIP_LAYER_MEDIA_TYPE, &blob.sha256_checksum)]);
         h.seed_manifest(&manifest, &config, &blob.sha256_checksum);
         assert_eq!(
-            h.resolve(&blob, ArtifactKind::OciBlob).await,
+            h.resolve(&blob, CompositionRole::Constituent).await,
             LayerRole::ImageLayer,
             "the fixture really does declare this blob a layer"
         );
-        for kind in [
-            ArtifactKind::MavenJar,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::PyWheel,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
-        ] {
+        for role in [CompositionRole::Composition, CompositionRole::Neither] {
             assert_eq!(
-                h.resolve(&blob, kind).await,
+                h.resolve(&blob, role).await,
                 LayerRole::Unknown,
-                "{kind} is not a composition constituent, so the role is not its question"
+                "{role:?} is not a composition constituent, so the layer role is not its \
+                 question"
             );
         }
         assert_eq!(

@@ -191,6 +191,7 @@ fn cli_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
     StaticConfigValidator::new(
         Arc::new(provenance_capable),
         Arc::new(hort_server::format_capabilities::version_discovery_capable_formats()),
+        Arc::new(hort_server::format_capabilities::composite_capable_formats()),
         Some(backend),
     )
     .with_grant_lint_base(LintConfig::default())

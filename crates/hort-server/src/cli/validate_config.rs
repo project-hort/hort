@@ -437,9 +437,10 @@ fn validate_tree(
 /// `hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS` const the server
 /// composition (`gitops_boot.rs` / `composition.rs`) also derives from — so
 /// the offline gate's row-7 verdict cannot drift from the live server's.
-/// The row-6b VersionDiscovery-capable format set is derived from the
-/// same compiled-in handler registry `gitops_boot.rs` uses (see
-/// `crate::format_capabilities`), so row 6b cannot drift either.
+/// The row-6b VersionDiscovery-capable format set and the row-18
+/// composing format set are derived from the same compiled-in handler
+/// registry `gitops_boot.rs` uses (see `crate::format_capabilities`), so
+/// neither row can drift either.
 /// The grant-lint base is the secure `LintConfig::default()` (the offline
 /// CLI has no composition-level operator override; the desired-side
 /// `PermissionGrantLintConfig` override still applies inside `validate`).
@@ -453,6 +454,7 @@ fn static_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
                 .collect(),
         ),
         Arc::new(crate::format_capabilities::version_discovery_capable_formats()),
+        Arc::new(crate::format_capabilities::composite_capable_formats()),
         Some(backend),
     )
     .with_grant_lint_base(LintConfig::default())

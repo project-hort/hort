@@ -242,10 +242,10 @@ async fn invoke_rescan_reject(ctx: &Arc<AppContext>, artifact_id: Uuid) {
             "rescan-rejection-test-scanner".into(),
             single_critical_finding(),
             hort_domain::events::ScanAssessment::Analysed,
-            // The fixture's finding states nothing, so it condemns on
-            // every kind; `Other` is also what the registry answers for
-            // this test's synthetic format.
-            hort_domain::types::ArtifactKind::Other,
+            // The fixture's finding states nothing, so it condemns under
+            // every role; *neither* is also what the registry answers for
+            // this test's synthetic format, which no handler composes.
+            hort_domain::types::CompositionRole::Neither,
             None,
         )
         .await

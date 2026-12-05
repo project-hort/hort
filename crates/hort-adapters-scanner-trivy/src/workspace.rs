@@ -1325,7 +1325,7 @@ mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
     use hort_domain::ports::storage::{PutResult, StoragePort};
     use hort_domain::ports::BoxFuture;
-    use hort_domain::types::ByteRange;
+    use hort_domain::types::{ByteRange, CompositionRole};
     use tokio::io::AsyncRead;
 
     /// What the one test storage stub does when the materialiser calls
@@ -2522,7 +2522,7 @@ mod tests {
                 // tests above; here it only has to be an abstention
                 // rather than a materialised tree.
                 Ok(Materialised::Nothing(why)) => assert!(
-                    why.gates_release(ArtifactKind::OciManifest),
+                    why.gates_release(CompositionRole::Composition),
                     "{label}: a composition that was never assembled is a filesystem that \
                      went unassessed, so its abstention holds the manifest"
                 ),
@@ -2583,7 +2583,7 @@ mod tests {
              the absence is of a surface and not of an assessment"
         );
         assert!(
-            !expect_nothing(&m).gates_release(ArtifactKind::OciBlob),
+            !expect_nothing(&m).gates_release(CompositionRole::Constituent),
             "and it must not hold the blob: there is nothing for a hold to wait on"
         );
     }
@@ -2665,7 +2665,7 @@ mod tests {
              (ADR 0064 D2) — `NotApplicable` would release an unassessed root filesystem"
         );
         assert!(
-            expect_nothing(&m).gates_release(ArtifactKind::OciBlob),
+            expect_nothing(&m).gates_release(CompositionRole::Constituent),
             "and it gates even on a constituent, whose composition carries the \
              filesystem verdict: the decoder-inventory exemption needs a container \
              that was positively identified"
@@ -2730,7 +2730,7 @@ mod tests {
                  it for an analyzer to have claimed"
             );
             assert!(
-                !expect_nothing(&m).gates_release(ArtifactKind::OciBlob),
+                !expect_nothing(&m).gates_release(CompositionRole::Constituent),
                 "{shape}: nothing for a hold to wait on"
             );
         }
@@ -2790,18 +2790,18 @@ mod tests {
         // statement about these bytes — holds it either way
         // (ADR 0064 D2). This adapter decides the *reason*; where each
         // reason lands is `NotAnalysable::gates_release`'s.
-        let kind = ArtifactKind::OciBlob;
+        let role = CompositionRole::Constituent;
         assert!(
             refusal_of(&ExtractError::UncontainedPath {
                 index: 0,
                 component: UncontainedComponent::ParentDir,
             })
-            .gates_release(kind),
+            .gates_release(role),
             "an entry that tried to escape the workspace is about these bytes"
         );
         assert!(
             !refusal_of(&ExtractError::UnsupportedContainer { container: "zstd" })
-                .gates_release(kind),
+                .gates_release(role),
             "a container this adapter cannot decode is a statement about hort; the \
              composition that reads these bytes carries the verdict"
         );

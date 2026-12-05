@@ -74,7 +74,7 @@ use crate::use_cases::policy_resolution::resolve_active_policy_for_repo;
 use crate::use_cases::quarantine_anchor_assembly::QuarantineAnchorResolver;
 use crate::use_cases::release_clearance::resolve_curation_clearance;
 use crate::use_cases::repository_access::RepositoryAccessUseCase;
-use crate::use_cases::scan_kind_resolution::scan_kind_of;
+use crate::use_cases::scan_kind_resolution::composition_role_of;
 use crate::use_cases::upstream_index_cache_invalidator::invalidate_after_reject;
 use crate::use_cases::{
     observed_artifact_stream_len, refuse_append_past_cap, rejected_reevaluation, scan_history,
@@ -585,11 +585,11 @@ pub struct CurationUseCase {
     /// hold, wired from the same composition-root map.
     ///
     /// [`Self::reevaluate`] needs the artifact's
-    /// [`ArtifactKind`](hort_domain::types::ArtifactKind) because it is
-    /// the role half of ADR 0064 D2's line and therefore an input to the
-    /// verdict it re-derives. A *constructor* dependency and not an
+    /// [`CompositionRole`](hort_domain::types::CompositionRole) because
+    /// it is the role half of ADR 0064 D2's line and therefore an input to
+    /// the verdict it re-derives. A *constructor* dependency and not an
     /// optional one, for the reason `PolicyUseCase`'s copy is: "no
-    /// handler, therefore `Other`" must be the registry's answer about a
+    /// handler, therefore *neither*" must be the registry's answer about a
     /// format, never this use case's answer about a missing dependency.
     handlers: HashMap<String, Arc<dyn FormatHandler>>,
     /// Optional invalidator for cached
@@ -1341,10 +1341,11 @@ impl CurationUseCase {
         //
         // The role half of ADR 0064 D2's line, resolved through the same
         // registry the scan run uses. An absent repository row resolves to
-        // `Generic` (no handler, therefore `ArtifactKind::Other`), matching
-        // `resolve_curation_clearance`'s treatment of the same read.
+        // `Generic` (no handler, therefore no composite capability and the
+        // role *neither*), matching `resolve_curation_clearance`'s
+        // treatment of the same read.
         let now = Utc::now();
-        let kind = match self
+        let role = match self
             .repository_access
             .repository_format(repository_id)
             .await
@@ -1352,7 +1353,7 @@ impl CurationUseCase {
             Ok(f) => {
                 let format =
                     f.unwrap_or(hort_domain::entities::repository::RepositoryFormat::Generic);
-                scan_kind_of(&self.handlers, &format.to_string(), paired.artifact())
+                composition_role_of(&self.handlers, &format.to_string(), paired.artifact())
             }
             Err(e) => {
                 let result = classify_append_error(&e);
@@ -1369,7 +1370,7 @@ impl CurationUseCase {
             &self.storage,
             policy.as_ref(),
             &exclusions,
-            kind,
+            role,
             now,
         )
         .await

@@ -575,6 +575,16 @@ pub struct ApplyConfigUseCase {
     /// compiled-in handler registry; [`Self::with_version_discovery_capable_formats`]
     /// lets a caller override the initial value after construction.
     version_discovery_capable_formats: Arc<HashSet<String>>,
+    /// Row 18 — the set of repository-format strings whose compiled-in
+    /// `FormatHandler` carries the composite capability, handed to the
+    /// pre-write [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::version_discovery_capable_formats`]' reason: no default
+    /// answers row 18 correctly, and a set a composition root could
+    /// forget to supply would silently stop rejecting a scan waiver on a
+    /// composing format. The composition root passes the set derived from
+    /// the compiled-in handler registry's own capability.
+    composite_capable_formats: Arc<HashSet<String>>,
 }
 
 /// The retention-policy apply dependencies, installed as
@@ -812,6 +822,7 @@ impl ApplyConfigUseCase {
         service_accounts: Arc<dyn ServiceAccountRepository>,
         users: Arc<dyn UserRepository>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
+        composite_capable_formats: Arc<HashSet<String>>,
         retention: Option<RetentionApply>,
     ) -> Self {
         Self {
@@ -863,6 +874,7 @@ impl ApplyConfigUseCase {
             // verifier applies (mirrors the IngestUseCase default).
             provenance_capable_formats: Arc::new(HashSet::new()),
             version_discovery_capable_formats,
+            composite_capable_formats,
         }
     }
 
@@ -1200,6 +1212,7 @@ impl ApplyConfigUseCase {
         let validator = StaticConfigValidator::new(
             self.provenance_capable_formats.clone(),
             self.version_discovery_capable_formats.clone(),
+            self.composite_capable_formats.clone(),
             self.effective_storage_backend,
         )
         .with_grant_lint_base(self.lint_config.clone());
@@ -3316,6 +3329,9 @@ mod tests {
             // don't care about this rule keep passing unmodified. Tests
             // that DO care override via `with_version_discovery_capable_formats`.
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -3415,6 +3431,9 @@ mod tests {
             users.clone(),
             // See `build_harness_with_lint_config` — same default posture.
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -6577,6 +6596,9 @@ mod tests {
             h.service_accounts.clone(),
             h.users.clone(),
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -8168,6 +8190,7 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
+                Arc::new(["oci".to_string()].into_iter().collect()),
                 case.effective_backend,
             );
             let report = validator.validate(&case.desired);
@@ -8320,6 +8343,7 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
+                Arc::new(["oci".to_string()].into_iter().collect()),
                 None,
             )
             .with_grant_lint_base(crate::lint::LintConfig::default());

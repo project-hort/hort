@@ -10,6 +10,7 @@ use crate::error::DomainError;
 pub mod alias_group;
 pub mod artifact_kind;
 pub mod checksum;
+pub mod composition_role;
 pub mod finding;
 pub mod idempotency_key;
 pub mod sbom;
@@ -18,6 +19,7 @@ pub mod task_tier;
 pub use alias_group::collapse_alias_groups;
 pub use artifact_kind::ArtifactKind;
 pub use checksum::{HashAlgorithm, UpstreamPublishedChecksum};
+pub use composition_role::CompositionRole;
 pub use finding::{
     cap_finding_title, component_relation_label, highest_severity, is_informational_class,
     largest_fitting_prefix, most_severe_first, ordered_most_severe_first,

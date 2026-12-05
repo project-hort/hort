@@ -273,13 +273,15 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 /// `rule` label value for
 /// `hort_apply_config_linter_total` emitted when a `ScanPolicy` waives
 /// scanning outright (`scanBackends: []`) for a repository whose format
-/// is `oci`.
+/// composes its artifacts before assessing them — today `oci`, the one
+/// format whose handler carries the composite capability.
 ///
 /// A composed OCI image's scan verdict decides its manifest's release,
 /// and it is now the **only** verdict that does (ADR 0064 D2): an OCI
 /// blob is a composition constituent
-/// ([`ArtifactKind::is_composition_constituent`](hort_domain::types::ArtifactKind::is_composition_constituent)),
-/// so nothing a layer reports in isolation condemns or clears anything.
+/// ([`CompositionRole::of`](hort_domain::types::CompositionRole::of)
+/// answers so through the format's own capability), so nothing a layer
+/// reports in isolation condemns or clears anything.
 /// `ScanOrchestrationUseCase::run_scan` returns `SkippedNoBackends` on an
 /// empty backend list **before** a composition is resolved, so under this
 /// pairing no manifest the policy governs is ever composed and no image is
@@ -296,17 +298,18 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 /// not stay a per-envelope rule: the second half is now the governed
 /// repository's `format`, which no single `ScanPolicy` envelope carries.
 ///
-/// **Scoped to `oci` deliberately, and this is the load-bearing half.**
+/// **Scoped to the composing formats deliberately, and this is the
+/// load-bearing half.**
 /// `scanBackends: []` is a supported, documented operator waiver for
 /// every other format — a hosted npm or Maven repository the operator has
 /// decided not to scan releases on `ScanWaived` exactly as before, and a
 /// blanket ban would delete that surface
 /// ([`hort_config::desired::validate_trust_upstream_publish_time_against_scan_backends`]
 /// is the only other row that reads an empty list, and it too rejects a
-/// *pairing* rather than the waiver itself). What makes `oci` different
-/// is not that scanning matters more there but that the composition is
-/// the unit of assessment, so a waiver removes the assessment of the
-/// artifact rather than of its parts.
+/// *pairing* rather than the waiver itself). What makes a composing
+/// format different is not that scanning matters more there but that the
+/// composition is the unit of assessment, so a waiver removes the
+/// assessment of the artifact rather than of its parts.
 ///
 /// **Not retired by a future implementation**, like
 /// [`RULE_TRUST_UPSTREAM_PUBLISH_TIME_REQUIRES_SCAN_BACKENDS`] and unlike
@@ -319,26 +322,6 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 /// the apply caller's emission site.
 pub(crate) const RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS: &str =
     "oci_repository_requires_scan_backends";
-
-/// The repository `format:` string whose artifacts are **composed** before
-/// they are assessed.
-///
-/// Read directly rather than injected, exactly as
-/// [`collect_scan_backend_capability`] reads the scanner capability map:
-/// the offline `validate-config` CLI, `gitops_boot` and the apply-test
-/// harness all reach row 18 through one call, so a caller cannot silently
-/// skip the row by forgetting to supply a set, and the fact is a permanent
-/// property of the build rather than of a deployment.
-///
-/// It is one string because exactly one format handler produces the
-/// composition: `OciFormatHandler::format_key` is `"oci"` and
-/// `OciFormatHandler::scan_kind` is the only `scan_kind` in the workspace
-/// returning [`ArtifactKind::OciManifest`](hort_domain::types::ArtifactKind::OciManifest)
-/// — the row that carries a composite verdict (ADR 0064 D4) — or
-/// `OciBlob`, the only constituent kind. A repository's declared `format:`
-/// IS that registry key (both composition roots register handlers under
-/// the literal string), which is the same identity row 7c relies on.
-const COMPOSED_FORMAT: &str = "oci";
 
 /// The snapshot-free apply-config lint rules.
 ///
@@ -450,9 +433,10 @@ pub enum LinterRule {
     /// was.
     RepositoryQuotaBytesRetired,
     /// Row 18 — an **effective** `ScanPolicy` waiving scanning
-    /// (`scanBackends: []`) for a repository whose format is
-    /// [`COMPOSED_FORMAT`]. Reject + metric. The reasoning, and why the
-    /// row is `oci`-scoped rather than a blanket ban on the waiver, is on
+    /// (`scanBackends: []`) for a repository whose format is in
+    /// [`StaticConfigValidator::composite_capable_formats`]. Reject +
+    /// metric. The reasoning, and why the row is scoped to the composing
+    /// formats rather than a blanket ban on the waiver, is on
     /// [`RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS`].
     ///
     /// Evaluated over the **effective** pairing, not the declared scope —
@@ -651,6 +635,24 @@ pub struct StaticConfigValidator {
     /// gains (or loses) the capability changes row 6b's verdict with no
     /// edit here.
     version_discovery_capable_formats: Arc<HashSet<String>>,
+    /// Row 18 — the set of repository-format strings whose compiled-in
+    /// `FormatHandler` carries the composite capability
+    /// (`FormatHandler::composite_format`, ADR 0064's 2026-12-05
+    /// amendment): the formats whose artifacts are composed before they
+    /// are assessed, so a scan waiver removes the assessment of the
+    /// artifact rather than of its parts.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: there
+    /// is no default that answers row 18 correctly in either direction.
+    /// Empty would silently stop rejecting the waiver for every composing
+    /// format, and a maintained format list here would be a statement
+    /// about which formats compose held below the formats, a second answer
+    /// beside the capability that could drift from it. Production
+    /// (`gitops_boot` / the offline `validate-config` CLI) passes the set
+    /// derived from the real handler registry's own capability, so a
+    /// format that gains or loses the capability changes row 18's verdict
+    /// with no edit here.
+    composite_capable_formats: Arc<HashSet<String>>,
     /// Row 7b — the deployment's effective global storage backend kind.
     /// `None` ⇒ row 7b is skipped (the apply harness / a composition that
     /// did not opt in); the CLI always supplies `Some`.
@@ -689,11 +691,13 @@ impl StaticConfigValidator {
     pub fn new(
         provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
+        composite_capable_formats: Arc<HashSet<String>>,
         effective_storage_backend: Option<EffectiveStorageBackend>,
     ) -> Self {
         Self {
             provenance_capable_formats,
             version_discovery_capable_formats,
+            composite_capable_formats,
             effective_storage_backend,
             grant_lint_base: None,
         }
@@ -943,13 +947,13 @@ impl StaticConfigValidator {
         }
 
         // Row 18 — an effective `ScanPolicy` waiving scanning outright
-        // for an OCI repository. The composition is the unit of
-        // assessment for an OCI artifact and now the only thing that
-        // carries a verdict on one (ADR 0064 D2), and the waiver returns
-        // before a composition is resolved — so the images serve on the
-        // waiver's own release authority with nothing having assessed
-        // them. The waiver stays supported for every other format,
-        // which is why this is a separate row rather than a wider
+        // for a repository of a composing format. The composition is the
+        // unit of assessment for such an artifact and now the only thing
+        // that carries a verdict on one (ADR 0064 D2), and the waiver
+        // returns before a composition is resolved — so the images serve
+        // on the waiver's own release authority with nothing having
+        // assessed them. The waiver stays supported for every other
+        // format, which is why this is a separate row rather than a wider
         // reading of row 7c (`collect_oci_scan_waiver` carries the
         // reasoning).
         //
@@ -963,7 +967,13 @@ impl StaticConfigValidator {
         // config's reject message exactly as it was.
         let (declared_repos, repos_with_scoped_policy) = effective_scope_tables(desired);
         for env in &desired.scan_policies {
-            collect_oci_scan_waiver(env, &repos_with_scoped_policy, &declared_repos, &mut report);
+            collect_oci_scan_waiver(
+                env,
+                &repos_with_scoped_policy,
+                &declared_repos,
+                &self.composite_capable_formats,
+                &mut report,
+            );
         }
 
         report
@@ -1470,11 +1480,13 @@ fn collect_scan_backend_capability(
 }
 
 /// Row 18 — reject an **effective** `ScanPolicy` that waives scanning
-/// outright (`scanBackends: []`) for a repository whose format is
-/// [`COMPOSED_FORMAT`].
+/// outright (`scanBackends: []`) for a repository whose format is in
+/// `composite_capable_formats` — the formats whose handler carries the
+/// composite capability, handed in by the validator rather than named
+/// here.
 ///
-/// The rejection's reasoning, and why the row is `oci`-scoped rather than
-/// a blanket ban on the waiver, is on
+/// The rejection's reasoning, and why the row is scoped to the composing
+/// formats rather than a blanket ban on the waiver, is on
 /// [`RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS`]. In short: the
 /// composition is the unit of assessment for an OCI artifact and now the
 /// only thing that carries a verdict on one (ADR 0064 D2), and
@@ -1517,16 +1529,17 @@ fn collect_oci_scan_waiver(
     env: &Envelope<ScanPolicySpec>,
     repos_with_scoped_policy: &HashSet<&str>,
     declared_repos: &[(&str, &str)],
+    composite_capable_formats: &HashSet<String>,
     report: &mut StaticLintReport,
 ) {
     if !env.spec.scan_backends.is_empty() {
         return;
     }
     let policy_name = env.metadata.name.as_str();
-    for (repo, _) in
+    for (repo, format) in
         effective_repositories_for(&env.spec.scope, repos_with_scoped_policy, declared_repos)
             .into_iter()
-            .filter(|(_, format)| *format == COMPOSED_FORMAT)
+            .filter(|(_, format)| composite_capable_formats.contains(*format))
     {
         report.errors.push(LintFinding::error(
             LinterRule::OciRepositoryRequiresScanBackends,
@@ -1542,7 +1555,7 @@ fn collect_oci_scan_waiver(
                  (ADR 0064 D2). Declare the backends that should assess the composition \
                  (`scanBackends: [trivy]`), or scope a policy with backends to `{repo}` so \
                  this waiver no longer governs it. The waiver stays supported for every \
-                 non-`{COMPOSED_FORMAT}` format, where the artifact hort stores is the \
+                 non-`{format}` format, where the artifact hort stores is the \
                  artifact it assesses."
             ),
         ));
@@ -1781,8 +1794,10 @@ mod tests {
     }
 
     fn oci_validator() -> StaticConfigValidator {
-        // No test in this module exercises row 6b.
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), None)
+        // No test in this module exercises row 6b. Row 18's composing set
+        // is the one the shipped registry derives (`oci`), so the row-18
+        // tests below read the verdict a deployment reads.
+        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["oci"]), None)
     }
 
     // ---- envelope builders (mirror the apply test-module shapes) ------
@@ -2432,6 +2447,7 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2455,6 +2471,7 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2497,6 +2514,7 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
             Some(EffectiveStorageBackend::S3),
         );
         let report = v.validate(&desired);
@@ -2981,6 +2999,7 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -3141,7 +3160,7 @@ mod tests {
 
     /// A validator with row 8 ENABLED at the secure-default base config.
     fn grant_lint_validator() -> StaticConfigValidator {
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), None)
+        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["oci"]), None)
             .with_grant_lint_base(LintConfig::default())
     }
 
@@ -3593,6 +3612,49 @@ mod tests {
                 report.errors
             );
         }
+    }
+
+    /// **The row reads the capability, not a format name.** The same OCI
+    /// waiver, judged by a validator whose composing set is empty, is not
+    /// this row's subject: nothing in the row names `oci`, so a format
+    /// that loses the capability leaves the row with no edit here.
+    #[test]
+    fn row18_a_format_outside_the_composing_set_is_not_this_rows_subject() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("oci-proxy", "oci")],
+            scan_policies: vec![scan_policy_scoped("p-oci-waived", "oci-proxy", vec![])],
+            ..Default::default()
+        };
+        let report =
+            StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&[]), None)
+                .validate(&desired);
+        assert!(
+            oci_waiver_findings(&report).is_empty(),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    /// And the other direction: a format in the composing set is rejected
+    /// whatever its name, and the remedy line names that format rather
+    /// than one the row assumed.
+    #[test]
+    fn row18_a_format_in_the_composing_set_is_rejected_by_its_own_name() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("layered", "npm")],
+            scan_policies: vec![scan_policy_scoped("p-waived", "layered", vec![])],
+            ..Default::default()
+        };
+        let report =
+            StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["npm"]), None)
+                .validate(&desired);
+        let findings = oci_waiver_findings(&report);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(
+            findings[0].contains("for every non-`npm` format"),
+            "{}",
+            findings[0]
+        );
     }
 
     /// The resolver case that decides the row: a **global** waiver is a

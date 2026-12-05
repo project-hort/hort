@@ -94,7 +94,7 @@ use crate::projectors::repo_security_score::RepoSecurityScoreProjector;
 use crate::use_cases::quarantine_anchor_assembly::QuarantineAnchorResolver;
 use crate::use_cases::release_clearance;
 use crate::use_cases::repository_access::RepositoryAccessUseCase;
-use crate::use_cases::scan_kind_resolution::scan_kind_of;
+use crate::use_cases::scan_kind_resolution::composition_role_of;
 use crate::use_cases::{
     refuse_append_past_cap, rejected_reevaluation, scan_history, ArtifactAtVersion, OverCapStream,
 };
@@ -396,16 +396,17 @@ pub struct PolicyUseCase {
     /// composition-root map.
     ///
     /// Both directions of the re-evaluation pass need the artifact's
-    /// [`ArtifactKind`](hort_domain::types::ArtifactKind), because it is
-    /// the role half of ADR 0064 D2's line
+    /// [`CompositionRole`](hort_domain::types::CompositionRole), because
+    /// it is the role half of ADR 0064 D2's line
     /// and therefore an input to the verdict they recompute
     /// ([`hort_domain::types::Finding::may_condemn_artifact`]). A
-    /// *constructor* dependency and not an optional one: the kind decides
+    /// *constructor* dependency and not an optional one: the role decides
     /// whether a stored filesystem finding gates the row it was found on,
-    /// so a registry a composition root could forget to supply would make
-    /// "no handler, therefore `Other`" a release-authority answer this
+    /// and only the row's own handler's composite capability can answer
+    /// it. A registry a composition root could forget to supply would make
+    /// "no handler, therefore *neither*" a release-authority answer this
     /// use case gave itself. The resolution goes through
-    /// [`scan_kind_of`] so this pass and the scan run cannot answer
+    /// [`composition_role_of`] so this pass and the scan run cannot answer
     /// differently about one row.
     handlers: HashMap<String, Arc<dyn FormatHandler>>,
     /// The one place a re-entry's quarantine anchor is assembled. The
@@ -1846,9 +1847,10 @@ impl PolicyUseCase {
         };
         // The role half of ADR 0064 D2's line, off the format just
         // resolved and through the registry the scan run uses — never
-        // re-derived from `artifact.path`, which would be a second copy of
-        // `FormatHandler::scan_kind` deciding which rows are constituents.
-        let kind = scan_kind_of(&self.handlers, &format.to_string(), paired.artifact());
+        // re-derived from `artifact.path` or the format key, either of
+        // which would be a second copy of the format's composite
+        // capability deciding which rows are constituents.
+        let role = composition_role_of(&self.handlers, &format.to_string(), paired.artifact());
 
         // Both directions read ONE verdict source: `evaluate_scan_result`
         // over the stored findings under the bumped policy (invariant #2 —
@@ -1863,7 +1865,7 @@ impl PolicyUseCase {
         // threshold change, terminally.
         let outcome = match evidence {
             scan_history::FindingsEvidence::Resolved(findings) => {
-                evaluate_scan_result(&coords, kind, &findings, Some(policy), exclusions, now)
+                evaluate_scan_result(&coords, role, &findings, Some(policy), exclusions, now)
             }
             // No findings exist. The empty list evaluates clean, which is
             // invariant #4 — a tighten never re-rejects an artifact with
@@ -1872,7 +1874,7 @@ impl PolicyUseCase {
             // reaches without findings (a license-policy-shape violation
             // in a stored row) still surfaces.
             scan_history::FindingsEvidence::Absent => {
-                evaluate_scan_result(&coords, kind, &[], Some(policy), exclusions, now)
+                evaluate_scan_result(&coords, role, &[], Some(policy), exclusions, now)
             }
             // Findings exist and this process could not read them. An
             // unreadable blob is NOT an empty finding set: substituting
@@ -2128,7 +2130,7 @@ impl PolicyUseCase {
 
         // The role half of ADR 0064 D2's line. The loosen pass has no
         // other reason to read the repository row, so this is a read the
-        // kind alone pays for — the alternative is handing the verdict
+        // role alone pays for — the alternative is handing the verdict
         // function a value nobody resolved, which the pinned posture below
         // would make *look* harmless right up until something unpinned it.
         let format = match self
@@ -2149,14 +2151,14 @@ impl PolicyUseCase {
                 return;
             }
         };
-        let kind = scan_kind_of(&self.handlers, &format.to_string(), paired.artifact());
+        let role = composition_role_of(&self.handlers, &format.to_string(), paired.artifact());
 
         let derivation = match rejected_reevaluation::derive_rejected_outcome(
             &paired,
             &self.storage,
             Some(policy),
             updated_exclusions,
-            kind,
+            role,
             now,
         )
         .await
@@ -3982,10 +3984,12 @@ mod tests {
         (uc, events, projections, artifacts, lifecycle, storage)
     }
 
-    /// A [`FormatHandler`] that answers `scan_kind` with a fixed value, so
-    /// the re-evaluation pass can be shown resolving the row's role
-    /// through the registry it was wired with rather than assuming one.
-    /// Mirrors `FixedKindHandler` in the orchestrator's tests.
+    /// A [`FormatHandler`] that answers `scan_kind` with a fixed value and
+    /// carries the [`LayeredComposite`](crate::use_cases::test_support::LayeredComposite)
+    /// capability, so the re-evaluation pass can be shown resolving the
+    /// row's role through the registry it was wired with rather than
+    /// assuming one. Mirrors the composing `FixedKindHandler` in the
+    /// orchestrator's tests.
     struct FixedKindHandler {
         key: &'static str,
         kind: hort_domain::types::ArtifactKind,
@@ -4010,16 +4014,22 @@ mod tests {
         ) -> hort_domain::types::ArtifactKind {
             self.kind
         }
+        fn composite_format(
+            &self,
+        ) -> Option<&dyn hort_domain::ports::format_handler::CompositeFormat> {
+            Some(&crate::use_cases::test_support::LayeredComposite)
+        }
     }
 
     /// [`make_full_re_eval_harness`] with `repo_id` seeded as an **OCI**
     /// repository and a registry whose `"oci"` handler reports
-    /// `ArtifactKind::OciBlob` — a composition constituent.
+    /// `ArtifactKind::OciBlob` under a composite capability that makes
+    /// that shape a constituent.
     ///
     /// This is the wiring the ADR 0064 D2 tests need end to end: the pass
     /// resolves the repository's format, looks the handler up under
-    /// `RepositoryFormat::to_string()`, and asks it for the kind. A
-    /// harness that handed the kind in directly would prove the domain
+    /// `RepositoryFormat::to_string()`, and asks it for the role. A
+    /// harness that handed the role in directly would prove the domain
     /// rule and nothing about whether this use case can reach it.
     #[allow(clippy::type_complexity)]
     fn make_constituent_re_eval_harness(

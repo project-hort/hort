@@ -1700,7 +1700,7 @@ mod tests {
                  image, not an unassessed surface"
             );
             assert!(
-                !why.gates_release(hort_domain::types::ArtifactKind::OciManifest),
+                !why.gates_release(hort_domain::types::CompositionRole::Composition),
                 "an image with no package surface anywhere has nothing for a hold to wait on"
             );
         }
@@ -1746,7 +1746,7 @@ mod tests {
              \"I built it and it reported nothing\""
         );
         assert!(
-            why.gates_release(hort_domain::types::ArtifactKind::OciManifest),
+            why.gates_release(hort_domain::types::CompositionRole::Composition),
             "an image that was never assembled is an image whose filesystem went \
              unassessed, and it is held for it"
         );
