@@ -512,6 +512,47 @@ promotion"; and in the amended record itself,
 [ADR 0007](0007-fail-closed-quarantine-release-predicate.md)'s code-level
 definition of a non-gating abstention.
 
+## Amendment (2026-12-05, issue #469) — the row's role is declared, the rule stays
+
+D1–D5 name the OCI image as the unit of filesystem assessment and read the
+row's part in it off `ArtifactKind`: `OciBlob` is a constituent, `OciManifest`
+is the composition, every other kind is neither. That reading is correct and it
+is **not** what this amendment touches.
+
+What it touches is **who says which of the three a row is.** Today one enum
+carries three unrelated facts at once — how the bytes lay out on disk, which of
+the three roles the row has, and (through
+`ArtifactKind::is_composition_constituent`) what that role means for release.
+The first is a statement about a format's own bytes and belongs to the format
+([0069](0069-a-statement-about-an-artifact-belongs-to-whoever-can-observe-it.md)
+D2). The third is this decision's and stays here. The second sat between them
+with no owner, which is why a format that is not OCI had no way to say what its
+rows are.
+
+**So the role becomes a declaration the format makes, choosing from a closed
+type this layer owns** — constituent, composition, or neither, with *neither*
+the answer a format that declares nothing inherits. The compiler admits no
+fourth answer, which is what the exhaustive match over `ArtifactKind` bought
+before; it is relocated, not dropped. `Finding::may_condemn_artifact` and
+`NotAnalysable::gates_release` keep reading the role and keep answering exactly
+as they do today for every compiled-in format.
+
+**D4 is unchanged in substance and narrower in wording.** It reads "the
+composite verdict stays on the manifest"; the manifest is *the row whose
+declared role is the composition*, and for every format this repository serves
+today those are the same row. A format that declared the composition role
+without being OCI would inherit D4 — which is precisely why the next paragraph
+withholds that possibility rather than letting it arrive by implication.
+
+**What this amendment does not open.** A format may declare *constituent* or
+*neither*. **Declaring the composition role is reserved to OCI until a separate
+decision opens it**, because the composition path assembles an OCI image layout
+from manifest bytes (D1) and a second composition-shaped format would need its
+own assembly, its own constituent ordering and its own completeness
+precondition. This decision's "Not decided here" already records the non-OCI
+case as *out of scope deliberately, not by omission*, and that stands: the role
+vocabulary moves, the composition capability does not.
+
 ## Not decided here
 
 - **Whether the same reasoning holds for the other formats.** An installed npm
