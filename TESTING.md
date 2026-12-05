@@ -26,6 +26,19 @@ cargo audit --deny warnings
 
 ### Structural guard rails (Tier 1 — DB-free source/fixture scans)
 
+**In CI these run in `test:integration-nodb` on every code-changing branch**, as
+`cargo test --workspace --tests` with `DATABASE_URL` unset. That job asks the
+build graph which targets exist, so a guard is covered by virtue of living under
+`crates/*/tests/` — there is no gate list to add it to, and the commands below
+are a convenience for running **one** guard, not the set. Run the whole set the
+way CI does:
+
+```bash
+env -u DATABASE_URL cargo test --workspace --tests
+```
+
+Individual guards:
+
 ```bash
 cargo test -p hort-server --test ephemeral_keyspace_exhaustive   # keyspace registry
 cargo test -p hort-app    --test no_bcrypt                       # Argon2id-not-bcrypt

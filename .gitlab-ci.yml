@@ -827,6 +827,66 @@ test:coverage:
 # the unittest target builds). The Postgres service is wired so the
 # hort-adapters-postgres / hort-adapters-storage suites run against a real
 # database. Main / release / tags only, matching the GitHub CI gating.
+# Every `tests/` target, run with NO database — the half of the integration
+# suite `test:unit` cannot reach and `test:integration` only runs on `main`.
+#
+# `test:unit` is `--lib`, so a `crates/*/tests/` target runs in neither
+# branch-pipeline job today. That is where every structural guard lives
+# (`db_tests_are_serialized`, `expand_contract_guard`, `capped_stream_reads`,
+# `format_decision_census`, …), and a guard whose first CI run is the `main`
+# promotion fails the release rather than the change that broke it: the branch
+# that added the violation merged to `develop` green.
+#
+# DB-gated tests self-skip when `DATABASE_URL` is unset (an early `return`,
+# reported as `ok`), so this needs no Postgres service and no migrations. It
+# therefore does NOT replace `test:integration`, which sets `DATABASE_URL` and
+# is the only job that exercises the DB-backed half.
+#
+# Deliberately NOT a list of guard target names. An enumeration here would be a
+# second definition of "which guards exist", maintained by hand beside the
+# `tests/` directory that already holds the answer — the defect class ADR 0069
+# exists to refuse. `--workspace --tests` asks the build graph instead, so a
+# guard added under `crates/*/tests/` is covered by virtue of being a target.
+#
+# Cost: this compiles every integration target on a branch pipeline, which
+# `test:unit` alone does not. sccache absorbs the repeat; the first run after a
+# dependency change pays it.
+test:integration-nodb:
+  stage: test
+  # Pinned to the podman runner for the same reason as test:unit: no live
+  # service, so no runner-side per-build network is needed.
+  tags: [podman]
+  extends: [.sccache]
+  image: ${RUST_SCCACHE_IMAGE}
+  <<: [*rust-cache, *rules-code-changed]
+  needs:
+    - job: test:lint
+      artifacts: false
+  id_tokens:
+    # See test:lint - both tokens inline (extends:[.sccache] won't merge id_tokens).
+    VAULT_ID_TOKEN:
+      aud: "${VAULT_ADDR}"
+    HORT_OIDC_TOKEN:
+      aud: hort-server
+  before_script:
+    # extends:[.sccache] replaces before_script; chain its sccache setup back in.
+    - *rust-apt-deps
+    - *sccache-install
+    - *platform-ca-deb
+    - *hort-auth-steps
+    - !reference [.sccache, before_script]
+  script:
+    # No `--verbose`: see test:unit — rustc command lines exhaust GitLab's 4 MB
+    # job-log limit during compilation and the log stops before the first test
+    # result.
+    #
+    # `DATABASE_URL` is unset here and must stay unset. A URL that is set but
+    # unreachable is a hard failure by design, not a skip, so inheriting one
+    # from the environment would fail every DB-gated test in this job instead
+    # of skipping it.
+    - test -z "${DATABASE_URL:-}" || { echo "DATABASE_URL must not be set for this job"; exit 1; }
+    - cargo test --workspace --tests
+
 test:integration:
   stage: test
   # The whole DB-backed suite in one job, and it has grown into its
