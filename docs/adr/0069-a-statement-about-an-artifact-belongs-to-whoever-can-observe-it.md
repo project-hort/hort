@@ -131,7 +131,16 @@ format returns a description and the consumer executes it, so I/O, bounded
 extraction and destination paths stay in the component that already has the
 caps, the path containment and the link rules. Where the generic executions
 cannot serve the case, the port carries a **second tier**: an I/O-free streaming
-contribution (`&mut dyn Read`, ADR 0026's shape) that the consumer drives.
+contribution the consumer drives, over the reader shape the case actually needs —
+`&mut dyn SeekableRead` where a container is only readable with one, which is
+what already crosses this port as `PayloadAccess::ReadSeek`.
+
+(The first revision of this decision named ADR 0026's `&mut dyn Read` here. That
+is wrong for the one case this tier exists to serve: a ZIP's entries are located
+through its central directory, so a forward-only reader cannot open one, and
+`.conda`'s outer container is a ZIP. ADR 0026's streaming contract for the
+*metadata* members is untouched — this is a different member over a different
+container.)
 
 D2 does not reach a **decision the domain takes about a format**. ADR 0064's
 release rule — whether a finding condemns this row or the composition above it —
