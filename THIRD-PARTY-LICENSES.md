@@ -167,7 +167,7 @@ the result instead.
 | bytes-utils | 0.1.4 | MIT | https://github.com/vorner/bytes-utils |
 | h2 | 0.4.16 | MIT | https://github.com/hyperium/h2 |
 | http | 1.6.0 | MIT | https://github.com/hyperium/http |
-| tokio-rustls | 0.26.4 | MIT | https://github.com/rustls/tokio-rustls |
+| tokio-rustls | 0.26.6 | MIT | https://github.com/rustls/tokio-rustls |
 | signal-hook-registry | 1.4.8 | MIT | https://github.com/vorner/signal-hook |
 | cookie-factory | 0.3.2 | MIT | https://github.com/rust-bakery/cookie-factory |
 | digest | 0.11.3 | MIT | https://github.com/RustCrypto/traits |
@@ -8010,7 +8010,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### tokio-rustls 0.26.4 — MIT
+### tokio-rustls 0.26.6 — MIT
 
 Repository: https://github.com/rustls/tokio-rustls
 
