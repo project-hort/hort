@@ -78,16 +78,30 @@ All code lives under `crates/`, organised by hexagonal layer (see the structure 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --lib
+cargo test --workspace --tests        # DATABASE_URL must be UNSET
 cargo audit --deny warnings
 ```
-The full local gate — including the DB-free structural guard tests — is in
-*Pre-push Quality Checklist* below.
+The second test command is GitLab's `test:integration-nodb` job: every
+`crates/*/tests/` target with **no** database, so the DB-gated tests self-skip
+and the DB-free structural guards run. It exists because `test:unit` is `--lib`
+and `test:integration` is `main`-only, which left a guard's first CI run at the
+`main` promotion — failing the release rather than the change that broke it. It
+is deliberately **not** a list of guard target names: `--workspace --tests` asks
+the build graph, so a guard added under `crates/*/tests/` is covered by virtue of
+being a target. `DATABASE_URL` must stay unset there — a URL that is set but
+unreachable is a hard failure by design, not a skip.
+
+The full local gate is in *Pre-push Quality Checklist* below.
 
 ### Integration Tests (Tier 2) — main & release branches only
 ```bash
 # requires PostgreSQL (DATABASE_URL); see TESTING.md
 cargo test --workspace
 ```
+**Tier 2 is now only the DB-backed half.** The `tests/` targets that need no
+database run on every code-changing branch in `test:integration-nodb` (above);
+`test:integration` remains `main`/`release`-only and is the only job that sets
+`DATABASE_URL` and so the only one that exercises the DB-backed tests.
 
 ### E2E (Tier 3) — release/manual only
 ```bash
