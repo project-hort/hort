@@ -1595,10 +1595,12 @@ updating this catalog in the same PR.
   already attached to a group. No synthetic event was emitted.
 - `handler_declined` — covers three shapes that the metric treats
   identically (dashboard operators read tracing to disambiguate):
-  1. no handler is wired for the event's format (e.g. a Maven event
-     observed while only pypi/cargo/npm handlers are compiled in),
-  2. the wired handler returned `None` from `classify_group_member`
-     (single-file formats — PyPI sdist, Cargo `.crate`),
+  1. no compiled-in handler serves the event's format (e.g. `conda`,
+     the native conda format, which no shipped handler speaks),
+  2. the handler returned `None` from `classify_group_member` — a
+     format with no grouping concept: the single-file formats (PyPI
+     sdist, Cargo `.crate`), and OCI, whose groups are attached when a
+     manifest is pushed rather than per ingested file,
   3. the artifact's `Artifact` or `Repository` row could not be
      looked up (stale event feed / deleted artifact).
 - `event_read_error` — covers two distinct infrastructure hazards

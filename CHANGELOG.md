@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `notFoundCacheSeconds` now takes effect on every format, not only Maven: a
   mapping declaring it on an npm, PyPI, cargo or OCI repository now applies (#469).
 
+### Fixed
+
+- `hort-server reconcile-groups` now heals Maven and Gradle artifacts left out of
+  their group; pass `--since` to reach links lost more than seven days ago (#469).
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed
