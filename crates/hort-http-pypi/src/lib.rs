@@ -7652,7 +7652,7 @@ mod tests {
                 package_name: "requests",
                 base_url: "/pypi/pypi-mirror/simple/requests",
                 index_mode: hort_domain::entities::repository::IndexMode::IncludePending,
-                ordering: &hort_app::use_cases::index_serve_filter::Pep440Ordering,
+                ordering: &hort_formats::pypi::Pep440Ordering,
             },
             entries,
         );

@@ -78,7 +78,8 @@ use hort_app::pull_dedup::{DedupKey, PullDedup};
 // instantiation is `NpmSemverOrdering`. The alias is still useful at
 // the *type* level (e.g. function signatures that document the format
 // intent), but the value-context constructor is the underlying struct.
-use hort_app::use_cases::index_serve_filter::{CargoSemverOrdering, NpmSemverOrdering};
+use hort_formats::cargo::CargoSemverOrdering;
+use hort_formats::npm::NpmSemverOrdering;
 // Prefetch trigger planner. Called from `ProxyCargoSource::fetch` after
 // the fetch; the use case decides which versions to pull-through-prefetch
 // and emits the planning metrics. The format crate then spawns the

@@ -57,10 +57,11 @@ toml          = { workspace = true }
 # grammar of `pip._vendor.packaging`, which is the wrong cost
 # trade-off. Both are pure-Rust with no TLS surface; range-max
 # parsing happens only against bytes the upstream-verification
-# path already validated. The prior `hort-app` `index_serve_filter`
-# wiring deliberately avoided these crates because it needed
-# ORDERING only; the range-grammar surface is documented
-# in `index_serve_filter.rs` at the `NpmSemverOrdering` docstring.
+# path already validated. The version *orderings*
+# (`npm::NpmSemverOrdering`, `pypi::Pep440Ordering`) are deliberately
+# not built on these crates: an ordering must be total over whatever
+# string an upstream index carries, which a refusing parser is not —
+# each ordering's docstring says so.
 semver        = "1"
 pep440_rs     = "0.7"
 # Pull-parser for the two Maven XML documents this crate reads: the POM's

@@ -529,7 +529,7 @@ mod upstream_versions_tests {
 
 #[cfg(test)]
 mod tests {
-    use hort_app::use_cases::index_serve_filter::MavenVersionOrdering;
+    use crate::maven::MavenVersionOrdering;
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 

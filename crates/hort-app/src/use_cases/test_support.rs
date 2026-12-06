@@ -65,7 +65,7 @@ use hort_domain::ports::event_store::{
 };
 use hort_domain::ports::format_handler::{
     CompositeFormat, DependencySpec, FormatHandler, GroupMembership, MetadataStrategy,
-    VersionDiscovery,
+    VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::identity_provider::{IdentityProvider, IdpClaims, OidcValidationError};
 use hort_domain::ports::jobs_repository::{
@@ -5536,6 +5536,75 @@ impl CompositeFormat for LayeredComposite {
 }
 
 // ---------------------------------------------------------------------------
+// DottedNumericOrdering
+// ---------------------------------------------------------------------------
+
+/// Test-only [`VersionOrdering`]: dot-separated numeric components compared
+/// numerically, left to right, a missing component reading as `0`; a
+/// component that is not a number compares bytewise after every number, and
+/// a whole-string bytewise comparison breaks any remaining tie so the order
+/// is total.
+///
+/// `hort-app` cannot reach a format's real comparator — the comparators sit
+/// beside their handlers in `hort-formats`, which depends on this crate — so
+/// an application-layer test that needs *an* ordering uses this one. It is
+/// deliberately not any format's ordering: what it guarantees is exactly
+/// what the use cases depend on (`1.10.0` sorts after `1.9.0`, which a
+/// lexicographic comparison gets wrong) and nothing a format adds on top.
+/// A test pinning a format's own ordering belongs beside that comparator.
+///
+/// The format-handler doubles in this crate answer
+/// [`VersionDiscovery::version_ordering`] with `&DottedNumericOrdering`.
+pub struct DottedNumericOrdering;
+
+impl VersionOrdering for DottedNumericOrdering {
+    fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let mut left = a.split('.');
+        let mut right = b.split('.');
+        loop {
+            let ordering = match (left.next(), right.next()) {
+                (None, None) => return a.cmp(b),
+                (l, r) => dotted_component_cmp(l.unwrap_or("0"), r.unwrap_or("0")),
+            };
+            if ordering.is_ne() {
+                return ordering;
+            }
+        }
+    }
+}
+
+/// One component of [`DottedNumericOrdering`]: numbers before non-numbers,
+/// numbers numerically, non-numbers bytewise.
+fn dotted_component_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// A handler registry of participating [`StubFormatHandler`]s, one under
+/// each format the upstream dispatch lists versions for (`npm`, `pypi`,
+/// `cargo`, `maven`), each answering [`DottedNumericOrdering`].
+///
+/// For a test that must hand a use case the registry the composition root
+/// passes as `hort_formats::compiled_in_format_handlers()`, from a crate
+/// that cannot reach `hort-formats`. A format outside the four resolves no
+/// handler, and so no ordering.
+pub fn participating_stub_registry() -> HashMap<String, Arc<dyn FormatHandler>> {
+    ["npm", "pypi", "cargo", "maven"]
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                Arc::new(StubFormatHandler::new(key)) as Arc<dyn FormatHandler>,
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // StubFormatHandler
 // ---------------------------------------------------------------------------
 
@@ -5964,6 +6033,9 @@ impl VersionDiscovery for StubFormatHandler {
         Err(DomainError::Validation(
             "StubFormatHandler resolves no download URL".into(),
         ))
+    }
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &DottedNumericOrdering
     }
 }
 
@@ -10436,11 +10508,12 @@ mod tests {
         );
     }
 
-    /// The other seven members are inert rather than `unimplemented!`,
-    /// so a test that reaches one through the ingest stub gets an empty
-    /// answer instead of a panic. Exercised here because nothing else
-    /// does: the walk, the tick and the leaf-ingest each have their own
-    /// purpose-built doubles.
+    /// The other members are inert rather than `unimplemented!`, so a
+    /// test that reaches one through the ingest stub gets an empty answer
+    /// instead of a panic — except the ordering, which has no empty
+    /// answer and is [`DottedNumericOrdering`]. Exercised here because
+    /// nothing else does: the walk, the tick and the leaf-ingest each
+    /// have their own purpose-built doubles.
     #[test]
     fn stub_format_handler_version_discovery_group_is_otherwise_inert() {
         let stub = StubFormatHandler::new("pypi");
@@ -10482,6 +10555,34 @@ mod tests {
                 },
             )
             .is_err());
+        assert_eq!(
+            vd.version_ordering().compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater,
+        );
+    }
+
+    /// The application-layer ordering double is total and numeric where
+    /// it matters: every branch of the component comparison, the
+    /// missing-component padding, and the bytewise tie-break.
+    #[test]
+    fn dotted_numeric_ordering_is_numeric_per_component_and_total() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let o = DottedNumericOrdering;
+        // Numeric, not lexicographic.
+        assert_eq!(o.compare("1.10.0", "1.9.0"), Greater);
+        assert_eq!(o.compare("1.9.0", "1.10.0"), Less);
+        assert_eq!(o.compare("2.0.0", "2.0.0"), Equal);
+        // A missing component reads as `0`; the bytewise tie-break keeps
+        // the order total, so two distinct strings never compare equal.
+        assert_eq!(o.compare("1.0", "1.0.1"), Less);
+        assert_eq!(o.compare("1.0", "1.0.0"), Less);
+        assert_eq!(o.compare("1.0.0", "1.0"), Greater);
+        // Numbers sort before non-numbers; non-numbers bytewise.
+        assert_eq!(o.compare("1.0.0", "1.0.rc1"), Less);
+        assert_eq!(o.compare("1.0.rc1", "1.0.0"), Greater);
+        assert_eq!(o.compare("1.0.alpha", "1.0.beta"), Less);
+        // No version is a prerelease to it — the trait default.
+        assert!(!o.is_prerelease("1.0.0-rc.1"));
     }
 
     /// The lifecycle mock refuses a pair whose batch is not the

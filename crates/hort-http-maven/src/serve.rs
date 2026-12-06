@@ -63,7 +63,6 @@ use hort_app::use_cases::index_filters::{IndexModeFilter, NonServableStatusFilte
 use hort_app::use_cases::index_serve::{
     BuildContext, IndexFilter, MavenVersionPayload, PerVersionPayload, VersionEntry,
 };
-use hort_app::use_cases::index_serve_filter::MavenVersionOrdering;
 use hort_app::use_cases::virtual_resolution::MemberNamePresence;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{Repository, RepositoryType};
@@ -72,6 +71,7 @@ use hort_formats::maven::coords::split_ga;
 use hort_formats::maven::metadata::MavenMetadataXmlBuilder;
 use hort_formats::maven::snapshot::decompose_snapshot_filename;
 use hort_formats::maven::MavenFormatHandler;
+use hort_formats::maven::MavenVersionOrdering;
 use hort_http_core::context::AppContext;
 use hort_http_core::error::ApiError;
 

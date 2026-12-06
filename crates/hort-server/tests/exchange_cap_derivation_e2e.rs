@@ -352,6 +352,7 @@ async fn drive_chain(
         jobs.clone() as Arc<dyn JobsRepository>,
         rbac.clone(),
         virtual_resolution,
+        hort_formats::compiled_in_format_handlers(),
     );
 
     let outcome = prefetch_uc

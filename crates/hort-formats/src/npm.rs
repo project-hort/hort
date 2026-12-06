@@ -3,7 +3,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     require_https_metadata_url, DependencySpec, FormatHandler, MetadataStrategy,
-    MetadataUrlSubject, VersionDiscovery,
+    MetadataUrlSubject, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
@@ -24,6 +24,10 @@ use crate::sbom_helpers::{build_subject_component, strip_version_constraint};
 pub mod index;
 // npm packument streaming projector (see ADR 0026).
 pub mod projection;
+// npm's version ordering (semver §11), reused by Cargo.
+mod version_ordering;
+
+pub use version_ordering::NpmSemverOrdering;
 
 /// npm format handler.
 ///
@@ -893,6 +897,11 @@ impl FormatHandler for NpmFormatHandler {
 /// VersionDiscovery extraction (issue #58). Preserved exactly, not
 /// filled in — closing that gap is out of scope (design §5).
 impl VersionDiscovery for NpmFormatHandler {
+    /// [`NpmSemverOrdering`] — semver §11 precedence.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &NpmSemverOrdering
+    }
+
     /// Extract the upstream-published version-string set from an npm
     /// packument body.
     ///
@@ -1761,6 +1770,22 @@ mod tests {
 
     fn handler() -> NpmFormatHandler {
         NpmFormatHandler
+    }
+
+    /// The ordering the handler answers is semver's: numeric, and the
+    /// only shipped comparator that reports a prerelease.
+    #[test]
+    fn version_discovery_orders_versions_by_semver() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("npm participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert!(ordering.is_prerelease("1.0.0-rc.1"));
     }
 
     // -- the identity the tarball declares ---------------------------------

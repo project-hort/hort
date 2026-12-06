@@ -101,7 +101,7 @@
 //!   assembled by `format!` or `concat!`, any code a macro generates.
 //! - **The vocabulary's own reach.** A format concept no anchor variant
 //!   names is invisible until it is declared by hand (`HashAlgorithm` and
-//!   the PEP 440 enums are), and a homonym removed from the vocabulary
+//!   `MavenVersionPayload` are), and a homonym removed from the vocabulary
 //!   hides every identifier it was the only format word of.
 //! - **Name-level variant matching.** Two enums of one name in scope would
 //!   be counted as one; [`every_correlated_enum_is_declared_once`] refuses
@@ -260,11 +260,6 @@ const CORRELATED: &[Correlated] = &[
         why: "an OCI manifest",
     },
     Correlated {
-        enumeration: "MavenItem",
-        variants: &["*"],
-        why: "Maven's version grammar",
-    },
-    Correlated {
         enumeration: "MavenVersionPayload",
         variants: &["*"],
         why: "Maven's index",
@@ -392,21 +387,6 @@ const CORRELATED: &[Correlated] = &[
         why: "protocol-native and upstream-published verification are per-format shapes",
     },
     Correlated {
-        enumeration: "Pep440PreKind",
-        variants: &["*"],
-        why: "PyPI's version grammar",
-    },
-    Correlated {
-        enumeration: "Pep440LocalSegment",
-        variants: &["*"],
-        why: "PyPI's version grammar",
-    },
-    Correlated {
-        enumeration: "PrereleaseIdent",
-        variants: &["*"],
-        why: "the semver prerelease grammar npm orders by",
-    },
-    Correlated {
         enumeration: "PrefetchTrigger",
         variants: &["OnDistTagMove"],
         why: "named for npm's dist-tags",
@@ -419,10 +399,21 @@ const CORRELATED: &[Correlated] = &[
 /// Two kinds. A **gate** known to live out there — a decision held below
 /// the format, which the census would classify if it could read the file.
 /// And a **relocated statement** — a per-format fact the census used to find
-/// in the core, now held by its owner outside the scope. A relocated
-/// statement is not a gate any more, but no scan reaches it either, and it
-/// is the only thing holding its invariant: its entry is what turns deleting
-/// it red. [`the_known_out_of_scope_gates_are_still_where_they_were`] fails
+/// in the core, now held by its owner outside the scope.
+///
+/// A relocated statement earns an entry only when **nothing else holds its
+/// invariant**. That is the test, and it is narrower than "the statement
+/// moved": the read-path proxy assertions below are listed because those five
+/// calls are the only thing between a mounted read path and a first-request
+/// panic, so deleting one has to turn something red. A statement that reached
+/// its owner and is held by the **type system** — a trait member with no
+/// default, which the compiler demands of every implementor — does not belong
+/// here. `VersionDiscovery::version_ordering` is the worked example: it left
+/// the core as a format-keyed mapping and arrived as a member each handler
+/// must answer, with a participation guard asserting each answer is its own
+/// protocol's. Listing it would put four entries in front of a reader who
+/// opened this list to learn which obligations are *unheld*, and dilute the
+/// answer. [`the_known_out_of_scope_gates_are_still_where_they_were`] fails
 /// when either kind moves, so the list cannot silently describe code that is
 /// gone.
 const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
@@ -663,47 +654,6 @@ const INVENTORY: &[Decision] = &[
         hort-config/src/repository.rs
             VIRTUAL_SERVE_SUPPORTED_FORMATS: RepositoryFormat::{Cargo Gradle Maven Npm Pypi}
             validate_virtual_type_shape: RepositoryFormat::Other
-        "#,
-    },
-    Decision {
-        id: "version-ordering",
-        fact: "How each format orders its versions.",
-        owner: "The format's own version grammar (semver, PEP 440, Maven's ComparableVersion).",
-        disposition: Remedy(
-            "The ordering trait moves into the domain and each implementation \
-                             moves beside its format handler.",
-        ),
-        sites: r#"
-        hort-app/src/use_cases/index_serve_filter.rs
-            CargoSemverOrdering: type
-            MAVEN_QUALIFIERS: "lit:" lit:{alpha beta milestone rc snapshot sp}
-            MavenItem: type
-            MavenItem::compare: MavenItem::{Int List Str}
-            MavenItem::int_compare: MavenItem::{Int List Str} lit:0
-            MavenItem::is_null: MavenItem::{Int List Str} lit:0
-            MavenItem::list_compare: MavenItem::{Int List Str}
-            MavenItem::parse: MavenItem::List
-            MavenItem::str_compare: MavenItem::{Int List Str}
-            MavenVersionOrdering: type
-            NpmSemverOrdering: type
-            ParsedNpmVersion: type
-            ParsedNpmVersion::cmp: PrereleaseIdent::{Alphanumeric Numeric}
-            ParsedNpmVersion::parse: PrereleaseIdent::{Alphanumeric Numeric}
-            ParsedPep440Version::parse: Pep440LocalSegment::{Alphanumeric Numeric}
-            maven_comparable_qualifier: fn const:MAVEN_QUALIFIERS
-            maven_compare_qualifiers: fn
-            maven_int_cmp: fn
-            maven_list_vs_list: fn
-            maven_normalize: fn MavenItem::List
-            maven_parse_item: fn MavenItem::Int
-            maven_parse_version: fn MavenItem::{Int List}
-            maven_release_version_index: fn
-            maven_string_item: fn MavenItem::Str
-            maven_string_value: fn lit:{a b cr final ga m release}
-            maven_strip_leading_zeros: fn
-            ordering_for_format: RepositoryFormat::{Cargo Maven Npm Pypi}
-            pep440_pop_pre: Pep440PreKind::{Alpha Beta Rc}
-            pep440_postpredev_key: Pep440PreKind::{Alpha Beta Rc}
         "#,
     },
     Decision {
@@ -1238,7 +1188,7 @@ const INVENTORY: &[Decision] = &[
                 member:extract_dependency_specs member:extract_upstream_versions
                 member:path_carries_dependency_specs member:resolve_download_url_from_metadata
                 member:resolve_range_max member:upstream_metadata_accept
-                member:upstream_metadata_path
+                member:upstream_metadata_path member:version_ordering
         "#,
     },
     Decision {

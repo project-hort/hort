@@ -170,7 +170,7 @@ use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::{PrefetchTrigger, Repository};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::artifact_repository::ArtifactRepository;
-use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::format_handler::{FormatHandler, VersionOrdering};
 use hort_domain::ports::jobs_repository::{JobsRepository, PrefetchEnqueueRow, TriggerSource};
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMappingRepository;
@@ -179,7 +179,6 @@ use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::task_tier::queue_priority;
 
-use crate::use_cases::index_serve_filter::{ordering_for_handler, VersionOrdering};
 use crate::use_cases::prefetch_use_case::PrefetchUseCase;
 
 // ---------------------------------------------------------------------------
@@ -562,10 +561,11 @@ impl TaskHandler for PrefetchTickHandler {
                 // Pre-flight: the format must participate in the
                 // VersionDiscovery capability group. This is also the
                 // gate gitops apply keys on when it accepts
-                // `prefetchPolicy.triggers: [scheduled]`, so a format
-                // that passes here and then fails to resolve a
-                // comparator below is a broken promise to the operator,
-                // not a routine skip. `vd` (`&dyn VersionDiscovery`) is
+                // `prefetchPolicy.triggers: [scheduled]`, and the group
+                // carries the comparator the planner below needs
+                // (`version_ordering` has no default), so passing here
+                // is the whole promise to the operator. `vd`
+                // (`&dyn VersionDiscovery`) is
                 // `Send + Sync` (a supertrait bound on the trait
                 // itself), so holding it across this iteration's
                 // `.await` points does not taint the enclosing
@@ -761,37 +761,11 @@ impl TaskHandler for PrefetchTickHandler {
                         }
                     };
 
-                    // Resolve the comparator of the protocol the handler
-                    // speaks — for a repository declared with an alias,
-                    // its protocol's, since that is whose versions these
-                    // are. The pre-flight above already established that
-                    // this handler participates in the VersionDiscovery
-                    // capability group, and participation-implies-ordering
-                    // is a structural invariant a DB-free guard test
-                    // enforces across every `RepositoryFormat` variant —
-                    // so `None` here is a programming error (the two
-                    // halves were changed apart), not a routine skip.
-                    // Every scheduled prefetch on this repository is
-                    // silently doing nothing when that happens, which is
-                    // exactly the "policy accepted at apply, inert at
-                    // runtime" failure the pairing exists to prevent: say
-                    // so at ERROR and tick a counter an operator can
-                    // alert on.
-                    let Some(ordering) = ordering_for_handler(handler.as_ref()) else {
-                        tracing::error!(
-                            repository = %repo.key,
-                            format = ?repo.format,
-                            package = %package,
-                            "prefetch-tick: format declares VersionDiscovery but resolves no \
-                             VersionOrdering — scheduled prefetch is inert for this repository; \
-                             the canonical format-to-ordering mapping is missing this format",
-                        );
-                        crate::metrics::emit_prefetch_ordering_missing(
-                            &repo.key,
-                            &repo.format.to_string(),
-                        );
-                        continue;
-                    };
+                    // The comparator of the protocol the handler speaks —
+                    // for a repository declared with an alias, its
+                    // protocol's, since the registry resolves the alias to
+                    // that handler and these are its versions.
+                    let ordering = vd.version_ordering();
                     let planned: Vec<String> = run_planner_sync(
                         self.prefetch.as_ref(),
                         repo,
@@ -929,18 +903,17 @@ impl TaskHandler for PrefetchTickHandler {
 /// Synchronous planner invocation, extracted from the `for package`
 /// loop so the pure planning step reads as one call.
 ///
-/// `ordering` is `Send + Sync` (every ordering is a zero-sized unit
-/// struct), so the caller may hold it across the `.await` points that
-/// follow without tainting the enclosing `Pin<Box<dyn Future + Send>>` —
-/// the scoped-block dance an earlier `&dyn VersionOrdering` signature
-/// forced is no longer needed.
+/// `ordering` is borrowed from the handler (`VersionDiscovery::
+/// version_ordering`) and is `Send + Sync`, so the caller may hold it
+/// across the `.await` points that follow without tainting the
+/// enclosing `Pin<Box<dyn Future + Send>>`.
 fn run_planner_sync(
     prefetch: &PrefetchUseCase,
     repo: &Repository,
     package: &str,
     upstream_versions: &[String],
     held_status: &[(String, QuarantineStatus)],
-    ordering: &'static (dyn VersionOrdering + Send + Sync),
+    ordering: &(dyn VersionOrdering + Send + Sync),
 ) -> Vec<String> {
     let upstream_refs: Vec<&str> = upstream_versions.iter().map(String::as_str).collect();
     let plan = prefetch.plan(
@@ -986,7 +959,8 @@ mod tests {
     use hort_domain::types::Page;
 
     use crate::use_cases::test_support::{
-        MockJobsRepository, MockRepositoryUpstreamMappingRepository, MockUpstreamProxy,
+        DottedNumericOrdering, MockJobsRepository, MockRepositoryUpstreamMappingRepository,
+        MockUpstreamProxy,
     };
 
     // ---------- helpers ---------------------------------------------------
@@ -1158,14 +1132,15 @@ mod tests {
     /// The tick doubles' dependency-document predicate, exercised
     /// where it is declared — see the stance on `NpmHandlerForTests`
     /// below. The scheduled tick plans versions from an upstream
-    /// document and never reads this member.
+    /// document and never reads this member. Every double also answers
+    /// the application-layer [`DottedNumericOrdering`], which the
+    /// planning tests below read through the handler.
     #[test]
     fn tick_doubles_admit_every_path() {
         let doubles: Vec<Box<dyn FormatHandler>> = vec![
             Box::new(NpmHandlerForTests),
             Box::new(PypiHandlerForTests),
             Box::new(MavenHandlerForTests),
-            Box::new(OrderinglessParticipantHandler),
             Box::new(AlwaysFailingParserHandler),
         ];
         for d in doubles {
@@ -1173,6 +1148,10 @@ mod tests {
                 .version_discovery()
                 .expect("every tick double declares the group");
             assert!(vd.path_carries_dependency_specs("whatever/it/is-1.0.0.bin"));
+            assert_eq!(
+                vd.version_ordering().compare("1.10.0", "1.9.0"),
+                std::cmp::Ordering::Greater,
+            );
         }
     }
 
@@ -1245,6 +1224,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1334,6 +1316,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1426,83 +1411,8 @@ mod tests {
                 "not supported by test double".into(),
             ))
         }
-    }
-
-    /// A `FormatHandler` registered under a format that participates in
-    /// `VersionDiscovery` here but resolves NO canonical
-    /// `VersionOrdering` — the pairing the `hort-formats` participation
-    /// guard forbids. Only a test can construct that state; it exists to
-    /// prove the runtime branch is loud rather than silent when it does
-    /// occur. Registered under `"helm"`, a format with no ordering.
-    struct OrderinglessParticipantHandler;
-    impl FormatHandler for OrderinglessParticipantHandler {
-        fn format_key(&self) -> &str {
-            "helm"
-        }
-        fn parse_download_path(
-            &self,
-            _path: &str,
-        ) -> DomainResult<hort_domain::types::ArtifactCoords> {
-            unimplemented!()
-        }
-        fn normalize_name(&self, name: &str) -> String {
-            name.to_string()
-        }
-        fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
-            Some(self)
-        }
-    }
-    impl VersionDiscovery for OrderinglessParticipantHandler {
-        fn path_carries_dependency_specs(&self, _path: &str) -> bool {
-            true
-        }
-        fn upstream_metadata_path(&self, package: &str) -> Option<String> {
-            Some(format!("/{package}"))
-        }
-        fn upstream_metadata_accept(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn extract_upstream_versions(
-            &self,
-            _body: &mut dyn std::io::Read,
-        ) -> DomainResult<Vec<String>> {
-            Ok(vec!["1.0.0".to_string()])
-        }
-        fn extract_dependency_specs(
-            &self,
-            _content: &mut dyn std::io::Read,
-        ) -> DomainResult<Vec<DependencySpec>> {
-            Ok(Vec::new())
-        }
-        fn resolve_range_max(
-            &self,
-            _range: &str,
-            _available: &[&str],
-        ) -> DomainResult<Option<String>> {
-            Ok(None)
-        }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
-            &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
-            Err(DomainError::Validation(
-                "not supported by test double".into(),
-            ))
-        }
-        fn resolve_download_url_from_metadata(
-            &self,
-            _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
-            Err(DomainError::Validation(
-                "not supported by test double".into(),
-            ))
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1578,6 +1488,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -2351,16 +2264,19 @@ mod tests {
     }
 
     // =====================================================================
-    // Maven: `triggers: [scheduled]` plans versions at run time, in
-    // MavenVersionOrdering order.
+    // Maven: `triggers: [scheduled]` plans versions at run time, in the
+    // order of the comparator the handler answers.
     //
     // The commit that made `MavenFormatHandler` declare VersionDiscovery
     // is the commit that made gitops apply ACCEPT `[scheduled]` on a
-    // Maven proxy; these tests are what make that acceptance honest.
+    // Maven proxy; these tests are what make that acceptance honest. The
+    // real Maven comparator's own ordering is pinned beside it in
+    // `hort-formats`; what these pin is that the tick plans through the
+    // handler's ordering rather than byte-lexically.
     // =====================================================================
 
     #[tokio::test]
-    async fn scheduled_tick_plans_maven_versions_in_maven_ordering_not_lexicographic() {
+    async fn scheduled_tick_plans_maven_versions_in_the_handler_s_ordering_not_lexicographic() {
         let r = repo_with(
             "maven-mirror",
             RepositoryFormat::Maven,
@@ -2372,9 +2288,9 @@ mod tests {
         //
         // Under a byte-lexical comparator "1.10.0" < "1.2.0", so BOTH
         // new versions would be filtered out as `not_newer` and nothing
-        // would be planned. Maven ordering compares the numeric tokens,
-        // so both clear the held-newest floor and 1.10.0 sorts above
-        // 1.9.0.
+        // would be planned. The handler's ordering compares the numeric
+        // tokens, so both clear the held-newest floor and 1.10.0 sorts
+        // above 1.9.0.
         let arts = Arc::new(
             MockArtRepo::new()
                 .with_names(repo_id, vec!["com.example:lib"])
@@ -2419,7 +2335,7 @@ mod tests {
         assert_eq!(
             versions,
             vec!["1.10.0", "1.9.0"],
-            "planner must sort descending by MavenVersionOrdering — 1.10.0 above 1.9.0; a \
+            "planner must sort descending by the handler's ordering — 1.10.0 above 1.9.0; a \
              lexicographic comparator would have planned nothing at all (both sorting below \
              the held 1.2.0)",
         );
@@ -2441,9 +2357,10 @@ mod tests {
 
     /// A `gradle` repository resolves the Maven handler — the registry
     /// registers it under `gradle` as well, the shape mirrored here — and
-    /// its versions are Maven versions, so the tick plans them in Maven
-    /// order. Keyed by the declared format there would be no comparator:
-    /// the policy gitops accepted for it would plan nothing.
+    /// its versions are Maven versions, so the tick plans them with the
+    /// ordering read off the handler resolved under `gradle`: the alias
+    /// needs no comparator of its own, because the comparator is the
+    /// handler's.
     #[tokio::test]
     async fn scheduled_tick_plans_a_gradle_repository_in_its_protocol_s_ordering() {
         let r = repo_with(
@@ -2491,93 +2408,6 @@ mod tests {
             .map(|r| r.params["version"].as_str().unwrap())
             .collect();
         assert_eq!(versions, vec!["1.10.0", "1.9.0"]);
-    }
-
-    /// The residual `ordering_for_format` → `None` branch, reachable
-    /// only when a format declares `VersionDiscovery` without a
-    /// canonical ordering — a pairing the `hort-formats` participation
-    /// guard rejects, so this state cannot exist in production and is
-    /// constructed here with a purpose-built handler double.
-    ///
-    /// The point of the test is that the branch is OBSERVED, not merely
-    /// annotated: silence is what let a Maven `[scheduled]` policy be
-    /// accepted at apply and do nothing at run time for a whole
-    /// development cycle, so the counter is the operator's signal.
-    #[test]
-    fn participant_without_an_ordering_ticks_the_ordering_missing_counter() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-
-        let r = repo_with(
-            "helm-mirror",
-            RepositoryFormat::Helm,
-            enabled_scheduled_policy(),
-        );
-        let repo_id = r.id;
-        let repos = Arc::new(MockRepoRepo::returning(vec![r]));
-        let arts = Arc::new(MockArtRepo::new().with_names(repo_id, vec!["nginx"]));
-        let proxy = Arc::new(MockUpstreamProxy::new());
-        proxy.insert_metadata("", "/nginx", b"ignored by the double".to_vec());
-        let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(mappings.upsert(catchall_mapping(repo_id)))
-            .expect("upsert");
-        let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-        handlers.insert(
-            "helm".to_string(),
-            Arc::new(OrderinglessParticipantHandler) as Arc<dyn FormatHandler>,
-        );
-        let jobs = Arc::new(MockJobsRepository::default());
-        let handler = make_handler_with_jobs(repos, arts, proxy, mappings, handlers, jobs.clone());
-
-        let outcome = metrics::with_local_recorder(&recorder, || {
-            rt.block_on(handler.run(&serde_json::Value::Null, make_context()))
-        })
-        .expect("Ok");
-
-        assert!(
-            jobs.prefetch_batch_calls().is_empty(),
-            "no ordering means no plan, so nothing may be enqueued",
-        );
-        match outcome {
-            TaskOutcome::Completed { result_summary } => {
-                assert_eq!(result_summary["prefetches_planned"], 0);
-                assert_eq!(result_summary["prefetches_enqueued"], 0);
-            }
-            other => panic!("expected Completed, got {other:?}"),
-        }
-
-        let snapshot = snapshotter.snapshot().into_vec();
-        let missing = snapshot
-            .iter()
-            .find(|(ck, _, _, _)| {
-                ck.kind() == MetricKind::Counter
-                    && ck.key().name() == "hort_prefetch_ordering_missing_total"
-            })
-            .expect(
-                "hort_prefetch_ordering_missing_total must fire — this branch used to be a \
-                 bare `continue` with no log line and no metric",
-            );
-        assert!(
-            missing
-                .0
-                .key()
-                .labels()
-                .any(|l| l.key() == "repository" && l.value() == "helm-mirror"),
-            "the counter must carry the repository whose policy is inert",
-        );
-        assert!(
-            missing
-                .0
-                .key()
-                .labels()
-                .any(|l| l.key() == "format" && l.value() == "helm"),
-            "the counter must carry the format whose ordering arm is missing",
-        );
-        match &missing.3 {
-            DebugValue::Counter(c) => assert_eq!(*c, 1),
-            other => panic!("expected counter, got {other:?}"),
-        }
     }
 
     // =====================================================================
@@ -3098,10 +2928,10 @@ mod tests {
         }
     }
 
-    // The format-to-ordering mapping itself is pinned where it lives
-    // (`index_serve_filter`), and the participation-implies-ordering
-    // parity is pinned by the `hort-formats` guard test. A third copy
-    // here is the duplication this handler stopped carrying.
+    // Each format's ordering is pinned beside its comparator in
+    // `hort-formats`, and which ordering each registered handler answers
+    // by the `hort-formats` participation guard. A third copy here is
+    // the duplication this handler stopped carrying.
 
     // =====================================================================
     // FormatHandler::upstream_metadata_path — per-format hot-path

@@ -271,17 +271,18 @@ decision index's *Maven Phase-2 prefetch* row records the closure).
 **Superseded.** "No Maven arm in `prefetch_tick` /
 `self_service_prefetch_use_case` `ordering_for_format`" and "no Maven branch
 in `hort-formats-upstream` dispatch" no longer describe the tree. The two
-duplicated `ordering_for_format` matches the first fact depended on were
-collapsed into the single canonical mapping,
-`hort_app::use_cases::index_serve_filter::ordering_for_format`, where Maven
-resolves `MavenVersionOrdering` exactly as npm resolves `NpmSemverOrdering`
-and cargo resolves `CargoSemverOrdering` — one more instance of an axis the
-other three formats already established, not a Maven-specific case. A
-format's participation is enforced structurally rather than left to the
-absence the old text relied on: the DB-free guard
-`hort-formats/tests/version_discovery_participation.rs` asserts that
-declaring the `VersionDiscovery` capability group and resolving an ordering
-here can never diverge. `hort-formats-upstream`'s dispatch table now
+duplicated `ordering_for_format` matches the first fact depended on are
+gone: each participating handler answers its own comparator through
+`VersionDiscovery::version_ordering`, the Maven handler
+`MavenVersionOrdering` exactly as npm's answers `NpmSemverOrdering` and
+Cargo's `CargoSemverOrdering` — one more instance of an axis the other
+three formats already established, not a Maven-specific case. A format's
+participation is enforced structurally rather than left to the absence the
+old text relied on: `version_ordering` has no default, so a handler cannot
+declare the `VersionDiscovery` capability group without a comparator, and
+the DB-free guard `hort-formats/tests/version_discovery_participation.rs`
+asserts that each handler's comparator is its own protocol's.
+`hort-formats-upstream`'s dispatch table now
 routes `"maven"` to that same capability group instead of rejecting with
 `UnsupportedFormat`.
 
@@ -290,8 +291,8 @@ that fact stands unchanged. And the hard-block itself **stands**: nothing
 above licenses a new Maven-shaped abstraction or a fresh `match format {
 Maven => … }` arm anywhere in shared dispatch. What changed is that Maven
 now participates *through the format-parametric abstractions the block
-always allowed* — the same canonical mapping, the same capability group,
-the same guard — on equal footing with npm, cargo and pypi. That is the
+always allowed* — the same capability group, the same ordering member, the
+same guard — on equal footing with npm, cargo and pypi. That is the
 hard-block working as designed, not the hard-block relaxing.
 
 **Open integrity item.** One branch strains the block today rather than
@@ -338,7 +339,8 @@ open item, not smoothed over: issue #235.
 - `crates/hort-formats/src/maven/` — `mod.rs` (handler + `classify_group_member`
   + `resolve_mutable_version`), `coords.rs` (path build/parse + validation),
   `snapshot.rs` (timestamped-filename grammar + resolution), `metadata.rs`
-  (`MavenMetadataXmlBuilder`).
+  (`MavenMetadataXmlBuilder`), `version_ordering.rs` (`MavenVersionOrdering`,
+  the ComparableVersion port).
 - `crates/hort-http-maven/` — `lib.rs` (routes + hosted PUT/GET + dispatch),
   `serve.rs` (metadata Source → Filter → Builder), `sidecar.rs` (on-demand
   checksum sidecars), `upstream_pull.rs` (verified pull-through, ADR 0033).
@@ -348,8 +350,6 @@ open item, not smoothed over: issue #235.
   aggregate (reused unchanged).
 - `crates/hort-app/src/use_cases/index_serve.rs` — `PerVersionPayload::Maven`
   / `MavenVersionPayload` / `MavenSnapshotArtifact`.
-- `crates/hort-app/src/use_cases/index_serve_filter.rs` —
-  `MavenVersionOrdering` (ComparableVersion port).
 - `crates/hort-app/src/metrics.rs` — `GroupMemberRole::Module`.
 - ADR 0005 (MultiFileArtifact capability group), ADR 0006 (mandatory upstream
   verification), ADR 0033 (SHA-1 transfer-verification floor).

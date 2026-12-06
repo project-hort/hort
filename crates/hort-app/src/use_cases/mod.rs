@@ -72,11 +72,10 @@ pub mod index_filters;
 // implementations would otherwise need a circular `hort-app →
 // hort-formats` edge. `hort-formats::index_serve` is a re-export façade.
 pub mod index_serve;
-// Quarantine-aware index-serve filter, the
-// format-agnostic core (`filter_served_versions`) + the npm reference
-// `VersionOrdering` implementation (`NpmSemverOrdering`). Reused
-// unchanged for PyPI / Cargo / Maven with their respective
-// `VersionOrdering` implementations.
+// Quarantine-aware index-serve filter, the format-agnostic core
+// (`filter_served_versions`). Each format passes its own
+// `VersionOrdering`; the comparators sit beside their handlers in
+// `hort-formats`.
 pub mod index_serve_filter;
 pub mod ingest_use_case;
 // "Do any of hort's own manifests make this blob a layer of a composed

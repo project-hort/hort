@@ -65,7 +65,7 @@ use chrono::Utc;
 
 use hort_app::error::AppError;
 use hort_app::pull_dedup::{DedupKey, PullDedup};
-use hort_app::use_cases::index_serve_filter::Pep440Ordering;
+use hort_formats::pypi::Pep440Ordering;
 // Prefetch trigger planner. Called from `ProxyPypiSource::fetch` after
 // the raw-body fetch; the use case emits the planning metrics and
 // returns the version list this site then spawns per-version

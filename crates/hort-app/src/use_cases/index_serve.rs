@@ -25,9 +25,10 @@
 //!
 //! - keeps the filter implementations on the same side of the
 //!   dep-graph as the trait they implement (no circular dep);
-//! - mirrors the existing [`VersionOrdering`] re-export shape from
-//!   [`crate::use_cases::index_serve_filter`] (defined in `hort-app`,
-//!   re-exported from `hort-formats::index_serve`);
+//! - re-exports [`VersionOrdering`] (defined in `hort-domain`'s format
+//!   port, re-exported here and again from `hort-formats::index_serve`)
+//!   so the filters and builders reach the ordering through the same
+//!   import path as the rest of the spine;
 //! - gives format-crate consumers a single import path
 //!   (`use hort_formats::index_serve::{…}`);
 //! - matches the existing precedent —
@@ -43,7 +44,7 @@ use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::{IndexMode, RepositoryType};
 use hort_domain::types::ContentHash;
 
-pub use crate::use_cases::index_serve_filter::VersionOrdering;
+pub use hort_domain::ports::format_handler::VersionOrdering;
 
 /// One version's worth of data feeding the index-construction
 /// pipeline.

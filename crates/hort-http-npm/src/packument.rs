@@ -85,7 +85,7 @@ use chrono::Utc;
 
 use hort_app::error::AppError;
 use hort_app::pull_dedup::{DedupKey, PullDedup};
-use hort_app::use_cases::index_serve_filter::NpmSemverOrdering;
+use hort_formats::npm::NpmSemverOrdering;
 // Prefetch trigger planner — called from the proxy source after the
 // raw-body fetch (`ProxyNpmSource::fetch`); the use case emits the
 // planning metrics and returns the version list this site then spawns

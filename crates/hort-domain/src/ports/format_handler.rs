@@ -206,6 +206,45 @@ pub fn split_metadata_files_per_version(total: usize) -> (usize, usize) {
     (admitted, total - admitted)
 }
 
+/// How a format orders its own version strings: semver for npm and Cargo,
+/// PEP 440 for PyPI, Maven's `ComparableVersion` for Maven.
+///
+/// **Ordering only**, not range satisfaction. Picking "the newest served
+/// version" and planning a prefetch newest-first need a comparator and
+/// nothing more; satisfying a declared range is
+/// [`VersionDiscovery::resolve_range_max`], a separate member with its own
+/// grammar.
+///
+/// The trait is here and the implementations are not: each format's
+/// comparator lives beside its handler, which hands it out through
+/// [`VersionDiscovery::version_ordering`]. A comparator is the format's own
+/// grammar, so the format is the component that can be wrong about it.
+pub trait VersionOrdering {
+    /// Compare two version strings. Returns `Ordering::Less` if `a < b`,
+    /// `Equal` if `a == b`, `Greater` if `a > b`. Inputs are unvalidated
+    /// (whatever the upstream document supplied) — implementations
+    /// should *never* panic on malformed input. A consistent ordering
+    /// over the full string domain is the contract; semantic
+    /// reasonableness for well-formed versions is the goal.
+    fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering;
+
+    /// True iff `version` is a pre-release under this format's version
+    /// scheme (e.g. npm/semver `1.2.3-rc.1`; build metadata alone,
+    /// `1.2.3+build.5`, is NOT a pre-release). Used to keep a
+    /// pre-release from winning a served-set "latest" resolution while
+    /// any release is present.
+    ///
+    /// Default `false`: a format without pre-release semantics (or
+    /// whose ordering hasn't opted in) treats every version as a
+    /// release, so `latest` resolution is unaffected — the safe
+    /// default is "no filtering", matching pre-existing behavior for
+    /// every ordering except the one that overrides this.
+    fn is_prerelease(&self, version: &str) -> bool {
+        let _ = version;
+        false
+    }
+}
+
 /// Discovering a format's upstream-published versions and resolving their
 /// download URLs — the **VersionDiscovery** capability group (ADR 0005).
 ///
@@ -230,7 +269,7 @@ pub fn split_metadata_files_per_version(total: usize) -> (usize, usize) {
 /// framing changes, since there is no longer a trait-level default to
 /// inherit.
 ///
-/// One member is newer than the extraction:
+/// Two members are newer than the extraction:
 /// [`path_carries_dependency_specs`](VersionDiscovery::path_carries_dependency_specs)
 /// was added here, beside the extractor it gates, and the no-default
 /// rule above is why it is here rather than on [`FormatHandler`]. On
@@ -241,6 +280,9 @@ pub fn split_metadata_files_per_version(total: usize) -> (usize, usize) {
 /// "no" silently un-warms a format that does participate. Here the
 /// group's four implementors each answer in their own body and the
 /// compiler reaches every one of them.
+/// [`version_ordering`](VersionDiscovery::version_ordering) followed for
+/// the same reason: a participant that could not order the versions it
+/// discovers would be one whose accepted prefetch policy plans nothing.
 pub trait VersionDiscovery: Send + Sync {
     /// Extract the set of upstream-published version identifiers from a
     /// just-fetched upstream metadata body.
@@ -282,6 +324,28 @@ pub trait VersionDiscovery: Send + Sync {
     /// prevents a stray override from "discovering versions" via an inert
     /// path while the hot-path serve-site is still a no-op.
     fn extract_upstream_versions(&self, body: &mut dyn std::io::Read) -> DomainResult<Vec<String>>;
+
+    /// The comparator this format orders its versions with — the versions
+    /// [`extract_upstream_versions`](Self::extract_upstream_versions)
+    /// discovers, and the ones a repository holds.
+    ///
+    /// **No default, and no `Option`.** Declaring this group is what makes
+    /// gitops apply accept `prefetchPolicy.triggers: [scheduled]` for the
+    /// format, and the scheduled tick and the self-service endpoint cannot
+    /// plan a single version without a comparator. A participant that
+    /// answered "no ordering" would be a policy accepted at apply and
+    /// inert at runtime (ADR 0015), so the answer is required wherever the
+    /// group is implemented.
+    ///
+    /// A repository declared with an alias resolves its protocol's handler
+    /// ([`FormatHandler::alias_formats`]), so its versions are ordered by
+    /// that handler's answer here: a `gradle` repository's by Maven's.
+    ///
+    /// Borrowed from `&self` rather than `'static`, so a handler may hold
+    /// a configured ordering instead of a unit struct. `Send + Sync`
+    /// because callers hold the reference across `.await` points inside a
+    /// `Send` future.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync);
 
     /// Return the format-native
     /// path for fetching the version-AGNOSTIC metadata-index document
@@ -2213,6 +2277,24 @@ mod tests {
         // returning `Some` here would silently opt every non-
         // participating handler into the whole capability group.
         assert!(DefaultsOnlyHandler.version_discovery().is_none());
+    }
+
+    /// An ordering that does not override `is_prerelease` treats every
+    /// version as a release: the default withholds nothing from a
+    /// served-set "latest".
+    #[test]
+    fn version_ordering_default_is_prerelease_is_false() {
+        struct NoOverrideOrdering;
+        impl VersionOrdering for NoOverrideOrdering {
+            fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+                a.cmp(b)
+            }
+        }
+        assert!(!NoOverrideOrdering.is_prerelease("1.2.3-rc.1"));
+        assert_eq!(
+            NoOverrideOrdering.compare("a", "b"),
+            std::cmp::Ordering::Less
+        );
     }
 
     /// A handler that does not compose inherits `None`, and with it no

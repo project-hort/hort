@@ -97,7 +97,7 @@ use std::collections::HashMap;
 use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::{PrefetchTrigger, Repository};
 
-use crate::use_cases::index_serve_filter::VersionOrdering;
+use hort_domain::ports::format_handler::VersionOrdering;
 
 /// Outcome of [`PrefetchUseCase::plan`].
 ///
@@ -207,9 +207,9 @@ impl PrefetchUseCase {
     ///   format-crate tests cheap (a mock that returns the seeded
     ///   list) and `hort-app` tests cheap (call `plan` directly with
     ///   inline data).
-    /// - `ordering` — per-format version ordering
-    ///   ([`crate::use_cases::index_serve_filter::NpmSemverOrdering`] /
-    ///   `CargoSemverOrdering` / `Pep440Ordering`).
+    /// - `ordering` — per-format version ordering, the one the format's
+    ///   handler answers through
+    ///   [`VersionDiscovery::version_ordering`](hort_domain::ports::format_handler::VersionDiscovery::version_ordering).
     ///
     /// Returns a [`PrefetchPlan`] — empty on every early-exit path so
     /// the caller's iterate-and-spawn loop is a no-op.
@@ -408,7 +408,7 @@ mod tests {
     use metrics_util::MetricKind;
     use uuid::Uuid;
 
-    use crate::use_cases::index_serve_filter::NpmSemverOrdering;
+    use crate::use_cases::test_support::DottedNumericOrdering;
 
     fn repo_with_policy(key: &str, policy: PrefetchPolicy) -> Repository {
         Repository {
@@ -465,7 +465,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0", "1.1.0"],
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
 
@@ -513,7 +513,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0", "1.1.0"],
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert!(plan.is_empty());
@@ -556,7 +556,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0", "1.1.0", "2.0.0"],
                 &[("1.0.0".to_string(), QuarantineStatus::Released)],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert!(plan.is_empty());
@@ -590,13 +590,13 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0", "1.1.0", "1.2.0"],
                 &[("1.0.0".to_string(), QuarantineStatus::Released)],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert_eq!(
             plan.versions,
             vec!["1.2.0".to_string(), "1.1.0".to_string()],
-            "newest-first per semver ordering"
+            "newest-first per the supplied ordering"
         );
 
         let snapshot = snapshotter.snapshot().into_vec();
@@ -660,7 +660,7 @@ mod tests {
                 // Upstream advertises five new versions; Hort has none.
                 &["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"],
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert_eq!(
@@ -712,7 +712,7 @@ mod tests {
                 // 0.9.0 < newest held (1.0.0); 1.1.0 > newest held.
                 &["0.9.0", "1.1.0"],
                 &[("1.0.0".to_string(), QuarantineStatus::Released)],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert_eq!(plan.versions, vec!["1.1.0".to_string()]);
@@ -756,7 +756,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0"],
                 &[("1.0.0".to_string(), QuarantineStatus::Released)],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert!(plan.is_empty(), "no new versions → empty plan");
@@ -804,7 +804,7 @@ mod tests {
                     PrefetchTrigger::OnDistTagMove,
                     &["1.0.0"],
                     &[("1.0.0".to_string(), status)],
-                    &NpmSemverOrdering,
+                    &DottedNumericOrdering,
                 );
             });
             let snapshot = snapshotter.snapshot().into_vec();
@@ -840,7 +840,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["1.0.0", "1.0.0", "1.0.0"],
                 &[("1.0.0".to_string(), QuarantineStatus::Released)],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             );
         });
 
@@ -879,7 +879,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &["2.0.0"],
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert_eq!(plan.versions, vec!["2.0.0".to_string()]);
@@ -915,7 +915,7 @@ mod tests {
                 PrefetchTrigger::OnDistTagMove,
                 &[],
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
             )
         });
         assert!(plan.is_empty());

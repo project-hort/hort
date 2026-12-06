@@ -696,7 +696,7 @@ handler gets; "Override when" is the trigger.
 
 ### Dependency extraction / prefetch (transitive cascade) — the `VersionDiscovery` trait
 
-These eight members back the scheduled/transitive prefetch cascade, but
+These ten members back the scheduled/transitive prefetch cascade, but
 **they do not live on `FormatHandler` any more** (issue #58). They were
 split into a separate `pub trait VersionDiscovery` with **no default method
 bodies** — every member is required for any format that participates at
@@ -708,13 +708,13 @@ fn version_discovery(&self) -> Option<&dyn VersionDiscovery> { None }
 
 A format either implements the whole group (returns `Some(self)` from the
 accessor, after a separate `impl VersionDiscovery for …FormatHandler`
-block) or inherits `None` and never reaches any of the eight methods —
+block) or inherits `None` and never reaches any of the ten methods —
 there is no per-method opt-in and no `capabilities() -> &[Group]` flag (a
-flag can disagree with reality; the accessor can't). **npm, Cargo, and
-PyPI are the shipped instances**, each implementing a strict subset of the
-eight (cargo 6, npm 5, pypi 5 — the rest return the same inert value the
-old `FormatHandler`-level defaults supplied). **OCI, Maven, and Helm do not
-implement the trait at all** and inherit the accessor's `None`. See ADR
+flag can disagree with reality; the accessor can't). **npm, Cargo, PyPI
+and Maven are the shipped instances**; a member a format has no use for
+answers an inert value (`None`, an empty list, or an `Err`) rather than
+being left out. **OCI and Helm do not implement the trait at all** and
+inherit the accessor's `None`. See ADR
 0005's "Realisation note (VersionDiscovery — shipped, issue #58)" for the
 full rationale, including why `resolve_mutable_version` (Maven SNAPSHOT
 resolution) belongs to `MultiFileArtifact`, not this trait, despite living
@@ -731,6 +731,7 @@ in the same "dependency extraction" mental bucket.
 | `download_config_path(&self) -> Option<String>` | the leaf prefetch must fetch a registry config doc to learn its download URL (cargo `/config.json`, whose `dl` field is authoritative). Pairs with `compose_download_url_from_config`. |
 | `compose_download_url_from_config(&self, config_body, package, version, cksum_hex) -> DomainResult<String>` | the format composes its download URL from the config doc (cargo: parse `dl` + substitute the spec placeholders). Reached only when `download_config_path` returns `Some`. |
 | `resolve_download_url_from_metadata(&self, body: &mut dyn Read, coords) -> DomainResult<String>` | the AUTHORITATIVE download URL lives in the already-fetched upstream metadata (npm `versions[ver].dist.tarball`). **Streaming** (ADR 0026); rejects non-`https`. PyPI fans out per-distribution from the per-version JSON instead; cargo uses the config-doc pair above. |
+| `version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync)` | **always** — the comparator the scheduled prefetch tick plans newest-first with and the self-service endpoint picks "latest" with. Implement `hort_domain::ports::format_handler::VersionOrdering` beside the handler (`crates/hort-formats/src/<format>/version_ordering.rs`; Cargo reuses npm's): ordering only, not range satisfaction, and total on every input — a malformed upstream version string must degrade, never panic. Borrowed from `&self`, so a handler can hold a configured ordering. An alias key resolves its protocol's handler, so it orders with that protocol's comparator and needs none of its own. `crates/hort-formats/tests/version_discovery_participation.rs` probes each handler's answer. |
 
 If your new format doesn't implement `VersionDiscovery` at all, leave
 `version_discovery()` at its default (`None`) — do not add per-method

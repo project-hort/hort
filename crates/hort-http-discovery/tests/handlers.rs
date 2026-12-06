@@ -72,6 +72,7 @@ fn ctx_with_rbac(rbac: RbacEvaluator) -> (Arc<AppContext>, MockPorts) {
         mocks.jobs.clone(),
         rbac_arc.clone(),
         base_ctx.virtual_resolution_use_case.clone(),
+        hort_app::use_cases::test_support::participating_stub_registry(),
     ));
     let ctx = with_discovery_use_cases(&base_ctx, discovery, self_service);
     (ctx, mocks)
