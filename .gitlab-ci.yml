@@ -223,7 +223,7 @@ workflow:
 # skipped" via a second copy of the path list.
 docs-only:ok:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   script:
     - "true"
@@ -967,7 +967,7 @@ test:integration:
 # failure — hence allow_failure: true on both, unconditionally.
 prefetch:warm:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   allow_failure: true
   rules:
@@ -1065,7 +1065,7 @@ prefetch:warm:
 # prefetch:warm.
 prefetch:warm:internal:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.25
   # The internal instance presents an internal-PKI certificate, so this job
   # needs the platform CA — which only the `platform` runner mounts (at the
   # path PLATFORM_CA_PATH names). Untagged jobs are dispatched to whichever
@@ -1471,7 +1471,7 @@ base-images:preflight:
 # gate.
 prefetch:verify:
   stage: test
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   allow_failure: true
   rules:
@@ -1896,7 +1896,7 @@ quality:sonar-findings:
   stage: quality
   tags:
     - platform
-  image: alpine:3.24
+  image: alpine:3.25
   allow_failure: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -1929,7 +1929,7 @@ quality:sonar-findings:
 # awk/sed.
 quality:chart-and-rust-pin-sync:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -1948,7 +1948,7 @@ quality:chart-and-rust-pin-sync:
 # no needs:) — same weight class as the pin-sync gate above.
 quality:g1-attestation-gate:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -1964,7 +1964,7 @@ quality:g1-attestation-gate:
 # no needs:) — same weight class as the pin-sync + g1 gates above.
 quality:pipe-grep-q-guard:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -1975,7 +1975,7 @@ quality:pipe-grep-q-guard:
 # Exercise the release preflight resolver against local registry-rule fixtures.
 quality:base-image-preflight-test:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -1990,7 +1990,7 @@ quality:base-image-preflight-test:
 # corpus, no allow-list, with a mutation check — see the script's header.
 quality:image-scan-gate-guard:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -2001,7 +2001,7 @@ quality:image-scan-gate-guard:
 # Keep the shell-guard runner's inventory and result semantics under test.
 quality:shell-guard-runner-test:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
@@ -2059,7 +2059,7 @@ quality:fail2ban-regex-test:
 # against the helper — no compose, no DB, no live stack.
 quality:capture-match-test:
   stage: quality
-  image: alpine:3.24
+  image: alpine:3.25
   needs: []
   <<: *rules-code-changed
   before_script:
