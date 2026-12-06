@@ -2495,6 +2495,25 @@ mod tests {
         );
     }
 
+    /// At the adapter boundary: the layer a `useradd` step produces, whose
+    /// zero-filled accounting files put its compression ratio far past the
+    /// ratio cap while its whole expansion is a few hundred kilobytes. Such
+    /// a layer used to answer `UnusableArchive`, which gates whatever the
+    /// row's role, so it and every image binding it were held with nothing
+    /// ever examined; what the test pins is that it reaches a scan.
+    #[tokio::test]
+    async fn a_small_oci_layer_of_zero_filled_files_extracts_instead_of_holding() {
+        let c = coords("library/app", None, "blobs/sha256:aa");
+        let bytes = crate::extract::fixtures::useradd_layer_gzip_tar(1000);
+        let m = materialise_kind(ArtifactKind::OciBlob, &c, bytes)
+            .await
+            .expect("materialise");
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
+        assert!(ws.dir().join("etc/passwd").is_file());
+        assert!(ws.dir().join("var/log/lastlog").is_file());
+    }
+
     /// The raw payload is never a scan target: it is written beside the
     /// directory Trivy is pointed at, and removed once extracted.
     #[tokio::test]
@@ -2933,6 +2952,7 @@ mod tests {
             ExtractError::CompressionRatioCap {
                 limit: 100,
                 compressed: 7,
+                floor: 4096,
             },
             ExtractError::EntryCap { cap: 1 },
             ExtractError::UncontainedPath {

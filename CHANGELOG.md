@@ -49,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reaches, not on the worker — where, on Helm, it deleted nothing — and fails
   when it cannot see that replica's staging directory. Uploads staged before
   the upgrade cannot be resumed; delete their files by hand (#470).
+- A small archive that compresses unusually well — typically a `useradd`
+  layer, whose zero-filled login records compress to almost nothing — is no
+  longer refused for its compression ratio and held `scan_indeterminate` with
+  every image binding it; the ratio now applies only past 256 MiB written. A
+  layer already held that way stays held until rescanned: `hort-cli admin
+  rescan <artifact-id>`, or `cron-rescan-tick` once its rescan interval has
+  elapsed — scheduled by default by the Ansible role, off by default in the Helm
+  chart (#474).
 
 ### Security
 
