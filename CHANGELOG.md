@@ -46,6 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not `oci` now returns a validation error, as every other push already did;
   declare the repository with the format whose protocol serves it (#472).
 
+### Security
+
+- A Python sdist is now scanned for the dependencies it declares as well as its
+  egg metadata, and a Java archive, wheel, npm tarball or sdist in which no
+  analyzer recognises anything is now held `scan_indeterminate` instead of
+  released. Artifacts already released that way stay released: rescan them
+  (`hort-cli admin rescan <artifact-id>`, or a `rescanIntervalHours` sweep) so
+  their scan policy judges the vulnerabilities now reachable, and `hort-cli
+  curation block artifact` any whose rescan still finds nothing to analyse (#471).
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed

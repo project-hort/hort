@@ -354,6 +354,20 @@ pub enum NoAnalyzerCause {
     RootfsLinksSkipped,
     /// A filesystem scan returned no analysed targets.
     FsEmptyReport,
+    /// A root filesystem walk over a tree materialised whole returned no
+    /// analysed targets.
+    ///
+    /// Not "the tree has no package surface": a root filesystem target
+    /// runs the post-build analyzers, and a pre-build declaration beside
+    /// them is read only under the filesystem target, so the same bytes
+    /// can carry findings this walk could not see. Nor does the OS-package
+    /// analyzer run over a package database with no OS marker beside it.
+    RootfsEmptyReport,
+    /// Every target of a layout read under several targets returned no
+    /// analysed targets. Kept apart from one target's own cause because
+    /// it is a different statement: when only some targets abstain, the
+    /// others' verdict is the backend's, and no abstention is reported.
+    AllTargetsAbstained,
     /// No backend abstention was available after a composition was assembled.
     EmptyCompositionAbstentions,
 }
@@ -415,23 +429,16 @@ pub enum NoAnalyzerCause {
 pub enum NotAnalysable {
     /// The artifact carries no package surface for this backend to look
     /// at — an OCI manifest or image config, or a payload no format
-    /// handler claims. No scanner invocation was attempted. The same
-    /// arm also covers a `rootfs`-mode invocation that *was* attempted
-    /// and reported an empty result: Trivy's `rootfs` target runs every
-    /// OS-package, language and binary analyzer over the whole
-    /// materialised tree, so an empty report there is those analyzers
-    /// agreeing the tree has no package surface at all — a completed
-    /// fact about the artifact, not an unassessed pairing.
+    /// handler claims. No scanner invocation was attempted.
     ///
-    /// **Both halves of that are load-bearing, and the second one is
-    /// the adapter's to establish.** "No package surface" has to be a
-    /// positive finding about the bytes, never the residue of a sniffer
-    /// that failed to place them; and "over the whole materialised
-    /// tree" has to be true of the tree the analyzers actually walked,
-    /// which it is not when entries were skipped on the way in (a link
-    /// entry is never materialised, and Trivy selects analyzers by
-    /// path). Where either does not hold, the empty report is an
-    /// expected surface left unassessed and belongs on a gating arm.
+    /// "No package surface" has to be a positive finding about the
+    /// bytes, never the residue of a sniffer that failed to place them.
+    /// And it is never what one target's empty report says about a tree
+    /// that target walked: a target runs only its own analyzer set, so
+    /// its empty report is an absence of analysis, which is
+    /// [`Self::NoAnalyzerMatched`] — a `rootfs` walk over a source
+    /// distribution reads none of the declarations an `fs` walk finds
+    /// advisories in.
     ///
     /// An `image`-mode invocation that reported an empty result is the
     /// same statement about the composition, and its second half costs
@@ -500,7 +507,9 @@ pub enum NotAnalysable {
     UnsupportedContainer,
     /// An expected surface went unassessed. The cause distinguishes an
     /// inert effective backend/format pairing, an incomplete root
-    /// filesystem walk, an empty filesystem report, and an assembled
+    /// filesystem walk, an empty filesystem report, an empty root
+    /// filesystem report over a tree walked whole, every target of a
+    /// several-target layout reporting nothing, and an assembled
     /// composition with no backend abstention to explain its absence.
     /// None is an analysed and clean verdict.
     ///
@@ -649,6 +658,12 @@ impl NotAnalysable {
             }
             Self::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport) => {
                 "no_analyzer_matched_fs_empty_report"
+            }
+            Self::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport) => {
+                "no_analyzer_matched_rootfs_empty_report"
+            }
+            Self::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained) => {
+                "no_analyzer_matched_all_targets_abstained"
             }
             Self::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions) => {
                 "no_analyzer_matched_empty_composition_abstentions"
@@ -1057,10 +1072,12 @@ mod tests {
 
     /// Every arm, so a new one has to be added here before the
     /// assertions below can be read as covering the enum.
-    const EVERY_CAUSE: [NoAnalyzerCause; 4] = [
+    const EVERY_CAUSE: [NoAnalyzerCause; 6] = [
         NoAnalyzerCause::InertPairing,
         NoAnalyzerCause::RootfsLinksSkipped,
         NoAnalyzerCause::FsEmptyReport,
+        NoAnalyzerCause::RootfsEmptyReport,
+        NoAnalyzerCause::AllTargetsAbstained,
         NoAnalyzerCause::EmptyCompositionAbstentions,
     ];
 
@@ -1072,6 +1089,8 @@ mod tests {
                 "no_analyzer_matched_inert_pairing",
                 "no_analyzer_matched_rootfs_links_skipped",
                 "no_analyzer_matched_fs_empty_report",
+                "no_analyzer_matched_rootfs_empty_report",
+                "no_analyzer_matched_all_targets_abstained",
                 "no_analyzer_matched_empty_composition_abstentions",
             ]
         );
@@ -1101,13 +1120,15 @@ mod tests {
         }
     }
 
-    const EVERY_ABSTENTION: [NotAnalysable; 8] = [
+    const EVERY_ABSTENTION: [NotAnalysable; 10] = [
         NotAnalysable::NotApplicable,
         NotAnalysable::UnusableArchive,
         NotAnalysable::UnsupportedContainer,
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions),
         NotAnalysable::IncompleteComposition,
     ];
@@ -1255,11 +1276,13 @@ mod tests {
         /// The abstentions ADR 0064 D2 places with the composition: each
         /// says an assessment is *absent*, neither says anything about the
         /// layer's bytes.
-        const MOVED_REFUSALS: [NotAnalysable; 5] = [
+        const MOVED_REFUSALS: [NotAnalysable; 7] = [
             NotAnalysable::UnsupportedContainer,
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions),
         ];
         let mut moved = 0usize;
@@ -1413,6 +1436,28 @@ mod tests {
             1,
             "exactly one arm is the absence of a surface rather than an unassessed one"
         );
+    }
+
+    /// **One target's empty report is an absence of analysis, not the
+    /// absence of a surface** — and neither is every target of a layout
+    /// reporting nothing. A target runs only its own analyzers: a source
+    /// distribution's `rootfs` walk reads none of the declarations its
+    /// `fs` walk finds advisories in. So both hold a row of its own and
+    /// the composition, and move off a constituent exactly as every other
+    /// absent analysis does — never the unconditional release
+    /// [`NotAnalysable::NotApplicable`] answers.
+    #[test]
+    fn an_empty_target_report_holds_every_row_but_a_constituent() {
+        for cause in [
+            NoAnalyzerCause::RootfsEmptyReport,
+            NoAnalyzerCause::AllTargetsAbstained,
+        ] {
+            let why = NotAnalysable::NoAnalyzerMatched(cause);
+            assert_ne!(why, NotAnalysable::NotApplicable);
+            assert!(why.gates_release(CompositionRole::Neither), "{why}");
+            assert!(why.gates_release(CompositionRole::Composition), "{why}");
+            assert!(!why.gates_release(CompositionRole::Constituent), "{why}");
+        }
     }
 
     /// The two composite outcomes are distinct values. An assembled

@@ -22,8 +22,7 @@
 //! | row | verdict? | why |
 //! |-----|----------|-----|
 //! | the composition, by role | yes, layout or none | `trivy image` over the assembled composition carries its verdict (ADR 0064 D1, D4) |
-//! | a laid-out row whose evidence needs one target | yes | that target's analyzers read it |
-//! | a laid-out row whose evidence needs several targets | no | how several reports fold into one verdict is undecided, and the adapter refuses such a plan |
+//! | a laid-out row | yes | each target its evidence needs reads the one materialised tree, and the adapter folds their reports into one answer |
 //! | any other row with no layout | no | nothing to materialise: the report could only be empty |
 //!
 //! The composition is claimed **by role**, never by layout. An OCI image
@@ -36,9 +35,9 @@
 //! layer that turns out to be no filesystem, or a JSON config blob, still
 //! comes back as an abstention from a real run. And "no" is not a skip: a row
 //! of a covered format is still handed to the adapter, whose own plan answers
-//! it — not applicable before any read for a row with no layout, refused for a
-//! layout that needs several targets. What a "no" decides is coverage: a
-//! format none of whose rows a target reads is not Trivy's to cover.
+//! it — not applicable before any read for a row with no layout. What a "no"
+//! decides is coverage: a format none of whose rows a target reads is not
+//! Trivy's to cover.
 
 use hort_domain::ports::scanner::{EvidenceBasis, ScanBackendClaim};
 use hort_domain::types::{
@@ -151,9 +150,11 @@ pub fn produces_verdict_for(shape: &RowShape) -> bool {
     }
 }
 
-/// Whether a laid-out row is one a single target reads.
+/// Whether a laid-out row is one Trivy reads: its shape is one the adapter
+/// materialises, and every target its evidence names then reads that one
+/// tree — an evidence set is never empty, so there is always one.
 fn reads(layout: LayoutKey) -> bool {
-    materialises(layout.shape) && targets_of(layout.evidence).len() == 1
+    materialises(layout.shape)
 }
 
 /// Whether the adapter has a materialisation for `shape`. Every shape the
@@ -248,11 +249,11 @@ mod tests {
         }
     }
 
-    /// Every other row is claimed exactly when it has a layout one target
-    /// reads: no layout is nothing to read, and a layout needing several
-    /// targets is one the adapter refuses rather than verdicts.
+    /// Every other row is claimed exactly when it has a layout: no layout
+    /// is nothing to read, and a layout is read by every target its
+    /// evidence needs — one or several — over one materialised tree.
     #[test]
-    fn any_other_row_is_claimed_exactly_when_one_target_reads_its_layout() {
+    fn any_other_row_is_claimed_exactly_when_it_has_a_layout() {
         for role in [CompositionRole::Constituent, CompositionRole::Neither] {
             assert!(
                 !produces_verdict_for(&RowShape { role, layout: None }),
@@ -266,8 +267,8 @@ mod tests {
                     );
                 }
                 assert!(
-                    !produces_verdict_for(&laid_out(role, shape, both())),
-                    "{role:?} {shape:?} needs two targets"
+                    produces_verdict_for(&laid_out(role, shape, both())),
+                    "{role:?} {shape:?} needs two targets, and both read it"
                 );
             }
         }
