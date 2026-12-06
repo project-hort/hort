@@ -1709,6 +1709,18 @@ impl IngestUseCase {
         stream: Box<dyn AsyncRead + Send + Unpin>,
         handler: &dyn FormatHandler,
     ) -> AppResult<IngestOutcome> {
+        // 0a. Repository exists and its declared format is the coords'
+        //     format — the same primitive `ingest_direct` and
+        //     `ingest_verified` run, and before any byte is stored so a
+        //     mismatch cannot leave a CAS orphan. The inbound routes stamp
+        //     their own protocol's format on the coords and no extractor
+        //     filters repositories by format, so this comparison is the only
+        //     thing that keeps a repository whose format the route does not
+        //     serve from acquiring an artifact here.
+        self.verify_repository_and_format(repository_id, &coords)
+            .await
+            .map_err(|e| e.0.into_app_error())?;
+
         // 0. Upload-payload metadata cap (`Self::enforce_metadata_cap`),
         //    before the CAS put below. This method writes
         //    `payload_metadata` into `ArtifactIngested.metadata` and the
@@ -7300,7 +7312,15 @@ mod tests {
     /// protocol's format on the coords (`bower` is answered by the npm
     /// route, `conda` by the PyPI route), and ingest refuses coords whose
     /// format differs from the repository's before any byte is stored or
-    /// event written, on both the upload path and the mount path.
+    /// event written, on all three artifact-creating entry points: the
+    /// upload path, the mount path and the signature-manifest path.
+    ///
+    /// The signature path was the third and was missing from this list
+    /// because it builds its artifact by hand rather than through
+    /// `ingest_inner` or `register_by_hash_inner`, so the two paths that
+    /// shared a check were the two this test could see. A reader finding the
+    /// list later should read three as the complete set: a fourth
+    /// artifact-creating entry point belongs here too.
     ///
     /// The upstream-index cache invalidator relies on exactly this: it is
     /// entered only after an `ArtifactRejected` on an existing artifact,
@@ -7346,6 +7366,29 @@ mod tests {
                     "{repo_format:?}: {err:?}"
                 );
 
+                let mut signature = oci_coords();
+                signature.format = route_format.clone();
+                let err = uc
+                    .ingest_signature_manifest(
+                        repo_id,
+                        signature,
+                        "application/vnd.oci.image.manifest.v1+json".into(),
+                        sample_actor(),
+                        serde_json::Value::Null,
+                        EMPTY_HASH.parse().unwrap(),
+                        None,
+                        &[],
+                        content_stream(b"never stored"),
+                        &test_handler(),
+                    )
+                    .await
+                    .expect_err("the signature path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
                 assert_eq!(storage.put_call_count(), 0, "{repo_format:?}");
                 assert!(
                     lifecycle.committed_transitions().is_empty(),
@@ -7353,6 +7396,61 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// A repository declared with a format other than the route's cannot
+    /// acquire a signature manifest either. `ingest_signature_manifest` is
+    /// the third artifact-creating entry point, and it must refuse
+    /// mismatched coords before the CAS put — otherwise a repository no
+    /// handler serves is inert on the upload and mount paths yet still
+    /// takes an artifact row through the one route branch that creates
+    /// signatures, and the refusal would leave the manifest bytes
+    /// unreferenced in CAS.
+    #[test]
+    fn a_signature_manifest_cannot_enter_a_repository_of_another_format() {
+        let content: &[u8] = b"cosign bundle referrer manifest bytes";
+        let declared: ContentHash = sha256_of(content).parse().unwrap();
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (uc, lifecycle, storage, repos, _projections, jobs, _artifacts, _refs) =
+                sig_make_use_case();
+            let mut repo = oci_repo();
+            repo.format = RepositoryFormat::Npm;
+            let repo_id = repo.id;
+            repos.insert(repo);
+
+            let err = uc
+                .ingest_signature_manifest(
+                    repo_id,
+                    oci_coords(),
+                    "application/vnd.oci.image.manifest.v1+json".into(),
+                    sample_actor(),
+                    serde_json::Value::Null,
+                    declared,
+                    None,
+                    &[],
+                    content_stream(content),
+                    &sig_handler(),
+                )
+                .await
+                .expect_err("the signature path must refuse a repository of another format");
+
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::Validation(m))
+                    if m.contains("format mismatch")),
+                "expected Validation(format mismatch), got {err:?}"
+            );
+            assert_eq!(
+                storage.put_call_count(),
+                0,
+                "storage.put must not run on a format mismatch — orphan prevention"
+            );
+            assert!(
+                lifecycle.committed_transitions().is_empty(),
+                "no artifact row may be minted"
+            );
+            assert!(jobs.enqueue_calls().is_empty());
+        });
     }
 
     /// coords.format must match repo.format, and the check must fire BEFORE

@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their group; pass `--since` to reach links lost more than seven days ago (#469).
 - A cached upstream `404` now answers only the request that received it, so it no
   longer hides the same digest from another repository, path prefix or image (#469).
+- Pushing a cosign signature manifest to a repository whose declared format is
+  not `oci` now returns a validation error, as every other push already did;
+  declare the repository with the format whose protocol serves it (#472).
 
 ## [0.19.0] - 2026-12-04
 
