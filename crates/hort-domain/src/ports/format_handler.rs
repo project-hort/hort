@@ -1328,6 +1328,50 @@ pub trait FormatHandler: Send + Sync {
         None
     }
 
+    /// The evictable-store key of the cached **projection** of this
+    /// format's upstream index document for `(mapping_id,
+    /// package_raw_name)`, or `None` when the format keeps no such cache.
+    ///
+    /// One function, called by both parties that must agree on the key:
+    /// the inbound crate that writes the row and the upstream-index cache
+    /// invalidator that evicts it after an `ArtifactRejected`. The
+    /// invalidator lives in `hort-app`, which cannot depend on a format
+    /// crate, so the key can only be shared through this trait. A writer
+    /// that spelled the key itself would leave a rejected artifact still
+    /// advertised by the cached index until its TTL.
+    ///
+    /// `package_raw_name` is the name as the protocol carries it, before
+    /// any normalisation; the member applies the format's own
+    /// normalisation, so the writer and the evictor cannot normalise
+    /// differently.
+    ///
+    /// What the key addresses, and what it deliberately does not:
+    /// - It is the small **projection** row, never the raw body. The raw
+    ///   body lives in the `MetadataMirrorStore` (overwrite-on-refresh,
+    ///   lifecycle on the retention pipeline), so it is not a key an
+    ///   evictor owns.
+    /// - It is per package. Per-mapping rows (cargo's
+    ///   `cargo_index_config:`) are not returned: evicting one on every
+    ///   rejection would force a re-read of the whole upstream config.
+    /// - It is one row per package, not one per wire representation: a
+    ///   format that serves several representations of one index and
+    ///   projects them to the same value (PyPI's HTML and JSON Simple
+    ///   API) returns the single shared key.
+    ///
+    /// Default `None`, which is the truthful answer for every format with
+    /// no upstream-index cache (OCI, Maven, Helm, RPM, Debian, NuGet): it
+    /// owns no key, so there is nothing for an invalidator to evict. A
+    /// format that does cache a projection must override this and build
+    /// its writer's key through it.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        let _ = (mapping_id, package_raw_name);
+        None
+    }
+
     /// Parse the body returned from
     /// [`upstream_checksum_metadata_path`](Self::upstream_checksum_metadata_path)
     /// and recover the published checksum for `coords`.
@@ -2064,6 +2108,17 @@ mod tests {
     #[test]
     fn default_alias_formats_is_empty() {
         assert!(DefaultsOnlyHandler.alias_formats().is_empty());
+    }
+
+    /// A handler that keeps no upstream-index cache owns no projection
+    /// key. Anything but `None` would make the invalidator evict rows for
+    /// a format that never wrote one.
+    #[test]
+    fn default_upstream_index_projection_key_is_none() {
+        assert_eq!(
+            DefaultsOnlyHandler.upstream_index_projection_key(uuid::Uuid::nil(), "any"),
+            None
+        );
     }
 
     /// A handler that has not thought about containment inherits "my

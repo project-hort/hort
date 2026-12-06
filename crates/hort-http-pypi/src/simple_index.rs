@@ -453,12 +453,13 @@ pub async fn fetch_raw_with_cache(
     // cache key key on PEP 503's normalised form so `Foo`, `foo`, and
     // `f-o-o` collapse to a single cache row.
     let normalized = PyPiFormatHandler.normalize_name(project);
-    // `pypi_simple_proj:` prefix: the entry holds the small PROJECTION,
-    // not the raw body, and is FORMAT-INDEPENDENT (both arms produce the
-    // same projection). The `_proj` suffix versions the key so a rolling
-    // deploy never has new code read a legacy `pypi_simple:{...}:{html|json}`
-    // base64-JSON raw-body envelope.
-    let key = format!("pypi_simple_proj:{}:{}", mapping.id, normalized);
+    // The key comes from the handler's member, the same one the
+    // upstream-index cache invalidator evicts by. The `pypi_simple_proj:`
+    // prefix is versioned so a rolling deploy never has new code read a
+    // legacy `pypi_simple:{...}:{html|json}` base64-JSON raw-body envelope.
+    let key = PyPiFormatHandler
+        .upstream_index_projection_key(mapping.id, project)
+        .expect("the PyPI handler keeps a simple-index projection cache");
     // The raw body's home is the logical-keyed mirror (separate keyspace
     // from artifact CAS) — one canonical entry per package (#72 Mode 1).
     let mkey = mirror_key(

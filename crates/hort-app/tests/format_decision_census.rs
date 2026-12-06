@@ -654,21 +654,6 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "index-projection-key",
-        fact: "Which cache keys hold a format's projected upstream index.",
-        owner: "The inbound crate that writes the projection.",
-        disposition: Remedy(
-            "One projection-key member on the handler, used by the writer and the \
-                             invalidator alike.",
-        ),
-        sites: r#"
-        hort-app/src/use_cases/upstream_index_cache_invalidator.rs
-            cargo_index_path_for: fn
-            derive_cache_keys: RepositoryFormat::{Bower Cargo Conda Npm Pnpm Poetry Pypi Yarn}
-            url_encode_npm_name: fn
-        "#,
-    },
-    Decision {
         id: "prefetch-refusal",
         fact: "Which formats self-service prefetch refuses.",
         owner: "The format handler, through whether it offers version discovery.",
@@ -1171,7 +1156,8 @@ const INVENTORY: &[Decision] = &[
                 member:parse_download_path member:parse_upstream_checksum
                 member:payload_contains_components member:payload_sbom
                 member:protocol_native_integrity member:resolve_mutable_version member:scan_kind
-                member:upstream_checksum_metadata_path member:version_discovery
+                member:upstream_checksum_metadata_path member:upstream_index_projection_key
+                member:version_discovery
             PayloadSbom: member:extract_sbom_from_payload
             VersionDiscovery: member:download_legs member:download_metadata_requests
                 member:extract_dependency_specs member:extract_upstream_versions
@@ -2216,12 +2202,6 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
             "hort-domain/src/oci.rs",
             "layer_media_type_is_openable",
             "const:OCI_LAYER_TAR_MEDIA_TYPE",
-        ),
-        (
-            Axis::Variant,
-            "hort-app/src/use_cases/upstream_index_cache_invalidator.rs",
-            "derive_cache_keys",
-            "RepositoryFormat::Npm",
         ),
         (
             Axis::Variant,

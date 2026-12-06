@@ -2759,14 +2759,17 @@ pub async fn build_app_context(
     // QuarantineUseCase, ApplyConfigUseCase) via their
     // `with_upstream_index_cache_invalidator` builder methods. Holds
     // `repo_repo` (for `RepositoryFormat`), `repository_upstream_mappings`
-    // (for `list_for_repository`), and `ephemeral_evictable` (all three
+    // (for `list_for_repository`), `ephemeral_evictable` (all three
     // target keyspaces — `npm_packument_proj:` / `pypi_simple_proj:` /
-    // `cargo_index_proj:` — are classified `Evictable`).
+    // `cargo_index_proj:` — are classified `Evictable`) and the handler
+    // registry, whose `upstream_index_projection_key` names the row the
+    // inbound crates write.
     let upstream_index_cache_invalidator: Arc<dyn UpstreamIndexCacheInvalidator> =
         Arc::new(AppUpstreamIndexCacheInvalidator::new(
             repo_repo.clone(),
             repository_upstream_mappings.clone(),
             ephemeral_evictable.clone(),
+            hort_formats::compiled_in_format_handlers(),
         ));
 
     // Upstream resolver. Built with an empty

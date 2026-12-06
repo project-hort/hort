@@ -5699,6 +5699,13 @@ pub struct StubFormatHandler {
     /// whole-artifact buffer, and observing `ReadSeek` is observing its
     /// absence. A byte count could not tell the two apart.
     wheel_payload_shapes: Arc<Mutex<Vec<WheelPayloadShape>>>,
+    /// When `Some(prefix)` the stub keeps an upstream-index cache and
+    /// answers `upstream_index_projection_key` with
+    /// `{prefix}:{mapping_id}:{package_raw_name}` — the raw name verbatim,
+    /// so a test can tell whether the caller handed the member the name
+    /// as the protocol carries it. `None` (default) is the trait default:
+    /// no cache, no key.
+    projection_key_prefix: Option<&'static str>,
 }
 
 /// Which [`PayloadAccess`](hort_domain::types::PayloadAccess) variant a
@@ -5777,7 +5784,15 @@ impl StubFormatHandler {
             provenance_constituent: false,
             dependency_document_suffixes: Some(Vec::new()),
             wheel_payload_shapes: Arc::new(Mutex::new(Vec::new())),
+            projection_key_prefix: None,
         }
+    }
+
+    /// Make this stub a format with an upstream-index cache, keyed
+    /// `{prefix}:{mapping_id}:{package_raw_name}`.
+    pub fn with_projection_key_prefix(mut self, prefix: &'static str) -> Self {
+        self.projection_key_prefix = Some(prefix);
+        self
     }
 
     /// Handle onto the recorded payload shapes, cloneable before the
@@ -5891,6 +5906,14 @@ impl FormatHandler for StubFormatHandler {
             }
         }
         name.to_string()
+    }
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        self.projection_key_prefix
+            .map(|prefix| format!("{prefix}:{mapping_id}:{package_raw_name}"))
     }
     fn collision_key(&self, name: &str) -> Option<String> {
         // Spec 075 — opt into the cargo-style fold only when flagged.

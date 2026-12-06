@@ -85,7 +85,8 @@ use chrono::Utc;
 
 use hort_app::error::AppError;
 use hort_app::pull_dedup::{DedupKey, PullDedup};
-use hort_formats::npm::NpmSemverOrdering;
+use hort_domain::ports::format_handler::FormatHandler;
+use hort_formats::npm::{NpmFormatHandler, NpmSemverOrdering};
 // Prefetch trigger planner — called from the proxy source after the
 // raw-body fetch (`ProxyNpmSource::fetch`); the use case emits the
 // planning metrics and returns the version list this site then spawns
@@ -220,19 +221,21 @@ fn url_encode_npm_name(name: &str) -> String {
 }
 
 /// The evictable-store key of the cached packument **projection** for
-/// `(mapping, package)` — the single construction site for the
-/// `npm_packument_proj:` keyspace row.
+/// `(mapping, package)` — the single construction site, in this crate, of
+/// the `npm_packument_proj:` keyspace row.
 ///
-/// `fetch_raw_with_cache` writes it and
-/// [`evict_packument`] drops it; both go through this function so the
-/// writer and the evictor cannot disagree about which row holds a given
-/// package's document. Takes the protocol-form name and encodes it
-/// internally, so no caller can mis-encode the package segment.
+/// `fetch_raw_with_cache` writes it and [`evict_packument`] drops it, and
+/// the upstream-index cache invalidator in `hort-app` evicts it after an
+/// `ArtifactRejected`. All three take the key from
+/// `FormatHandler::upstream_index_projection_key`, which is what keeps the
+/// invalidator, in a crate that cannot see this one, from disagreeing
+/// about which row holds a given package's document. Takes the
+/// protocol-form name; the member encodes it, so no caller can mis-encode
+/// the package segment.
 fn projection_cache_key(mapping_id: uuid::Uuid, pkg_name: &str) -> String {
-    format!(
-        "npm_packument_proj:{mapping_id}:{}",
-        url_encode_npm_name(pkg_name)
-    )
+    NpmFormatHandler
+        .upstream_index_projection_key(mapping_id, pkg_name)
+        .expect("the npm handler keeps a packument projection cache")
 }
 
 /// The raw mirror key of a package's packument. The fetcher and evictor

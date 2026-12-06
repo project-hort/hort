@@ -691,6 +691,23 @@ impl FormatHandler for NpmFormatHandler {
         Some(format!("/{}", url_encode_npm_name(&coords.name)))
     }
 
+    /// `npm_packument_proj:{mapping_id}:{name}` with `/` encoded `%2f`, so
+    /// a scoped name is `@scope%2fpkg`; `hort-http-npm` writes the row.
+    ///
+    /// Yarn and pnpm resolve to this handler through `alias_formats`, so
+    /// their repositories share the key. Bower has no handler and so no
+    /// key.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "npm_packument_proj:{mapping_id}:{}",
+            url_encode_npm_name(package_raw_name)
+        ))
+    }
+
     /// Parse an npm packument body, locate `versions[coords.version]`,
     /// and decode `dist.integrity` (an SRI string of the form
     /// `sha512-<base64>`) into an [`UpstreamPublishedChecksum`].
@@ -2759,6 +2776,25 @@ mod tests {
             format: RepositoryFormat::Npm,
             metadata: serde_json::Value::Null,
         }
+    }
+
+    /// The packument projection key, byte for byte. A scoped name's `/`
+    /// is `%2f`; `@` stays literal. Yarn and pnpm share it through the
+    /// alias; the keyspace prefix is the one the evictable-store registry
+    /// classifies.
+    #[test]
+    fn upstream_index_projection_key_encodes_the_scope_separator() {
+        let id = uuid::Uuid::parse_str("0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69").unwrap();
+        let h = NpmFormatHandler;
+        assert_eq!(
+            h.upstream_index_projection_key(id, "express").as_deref(),
+            Some("npm_packument_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:express")
+        );
+        assert_eq!(
+            h.upstream_index_projection_key(id, "@types/node")
+                .as_deref(),
+            Some("npm_packument_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:@types%2fnode")
+        );
     }
 
     #[test]

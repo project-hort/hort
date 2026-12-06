@@ -255,6 +255,7 @@ fn build_curation_use_case_with_invalidator(
                 as Arc<dyn hort_domain::ports::repository_repository::RepositoryRepository>,
             upstream_mappings.clone() as Arc<dyn RepositoryUpstreamMappingRepository>,
             ephemeral_evictable,
+            hort_formats::compiled_in_format_handlers(),
         ));
 
     CurationUseCase::new(

@@ -367,7 +367,9 @@ therefore reflected on the next request without waiting out a cache
 TTL. For the inverse direction — a rejection that should also stop a
 cached *projection* from being served stale — the rejection event
 drives explicit cache invalidation
-(`crates/hort-app/src/use_cases/upstream_index_cache_invalidator.rs`).
+(`crates/hort-app/src/use_cases/upstream_index_cache_invalidator.rs`),
+which evicts the row named by the format handler's
+`upstream_index_projection_key` — the same call the writing crate makes.
 The serve path is also where the hot-path prefetch trigger observes
 the upstream version set (see [the prefetch
 pipeline](prefetch-pipeline.md)): the proxy source fires the trigger

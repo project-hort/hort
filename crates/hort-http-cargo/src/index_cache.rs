@@ -78,7 +78,8 @@ use hort_app::pull_dedup::{DedupKey, PullDedup};
 // instantiation is `NpmSemverOrdering`. The alias is still useful at
 // the *type* level (e.g. function signatures that document the format
 // intent), but the value-context constructor is the underlying struct.
-use hort_formats::cargo::CargoSemverOrdering;
+use hort_domain::ports::format_handler::FormatHandler;
+use hort_formats::cargo::{CargoFormatHandler, CargoSemverOrdering};
 use hort_formats::npm::NpmSemverOrdering;
 // Prefetch trigger planner. Called from `ProxyCargoSource::fetch` after
 // the fetch; the use case decides which versions to pull-through-prefetch
@@ -228,10 +229,15 @@ pub async fn fetch_raw_with_cache(
     // `upstream_checksum_metadata_path`, so a Proxy serving `Foo` and
     // `foo` collapses to a single cache row.
     let path = hort_formats::cargo::index_path_for(crate_name);
-    // `cargo_index_proj:` prefix: the entry holds the small PROJECTION,
-    // not the raw body. The prefix versions the key so a rolling deploy
-    // never reads a stale base64-JSON raw-body envelope.
-    let key = format!("cargo_index_proj:{}:{}", mapping.id, path);
+    // The key comes from the handler's member, the same one the
+    // upstream-index cache invalidator evicts by, so a rejected crate's
+    // row is the row written here. The `cargo_index_proj:` prefix is
+    // versioned so a rolling deploy never reads a stale base64-JSON
+    // raw-body envelope. An empty name is the one input the member answers
+    // `None` for, and `index_path_for` above has already panicked on it.
+    let key = CargoFormatHandler
+        .upstream_index_projection_key(mapping.id, crate_name)
+        .expect("a non-empty crate name has a cargo index cache key");
     // The raw body's home is the logical-keyed mirror (separate keyspace
     // from artifact CAS). The `path` package segment matches the Redis
     // cache key's segment so prefetch / serve / tarball-pull all compute
