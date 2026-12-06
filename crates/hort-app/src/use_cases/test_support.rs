@@ -64,8 +64,8 @@ use hort_domain::ports::event_store::{
     SubscribeFrom,
 };
 use hort_domain::ports::format_handler::{
-    CompositeFormat, DependencySpec, FormatHandler, GroupMembership, MetadataStrategy,
-    VersionDiscovery, VersionOrdering,
+    CompositeFormat, DependencySpec, DownloadMetadataRequest, DownloadResolution, FetchedMetadata,
+    FormatHandler, GroupMembership, MetadataStrategy, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::identity_provider::{IdentityProvider, IdpClaims, OidcValidationError};
 use hort_domain::ports::jobs_repository::{
@@ -99,6 +99,7 @@ use hort_domain::ports::upstream_proxy::{
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::ports::user_repository::UserRepository;
 use hort_domain::ports::BoxFuture;
+use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::sbom::SbomComponent;
 use hort_domain::types::{
     ArtifactCoords, ArtifactKind, ByteRange, ContentHash, IdempotencyKey, LimitedList, Page,
@@ -6011,27 +6012,25 @@ impl VersionDiscovery for StubFormatHandler {
     fn resolve_range_max(&self, _range: &str, _available: &[&str]) -> DomainResult<Option<String>> {
         Ok(None)
     }
-    fn download_config_path(&self) -> Option<String> {
-        None
+    fn download_metadata_requests(&self, _coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        Vec::new()
     }
-    fn compose_download_url_from_config(
+    fn download_legs(
         &self,
-        _body: &mut dyn std::io::Read,
-        _package: &str,
-        _version: &str,
-        _cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
+        _coords: &ArtifactCoords,
+        _documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
         Err(DomainError::Validation(
-            "StubFormatHandler composes no download URL".into(),
+            "StubFormatHandler resolves no download leg".into(),
         ))
     }
-    fn resolve_download_url_from_metadata(
+    fn parse_probed_checksum(
         &self,
+        _algorithm: HashAlgorithm,
         _body: &mut dyn std::io::Read,
-        _coords: &ArtifactCoords,
-    ) -> DomainResult<String> {
+    ) -> DomainResult<UpstreamPublishedChecksum> {
         Err(DomainError::Validation(
-            "StubFormatHandler resolves no download URL".into(),
+            "StubFormatHandler resolves no download leg".into(),
         ))
     }
     fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
@@ -7974,6 +7973,11 @@ pub struct MockUpstreamProxy {
     /// [`Self::next_manifest_yields_no_cache_handle`], which drives the
     /// "there is no handle at all" arm.
     next_manifest_unreadable_cache_handle: Mutex<bool>,
+    /// The `fetch_metadata` counterparts of the two manifest flags above:
+    /// one-shot, the next metadata fetch answers with no cache handle, or
+    /// with a handle whose path nothing is at.
+    next_metadata_no_cache_handle: Mutex<bool>,
+    next_metadata_unreadable_cache_handle: Mutex<bool>,
 }
 
 impl MockUpstreamProxy {
@@ -7998,6 +8002,8 @@ impl MockUpstreamProxy {
             next_referrers_error: Mutex::new(None),
             next_manifest_no_cache_handle: Mutex::new(false),
             next_manifest_unreadable_cache_handle: Mutex::new(false),
+            next_metadata_no_cache_handle: Mutex::new(false),
+            next_metadata_unreadable_cache_handle: Mutex::new(false),
         }
     }
 
@@ -8237,6 +8243,20 @@ impl MockUpstreamProxy {
     pub fn next_manifest_yields_unreadable_cache_handle(&self) {
         *self.next_manifest_unreadable_cache_handle.lock().unwrap() = true;
     }
+
+    /// Arm the next `fetch_metadata` call to answer with no cache handle —
+    /// a fetch that succeeded and left nothing to read. One-shot.
+    pub fn next_metadata_yields_no_cache_handle(&self) {
+        *self.next_metadata_no_cache_handle.lock().unwrap() = true;
+    }
+
+    /// Arm the next `fetch_metadata` call to answer with a cache handle
+    /// whose path does not exist, so a consumer opening the path itself
+    /// hits its "cached body unreadable" arm. The seeded fixture must still
+    /// exist: only the read fails. One-shot.
+    pub fn next_metadata_yields_unreadable_cache_handle(&self) {
+        *self.next_metadata_unreadable_cache_handle.lock().unwrap() = true;
+    }
 }
 
 impl Default for MockUpstreamProxy {
@@ -8385,11 +8405,22 @@ impl UpstreamProxy for MockUpstreamProxy {
         // back and the tempfile is cleaned up after.
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
         let injected = self.next_metadata_error.lock().unwrap().take();
+        let no_cache_handle =
+            std::mem::take(&mut *self.next_metadata_no_cache_handle.lock().unwrap());
+        let unreadable_cache_handle =
+            std::mem::take(&mut *self.next_metadata_unreadable_cache_handle.lock().unwrap());
         let key = (mapping.path_prefix, path);
         let entry = self.metadata.lock().unwrap().get(&key).cloned();
         Box::pin(async move {
             if let Some(err) = injected {
                 return Err(err);
+            }
+            if no_cache_handle {
+                return Ok(MetadataFetchOutcome {
+                    cache_handle: None,
+                    bytes_read: 0,
+                    last_modified: None,
+                });
             }
             let body = entry.ok_or_else(|| {
                 DomainError::Invariant(format!("upstream:not_found:mock metadata {key:?}"))
@@ -8397,6 +8428,10 @@ impl UpstreamProxy for MockUpstreamProxy {
             let bytes_read = body.len() as u64;
             let cache_handle =
                 crate::project::cache_handle_from_bytes(&body, format!("mock-metadata:{key:?}"))?;
+            if unreadable_cache_handle {
+                // A real, well-formed path that nothing is at.
+                crate::project::remove_cached_body(&cache_handle).await;
+            }
             Ok(MetadataFetchOutcome {
                 cache_handle: Some(cache_handle),
                 bytes_read,
@@ -10533,26 +10568,41 @@ mod tests {
             .resolve_range_max(">=1", &["1.0.0"])
             .expect("inert, not failing")
             .is_none());
-        assert!(vd.download_config_path().is_none());
+        let coords = ArtifactCoords {
+            name: "pkg".into(),
+            name_as_published: "pkg".into(),
+            version: Some("1.0.0".into()),
+            path: String::new(),
+            format: RepositoryFormat::Pypi,
+            metadata: serde_json::Value::Null,
+        };
+        assert!(vd.download_metadata_requests(&coords).is_empty());
+        // The stub asks for nothing, so it is handed nothing: every document
+        // read is refused, and the refusal it answers is its own.
+        struct NothingFetched;
+        impl FetchedMetadata for NothingFetched {
+            fn with_document(
+                &self,
+                index: usize,
+                _op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+            ) -> DomainResult<()> {
+                Err(DomainError::Validation(format!(
+                    "document {index} was not fetched"
+                )))
+            }
+        }
+        assert!(NothingFetched.with_document(0, &mut |_| Ok(())).is_err());
+        let refusal = vd
+            .download_legs(&coords, &NothingFetched)
+            .expect_err("resolves no download leg");
+        assert!(
+            refusal.to_string().contains("StubFormatHandler"),
+            "{refusal}"
+        );
         assert!(vd
-            .compose_download_url_from_config(
-                &mut std::io::Cursor::new(b"{}".to_vec()),
-                "pkg",
-                "1.0.0",
-                None,
-            )
-            .is_err());
-        assert!(vd
-            .resolve_download_url_from_metadata(
-                &mut std::io::Cursor::new(b"{}".to_vec()),
-                &ArtifactCoords {
-                    name: "pkg".into(),
-                    name_as_published: "pkg".into(),
-                    version: Some("1.0.0".into()),
-                    path: "pkg/1.0.0/pkg-1.0.0.tar.gz".into(),
-                    format: RepositoryFormat::Pypi,
-                    metadata: serde_json::Value::Null,
-                },
+            .parse_probed_checksum(
+                HashAlgorithm::Sha256,
+                &mut std::io::Cursor::new(b"ignored".to_vec()),
             )
             .is_err());
         assert_eq!(

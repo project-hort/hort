@@ -11,37 +11,35 @@
 //! 2. Resolves the catch-all upstream mapping (`path_prefix = ""`)
 //!    — same shape as `PrefetchTickHandler` and
 //!    `PrefetchDependenciesHandler`'s Pass 2.
-//! 3. Fetches the upstream metadata body via
-//!    [`UpstreamProxy::fetch_metadata`] so the format-native
-//!    [`FormatHandler::parse_upstream_checksum`] (ADR 0006) can
-//!    recover the upstream-published checksum.
-//! 4. Resolves the AUTHORITATIVE upstream download URL — never a
-//!    heuristic. cargo fetches the index `config.json` and composes
-//!    from its `dl` field
-//!    ([`FormatHandler::download_config_path`] +
-//!    [`FormatHandler::compose_download_url_from_config`]); npm reads
-//!    `versions[ver].dist.tarball` from the already-fetched packument
-//!    ([`FormatHandler::resolve_download_url_from_metadata`]); PyPI
-//!    fans out from the per-version JSON manifest `urls[]`.
-//!    For npm and PyPI the resolved URL then passes the shared
-//!    [`require_https_metadata_url`] rule — the same one the inbound
-//!    pull-through paths apply — so this handler, which has no request
-//!    behind it, refuses a downgrade target exactly as they do. cargo's
-//!    index `dl` field deliberately admits `http://` and is not subject
-//!    to it.
-//! 5. Per URL: [`UpstreamProxy::fetch_artifact`] →
+//! 3. Resolves the version's download legs through the format handler's
+//!    `VersionDiscovery` download members (ADR 0005): the handler declares
+//!    the upstream metadata documents it needs, this handler fetches them
+//!    via [`UpstreamProxy::fetch_metadata`] — from the index host for a
+//!    request that asks for it — and the handler turns them into legs. Each
+//!    leg is an AUTHORITATIVE reference, never a heuristic, and the
+//!    checksum to verify it against (ADR 0006): one a document published,
+//!    or a sidecar this handler probes. cargo composes its URL from the
+//!    index `config.json` `dl` field, npm reads `versions[ver].dist.tarball`,
+//!    PyPI names one leg per `urls[]` distribution, and Maven composes its
+//!    POM and jar paths from the GAV.
+//! 4. Applies the shared [`require_https_metadata_url`] rule to every
+//!    absolute URL whose leg declares it — npm's and PyPI's — so this
+//!    handler, which has no request behind it, refuses a downgrade target
+//!    exactly as the inbound pull-through paths do. cargo's index `dl`
+//!    field deliberately admits `http://`, and its leg says so.
+//! 5. Per leg: [`UpstreamProxy::fetch_artifact`] →
 //!    [`IngestUseCase::ingest_verified`] (the
 //!    `UpstreamPublished` arm — the checksum is the integrity
 //!    target).
 //!
-//! # PyPI per-distribution fan-out
+//! # Per-version fan-out
 //!
-//! PyPI publishes multiple distributions per version (sdist + N
-//! wheels) with per-file checksums. The handler dispatches to a
-//! PyPI-specific path that walks the per-version JSON manifest's
-//! `urls[]` array, ingesting each distribution as a separate
-//! verified-ingest. Mirrors `fire_prefetch_trigger_pypi` in
-//! `crates/hort-http-pypi/src/simple_index.rs`.
+//! A version can name more than one leg. PyPI publishes several
+//! distributions per version (sdist + N wheels), each with its own checksum
+//! and ingested as a separate verified-ingest; Maven's jar follows its POM
+//! and is attempted only once the POM ingested. How many legs one version
+//! may fetch is bounded here, by `MAX_METADATA_FILES_PER_VERSION`, not by
+//! the format.
 //!
 //! # Dedup composition — L2/L3 only, NOT L1
 //!
@@ -93,16 +91,17 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::{
-    protocol_format, require_https_metadata_url, split_metadata_files_per_version, FormatHandler,
-    MetadataUrlSubject, MAX_METADATA_FILES_PER_VERSION,
+    require_https_metadata_url, split_metadata_files_per_version, ChecksumCandidate,
+    ChecksumSource, DownloadLeg, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
+    MetadataHost, UrlSchemeRule, VersionDiscovery, MAX_METADATA_FILES_PER_VERSION,
 };
 use hort_domain::ports::jobs_repository::TriggerSource;
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMappingRepository;
 use hort_domain::ports::task_handler::{TaskContext, TaskHandler, TaskOutcome};
-use hort_domain::ports::upstream_proxy::UpstreamProxy;
+use hort_domain::ports::upstream_proxy::{CachedBodyHandle, UpstreamProxy};
 use hort_domain::ports::BoxFuture;
-use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
+use hort_domain::types::checksum::UpstreamPublishedChecksum;
 use hort_domain::types::ArtifactCoords;
 
 use crate::use_cases::ingest_use_case::{IngestUseCase, VerifiedIngestRequest};
@@ -335,83 +334,31 @@ impl TaskHandler for PrefetchIngestHandler {
                 ));
             };
 
-            // ----- Step 5: dispatch per-format ------------------------
+            // ----- Step 5: the download leg ---------------------------
             //
-            // Each format resolves its AUTHORITATIVE download URL:
-            // PyPI fans out over the per-version JSON manifest's
-            // `urls[]`; cargo composes from the index `config.json`
-            // `dl` field; npm reads the packument's `dist.tarball`.
-            // Formats with no prefetch-URL concept short-circuit.
-            //
-            // Dispatched by the protocol the handler speaks, not by the
-            // repository's declared format: a repository declared with an
-            // alias (`gradle`, `yarn`, …) resolved its protocol's handler
-            // and is fetched as that protocol is. Each arm still stamps
-            // the declared format on what it ingests.
-            match protocol_format(handler.as_ref()) {
-                RepositoryFormat::Pypi => {
-                    pypi_per_distribution_fanout(
-                        self,
-                        &repo,
-                        &handler,
-                        &mapping,
-                        &parsed,
-                        cascade_internal,
-                        &mut summary,
-                    )
-                    .await;
-                }
-                RepositoryFormat::Cargo => {
-                    let ctx = LeafCtx {
-                        handler_self: self,
-                        repo: &repo,
-                        handler: &handler,
-                        mapping: &mapping,
-                        parsed: &parsed,
-                        cascade_internal,
-                    };
-                    cargo_resolve_and_pull(&ctx, &mut summary).await;
-                }
-                RepositoryFormat::Npm => {
-                    let ctx = LeafCtx {
-                        handler_self: self,
-                        repo: &repo,
-                        handler: &handler,
-                        mapping: &mapping,
-                        parsed: &parsed,
-                        cascade_internal,
-                    };
-                    npm_resolve_and_pull(&ctx, &mut summary).await;
-                }
-                RepositoryFormat::Maven => {
-                    let ctx = LeafCtx {
-                        handler_self: self,
-                        repo: &repo,
-                        handler: &handler,
-                        mapping: &mapping,
-                        parsed: &parsed,
-                        cascade_internal,
-                    };
-                    // A rejected GAV coordinate (path traversal, absolute,
-                    // empty segment) short-circuits `run()` with a non-retry
-                    // `Failed` outcome — distinct from the `Completed` +
-                    // `short_circuited` shape every other guard in this
-                    // handler uses, because a malformed GAV is a per-item
-                    // input-validation rejection, not an upstream condition.
-                    if let Some(rejected) = maven_resolve_and_pull(&ctx, &mut summary).await {
-                        return Ok(rejected);
-                    }
-                }
-                other => {
-                    tracing::debug!(
-                        repository = %repo.key,
-                        format = ?repo.format,
-                        protocol = ?other,
-                        package = %parsed.package,
-                        "prefetch: format has no compose-style download URL — short-circuit",
-                    );
-                    summary.short_circuited = true;
-                }
+            // One path for every format: the handler's `VersionDiscovery`
+            // download members say what to fetch, and `resolve_and_pull`
+            // fetches and verified-ingests it. A format whose handler does
+            // not discover versions has nothing to prefetch and
+            // short-circuits. The handler is the one registered for the
+            // repository's declared format — an alias (`gradle`, `yarn`, …)
+            // resolves its protocol's handler — and every leg is still
+            // ingested under the declared format.
+            let leaf = LeafCtx {
+                handler_self: self,
+                repo: &repo,
+                handler: &handler,
+                mapping: &mapping,
+                parsed: &parsed,
+                cascade_internal,
+            };
+            // A coordinate the handler refuses ends `run()` with a non-retry
+            // `Failed` outcome — distinct from the `Completed` +
+            // `short_circuited` shape every other guard in this handler
+            // uses, because a refused coordinate is a per-item
+            // input-validation rejection, not an upstream condition.
+            if let Some(rejected) = resolve_and_pull(&leaf, &mut summary).await {
+                return Ok(rejected);
             }
 
             if completion_is_error(&summary) {
@@ -449,11 +396,11 @@ impl TaskHandler for PrefetchIngestHandler {
     }
 }
 
-/// The shared borrows every per-format leaf helper threads — the handler
-/// (for its ports), the repo + parsed params (for coords/logging), the
-/// resolved catch-all mapping, and the cascade-internal flag. Bundled into
-/// one struct so the per-format functions stay under the arg-count cap and
-/// the repetitive parameter lists collapse to one.
+/// The shared borrows the download-leg helpers thread — the handler (for
+/// its ports), the repo + parsed params (for coords/logging), the resolved
+/// catch-all mapping, and the cascade-internal flag. Bundled into one
+/// struct so the helpers stay under the arg-count cap and the repetitive
+/// parameter lists collapse to one.
 struct LeafCtx<'a> {
     handler_self: &'a PrefetchIngestHandler,
     repo: &'a hort_domain::entities::repository::Repository,
@@ -464,680 +411,284 @@ struct LeafCtx<'a> {
     cascade_internal: bool,
 }
 
-/// Build the canonical single-artifact coords (npm tarball, cargo
-/// `.crate`) for a leaf, carrying the concrete version. npm/cargo derive
-/// the filename from name+version, so `filename = None`. The path comes
-/// from the single SSOT constructor so the stored projection key matches
-/// the read-side lookup. On build failure the leaf short-circuits
-/// (`warn!` + `short_circuited`); `None` is returned.
-fn build_single_artifact_coords(
-    ctx: &LeafCtx<'_>,
-    summary: &mut LeafSummary,
-) -> Option<ArtifactCoords> {
+/// The prefetch download leg: resolve the leaf's version through the
+/// handler's `VersionDiscovery` download members, then fetch and
+/// verified-ingest each leg.
+///
+/// The handler decides *what* is fetched — which documents, which legs,
+/// each leg's reference and where its checksum comes from. This function
+/// keeps what is hort's rather than the format's:
+///
+/// - **every fetch** — the documents, the probed sidecars, the artifacts —
+///   against the mapping each one names;
+/// - **the declared format**: each leg ingests under `repo.format`, never
+///   the protocol's, because ingest refuses coords whose format is not the
+///   repository's — which is what admits an alias repository's prefetch;
+/// - **the fan-out cap** ([`MAX_METADATA_FILES_PER_VERSION`]), a resource
+///   decision about hort rather than a statement about the format;
+/// - **the https rule**, applied here to every absolute URL whose leg
+///   declares it, so no format can forget it;
+/// - **the per-leg failure contract**: a failed leg counts as attempted and
+///   failed and the rest proceed, and only a leg upstream reported missing
+///   (`is_upstream_not_found`) is not a hard failure.
+///
+/// `Some(outcome)` is the handler refusing the coordinate — a non-retry
+/// `Failed`, decided before any artifact is fetched. `None` means the
+/// caller completes with the summary.
+async fn resolve_and_pull(ctx: &LeafCtx<'_>, summary: &mut LeafSummary) -> Option<TaskOutcome> {
     let LeafCtx {
         repo,
         handler,
         parsed,
         ..
     } = ctx;
-    let path = match leaf_logical_path(handler.as_ref(), &parsed.package, &parsed.version, None) {
-        Ok(p) => p,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                "prefetch: leaf logical-path build failed; short-circuit",
-            );
-            summary.short_circuited = true;
-            return None;
-        }
-    };
-    Some(ArtifactCoords {
-        name: parsed.package.clone(),
-        name_as_published: parsed.package.clone(),
-        version: Some(parsed.version.clone()),
-        path,
-        format: repo.format.clone(),
-        metadata: serde_json::Value::Null,
-    })
-}
-
-/// Fetch the upstream metadata body (npm packument / cargo sparse-index
-/// NDJSON / cargo `config.json`) at `metadata_path` against `mapping`, and
-/// run `op` against it on a blocking thread, returning the op's typed
-/// result. The cached tempfile is removed afterwards (prefetch does not
-/// serve, so no mirror write). On any fetch / cache-handle / parse failure
-/// the leaf short-circuits (`warn!` + `short_circuited`) and `None` is
-/// returned.
-///
-/// `mapping` is the metadata-leg mapping (cargo passes the
-/// `index_upstream_url`-override mapping; npm passes the base mapping).
-async fn fetch_metadata_and_run<T, F>(
-    ctx: &LeafCtx<'_>,
-    mapping: &hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
-    metadata_path: String,
-    op: F,
-    summary: &mut LeafSummary,
-) -> Option<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut dyn std::io::Read) -> DomainResult<T> + Send + 'static,
-{
-    let (repo, parsed) = (ctx.repo, ctx.parsed);
-    let outcome = match ctx
-        .handler_self
-        .upstream_proxy
-        .fetch_metadata(mapping.clone(), metadata_path.clone(), Vec::new())
-        .await
-    {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                path = %metadata_path,
-                "prefetch: upstream metadata fetch failed; short-circuit",
-            );
-            summary.short_circuited = true;
-            return None;
-        }
-    };
-    let Some(cache_handle) = outcome.cache_handle.as_ref() else {
-        tracing::warn!(
+    let Some(vd) = handler.version_discovery() else {
+        tracing::debug!(
             repository = %repo.key,
+            format = ?repo.format,
             package = %parsed.package,
-            version = %parsed.version,
-            path = %metadata_path,
-            "prefetch: metadata fetch produced no cache handle; short-circuit",
+            "prefetch: the format resolves no download legs — short-circuit",
         );
         summary.short_circuited = true;
         return None;
     };
-    // Stream the cached metadata tempfile through the op on a blocking
-    // thread (no full-body buffering; ADR 0026).
-    let result = crate::project::run_handler_body(cache_handle, op).await;
-    crate::project::remove_cached_body(cache_handle).await;
-    match result {
-        Ok(v) => Some(v),
-        Err(err) => {
+    // What is being resolved is a version, not one of its files, so the
+    // coords carry no path. The declared format rides along so a handler
+    // composing paths sees the repository it composes them for.
+    let coords = ArtifactCoords {
+        name: parsed.package.clone(),
+        name_as_published: parsed.package.clone(),
+        version: Some(parsed.version.clone()),
+        path: String::new(),
+        format: repo.format.clone(),
+        metadata: serde_json::Value::Null,
+    };
+    let legs = match resolve_download_legs(ctx, vd, &coords).await {
+        Err(reason) => {
             tracing::warn!(
-                error = %err,
                 repository = %repo.key,
                 package = %parsed.package,
                 version = %parsed.version,
-                path = %metadata_path,
-                "prefetch: upstream metadata parse failed; short-circuit",
+                %reason,
+                "prefetch: download-leg metadata not delivered; short-circuit",
             );
             summary.short_circuited = true;
-            None
+            return None;
         }
-    }
-}
-
-/// Fetch ONE resolved artifact URL (against the base `mapping`) and
-/// verified-ingest it. Non-fatal on failure (`warn!`, bump `urls_failed`).
-/// Increments `urls_attempted`.
-async fn fetch_and_ingest_one(
-    ctx: &LeafCtx<'_>,
-    coords: ArtifactCoords,
-    url: String,
-    upstream_checksum: UpstreamPublishedChecksum,
-    summary: &mut LeafSummary,
-) {
-    let LeafCtx {
-        handler_self,
-        repo,
-        handler,
-        mapping,
-        parsed,
-        cascade_internal,
-    } = ctx;
-    summary.urls_attempted += 1;
-    let fetch = match handler_self
-        .upstream_proxy
-        .fetch_artifact((*mapping).clone(), url.clone())
-        .await
-    {
-        Ok(f) => f,
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!(
                 error = %err,
                 repository = %repo.key,
                 package = %parsed.package,
                 version = %parsed.version,
-                %url,
-                "prefetch: fetch_artifact failed; continuing",
-            );
-            summary.urls_failed += 1;
-            if !is_upstream_not_found(&err.to_string()) {
-                summary.any_hard_failure = true;
-            }
-            return;
-        }
-    };
-    let upstream_published_at = fetch.last_modified;
-    let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-        Box::new(StreamReader::new(fetch.stream));
-    let request = VerifiedIngestRequest::UpstreamPublished {
-        repository_id: repo.id,
-        coords,
-        content_type: content_type_for(&repo.format),
-        actor: ApiActor {
-            user_id: Uuid::nil(),
-        },
-        payload_metadata: serde_json::json!({
-            "source": "prefetch_leaf_pull",
-            "upstream_url": url,
-            // Suppress the per-ingest seed hook for a cascade-internal
-            // leaf (its parent's child row walks it).
-            "cascade_internal": cascade_internal,
-        }),
-        upstream_checksum,
-        upstream_published_at,
-        trust_upstream_publish_time: mapping.trust_upstream_publish_time,
-    };
-    match handler_self
-        .ingest
-        .ingest_verified(
-            request,
-            // A prefetched artifact claims only its own content; the
-            // primary-content edge is derived inside the ingest.
-            &[],
-            reader,
-            handler.as_ref(),
-        )
-        .await
-    {
-        Ok(_outcome) => {
-            summary.urls_succeeded += 1;
-            tracing::info!(
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                %url,
-                "prefetch: leaf pull-through succeeded",
-            );
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                %url,
-                "prefetch: ingest_verified failed; continuing",
-            );
-            summary.urls_failed += 1;
-            if !is_upstream_not_found(&err.to_string()) {
-                summary.any_hard_failure = true;
-            }
-        }
-    }
-}
-
-/// cargo leaf pull-through. Resolves the AUTHORITATIVE download URL from
-/// the index `config.json` `dl` field — the same path the client-driven
-/// pull-through takes — never the sparse-index host. Mirrors
-/// `try_upstream_crate_pull`'s metadata/download split.
-///
-/// 1. Build coords (concrete version).
-/// 2. Honour `repo.index_upstream_url`: the metadata-leg fetches
-///    (sparse-index NDJSON + `config.json`) target the override host when
-///    set; the download leg follows the resolved `dl` (absolute URL) so
-///    the override never affects it.
-/// 3. Fetch the NDJSON index → recover the upstream cksum.
-/// 4. Fetch `config.json` → `compose_download_url_from_config` (the `dl`
-///    field) → absolute download URL.
-/// 5. `fetch_artifact` (base mapping) → `ingest_verified(UpstreamPublished)`.
-async fn cargo_resolve_and_pull(ctx: &LeafCtx<'_>, summary: &mut LeafSummary) {
-    let Some(coords) = build_single_artifact_coords(ctx, summary) else {
-        return;
-    };
-
-    // Only called from the `RepositoryFormat::Cargo` dispatch arm, so this
-    // is provably `Some` today — but the check is the structural,
-    // greppable replacement for what used to be an implicit assumption
-    // (issue #58): a future cargo-family alias routed here without a
-    // `VersionDiscovery` impl now short-circuits instead of hitting a
-    // trait method that no longer exists on `FormatHandler`.
-    let Some(vd) = ctx.handler.version_discovery() else {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            "prefetch (cargo): handler does not implement VersionDiscovery — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-
-    // The metadata-leg mapping honours `index_upstream_url` exactly as the
-    // pull-through's `index_mapping` does (clone + swap `upstream_url`). The
-    // download leg uses the ORIGINAL mapping; the composed absolute URL
-    // bypasses `upstream_url` in the adapter anyway.
-    let index_mapping = match ctx.repo.index_upstream_url.as_deref() {
-        Some(idx) => {
-            let mut m = ctx.mapping.clone();
-            m.upstream_url = idx.to_string();
-            m
-        }
-        None => ctx.mapping.clone(),
-    };
-
-    // Leg 1: sparse-index NDJSON → upstream cksum.
-    let Some(ndjson_path) = ctx.handler.upstream_checksum_metadata_path(&coords) else {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            version = %ctx.parsed.version,
-            "prefetch (cargo): handler produced no sparse-index path — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-    let upstream_checksum = {
-        let handler = Arc::clone(ctx.handler);
-        let coords = coords.clone();
-        match fetch_metadata_and_run(
-            ctx,
-            &index_mapping,
-            ndjson_path,
-            move |reader| handler.parse_upstream_checksum(reader, &coords),
-            summary,
-        )
-        .await
-        {
-            Some(cs) => cs,
-            None => return,
-        }
-    };
-
-    // Leg 2: config.json → compose the `dl`-based download URL.
-    let Some(config_path) = vd.download_config_path() else {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            "prefetch (cargo): handler produced no config path — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-    let download_url = {
-        let handler = Arc::clone(ctx.handler);
-        let package = ctx.parsed.package.clone();
-        let version = ctx.parsed.version.clone();
-        let cksum_hex = upstream_checksum.hex().to_string();
-        match fetch_metadata_and_run(
-            ctx,
-            &index_mapping,
-            config_path,
-            move |reader| {
-                // Re-derive from the cloned, owned `Arc` — the closure
-                // must be `'static` and cannot capture the outer
-                // borrowed `vd`. Pure dispatch on `handler`'s concrete
-                // type, so re-deriving is exactly as safe as the guard
-                // above (same handler, same answer).
-                let vd = handler.version_discovery().expect(
-                    "handler participates in VersionDiscovery — checked earlier in this function",
-                );
-                vd.compose_download_url_from_config(reader, &package, &version, Some(&cksum_hex))
-            },
-            summary,
-        )
-        .await
-        {
-            Some(u) => u,
-            None => return,
-        }
-    };
-
-    // Leg 3: fetch + verified-ingest the single resolved URL.
-    fetch_and_ingest_one(ctx, coords, download_url, upstream_checksum, summary).await;
-}
-
-/// npm leaf pull-through. Resolves the AUTHORITATIVE tarball URL from the
-/// packument's `versions[ver].dist.tarball` — the publisher-asserted
-/// origin, never a `{base}/{pkg}/-/...` heuristic. The packument is
-/// fetched ONCE; both the checksum and the tarball URL are recovered from
-/// the same cached body.
-async fn npm_resolve_and_pull(ctx: &LeafCtx<'_>, summary: &mut LeafSummary) {
-    let Some(coords) = build_single_artifact_coords(ctx, summary) else {
-        return;
-    };
-
-    // Only called from the `RepositoryFormat::Npm` dispatch arm, so this
-    // is provably `Some` today — the structural, greppable replacement
-    // (issue #58) for what used to be an implicit assumption.
-    if ctx.handler.version_discovery().is_none() {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            "prefetch (npm): handler does not implement VersionDiscovery — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    }
-
-    let Some(packument_path) = ctx.handler.upstream_checksum_metadata_path(&coords) else {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            version = %ctx.parsed.version,
-            "prefetch (npm): handler produced no packument path — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-
-    // One fetch → both the checksum and the dist.tarball URL. The cached
-    // tempfile is streamed twice (two `run_handler_body` opens, no full-body
-    // buffering — ADR 0026: the 50 MiB packument never lands in a `Vec`),
-    // once per memory-bounded streaming walk, then removed.
-    let outcome = match ctx
-        .handler_self
-        .upstream_proxy
-        .fetch_metadata(ctx.mapping.clone(), packument_path.clone(), Vec::new())
-        .await
-    {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %ctx.repo.key,
-                package = %ctx.parsed.package,
-                version = %ctx.parsed.version,
-                path = %packument_path,
-                "prefetch (npm): upstream packument fetch failed; short-circuit",
-            );
-            summary.short_circuited = true;
-            return;
-        }
-    };
-    let Some(cache_handle) = outcome.cache_handle.as_ref() else {
-        tracing::warn!(
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            version = %ctx.parsed.version,
-            path = %packument_path,
-            "prefetch (npm): packument fetch produced no cache handle; short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-    let checksum_result = {
-        let handler = Arc::clone(ctx.handler);
-        let coords = coords.clone();
-        crate::project::run_handler_body(cache_handle, move |reader| {
-            handler.parse_upstream_checksum(reader, &coords)
-        })
-        .await
-    };
-    let tarball_result = {
-        let handler = Arc::clone(ctx.handler);
-        let coords = coords.clone();
-        crate::project::run_handler_body(cache_handle, move |reader| {
-            let vd = handler.version_discovery().expect(
-                "handler participates in VersionDiscovery — checked earlier in this function",
-            );
-            vd.resolve_download_url_from_metadata(reader, &coords)
-        })
-        .await
-    };
-    crate::project::remove_cached_body(cache_handle).await;
-    let (upstream_checksum, tarball_url) = match (checksum_result, tarball_result) {
-        (Ok(cs), Ok(url)) => (cs, url),
-        (Err(err), _) | (_, Err(err)) => {
-            tracing::warn!(
-                error = %err,
-                repository = %ctx.repo.key,
-                package = %ctx.parsed.package,
-                version = %ctx.parsed.version,
-                "prefetch (npm): packument checksum/tarball-URL parse failed; short-circuit",
-            );
-            summary.short_circuited = true;
-            return;
-        }
-    };
-
-    // The scheme rule for a metadata-supplied download URL, applied by the
-    // CONSUMER rather than assumed of the producer. `NpmFormatHandler`'s
-    // `resolve_download_url_from_metadata` applies the same rule, so with
-    // that handler wired the refusal lands one layer earlier; the
-    // `VersionDiscovery` port contract does not oblige it to, and this is
-    // the only thing between a resolver that forgets and
-    // `fetch_artifact`. Non-fatal per URL — the leaf still completes, the
-    // refused tarball counts as attempted-and-failed, and nothing is
-    // fetched.
-    if let Err(err) = require_https_metadata_url(&tarball_url, MetadataUrlSubject::NpmTarballUrl) {
-        tracing::warn!(
-            error = %err,
-            repository = %ctx.repo.key,
-            package = %ctx.parsed.package,
-            version = %ctx.parsed.version,
-            url = %tarball_url,
-            "prefetch (npm): metadata-supplied tarball URL refused; no fetch",
-        );
-        summary.urls_attempted += 1;
-        summary.urls_failed += 1;
-        summary.any_hard_failure = true;
-        return;
-    }
-
-    fetch_and_ingest_one(ctx, coords, tarball_url, upstream_checksum, summary).await;
-}
-
-/// The Maven checksum-sidecar algorithms tried in strength-preferring
-/// order (ADR 0033): `.sha512` (strongest) → `.sha256` → `.sha1` (the
-/// universal floor). Mirrors `hort-http-maven/src/upstream_pull.rs`'s
-/// `SIDECAR_PREFERENCE` constant — kept in sync by hand because `hort-app`
-/// must not depend on `hort-http-maven` (the dependency direction runs the
-/// other way: `hort-http-maven → hort-app`).
-const MAVEN_SIDECAR_PREFERENCE: [(HashAlgorithm, &str); 3] = [
-    (HashAlgorithm::Sha512, "sha512"),
-    (HashAlgorithm::Sha256, "sha256"),
-    (HashAlgorithm::Sha1, "sha1"),
-];
-
-/// Maven leaf pull-through: POM always, jar when present, via the
-/// verified two-leg pull (checksum sidecar preference `sha512` → `sha256`
-/// → `sha1`, fall-through on 404 / transport / malformed body, then
-/// `ingest_verified` with the winning algorithm) — mirroring the documented
-/// contract in `hort-http-maven/src/upstream_pull.rs`. Re-implemented here
-/// rather than reused: `hort-app` must not gain a dependency on
-/// `hort-http-maven`.
-///
-/// `package` is the colon-joined `groupId:artifactId` GAV form. A malformed
-/// shape, or a coordinate that composes into path traversal / an absolute
-/// path / an empty segment (caught by
-/// [`FormatHandler::build_artifact_logical_path`]'s validation), is a
-/// structural per-item REJECTION: `Some(TaskOutcome::Failed{retry: false})`
-/// is returned before any upstream call is made — distinct from the
-/// `Completed` + `short_circuited` shape the rest of this handler uses for
-/// upstream/runtime conditions. `None` means the caller should fall through
-/// to the normal `Completed` summary.
-async fn maven_resolve_and_pull(
-    ctx: &LeafCtx<'_>,
-    summary: &mut LeafSummary,
-) -> Option<TaskOutcome> {
-    let LeafCtx {
-        repo,
-        handler,
-        parsed,
-        ..
-    } = ctx;
-
-    let Some(artifact_id) = maven_artifact_id(&parsed.package) else {
-        tracing::warn!(
-            repository = %repo.key,
-            "prefetch (maven): package is not the colon-joined \"groupId:artifactId\" \
-             form — rejected",
-        );
-        return Some(TaskOutcome::fail(
-            "prefetch (maven): package must be the colon-joined \"groupId:artifactId\" form"
-                .to_string(),
-            false,
-        ));
-    };
-
-    // ----- POM: always fetched. Coordinate validation (traversal, an
-    // absolute path, an empty segment) happens inside
-    // `build_artifact_logical_path` — an `Err` here is a structural
-    // rejection; no upstream call has been made yet.
-    let pom_filename = format!("{artifact_id}-{}.pom", parsed.version);
-    let pom_path = match handler.build_artifact_logical_path(
-        &parsed.package,
-        &parsed.version,
-        Some(&pom_filename),
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                "prefetch (maven): GAV coordinate rejected by the path-composition guard",
+                "prefetch: the format handler refused the coordinate — rejected",
             );
             return Some(TaskOutcome::fail(
-                format!("prefetch (maven): invalid GAV coordinate: {err}"),
+                format!(
+                    "prefetch: {} refused {}@{}: {err}",
+                    repo.format, parsed.package, parsed.version
+                ),
                 false,
             ));
         }
+        Ok(Ok(DownloadResolution::NoLegs { reason })) => {
+            tracing::warn!(
+                repository = %repo.key,
+                package = %parsed.package,
+                version = %parsed.version,
+                %reason,
+                "prefetch: upstream names nothing to fetch for this version; short-circuit",
+            );
+            summary.short_circuited = true;
+            return None;
+        }
+        Ok(Ok(DownloadResolution::Legs(legs))) => legs,
     };
-    let pom_coords = ArtifactCoords {
-        name: parsed.package.clone(),
-        name_as_published: parsed.package.clone(),
-        version: Some(parsed.version.clone()),
-        path: pom_path.clone(),
-        format: repo.format.clone(),
-        metadata: serde_json::Value::Null,
-    };
-    let pom_ingested = maven_pull_one(ctx, pom_coords, &pom_path, summary).await;
 
-    // ----- jar: fetched only when the POM leg succeeded. A jar that
-    // upstream does not publish (BOM / parent packagings) is recorded as a
-    // non-fatal per-URL failure via `maven_pull_one`, exactly like every
-    // other format's per-URL failure in this handler — the leaf still
-    // completes.
-    if pom_ingested {
-        let jar_filename = format!("{artifact_id}-{}.jar", parsed.version);
-        match handler.build_artifact_logical_path(
-            &parsed.package,
-            &parsed.version,
-            Some(&jar_filename),
-        ) {
-            Ok(jar_path) => {
-                let jar_coords = ArtifactCoords {
-                    name: parsed.package.clone(),
-                    name_as_published: parsed.package.clone(),
-                    version: Some(parsed.version.clone()),
-                    path: jar_path.clone(),
-                    format: repo.format.clone(),
-                    metadata: serde_json::Value::Null,
-                };
-                maven_pull_one(ctx, jar_coords, &jar_path, summary).await;
-            }
+    // Bound the per-version fan-out. Each leg becomes an upstream fetch
+    // plus a CAS write, and nothing in a protocol bounds how many files a
+    // version's document names — without this the only limit is the
+    // metadata body's storage backstop. The refused tail is reported once;
+    // the admitted prefix still ingests, so a version over the ceiling
+    // degrades rather than failing whole.
+    let (admitted, refused) = split_metadata_files_per_version(legs.len());
+    if refused > 0 {
+        tracing::warn!(
+            repository = %repo.key,
+            package = %parsed.package,
+            version = %parsed.version,
+            advertised = legs.len(),
+            cap = MAX_METADATA_FILES_PER_VERSION,
+            refused,
+            "prefetch: the version's download-leg cohort exceeds the per-version \
+             ceiling; the tail is refused unfetched",
+        );
+        summary.urls_refused_over_cap = refused as u64;
+    }
+
+    for leg in legs.into_iter().take(admitted) {
+        let leg = match leg {
+            Ok(leg) => leg,
             Err(err) => {
-                // Structurally unreachable in practice: the POM leg above
-                // already validated the same (group, artifact, version)
-                // triple via the same builder. A defensive short-circuit
-                // rather than a silent skip if that ever changes.
                 tracing::warn!(
                     error = %err,
                     repository = %repo.key,
-                    "prefetch (maven): jar path build failed after a validated POM path",
+                    package = %parsed.package,
+                    version = %parsed.version,
+                    "prefetch: a download leg the metadata names could not be composed; \
+                     continuing with the next",
                 );
-                summary.short_circuited = true;
+                summary.urls_attempted += 1;
+                summary.urls_failed += 1;
+                summary.any_hard_failure = true;
+                continue;
+            }
+        };
+        let gates_the_remaining_legs = leg.gates_the_remaining_legs;
+        if !pull_leg(ctx, leg, summary).await && gates_the_remaining_legs {
+            tracing::debug!(
+                repository = %repo.key,
+                package = %parsed.package,
+                version = %parsed.version,
+                "prefetch: a gating leg did not ingest; the legs after it are not attempted",
+            );
+            break;
+        }
+    }
+    None
+}
+
+/// Fetch the documents the handler asks for, then run its `download_legs`
+/// over them in one blocking task.
+///
+/// The outer `Err` is this side's failure — a document that could not be
+/// fetched or delivered, or a resolution that panicked — and the caller
+/// short-circuits on it as an upstream condition. The inner result is the
+/// handler's own verdict. A delivery failure the handler passed back as
+/// its `Err` is still this side's failure, never a refusal, which is why
+/// [`CachedDocuments`] records it rather than trusting the handler to say.
+async fn resolve_download_legs(
+    ctx: &LeafCtx<'_>,
+    vd: &dyn VersionDiscovery,
+    coords: &ArtifactCoords,
+) -> Result<DomainResult<DownloadResolution>, String> {
+    let requests = vd.download_metadata_requests(coords);
+    let mut handles = Vec::with_capacity(requests.len());
+    for request in requests {
+        let mapping = metadata_mapping(
+            ctx.mapping,
+            ctx.repo.index_upstream_url.as_deref(),
+            request.host,
+        );
+        let fetched = ctx
+            .handler_self
+            .upstream_proxy
+            .fetch_metadata(mapping, request.path.clone(), Vec::new())
+            .await;
+        let failure = match fetched {
+            Ok(outcome) => match outcome.cache_handle {
+                Some(handle) => {
+                    handles.push(handle);
+                    continue;
+                }
+                None => format!("fetch of {} produced no cache handle", request.path),
+            },
+            Err(err) => format!("upstream fetch of {} failed: {err}", request.path),
+        };
+        remove_cached_bodies(&handles).await;
+        return Err(failure);
+    }
+
+    let paths = handles.iter().map(|handle| handle.path.clone()).collect();
+    let handler = Arc::clone(ctx.handler);
+    let coords = coords.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let documents = CachedDocuments {
+            paths,
+            undelivered: std::cell::RefCell::new(None),
+        };
+        // Re-derived from the owned `Arc`: the blocking task must be
+        // `'static` and cannot carry the borrowed `vd`. Pure dispatch on
+        // the same handler, so the same answer the caller checked.
+        let vd = handler
+            .version_discovery()
+            .expect("the caller checked the handler declares VersionDiscovery");
+        let resolution = vd.download_legs(&coords, &documents);
+        (resolution, documents.undelivered.into_inner())
+    })
+    .await;
+    remove_cached_bodies(&handles).await;
+    match joined {
+        Ok((_, Some(undelivered))) => Err(undelivered),
+        Ok((resolution, None)) => Ok(resolution),
+        Err(err) => Err(format!("download-leg resolution did not complete: {err}")),
+    }
+}
+
+/// The mapping a metadata document is fetched against. A request for the
+/// index host gets the repository's `index_upstream_url` when one is set —
+/// the clone-and-swap the client-driven pull-through's index mapping does —
+/// and everything else gets the catch-all mapping unchanged.
+fn metadata_mapping(
+    mapping: &hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
+    index_upstream_url: Option<&str>,
+    host: MetadataHost,
+) -> hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping {
+    let mut mapping = mapping.clone();
+    match (host, index_upstream_url) {
+        (MetadataHost::IndexOverride, Some(index)) => mapping.upstream_url = index.to_string(),
+        (MetadataHost::IndexOverride, None) | (MetadataHost::Base, _) => {}
+    }
+    mapping
+}
+
+async fn remove_cached_bodies(handles: &[CachedBodyHandle]) {
+    for handle in handles {
+        crate::project::remove_cached_body(handle).await;
+    }
+}
+
+/// The fetched documents, served to `download_legs` from their cached
+/// tempfiles. Each read opens its file afresh, so a second read re-reads
+/// rather than buffers (ADR 0026) — what
+/// [`run_handler_body`](crate::project::run_handler_body) does per call,
+/// done here for every read of one blocking task.
+struct CachedDocuments {
+    paths: Vec<std::path::PathBuf>,
+    /// The first document this side failed to deliver.
+    undelivered: std::cell::RefCell<Option<String>>,
+}
+
+impl FetchedMetadata for CachedDocuments {
+    fn with_document(
+        &self,
+        index: usize,
+        op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+    ) -> DomainResult<()> {
+        let opened = match self.paths.get(index) {
+            Some(path) => std::fs::File::open(path)
+                .map_err(|e| format!("cannot open fetched document {}: {e}", path.display())),
+            None => Err(format!(
+                "the handler read document {index} of the {} it asked for",
+                self.paths.len()
+            )),
+        };
+        match opened {
+            Ok(file) => op(&mut std::io::BufReader::new(file)),
+            Err(reason) => {
+                self.undelivered
+                    .borrow_mut()
+                    .get_or_insert_with(|| reason.clone());
+                Err(DomainError::Validation(reason))
             }
         }
     }
-
-    None
 }
 
-/// Split `package` (expected `groupId:artifactId`) into its artifactId, for
-/// composing the POM/jar filename. `None` when the shape is wrong (no
-/// colon, or either half empty) — the caller rejects the item rather than
-/// composing a filename from a malformed name. The full coordinate
-/// (including the groupId half) is re-validated by
-/// `FormatHandler::build_artifact_logical_path` regardless.
-fn maven_artifact_id(package: &str) -> Option<&str> {
-    let (group, artifact) = package.split_once(':')?;
-    if group.is_empty() || artifact.is_empty() {
-        return None;
-    }
-    Some(artifact)
-}
-
-/// Fetch the strongest available checksum sidecar for `artifact_path`,
-/// trying `.sha512` → `.sha256` → `.sha1` in order. The first sidecar that
-/// fetches AND parses to a valid digest of the matching shape wins; a fetch
-/// failure OR a malformed body on a stronger digest falls through to the
-/// next (weaker) digest — mirroring
-/// `hort-http-maven/src/upstream_pull.rs::fetch_strongest_sidecar`'s
-/// documented contract. `None` when all three are absent, unfetchable, or
-/// unparseable.
-async fn maven_strongest_sidecar(
-    ctx: &LeafCtx<'_>,
-    artifact_path: &str,
-) -> Option<(HashAlgorithm, UpstreamPublishedChecksum)> {
-    for (algorithm, ext) in MAVEN_SIDECAR_PREFERENCE {
-        let sidecar_path = format!("{artifact_path}.{ext}");
-        let fetch = ctx
-            .handler_self
-            .upstream_proxy
-            .fetch_metadata(ctx.mapping.clone(), sidecar_path, Vec::new())
-            .await;
-        let Ok(outcome) = fetch else {
-            continue;
-        };
-        let Some(handle) = outcome.cache_handle.as_ref() else {
-            continue;
-        };
-        let body_result = crate::project::run_handler_body(handle, |reader| {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(reader, &mut buf).map_err(|e| {
-                DomainError::Validation(format!(
-                    "prefetch (maven): read checksum sidecar body: {e}"
-                ))
-            })?;
-            Ok(buf)
-        })
-        .await;
-        crate::project::remove_cached_body(handle).await;
-        let Ok(body) = body_result else {
-            continue;
-        };
-        if let Some(checksum) = maven_parse_sidecar(algorithm, &body) {
-            return Some((algorithm, checksum));
-        }
-    }
-    None
-}
-
-/// Parse a fetched Maven sidecar body into a shape-validated
-/// [`UpstreamPublishedChecksum`] for `algorithm`, tolerating a trailing
-/// ` filename` suffix (GNU coreutils shape) by taking the first
-/// whitespace-delimited token. `None` on an empty body or a digest that
-/// fails the algorithm's shape check — the caller falls through to the
-/// next (weaker) digest.
-fn maven_parse_sidecar(algorithm: HashAlgorithm, body: &str) -> Option<UpstreamPublishedChecksum> {
-    let token = body.split_whitespace().next()?;
-    UpstreamPublishedChecksum::new(algorithm, token.to_ascii_lowercase()).ok()
-}
-
-/// Resolve the strongest checksum sidecar for `artifact_path`, fetch the
-/// artifact body, and `ingest_verified` it. Non-fatal on any failure
-/// (`warn!`, `urls_failed += 1`) — mirrors `fetch_and_ingest_one`'s
-/// per-URL contract; the leaf still completes. Returns `true` iff the
-/// ingest succeeded.
-async fn maven_pull_one(
-    ctx: &LeafCtx<'_>,
-    coords: ArtifactCoords,
-    artifact_path: &str,
-    summary: &mut LeafSummary,
-) -> bool {
+/// Fetch one leg and verified-ingest it, under the per-leg failure
+/// contract. Returns whether it ingested — what a gating leg's successors
+/// wait on.
+async fn pull_leg(ctx: &LeafCtx<'_>, leg: DownloadLeg, summary: &mut LeafSummary) -> bool {
     let LeafCtx {
         handler_self,
         repo,
@@ -1146,26 +697,61 @@ async fn maven_pull_one(
         parsed,
         cascade_internal,
     } = ctx;
+    let (target, target_key) = match &leg.reference {
+        DownloadRef::AbsoluteUrl { url, scheme } => {
+            // The scheme rule for a metadata-supplied download URL, applied
+            // by this consumer rather than assumed of the resolver: this
+            // path has no request behind it, so nothing else stands between
+            // a downgrade target and `fetch_artifact`. Non-fatal per leg —
+            // the refused leg counts as attempted and failed, nothing is
+            // fetched, and the rest of the cohort proceeds.
+            let verdict = match scheme {
+                UrlSchemeRule::Https(subject) => require_https_metadata_url(url, *subject),
+                UrlSchemeRule::PlaintextTolerated { .. } => Ok(()),
+            };
+            if let Err(err) = verdict {
+                tracing::warn!(
+                    error = %err,
+                    repository = %repo.key,
+                    package = %parsed.package,
+                    version = %parsed.version,
+                    %url,
+                    "prefetch: metadata-supplied download URL refused; no fetch",
+                );
+                summary.urls_attempted += 1;
+                summary.urls_failed += 1;
+                summary.any_hard_failure = true;
+                return false;
+            }
+            (url.clone(), "upstream_url")
+        }
+        DownloadRef::MappedPath(path) => (path.clone(), "upstream_path"),
+    };
 
-    let Some((_algorithm, upstream_checksum)) = maven_strongest_sidecar(ctx, artifact_path).await
-    else {
-        summary.urls_attempted += 1;
-        summary.urls_failed += 1;
-        tracing::warn!(
-            repository = %repo.key,
-            package = %parsed.package,
-            version = %parsed.version,
-            path = %artifact_path,
-            "prefetch (maven): no usable upstream checksum sidecar \
-             (sha512/sha256/sha1 all absent or malformed); continuing",
-        );
-        return false;
+    let upstream_checksum = match leg.checksum {
+        ChecksumSource::Published(checksum) => checksum,
+        ChecksumSource::Probe(candidates) => match probe_checksum(ctx, &candidates).await {
+            Some(checksum) => checksum,
+            None => {
+                tracing::warn!(
+                    repository = %repo.key,
+                    package = %parsed.package,
+                    version = %parsed.version,
+                    path = %target,
+                    "prefetch: no probed checksum sidecar was present and well-formed; \
+                     continuing",
+                );
+                summary.urls_attempted += 1;
+                summary.urls_failed += 1;
+                return false;
+            }
+        },
     };
 
     summary.urls_attempted += 1;
     let fetch = match handler_self
         .upstream_proxy
-        .fetch_artifact((*mapping).clone(), artifact_path.to_string())
+        .fetch_artifact((*mapping).clone(), target.clone())
         .await
     {
         Ok(f) => f,
@@ -1175,8 +761,8 @@ async fn maven_pull_one(
                 repository = %repo.key,
                 package = %parsed.package,
                 version = %parsed.version,
-                path = %artifact_path,
-                "prefetch (maven): fetch_artifact failed; continuing",
+                %target,
+                "prefetch: fetch_artifact failed; continuing",
             );
             summary.urls_failed += 1;
             if !is_upstream_not_found(&err.to_string()) {
@@ -1188,18 +774,30 @@ async fn maven_pull_one(
     let upstream_published_at = fetch.last_modified;
     let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
         Box::new(StreamReader::new(fetch.stream));
+    let mut payload_metadata = serde_json::Map::new();
+    payload_metadata.insert("source".into(), "prefetch_leaf_pull".into());
+    payload_metadata.insert(target_key.into(), target.clone().into());
+    if let Some(filename) = &leg.filename {
+        payload_metadata.insert("filename".into(), filename.clone().into());
+    }
+    // Suppress the per-ingest seed hook for a cascade-internal leaf (its
+    // parent's child row walks it).
+    payload_metadata.insert("cascade_internal".into(), (*cascade_internal).into());
     let request = VerifiedIngestRequest::UpstreamPublished {
         repository_id: repo.id,
-        coords,
+        coords: ArtifactCoords {
+            name: parsed.package.clone(),
+            name_as_published: parsed.package.clone(),
+            version: Some(parsed.version.clone()),
+            path: leg.logical_path,
+            format: repo.format.clone(),
+            metadata: serde_json::Value::Null,
+        },
         content_type: content_type_for(&repo.format),
         actor: ApiActor {
             user_id: Uuid::nil(),
         },
-        payload_metadata: serde_json::json!({
-            "source": "prefetch_leaf_pull_maven",
-            "upstream_path": artifact_path,
-            "cascade_internal": cascade_internal,
-        }),
+        payload_metadata: payload_metadata.into(),
         upstream_checksum,
         upstream_published_at,
         trust_upstream_publish_time: mapping.trust_upstream_publish_time,
@@ -1222,8 +820,8 @@ async fn maven_pull_one(
                 repository = %repo.key,
                 package = %parsed.package,
                 version = %parsed.version,
-                path = %artifact_path,
-                "prefetch (maven): leaf pull-through succeeded",
+                %target,
+                "prefetch: leaf pull-through succeeded",
             );
             true
         }
@@ -1233,8 +831,8 @@ async fn maven_pull_one(
                 repository = %repo.key,
                 package = %parsed.package,
                 version = %parsed.version,
-                path = %artifact_path,
-                "prefetch (maven): ingest_verified failed; continuing",
+                %target,
+                "prefetch: ingest_verified failed; continuing",
             );
             summary.urls_failed += 1;
             if !is_upstream_not_found(&err.to_string()) {
@@ -1245,326 +843,39 @@ async fn maven_pull_one(
     }
 }
 
-/// PyPI per-distribution fan-out.
-///
-/// PyPI's per-version JSON manifest at
-/// `/pypi/{package}/{version}/json` enumerates ALL distributions
-/// (sdist + N wheels) for the version, each with its own URL,
-/// filename, and checksum. The leaf handler fetches the manifest
-/// once and ingests each distribution as a separate
-/// `ingest_verified` call. The per-distribution URLs come straight from
-/// the manifest's `urls[]` entries — PyPI needs no config-doc or
-/// `dist.tarball`-style single-URL resolution.
-async fn pypi_per_distribution_fanout(
-    handler_self: &PrefetchIngestHandler,
-    repo: &hort_domain::entities::repository::Repository,
-    handler: &Arc<dyn FormatHandler>,
-    mapping: &hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
-    parsed: &PrefetchParams,
-    cascade_internal: bool,
-    summary: &mut LeafSummary,
-) {
-    // Resolve the per-version JSON manifest path via the handler.
-    let coords_for_path = ArtifactCoords {
-        name: parsed.package.clone(),
-        name_as_published: parsed.package.clone(),
-        version: Some(parsed.version.clone()),
-        path: String::new(),
-        format: RepositoryFormat::Pypi,
-        metadata: serde_json::Value::Null,
-    };
-    let Some(json_path) = handler.upstream_checksum_metadata_path(&coords_for_path) else {
-        tracing::warn!(
-            repository = %repo.key,
-            package = %parsed.package,
-            version = %parsed.version,
-            "prefetch (pypi): per-version JSON path not produced — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-    let outcome = match handler_self
-        .upstream_proxy
-        .fetch_metadata(mapping.clone(), json_path.clone(), Vec::new())
-        .await
-    {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                "prefetch (pypi): per-version JSON fetch failed — short-circuit",
-            );
-            summary.short_circuited = true;
-            return;
-        }
-    };
-    // Read the per-version JSON manifest from the cached
-    // tempfile on a blocking thread. This body is the small per-version
-    // metadata (≤ 128 KiB), enumerated below into `urls[]` and re-parsed
-    // per distribution via the streaming `parse_upstream_checksum` over an
-    // in-memory cursor. Prefetch does not serve, so no mirror write; the
-    // tempfile is removed once the manifest has been read.
-    let Some(cache_handle) = outcome.cache_handle.as_ref() else {
-        tracing::warn!(
-            repository = %repo.key,
-            package = %parsed.package,
-            version = %parsed.version,
-            "prefetch (pypi): per-version JSON fetch produced no cache handle — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-    let body_result = crate::project::run_handler_body(cache_handle, |reader| {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(reader, &mut buf)
-            .map_err(|e| DomainError::Validation(format!("read per-version JSON: {e}")))?;
-        Ok(buf)
-    })
-    .await;
-    crate::project::remove_cached_body(cache_handle).await;
-    let body: Vec<u8> = match body_result {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                "prefetch (pypi): per-version JSON read failed — short-circuit",
-            );
-            summary.short_circuited = true;
-            return;
-        }
-    };
-
-    // Parse the manifest's `urls[]` array. Each entry carries a
-    // filename + URL + per-file digests.
-    let manifest: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                "prefetch (pypi): per-version JSON parse failed — short-circuit",
-            );
-            summary.short_circuited = true;
-            return;
-        }
-    };
-    let Some(urls_arr) = manifest.get("urls").and_then(|v| v.as_array()) else {
-        tracing::warn!(
-            repository = %repo.key,
-            package = %parsed.package,
-            version = %parsed.version,
-            "prefetch (pypi): per-version JSON has no urls[] array — short-circuit",
-        );
-        summary.short_circuited = true;
-        return;
-    };
-
-    // Bound the per-version fan-out. Each `urls[]` entry becomes an
-    // upstream fetch plus a CAS write, and nothing in the protocol
-    // bounds how many entries the document carries — without this the
-    // only limit is the metadata body's 64 MiB storage backstop, which
-    // is on the order of a million entries. The refused tail is
-    // reported once; the admitted prefix still ingests, so a version
-    // over the ceiling degrades rather than failing whole.
-    let (admitted, refused) = split_metadata_files_per_version(urls_arr.len());
-    if refused > 0 {
-        tracing::warn!(
-            repository = %repo.key,
-            package = %parsed.package,
-            version = %parsed.version,
-            advertised = urls_arr.len(),
-            cap = MAX_METADATA_FILES_PER_VERSION,
-            refused,
-            "prefetch (pypi): per-version distribution-file cohort exceeds the \
-             per-version ceiling; the tail is refused unfetched",
-        );
-        summary.urls_refused_over_cap = refused as u64;
-    }
-
-    for entry in &urls_arr[..admitted] {
-        let Some(filename) = entry.get("filename").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(url) = entry.get("url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-
-        // The scheme rule for a metadata-supplied download URL, applied on
-        // the autonomous path too: this fan-out reads `urls[].url` straight
-        // off the manifest and is the one PyPI consumer with no request
-        // behind it, so until the rule was shared it could hand a `http://`
-        // distribution straight to `fetch_artifact`. Non-fatal per URL —
-        // the refused distribution counts as attempted-and-failed and the
-        // rest of the cohort still ingests.
-        if let Err(err) = require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl) {
-            tracing::warn!(
-                error = %err,
-                repository = %repo.key,
-                package = %parsed.package,
-                version = %parsed.version,
-                filename = %filename,
-                %url,
-                "prefetch (pypi): metadata-supplied distribution URL refused; \
-                 no fetch, continuing with next distribution",
-            );
-            summary.urls_attempted += 1;
-            summary.urls_failed += 1;
-            summary.any_hard_failure = true;
-            continue;
-        }
-
-        // Build per-distribution coords. The path comes from the single SSOT
-        // constructor (`simple/{normalized}/{filename}`), which both keys the
-        // projection reachably AND lets PyPI's `parse_upstream_checksum`
-        // match the basename of `coords.path` against the per-URL `urls[]`
-        // entry. Previously this wrote a bare `{filename}` — a PEP-503-wrong,
-        // unreachable projection path. pypi carries no version in the path,
-        // so `version = ""`; the filename is required (multi-distribution).
-        let path = match leaf_logical_path(handler.as_ref(), &parsed.package, "", Some(filename)) {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    repository = %repo.key,
-                    package = %parsed.package,
-                    version = %parsed.version,
-                    filename = %filename,
-                    "prefetch (pypi): leaf logical-path build failed; \
-                     continuing with next distribution",
-                );
-                summary.urls_attempted += 1;
-                summary.urls_failed += 1;
-                summary.any_hard_failure = true;
-                continue;
-            }
-        };
-        // The repository's declared format, as every other arm stamps it:
-        // ingest refuses coords whose format is not the repository's, so a
-        // `poetry` repository's distributions must carry `poetry`.
-        let coords = ArtifactCoords {
-            name: parsed.package.clone(),
-            name_as_published: parsed.package.clone(),
-            version: Some(parsed.version.clone()),
-            path,
-            format: repo.format.clone(),
-            metadata: serde_json::Value::Null,
-        };
-
-        // Streaming `parse_upstream_checksum` over the in-memory manifest
-        // (the per-version JSON is small and already buffered above; each
-        // distribution re-parses it via a cursor — same bytes the buffered
-        // impl saw).
-        let upstream_checksum =
-            match handler.parse_upstream_checksum(&mut std::io::Cursor::new(&body), &coords) {
-                Ok(cs) => cs,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        repository = %repo.key,
-                        package = %parsed.package,
-                        version = %parsed.version,
-                        filename = %filename,
-                        "prefetch (pypi): per-distribution checksum parse failed; \
-                         continuing with next distribution",
-                    );
-                    summary.urls_attempted += 1;
-                    summary.urls_failed += 1;
-                    summary.any_hard_failure = true;
-                    continue;
-                }
-            };
-
-        summary.urls_attempted += 1;
-        let fetch = match handler_self
+/// The first probed checksum sidecar that fetches and that the handler's
+/// [`parse_probed_checksum`](VersionDiscovery::parse_probed_checksum)
+/// accepts, tried in the handler's order against the catch-all mapping.
+/// Every candidate is optional: absent, untransportable or malformed falls
+/// through to the next. `None` when none is usable.
+async fn probe_checksum(
+    ctx: &LeafCtx<'_>,
+    candidates: &[ChecksumCandidate],
+) -> Option<UpstreamPublishedChecksum> {
+    for candidate in candidates {
+        let fetched = ctx
+            .handler_self
             .upstream_proxy
-            .fetch_artifact(mapping.clone(), url.to_string())
-            .await
-        {
-            Ok(f) => f,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    repository = %repo.key,
-                    package = %parsed.package,
-                    version = %parsed.version,
-                    filename = %filename,
-                    %url,
-                    "prefetch (pypi): fetch_artifact failed; continuing with next distribution",
-                );
-                summary.urls_failed += 1;
-                if !is_upstream_not_found(&err.to_string()) {
-                    summary.any_hard_failure = true;
-                }
-                continue;
-            }
+            .fetch_metadata(ctx.mapping.clone(), candidate.path.clone(), Vec::new())
+            .await;
+        let Some(handle) = fetched.ok().and_then(|outcome| outcome.cache_handle) else {
+            continue;
         };
-        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-            Box::new(StreamReader::new(fetch.stream));
-        let request = VerifiedIngestRequest::UpstreamPublished {
-            repository_id: repo.id,
-            coords,
-            content_type: "application/octet-stream".to_string(),
-            actor: ApiActor {
-                user_id: Uuid::nil(),
-            },
-            payload_metadata: serde_json::json!({
-                "source": "prefetch_leaf_pull_pypi",
-                "upstream_url": url,
-                "filename": filename,
-                // Suppress the per-ingest seed hook for a cascade-internal
-                // leaf (its parent's child row walks it).
-                "cascade_internal": cascade_internal,
-            }),
-            upstream_checksum,
-            upstream_published_at: fetch.last_modified,
-            trust_upstream_publish_time: mapping.trust_upstream_publish_time,
-        };
-        match handler_self
-            .ingest
-            .ingest_verified(
-                request,
-                // A prefetched artifact claims only its own content; the
-                // primary-content edge is derived inside the ingest.
-                &[],
-                reader,
-                handler.as_ref(),
-            )
-            .await
-        {
-            Ok(_outcome) => {
-                summary.urls_succeeded += 1;
-                tracing::info!(
-                    repository = %repo.key,
-                    package = %parsed.package,
-                    version = %parsed.version,
-                    filename = %filename,
-                    "prefetch (pypi): leaf pull-through succeeded",
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    repository = %repo.key,
-                    package = %parsed.package,
-                    version = %parsed.version,
-                    filename = %filename,
-                    "prefetch (pypi): ingest_verified failed; continuing with next distribution",
-                );
-                summary.urls_failed += 1;
-                if !is_upstream_not_found(&err.to_string()) {
-                    summary.any_hard_failure = true;
-                }
-            }
+        let handler = Arc::clone(ctx.handler);
+        let algorithm = candidate.algorithm;
+        let parsed = crate::project::run_handler_body(&handle, move |body| {
+            handler
+                .version_discovery()
+                .expect("a probe is only ever handed out by a VersionDiscovery participant")
+                .parse_probed_checksum(algorithm, body)
+        })
+        .await;
+        crate::project::remove_cached_body(&handle).await;
+        if let Ok(checksum) = parsed {
+            return Some(checksum);
         }
     }
+    None
 }
 
 /// Classify a `prefetch` leaf-ingest's trigger source as cascade-internal.
@@ -1582,27 +893,19 @@ fn is_cascade_internal_leaf(trigger_source: &str) -> bool {
     trigger_source == TriggerSource::Prefetch.as_str()
 }
 
-/// Canonical projection path for a prefetch leaf artifact. The ONE place
-/// the leaf builds `coords.path` — delegates to the format's single SSOT
-/// constructor [`FormatHandler::build_artifact_logical_path`] so the leaf's
-/// stored path can never diverge from the read-side `parse_download_path`
-/// lookup (`(repository_id, coords.path)` is the projection key). Extracted
-/// as a pure helper so the empty/wrong-path class of failure is
-/// unit-testable below E2E. npm/cargo pass `filename = None` (they derive
-/// it from name+version); pypi passes `Some(filename)` (multi-distribution).
-fn leaf_logical_path(
-    handler: &dyn FormatHandler,
-    package: &str,
-    version: &str,
-    filename: Option<&str>,
-) -> DomainResult<String> {
-    handler.build_artifact_logical_path(package, version, filename)
-}
-
-/// Default Content-Type per format. Mirrors the format-crate
-/// pull-through paths (npm uses `application/x-tar` per the cargo
-/// pattern; npm itself uses gzip-tarball but neither downstream
-/// path looks at the value).
+/// The Content-Type a prefetched artifact is stored with, per declared
+/// format.
+///
+/// The value has a reader: every format's serving crate
+/// (`hort-http-{cargo,npm,pypi,maven}`) sends the stored `content_type` as
+/// the download's `Content-Type` header. So it mirrors what each format's
+/// own client-driven pull-through stores — `application/x-tar` for a cargo
+/// `.crate`, `application/octet-stream` for npm and PyPI — and a
+/// prefetched artifact is served exactly as a pulled-through one is.
+/// Maven is the exception, inherited rather than chosen here: its
+/// pull-through stores a per-extension type (`application/xml` for a POM,
+/// `application/java-archive` for a jar), while its prefetch has always
+/// stored `application/octet-stream`.
 fn content_type_for(format: &RepositoryFormat) -> String {
     match format {
         RepositoryFormat::Npm => "application/octet-stream".to_string(),
@@ -1747,23 +1050,8 @@ mod tests {
         assert!(!is_cascade_internal_leaf("cron"));
     }
 
-    // -- leaf_logical_path (leaf-path guard) ----------------------------------
-    //
-    // `hort-app` cannot dev-depend on `hort-formats` (it would form a
-    // dependency cycle — `hort-formats → hort-app`). The exact canonical
-    // strings the REAL `NpmFormatHandler` / `CargoFormatHandler` /
-    // `PyPiFormatHandler::build_artifact_logical_path` produce are pinned in
-    // `hort-formats`'s own per-format `build_logical_path_*` tests. Here we
-    // pin (a) that `leaf_logical_path` faithfully DELEGATES to the handler
-    // (npm/cargo `filename = None`, pypi `Some(filename)`), producing the
-    // canonical leaf strings against a stub that mirrors each format's SSOT
-    // shape, and (b) that a build `Err` propagates (so the leaf
-    // short-circuits rather than writing a wrong path).
-
-    /// A stub handler whose `build_artifact_logical_path` mirrors the three
-    /// real format shapes, selected by `format_key`. Lets the leaf-path
-    /// guard assert the spec's canonical strings without the `hort-formats`
-    /// dependency cycle.
+    /// A handler that declares no `VersionDiscovery`, registered under
+    /// `key` — the shape of a format with nothing to prefetch (OCI).
     struct StubLeafHandler {
         key: &'static str,
     }
@@ -1773,79 +1061,11 @@ mod tests {
             self.key
         }
         fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
-            unreachable!("not exercised by the leaf-path guard")
+            unreachable!("not exercised by the short-circuit tests")
         }
         fn normalize_name(&self, name: &str) -> String {
-            // Mirror each format's normalization for the guard's inputs.
-            match self.key {
-                "npm" => name.to_string(),      // decode-only, case-preserving
-                "cargo" => name.to_lowercase(), // lowercase, separators kept
-                // PyPI PEP 503: lowercase + collapse [-_.]+ -> '-'. The guard
-                // inputs only need the lowercase arm.
-                "pypi" => name.to_lowercase(),
-                _ => name.to_string(),
-            }
+            name.to_string()
         }
-        fn build_artifact_logical_path(
-            &self,
-            name: &str,
-            version: &str,
-            filename: Option<&str>,
-        ) -> DomainResult<String> {
-            let n = self.normalize_name(name);
-            match self.key {
-                "npm" => {
-                    let basename = n.rsplit('/').next().unwrap_or(&n);
-                    Ok(format!("{n}/-/{basename}-{version}.tgz"))
-                }
-                "cargo" => Ok(format!("crates/{n}/{version}/{n}-{version}.crate")),
-                "pypi" => {
-                    let f = filename.ok_or_else(|| {
-                        DomainError::Validation("pypi requires a filename".into())
-                    })?;
-                    Ok(format!("simple/{n}/{f}"))
-                }
-                _ => Err(DomainError::Validation("unsupported".into())),
-            }
-        }
-    }
-
-    #[test]
-    fn leaf_logical_path_npm() {
-        let h = StubLeafHandler { key: "npm" };
-        assert_eq!(
-            leaf_logical_path(&h, "is-odd", "3.0.1", None).unwrap(),
-            "is-odd/-/is-odd-3.0.1.tgz"
-        );
-    }
-
-    #[test]
-    fn leaf_logical_path_cargo() {
-        let h = StubLeafHandler { key: "cargo" };
-        assert_eq!(
-            leaf_logical_path(&h, "foo", "1.0.0", None).unwrap(),
-            "crates/foo/1.0.0/foo-1.0.0.crate"
-        );
-    }
-
-    #[test]
-    fn leaf_logical_path_pypi_normalizes_project_keeps_filename_verbatim() {
-        let h = StubLeafHandler { key: "pypi" };
-        // Project segment normalized (`Foo` -> `foo`); filename verbatim.
-        assert_eq!(
-            leaf_logical_path(&h, "Foo", "1.0.0", Some("Foo-1.0.0.tar.gz")).unwrap(),
-            "simple/foo/Foo-1.0.0.tar.gz"
-        );
-    }
-
-    #[test]
-    fn leaf_logical_path_propagates_build_error() {
-        // pypi with `filename = None` -> the handler errs; `leaf_logical_path`
-        // must surface the `Err` (the leaf short-circuits rather than writing
-        // a wrong/empty path).
-        let h = StubLeafHandler { key: "pypi" };
-        let err = leaf_logical_path(&h, "foo", "1.0.0", None).unwrap_err();
-        assert!(matches!(err, DomainError::Validation(_)));
     }
 
     /// content_type_for pin — regression guard against silent
@@ -1884,6 +1104,9 @@ mod tests {
     use std::collections::HashMap as StdHashMap;
 
     use hort_domain::entities::repository::Repository;
+    use hort_domain::ports::format_handler::{
+        read_fetched_document, DownloadMetadataRequest, MetadataUrlSubject,
+    };
     use hort_domain::ports::repository_upstream_mapping_repository::{
         RepositoryUpstreamMapping, RepositoryUpstreamMappingArgs, UpstreamAuth,
     };
@@ -2021,49 +1244,99 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             Ok(None)
         }
-        fn download_config_path(&self) -> Option<String> {
-            Some("/config.json".to_string())
-        }
-        fn compose_download_url_from_config(
+        /// The real cargo handler's shape: both documents from the index
+        /// host, the checksum from the first, the `dl` URL composed from
+        /// the second with that checksum in hand.
+        fn download_metadata_requests(
             &self,
-            body: &mut dyn std::io::Read,
-            package: &str,
-            version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
-            // Minimal crates.io-shaped resolution: read the `dl` field and
-            // append the spec-default suffix (no placeholders). Streams the
-            // reader like the real cargo handler.
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(body, &mut buf)
-                .map_err(|e| DomainError::Validation(format!("read config.json: {e}")))?;
-            let doc: serde_json::Value = serde_json::from_slice(&buf)
-                .map_err(|e| DomainError::Validation(format!("config.json: {e}")))?;
-            let dl = doc
-                .get("dl")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| DomainError::Validation("config.json missing dl".into()))?;
-            Ok(format!("{dl}/{package}/{version}/download"))
+            coords: &ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            [
+                self.upstream_checksum_metadata_path(coords),
+                Some("/config.json".to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|path| DownloadMetadataRequest {
+                path,
+                host: MetadataHost::IndexOverride,
+            })
+            .collect()
         }
-        fn resolve_download_url_from_metadata(
+        fn download_legs(
             &self,
+            coords: &ArtifactCoords,
+            documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
+            let version = coords.version.clone().unwrap_or_default();
+            let checksum = match read_fetched_document(documents, 0, |body| {
+                self.parse_upstream_checksum(body, coords)
+            })? {
+                Ok(checksum) => checksum,
+                Err(e) => {
+                    return Ok(DownloadResolution::NoLegs {
+                        reason: e.to_string(),
+                    })
+                }
+            };
+            let url = match read_fetched_document(documents, 1, |body| {
+                compose_crates_io_shaped_url(body, &coords.name, &version)
+            })? {
+                Ok(url) => url,
+                Err(e) => {
+                    return Ok(DownloadResolution::NoLegs {
+                        reason: e.to_string(),
+                    })
+                }
+            };
+            Ok(DownloadResolution::Legs(vec![Ok(DownloadLeg {
+                logical_path: self.build_artifact_logical_path(&coords.name, &version, None)?,
+                filename: None,
+                reference: DownloadRef::AbsoluteUrl {
+                    url,
+                    scheme: UrlSchemeRule::PlaintextTolerated {
+                        reason: "the stub stands for cargo, whose index `dl` admits http://",
+                    },
+                },
+                checksum: ChecksumSource::Published(checksum),
+                gates_the_remaining_legs: false,
+            })]))
+        }
+        fn parse_probed_checksum(
+            &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &ArtifactCoords,
-        ) -> DomainResult<String> {
-            Err(DomainError::Validation(
-                "not supported by test double".into(),
-            ))
+        ) -> DomainResult<UpstreamPublishedChecksum> {
+            Err(DomainError::Validation("cargo probes no sidecar".into()))
         }
         fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
             &DottedNumericOrdering
         }
     }
+    /// Minimal crates.io-shaped resolution: read the `dl` field and append
+    /// the spec-default suffix (no placeholders). Streams the reader like
+    /// the real cargo handler.
+    fn compose_crates_io_shaped_url(
+        body: &mut dyn std::io::Read,
+        package: &str,
+        version: &str,
+    ) -> DomainResult<String> {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(body, &mut buf)
+            .map_err(|e| DomainError::Validation(format!("read config.json: {e}")))?;
+        let doc: serde_json::Value = serde_json::from_slice(&buf)
+            .map_err(|e| DomainError::Validation(format!("config.json: {e}")))?;
+        let dl = doc
+            .get("dl")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::Validation("config.json missing dl".into()))?;
+        Ok(format!("{dl}/{package}/{version}/download"))
+    }
 
     /// A registered `FormatHandler` under `"cargo"` that does NOT
-    /// implement `VersionDiscovery` (issue #58). Exercises the
-    /// `cargo_resolve_and_pull` guard: `short_circuited: true`, not a
-    /// call into a method that no longer exists on `FormatHandler` for a
-    /// non-participant.
+    /// implement `VersionDiscovery`. Exercises the download leg's guard:
+    /// `short_circuited: true`, not a call into a download member a
+    /// non-participant does not have.
     struct NoVersionDiscoveryCargoHandler;
     impl FormatHandler for NoVersionDiscoveryCargoHandler {
         fn format_key(&self) -> &str {
@@ -2080,8 +1353,8 @@ mod tests {
 
     /// npm dispatch stub. Packument at `/express`; recovers a Sha256 cksum and
     /// resolves the authoritative `dist.tarball` from the body. When
-    /// `fail_resolve` is set, `resolve_download_url_from_metadata` errors —
-    /// exercising the npm arm's checksum/tarball parse-failure short-circuit.
+    /// `fail_resolve` is set, the tarball resolution errors — exercising
+    /// the npm leg's checksum/tarball parse-failure short-circuit.
     struct NpmDispatchStub {
         cksum_hex: String,
         tarball: String,
@@ -2149,29 +1422,69 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             Ok(None)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        /// The real npm handler's shape: one packument from the base
+        /// mapping, read once for the checksum and once for the tarball.
+        /// Unlike the real handler, this resolver applies no scheme rule
+        /// itself — so the caller's https rule is the only thing between a
+        /// plaintext `tarball` and the fetch.
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
-            Err(DomainError::Validation(
-                "not supported by test double".into(),
-            ))
+            coords: &ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            self.upstream_checksum_metadata_path(coords)
+                .into_iter()
+                .map(|path| DownloadMetadataRequest {
+                    path,
+                    host: MetadataHost::Base,
+                })
+                .collect()
         }
-        fn resolve_download_url_from_metadata(
+        fn download_legs(
             &self,
+            coords: &ArtifactCoords,
+            documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
+            let checksum = match read_fetched_document(documents, 0, |body| {
+                self.parse_upstream_checksum(body, coords)
+            })? {
+                Ok(checksum) => checksum,
+                Err(e) => {
+                    return Ok(DownloadResolution::NoLegs {
+                        reason: e.to_string(),
+                    })
+                }
+            };
+            let url = match read_fetched_document(documents, 0, |_body| {
+                if self.fail_resolve {
+                    return Err(DomainError::Validation("missing dist.tarball".into()));
+                }
+                Ok(self.tarball.clone())
+            })? {
+                Ok(url) => url,
+                Err(e) => {
+                    return Ok(DownloadResolution::NoLegs {
+                        reason: e.to_string(),
+                    })
+                }
+            };
+            let version = coords.version.clone().unwrap_or_default();
+            Ok(DownloadResolution::Legs(vec![Ok(DownloadLeg {
+                logical_path: self.build_artifact_logical_path(&coords.name, &version, None)?,
+                filename: None,
+                reference: DownloadRef::AbsoluteUrl {
+                    url,
+                    scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                },
+                checksum: ChecksumSource::Published(checksum),
+                gates_the_remaining_legs: false,
+            })]))
+        }
+        fn parse_probed_checksum(
+            &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &ArtifactCoords,
-        ) -> DomainResult<String> {
-            if self.fail_resolve {
-                return Err(DomainError::Validation("missing dist.tarball".into()));
-            }
-            Ok(self.tarball.clone())
+        ) -> DomainResult<UpstreamPublishedChecksum> {
+            Err(DomainError::Validation("npm probes no sidecar".into()))
         }
         fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
             &DottedNumericOrdering
@@ -2183,13 +1496,7 @@ mod tests {
     /// re-reads that manifest and returns the `digests.sha256` of the
     /// `urls[]` entry whose `filename` matches the basename of
     /// `coords.path` — the filename→digest join the real PyPI handler
-    /// performs, reduced to what `pypi_per_distribution_fanout` drives.
-    ///
-    /// No `VersionDiscovery`: PyPI has no config-doc or `dist.tarball`
-    /// single-URL resolution step at all. The per-distribution download
-    /// URL is read directly off the manifest entry by the fan-out
-    /// itself, which is why the fan-out is the only place a PyPI
-    /// download URL can be altered.
+    /// performs, reduced to what the download legs drive.
     struct PypiDispatchStub;
     impl FormatHandler for PypiDispatchStub {
         fn format_key(&self) -> &str {
@@ -2244,12 +1551,125 @@ mod tests {
                 })?;
             UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, digest_hex.to_string())
         }
+        fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
+            Some(self)
+        }
+    }
+
+    /// The real PyPI handler's download-leg shape: the per-version JSON from
+    /// the base mapping, one leg per `urls[]` entry carrying a string
+    /// `filename` and `url`, each checksummed by re-reading the manifest
+    /// through this stub's own `parse_upstream_checksum` — so a
+    /// distribution it cannot checksum is an `Err` slot, failing alone.
+    impl VersionDiscovery for PypiDispatchStub {
+        fn path_carries_dependency_specs(&self, _path: &str) -> bool {
+            true
+        }
+        fn extract_upstream_versions(
+            &self,
+            _body: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn upstream_metadata_path(&self, _package: &str) -> Option<String> {
+            None
+        }
+        fn upstream_metadata_accept(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn extract_dependency_specs(
+            &self,
+            _content: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<DependencySpec>> {
+            Ok(Vec::new())
+        }
+        fn resolve_range_max(
+            &self,
+            _range: &str,
+            _available: &[&str],
+        ) -> DomainResult<Option<String>> {
+            Ok(None)
+        }
+        fn download_metadata_requests(
+            &self,
+            coords: &ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            self.upstream_checksum_metadata_path(coords)
+                .into_iter()
+                .map(|path| DownloadMetadataRequest {
+                    path,
+                    host: MetadataHost::Base,
+                })
+                .collect()
+        }
+        fn download_legs(
+            &self,
+            coords: &ArtifactCoords,
+            documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
+            let manifest = match read_fetched_document(documents, 0, |body| {
+                serde_json::from_reader::<_, serde_json::Value>(body)
+            })? {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    return Ok(DownloadResolution::NoLegs {
+                        reason: e.to_string(),
+                    })
+                }
+            };
+            let Some(urls) = manifest.get("urls").and_then(|v| v.as_array()) else {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: "no urls[] array".into(),
+                });
+            };
+            let legs = urls
+                .iter()
+                .filter_map(|entry| {
+                    Some((
+                        entry.get("filename")?.as_str()?,
+                        entry.get("url")?.as_str()?,
+                    ))
+                })
+                .map(|(filename, url)| {
+                    let logical_path =
+                        self.build_artifact_logical_path(&coords.name, "", Some(filename))?;
+                    let leg_coords = ArtifactCoords {
+                        path: logical_path.clone(),
+                        ..coords.clone()
+                    };
+                    let checksum = read_fetched_document(documents, 0, |body| {
+                        self.parse_upstream_checksum(body, &leg_coords)
+                    })??;
+                    Ok(DownloadLeg {
+                        logical_path,
+                        filename: Some(filename.to_string()),
+                        reference: DownloadRef::AbsoluteUrl {
+                            url: url.to_string(),
+                            scheme: UrlSchemeRule::Https(MetadataUrlSubject::PypiFileUrl),
+                        },
+                        checksum: ChecksumSource::Published(checksum),
+                        gates_the_remaining_legs: false,
+                    })
+                })
+                .collect();
+            Ok(DownloadResolution::Legs(legs))
+        }
+        fn parse_probed_checksum(
+            &self,
+            _algorithm: HashAlgorithm,
+            _body: &mut dyn std::io::Read,
+        ) -> DomainResult<UpstreamPublishedChecksum> {
+            Err(DomainError::Validation("PyPI probes no sidecar".into()))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
+        }
     }
 
     /// Maven dispatch stub. `hort-app` cannot dev-depend on `hort-formats`
     /// (cycle — see the leaf-path guard tests above), so
     /// `build_artifact_logical_path` here reproduces JUST the validation
-    /// shape the `maven_resolve_and_pull` dispatch arm relies on: reject an
+    /// shape the real handler's download legs rely on: reject an
     /// unparseable `groupId:artifactId`, an empty component, or a
     /// path-traversal / path-separator segment. The exact canonical string
     /// output and every edge case of the real `MavenFormatHandler`
@@ -2287,6 +1707,110 @@ mod tests {
             maven_stub_validate_component("filename", filename, false)?;
             let group_path = group.replace('.', "/");
             Ok(format!("{group_path}/{artifact}/{version}/{filename}"))
+        }
+        fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
+            Some(self)
+        }
+    }
+
+    /// The real Maven handler's download-leg shape: no documents, the POM
+    /// (gating) then the jar as mapping-relative paths, each probing
+    /// `.sha512` → `.sha256` → `.sha1` beside itself; a malformed
+    /// `groupId:artifactId` or a path the guard rejects is the refusal.
+    impl VersionDiscovery for MavenDispatchStub {
+        fn path_carries_dependency_specs(&self, _path: &str) -> bool {
+            true
+        }
+        fn extract_upstream_versions(
+            &self,
+            _body: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn upstream_metadata_path(&self, _package: &str) -> Option<String> {
+            None
+        }
+        fn upstream_metadata_accept(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn extract_dependency_specs(
+            &self,
+            _content: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<DependencySpec>> {
+            Ok(Vec::new())
+        }
+        fn resolve_range_max(
+            &self,
+            _range: &str,
+            _available: &[&str],
+        ) -> DomainResult<Option<String>> {
+            Ok(None)
+        }
+        fn download_metadata_requests(
+            &self,
+            _coords: &ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            coords: &ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
+            let artifact = coords
+                .name
+                .split_once(':')
+                .filter(|(group, artifact)| !group.is_empty() && !artifact.is_empty())
+                .map(|(_, artifact)| artifact)
+                .ok_or_else(|| {
+                    DomainError::Validation(
+                        "package must be the colon-joined \"groupId:artifactId\" form".into(),
+                    )
+                })?;
+            let version = coords.version.clone().unwrap_or_default();
+            let leg = |extension: &str, gates_the_remaining_legs: bool| {
+                let filename = format!("{artifact}-{version}.{extension}");
+                let path = self
+                    .build_artifact_logical_path(&coords.name, &version, Some(&filename))
+                    .map_err(|e| DomainError::Validation(format!("invalid GAV coordinate: {e}")))?;
+                let candidates = [
+                    (HashAlgorithm::Sha512, "sha512"),
+                    (HashAlgorithm::Sha256, "sha256"),
+                    (HashAlgorithm::Sha1, "sha1"),
+                ]
+                .map(|(algorithm, ext)| ChecksumCandidate {
+                    path: format!("{path}.{ext}"),
+                    algorithm,
+                });
+                Ok::<_, DomainError>(DownloadLeg {
+                    logical_path: path.clone(),
+                    filename: None,
+                    reference: DownloadRef::MappedPath(path),
+                    checksum: ChecksumSource::Probe(candidates.to_vec()),
+                    gates_the_remaining_legs,
+                })
+            };
+            Ok(DownloadResolution::Legs(vec![
+                Ok(leg("pom", true)?),
+                Ok(leg("jar", false)?),
+            ]))
+        }
+        fn parse_probed_checksum(
+            &self,
+            algorithm: HashAlgorithm,
+            body: &mut dyn std::io::Read,
+        ) -> DomainResult<UpstreamPublishedChecksum> {
+            let mut text = String::new();
+            std::io::Read::read_to_string(body, &mut text)
+                .map_err(|e| DomainError::Validation(format!("read sidecar: {e}")))?;
+            let token = text
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| DomainError::Validation("empty sidecar".into()))?;
+            UpstreamPublishedChecksum::new(algorithm, token.to_ascii_lowercase())
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -2342,8 +1866,17 @@ mod tests {
     const DISPATCH_MAPPING_UPSTREAM_URL: &str = "https://index.crates.io";
 
     async fn seed_catchall(mappings: &Arc<MockRepositoryUpstreamMappingRepository>, repo_id: Uuid) {
+        mappings
+            .upsert(catchall_mapping(repo_id))
+            .await
+            .expect("upsert");
+    }
+
+    /// The catch-all (`path_prefix == ""`) mapping every dispatch test's
+    /// repository carries, at [`DISPATCH_MAPPING_UPSTREAM_URL`].
+    fn catchall_mapping(repo_id: Uuid) -> RepositoryUpstreamMapping {
         let now = Utc::now();
-        let mapping = RepositoryUpstreamMapping::new(RepositoryUpstreamMappingArgs {
+        RepositoryUpstreamMapping::new(RepositoryUpstreamMappingArgs {
             id: Uuid::new_v4(),
             repository_id: repo_id,
             path_prefix: String::new(),
@@ -2364,8 +1897,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         })
-        .expect("constructor");
-        mappings.upsert(mapping).await.expect("upsert");
+        .expect("constructor")
     }
 
     /// Build a fully-wired `PrefetchIngestHandler` with a real
@@ -2565,12 +2097,10 @@ mod tests {
         assert_eq!(summary["short_circuited"], false, "{summary}");
     }
 
-    /// Issue #58: a `FormatHandler` IS registered under `"cargo"`, but it
-    /// does not implement `VersionDiscovery`. `cargo_resolve_and_pull`
-    /// must short-circuit via the `ctx.handler.version_discovery()`
-    /// early-return rather than reach `download_config_path` /
-    /// `compose_download_url_from_config`, which no longer exist on
-    /// `FormatHandler` for a non-participant.
+    /// A `FormatHandler` IS registered under `"cargo"`, but it does not
+    /// implement `VersionDiscovery`. The download leg must short-circuit
+    /// via the `version_discovery()` early-return rather than reach a
+    /// download member, which a non-participant does not have.
     #[tokio::test]
     async fn cargo_arm_without_version_discovery_short_circuits() {
         let repos = Arc::new(MockRepositoryRepository::new());
@@ -2849,8 +2379,8 @@ mod tests {
         seed_catchall(&mappings, repo.id).await;
 
         // NDJSON + config.json both fetched, but the config body is garbage →
-        // `compose_download_url_from_config` errors → the arm short-circuits
-        // (no heuristic fallback, no fetch attempt).
+        // the `dl` composition errors → the leg short-circuits (no heuristic
+        // fallback, no fetch attempt).
         proxy.insert_metadata("", "/se/rd/serde", b"ndjson".to_vec());
         proxy.insert_metadata("", "/config.json", b"not-json".to_vec());
 
@@ -2880,10 +2410,8 @@ mod tests {
     async fn unsupported_format_short_circuits_without_pull() {
         // A format with no prefetch-URL concept (e.g. OCI) short-circuits
         // — it never reaches the per-URL fetch. OCI and any other
-        // genuinely non-composable format inherit the trait defaults (no
-        // resolution methods); the `_` dispatch arm catches them. Maven
-        // has its own arm (see the `maven_arm_*` tests below) — it is no
-        // longer part of this catch-all.
+        // genuinely non-composable format declare no `VersionDiscovery`,
+        // so they resolve no download legs.
         let repos = Arc::new(MockRepositoryRepository::new());
         let proxy = Arc::new(MockUpstreamProxy::new());
         let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
@@ -2893,7 +2421,7 @@ mod tests {
         seed_catchall(&mappings, repo.id).await;
 
         // Register a handler under the OCI key so the format-handler lookup
-        // succeeds and dispatch reaches the `_` arm (StubLeafHandler-shaped).
+        // succeeds and the leaf reaches the download leg.
         let handler = build_dispatch_handler(
             repos,
             proxy,
@@ -3293,6 +2821,394 @@ mod tests {
         }
     }
 
+    /// A POM that does not ingest closes the gate: the jar is never
+    /// attempted, so a coordinate upstream does not carry costs one probe
+    /// and one failed leg, not two — and a missing sidecar is not a hard
+    /// failure.
+    #[tokio::test]
+    async fn maven_arm_skips_the_jar_when_the_pom_does_not_ingest() {
+        let summary = alias_leaf_summary(
+            RepositoryFormat::Maven,
+            Arc::new(MavenDispatchStub),
+            |_| {},
+            "com.example:foo",
+            "1.0",
+        )
+        .await;
+        assert_eq!(summary["urls_attempted"], 1, "{summary}");
+        assert_eq!(summary["urls_failed"], 1, "{summary}");
+        assert_eq!(summary["urls_succeeded"], 0, "{summary}");
+        assert_eq!(summary["short_circuited"], false, "{summary}");
+    }
+
+    // -- the download-leg caller's own branches ------------------------------
+    //
+    // The stubs above reach most of `resolve_and_pull` through the formats'
+    // own shapes. These reach the branches no format's shape reaches
+    // deterministically: a leg slot holding `Err`, a gating leg the scheme
+    // rule refuses, a plaintext-tolerated URL, a document the handler reads
+    // without having asked for it, a resolution that panics, and metadata
+    // fetches that leave nothing to read.
+
+    /// A handler whose download legs the test scripts, registered for a
+    /// Maven repository; nothing it does is Maven's.
+    struct ScriptedLegsStub {
+        requests: Vec<&'static str>,
+        legs: fn(&dyn FetchedMetadata) -> DomainResult<DownloadResolution>,
+    }
+    impl FormatHandler for ScriptedLegsStub {
+        fn format_key(&self) -> &str {
+            "maven"
+        }
+        fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
+            unreachable!("not exercised by the dispatch test")
+        }
+        fn normalize_name(&self, name: &str) -> String {
+            name.to_string()
+        }
+        fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
+            Some(self)
+        }
+    }
+    impl VersionDiscovery for ScriptedLegsStub {
+        fn path_carries_dependency_specs(&self, _path: &str) -> bool {
+            true
+        }
+        fn extract_upstream_versions(
+            &self,
+            _body: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn upstream_metadata_path(&self, _package: &str) -> Option<String> {
+            None
+        }
+        fn upstream_metadata_accept(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn extract_dependency_specs(
+            &self,
+            _content: &mut dyn std::io::Read,
+        ) -> DomainResult<Vec<DependencySpec>> {
+            Ok(Vec::new())
+        }
+        fn resolve_range_max(
+            &self,
+            _range: &str,
+            _available: &[&str],
+        ) -> DomainResult<Option<String>> {
+            Ok(None)
+        }
+        fn download_metadata_requests(
+            &self,
+            _coords: &ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            self.requests
+                .iter()
+                .map(|path| DownloadMetadataRequest {
+                    path: (*path).to_string(),
+                    host: MetadataHost::Base,
+                })
+                .collect()
+        }
+        fn download_legs(
+            &self,
+            _coords: &ArtifactCoords,
+            documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
+            (self.legs)(documents)
+        }
+        fn parse_probed_checksum(
+            &self,
+            _algorithm: HashAlgorithm,
+            _body: &mut dyn std::io::Read,
+        ) -> DomainResult<UpstreamPublishedChecksum> {
+            Err(DomainError::Validation(
+                "the scripted stub probes nothing".into(),
+            ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
+        }
+    }
+
+    const SCRIPTED_PATH: &str = "scripted/1.0/scripted-1.0.bin";
+    const SCRIPTED_BODY: &[u8] = b"scripted-body";
+    const SCRIPTED_DOCUMENT: &str = "/scripted-document";
+
+    fn scripted_leg(reference: DownloadRef, gates_the_remaining_legs: bool) -> DownloadLeg {
+        DownloadLeg {
+            logical_path: SCRIPTED_PATH.to_string(),
+            filename: None,
+            reference,
+            checksum: ChecksumSource::Published(
+                UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, sha256_hex(SCRIPTED_BODY))
+                    .expect("a SHA-256 hex digest"),
+            ),
+            gates_the_remaining_legs,
+        }
+    }
+
+    /// Run one leaf through a scripted handler and return its outcome.
+    async fn scripted_leaf(
+        stub: ScriptedLegsStub,
+        seed: impl FnOnce(&MockUpstreamProxy),
+    ) -> TaskOutcome {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+        let repo = dispatch_repo(RepositoryFormat::Maven);
+        repos.insert(repo.clone());
+        seed_catchall(&mappings, repo.id).await;
+        seed(&proxy);
+        let leaf = build_dispatch_handler(repos, proxy, mappings, "maven", Arc::new(stub));
+        leaf.run(
+            &leaf_params(repo.id, "com.example:scripted", "1.0"),
+            make_context(),
+        )
+        .await
+        .expect("Ok")
+    }
+
+    fn completed_summary(outcome: TaskOutcome) -> serde_json::Value {
+        match outcome {
+            TaskOutcome::Completed { result_summary } => result_summary,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    fn seed_scripted_document_and_artifact(proxy: &MockUpstreamProxy) {
+        proxy.insert_metadata("", SCRIPTED_DOCUMENT, b"document".to_vec());
+        proxy.insert_artifact("", SCRIPTED_PATH, SCRIPTED_BODY.to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_leg_the_handler_could_not_compose_fails_alone() {
+        let stub = ScriptedLegsStub {
+            requests: Vec::new(),
+            legs: |_| {
+                Ok(DownloadResolution::Legs(vec![
+                    Err(DomainError::Validation("no SHA-256 digest".into())),
+                    Ok(scripted_leg(
+                        DownloadRef::MappedPath(SCRIPTED_PATH.into()),
+                        false,
+                    )),
+                ]))
+            },
+        };
+        let summary =
+            completed_summary(scripted_leaf(stub, seed_scripted_document_and_artifact).await);
+        assert_eq!(summary["urls_attempted"], 2, "{summary}");
+        assert_eq!(summary["urls_failed"], 1, "{summary}");
+        assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_gating_leg_the_scheme_rule_refuses_closes_the_gate() {
+        let stub = ScriptedLegsStub {
+            requests: Vec::new(),
+            legs: |_| {
+                Ok(DownloadResolution::Legs(vec![
+                    Ok(scripted_leg(
+                        DownloadRef::AbsoluteUrl {
+                            url: "http://plain.example/scripted.bin".into(),
+                            scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                        },
+                        true,
+                    )),
+                    Ok(scripted_leg(
+                        DownloadRef::MappedPath(SCRIPTED_PATH.into()),
+                        false,
+                    )),
+                ]))
+            },
+        };
+        let summary =
+            completed_summary(scripted_leaf(stub, seed_scripted_document_and_artifact).await);
+        assert_eq!(summary["urls_attempted"], 1, "{summary}");
+        assert_eq!(summary["urls_failed"], 1, "{summary}");
+        assert_eq!(summary["urls_succeeded"], 0, "{summary}");
+    }
+
+    /// Bytes that do not match the leg's checksum are refused by the
+    /// verified ingest, after the fetch: the leg is attempted and failed,
+    /// and the leg it gates is not attempted.
+    ///
+    /// Neither digest contains `404`: `is_upstream_not_found` reads the
+    /// rendered error, digests included, so one that did would classify
+    /// this refusal as an upstream miss.
+    #[tokio::test]
+    async fn a_gating_leg_the_ingest_refuses_closes_the_gate() {
+        const REFUSED_BODY: &[u8] = b"refused-body";
+        let stub = ScriptedLegsStub {
+            requests: Vec::new(),
+            legs: |_| {
+                let mut refused = scripted_leg(DownloadRef::MappedPath(SCRIPTED_PATH.into()), true);
+                refused.checksum = ChecksumSource::Published(
+                    UpstreamPublishedChecksum::new(
+                        HashAlgorithm::Sha256,
+                        sha256_hex(b"not the scripted body"),
+                    )
+                    .expect("a SHA-256 hex digest"),
+                );
+                Ok(DownloadResolution::Legs(vec![
+                    Ok(refused),
+                    Ok(scripted_leg(
+                        DownloadRef::MappedPath(SCRIPTED_PATH.into()),
+                        false,
+                    )),
+                ]))
+            },
+        };
+        assert!(!sha256_hex(REFUSED_BODY).contains("404"));
+        assert!(!sha256_hex(b"not the scripted body").contains("404"));
+        let summary = completed_summary(
+            scripted_leaf(stub, |proxy| {
+                proxy.insert_artifact("", SCRIPTED_PATH, REFUSED_BODY.to_vec());
+            })
+            .await,
+        );
+        assert_eq!(summary["urls_attempted"], 1, "{summary}");
+        assert_eq!(summary["urls_failed"], 1, "{summary}");
+        assert_eq!(summary["urls_succeeded"], 0, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_tolerated_url_reaches_the_fetch() {
+        const PLAINTEXT: &str = "http://plain.example/scripted.bin";
+        let stub = ScriptedLegsStub {
+            requests: Vec::new(),
+            legs: |_| {
+                Ok(DownloadResolution::Legs(vec![Ok(scripted_leg(
+                    DownloadRef::AbsoluteUrl {
+                        url: PLAINTEXT.into(),
+                        scheme: UrlSchemeRule::PlaintextTolerated {
+                            reason: "the test states it",
+                        },
+                    },
+                    false,
+                ))]))
+            },
+        };
+        let summary = completed_summary(
+            scripted_leaf(stub, |proxy| {
+                proxy.insert_artifact("", PLAINTEXT, SCRIPTED_BODY.to_vec());
+            })
+            .await,
+        );
+        assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn upstream_naming_nothing_to_fetch_short_circuits() {
+        let stub = ScriptedLegsStub {
+            requests: vec![SCRIPTED_DOCUMENT],
+            legs: |_| {
+                Ok(DownloadResolution::NoLegs {
+                    reason: "config.json carries no dl".into(),
+                })
+            },
+        };
+        let summary =
+            completed_summary(scripted_leaf(stub, seed_scripted_document_and_artifact).await);
+        assert_eq!(summary["short_circuited"], true, "{summary}");
+        assert_eq!(summary["urls_attempted"], 0, "{summary}");
+    }
+
+    /// A delivery failure the handler passes back as its own `Err` is this
+    /// side's failure, never the handler refusing the coordinate: the leaf
+    /// short-circuits rather than failing without retry.
+    #[tokio::test]
+    async fn a_document_the_handler_never_asked_for_is_not_a_refusal() {
+        let stub = ScriptedLegsStub {
+            requests: vec![SCRIPTED_DOCUMENT],
+            legs: |documents| {
+                read_fetched_document(documents, 1, |_| ())?;
+                Ok(DownloadResolution::Legs(Vec::new()))
+            },
+        };
+        let summary =
+            completed_summary(scripted_leaf(stub, seed_scripted_document_and_artifact).await);
+        assert_eq!(summary["short_circuited"], true, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_fetched_document_is_not_a_refusal() {
+        let stub = ScriptedLegsStub {
+            requests: vec![SCRIPTED_DOCUMENT],
+            legs: |documents| {
+                read_fetched_document(documents, 0, |_| ())?;
+                Ok(DownloadResolution::Legs(Vec::new()))
+            },
+        };
+        let summary = completed_summary(
+            scripted_leaf(stub, |proxy| {
+                seed_scripted_document_and_artifact(proxy);
+                proxy.next_metadata_yields_unreadable_cache_handle();
+            })
+            .await,
+        );
+        assert_eq!(summary["short_circuited"], true, "{summary}");
+    }
+
+    /// The handler is never consulted when a document it asked for did not
+    /// arrive: had it been, its scripted refusal would fail the leaf.
+    #[tokio::test]
+    async fn a_document_that_did_not_arrive_short_circuits_before_resolving() {
+        let refuses = |_: &dyn FetchedMetadata| -> DomainResult<DownloadResolution> {
+            Err(DomainError::Validation("must not be consulted".into()))
+        };
+        for (requests, no_cache_handle) in [
+            (vec![SCRIPTED_DOCUMENT, "/not-seeded"], false),
+            (vec![SCRIPTED_DOCUMENT], true),
+        ] {
+            let stub = ScriptedLegsStub {
+                requests,
+                legs: refuses,
+            };
+            let summary = completed_summary(
+                scripted_leaf(stub, |proxy| {
+                    seed_scripted_document_and_artifact(proxy);
+                    if no_cache_handle {
+                        proxy.next_metadata_yields_no_cache_handle();
+                    }
+                })
+                .await,
+            );
+            assert_eq!(summary["short_circuited"], true, "{summary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolution_that_panics_short_circuits() {
+        let stub = ScriptedLegsStub {
+            requests: Vec::new(),
+            legs: |_| panic!("the scripted resolution panics"),
+        };
+        let summary = completed_summary(scripted_leaf(stub, |_| {}).await);
+        assert_eq!(summary["short_circuited"], true, "{summary}");
+    }
+
+    #[test]
+    fn only_an_index_host_request_follows_index_upstream_url() {
+        let mapping = catchall_mapping(Uuid::new_v4());
+        let index = Some("https://private-index.example");
+        let url_for =
+            |index: Option<&str>, host| metadata_mapping(&mapping, index, host).upstream_url;
+        assert_eq!(
+            url_for(index, MetadataHost::IndexOverride),
+            "https://private-index.example"
+        );
+        assert_eq!(
+            url_for(None, MetadataHost::IndexOverride),
+            DISPATCH_MAPPING_UPSTREAM_URL
+        );
+        assert_eq!(
+            url_for(index, MetadataHost::Base),
+            DISPATCH_MAPPING_UPSTREAM_URL
+        );
+    }
+
     // -- the metadata-supplied absolute URL reaches the proxy unchanged ----
     //
     // The autonomous pull path — a cron tick or a cascade leaf, with no
@@ -3424,7 +3340,7 @@ mod tests {
         let body = b"foreign-origin-crate-bytes".to_vec();
         let cksum = sha256_hex(&body);
         let dl_base = "https://downloads.foreign-origin.example/crates";
-        // What `CargoDispatchStub::compose_download_url_from_config`
+        // What `CargoDispatchStub`'s `compose_crates_io_shaped_url`
         // produces from that `dl` (`{dl}/{name}/{version}/download`).
         let download_url = format!("{dl_base}/serde/1.0.0/download");
         assert_foreign_to_the_catchall_mapping(&download_url);
@@ -4057,9 +3973,9 @@ mod tests {
         );
     }
 
-    /// A handler whose protocol has no download-URL arm short-circuits
-    /// before any fetch, and a short-circuit is not a failure: run under
-    /// a subscriber that records every level, so the fallback arm's own
+    /// A handler that declares no `VersionDiscovery` short-circuits before
+    /// any fetch, and a short-circuit is not a failure: run under a
+    /// subscriber that records every level, so the short-circuit's own
     /// line is emitted rather than filtered out.
     #[test]
     fn completion_line_stays_non_error_on_a_protocol_with_no_download_url_arm() {

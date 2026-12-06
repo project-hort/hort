@@ -16,8 +16,9 @@ use std::io::BufRead as _;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
-    DependencySpec, FormatHandler, PayloadSbom, PayloadSbomExtraction, SbomResolution,
-    VersionDiscovery, VersionOrdering,
+    read_fetched_document, ChecksumSource, DependencySpec, DownloadLeg, DownloadMetadataRequest,
+    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, MetadataHost, PayloadSbom,
+    PayloadSbomExtraction, SbomResolution, UrlSchemeRule, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
@@ -90,13 +91,19 @@ const CARGO_CRATE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const CARGO_MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 
 /// Parser-input sanity cap for the sparse-registry index `config.json`
-/// ([`CargoFormatHandler::compose_download_url_from_config`] reads it). The
+/// (`CargoFormatHandler::compose_download_url_from_config` reads it). The
 /// document is a tiny fixed object (`{"dl":…,"api":…}`, typically < 256 B);
 /// 64 KiB is generous defence-in-depth above the fetch-time storage
 /// backstop while tight enough to reject a pathological body without an
 /// unbounded read. Far below `CARGO_MANIFEST_MAX_BYTES` — `config.json` is
 /// structurally smaller than a manifest.
 const CARGO_CONFIG_MAX_BYTES: usize = 64 * 1024;
+
+/// The sparse-registry index configuration document, relative to the index
+/// host. Its `dl` field is the authoritative download-URL template
+/// (<https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration>),
+/// so the download leg asks for it beside the version's index entry.
+const CARGO_INDEX_CONFIG_PATH: &str = "/config.json";
 
 /// Validate that `name` is a legal cargo crate name per the upstream
 /// grammar (`[a-zA-Z0-9_-]{1,64}`).
@@ -497,13 +504,7 @@ impl FormatHandler for CargoFormatHandler {
     }
 
     /// `Some(self)` — cargo implements [`VersionDiscovery`]. See that impl
-    /// block below for `extract_upstream_versions` /
-    /// `upstream_metadata_path` / `extract_dependency_specs` /
-    /// `resolve_range_max` / `download_config_path` /
-    /// `compose_download_url_from_config` (cargo does not implement
-    /// `upstream_metadata_accept` / `resolve_download_url_from_metadata` —
-    /// its own `VersionDiscovery` impl returns the same inert values those
-    /// methods used to inherit as `FormatHandler` defaults).
+    /// block below for which members it participates in.
     fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
         Some(self)
     }
@@ -804,17 +805,23 @@ impl PayloadSbom for CargoFormatHandler {
     }
 }
 
-/// cargo's [`VersionDiscovery`] participation — 6 of 8 members
-/// (`extract_upstream_versions`, `upstream_metadata_path`,
-/// `extract_dependency_specs`, `resolve_range_max`,
-/// `download_config_path`, `compose_download_url_from_config`).
-/// `upstream_metadata_accept` / `resolve_download_url_from_metadata` are
-/// not implemented — cargo has no content-negotiation, and its download
-/// URL comes from `config.json` (`download_config_path` +
-/// `compose_download_url_from_config`) rather than the upstream metadata
-/// body — so these return the same inert values the `FormatHandler`
-/// trait-level defaults used to supply before the VersionDiscovery
-/// extraction (issue #58). Preserved exactly, not filled in.
+/// Why cargo's download reference is not governed by the https rule.
+///
+/// The index `config.json` `dl` field admits `http://` on purpose: cargo
+/// plaintext is the operator-tracked `insecure_upstream_url` opt-in, and
+/// promoting it to https-only would be a new operator contract. Every other
+/// scheme is still refused, by the http(s) floor in
+/// `CargoFormatHandler::compose_download_url_from_config`.
+pub const CARGO_DL_SCHEME_REASON: &str =
+    "cargo's index `dl` field admits http:// as the operator-tracked insecure_upstream_url \
+     opt-in; the handler's own http(s) floor refuses every other scheme";
+
+/// cargo's [`VersionDiscovery`] participation. `upstream_metadata_accept`
+/// is the one inert member — the sparse index has no content negotiation,
+/// so it returns the empty list the `FormatHandler` trait-level default
+/// used to supply before the VersionDiscovery extraction. The download leg
+/// composes its URL from the index `config.json` (`dl` field) rather than
+/// from the upstream metadata body.
 impl VersionDiscovery for CargoFormatHandler {
     /// [`CargoSemverOrdering`] — semver §11, the same rules npm orders by.
     fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
@@ -1024,15 +1031,96 @@ impl VersionDiscovery for CargoFormatHandler {
         Ok(resolve_semver_range_max(range, available))
     }
 
-    /// cargo's download URL is authoritatively defined by the sparse
-    /// registry index `config.json` `dl` field, so the prefetch
-    /// orchestrator must fetch `/config.json` from the index host before it
-    /// can compose a download URL. See `explanation/prefetch-pipeline.md`
-    /// and <https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration>.
-    fn download_config_path(&self) -> Option<String> {
-        Some("/config.json".to_string())
+    /// The sparse-index entry, which publishes the version's `cksum`, then
+    /// the index `config.json`, whose `dl` field is the authoritative
+    /// download-URL template
+    /// (<https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration>).
+    ///
+    /// Both live on the **index** host, so both ask for
+    /// [`MetadataHost::IndexOverride`]: a registry that separates its
+    /// index host from its download host does so here, and the `.crate`
+    /// itself is fetched from wherever `dl` points.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        self.upstream_checksum_metadata_path(coords)
+            .into_iter()
+            .chain(Some(CARGO_INDEX_CONFIG_PATH.to_string()))
+            .map(|path| DownloadMetadataRequest {
+                path,
+                host: MetadataHost::IndexOverride,
+            })
+            .collect()
     }
 
+    /// One leg: the `.crate` at the URL `config.json`'s `dl` composes,
+    /// verified against the sparse index's `cksum`.
+    ///
+    /// Both documents are read in this one call because the composition
+    /// needs the checksum in hand — `dl` may template on
+    /// `{sha256-checksum}`. A version the index does not list, an entry
+    /// without a `cksum`, and a `config.json` without a usable `dl` are
+    /// upstream conditions, so each is [`DownloadResolution::NoLegs`].
+    ///
+    /// The reference is [`UrlSchemeRule::PlaintextTolerated`]: a `dl` on
+    /// `http://` is admitted on purpose, see [`CARGO_DL_SCHEME_REASON`].
+    fn download_legs(
+        &self,
+        coords: &ArtifactCoords,
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
+        let version = coords.version.as_deref().ok_or_else(|| {
+            DomainError::Validation("a cargo download leg needs a version".to_string())
+        })?;
+        let logical_path = self.build_artifact_logical_path(&coords.name, version, None)?;
+        let checksum = match read_fetched_document(documents, 0, |body| {
+            self.parse_upstream_checksum(body, coords)
+        })? {
+            Ok(checksum) => checksum,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        let url = match read_fetched_document(documents, 1, |body| {
+            self.compose_download_url_from_config(body, &coords.name, version, Some(checksum.hex()))
+        })? {
+            Ok(url) => url,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        Ok(DownloadResolution::Legs(vec![Ok(DownloadLeg {
+            logical_path,
+            filename: None,
+            reference: DownloadRef::AbsoluteUrl {
+                url,
+                scheme: UrlSchemeRule::PlaintextTolerated {
+                    reason: CARGO_DL_SCHEME_REASON,
+                },
+            },
+            checksum: ChecksumSource::Published(checksum),
+            gates_the_remaining_legs: false,
+        })]))
+    }
+
+    /// cargo never probes: its checksum is the sparse index's `cksum`,
+    /// which [`download_legs`](VersionDiscovery::download_legs) hands over
+    /// as [`ChecksumSource::Published`].
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        let _ = (algorithm, body);
+        Err(DomainError::Validation(
+            "cargo publishes its checksum in the sparse index and probes no sidecar".to_string(),
+        ))
+    }
+}
+
+impl CargoFormatHandler {
     /// Compose the absolute `.crate` download URL for `(package, version)`
     /// from the registry's `config.json` document — the authoritative
     /// resolution the cargo spec prescribes (the `dl` field), identical to
@@ -1081,22 +1169,6 @@ impl VersionDiscovery for CargoFormatHandler {
             )));
         }
         Ok(url)
-    }
-
-    /// cargo resolves its download URL via `config.json`
-    /// (`download_config_path` + `compose_download_url_from_config`), not
-    /// from the upstream metadata body. Same fail-safe `Validation` error
-    /// the `FormatHandler` trait-level default used to supply; a format
-    /// that resolves its URL another way must never reach this method.
-    fn resolve_download_url_from_metadata(
-        &self,
-        body: &mut dyn std::io::Read,
-        coords: &ArtifactCoords,
-    ) -> DomainResult<String> {
-        let _ = (body, coords);
-        Err(DomainError::Validation(
-            "resolve_download_url_from_metadata not supported for cargo".into(),
-        ))
     }
 }
 
@@ -1449,6 +1521,7 @@ pub fn index_path_for(crate_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::legs_of;
 
     fn handler() -> CargoFormatHandler {
         CargoFormatHandler
@@ -2050,6 +2123,164 @@ mod tests {
             .unwrap();
         let path = handler().upstream_checksum_metadata_path(&coords);
         assert_eq!(path, Some("/se/rd/serde".to_string()));
+    }
+
+    // -- download legs -------------------------------------------------------
+
+    const SERDE_1_0_214_CKSUM: &str =
+        "f55c3193aca71c12ad7890f1785d2b73e1b9f63a0bbc353c08ef26fe03fc56b5";
+
+    fn serde_index() -> Vec<u8> {
+        include_bytes!("../tests/fixtures/cargo/serde_v1.0.214.ndjson").to_vec()
+    }
+
+    fn cargo_legs(
+        version: Option<&str>,
+        documents: Vec<Vec<u8>>,
+    ) -> DomainResult<DownloadResolution> {
+        let coords =
+            crate::test_support::download_leg_coords("serde", version, RepositoryFormat::Cargo);
+        handler().download_legs(&coords, &crate::test_support::InMemoryDocuments(documents))
+    }
+
+    #[test]
+    fn download_metadata_requests_ask_the_index_host_for_the_entry_then_config_json() {
+        let coords = crate::test_support::download_leg_coords(
+            "serde",
+            Some("1.0.214"),
+            RepositoryFormat::Cargo,
+        );
+        assert_eq!(
+            handler().download_metadata_requests(&coords),
+            vec![
+                DownloadMetadataRequest {
+                    path: "/se/rd/serde".to_string(),
+                    host: MetadataHost::IndexOverride,
+                },
+                DownloadMetadataRequest {
+                    path: "/config.json".to_string(),
+                    host: MetadataHost::IndexOverride,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn download_legs_compose_the_crate_url_from_dl_and_publish_the_index_cksum() {
+        let legs = legs_of(cargo_legs(
+            Some("1.0.214"),
+            vec![
+                serde_index(),
+                br#"{"dl":"https://static.crates.io/crates"}"#.to_vec(),
+            ],
+        ));
+        assert_eq!(
+            legs.into_iter().collect::<DomainResult<Vec<_>>>().unwrap(),
+            vec![DownloadLeg {
+                logical_path: handler()
+                    .build_artifact_logical_path("serde", "1.0.214", None)
+                    .unwrap(),
+                filename: None,
+                reference: DownloadRef::AbsoluteUrl {
+                    url: "https://static.crates.io/crates/serde/1.0.214/download".to_string(),
+                    scheme: UrlSchemeRule::PlaintextTolerated {
+                        reason: CARGO_DL_SCHEME_REASON,
+                    },
+                },
+                checksum: ChecksumSource::Published(
+                    parse_index_cksum(SERDE_1_0_214_CKSUM).unwrap()
+                ),
+                gates_the_remaining_legs: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_template_dl_on_the_index_cksum() {
+        let legs = legs_of(cargo_legs(
+            Some("1.0.214"),
+            vec![
+                serde_index(),
+                br#"{"dl":"https://r.example/{sha256-checksum}"}"#.to_vec(),
+            ],
+        ));
+        let expected = format!("https://r.example/{SERDE_1_0_214_CKSUM}");
+        assert!(
+            matches!(
+                &legs[0].as_ref().unwrap().reference,
+                DownloadRef::AbsoluteUrl { url, .. } if *url == expected
+            ),
+            "{legs:?}"
+        );
+    }
+
+    #[test]
+    fn download_legs_admit_a_plaintext_dl_and_say_why() {
+        let legs = legs_of(cargo_legs(
+            Some("1.0.214"),
+            vec![
+                serde_index(),
+                br#"{"dl":"http://r.example/crates"}"#.to_vec(),
+            ],
+        ));
+        assert_eq!(
+            legs[0].as_ref().unwrap().reference,
+            DownloadRef::AbsoluteUrl {
+                url: "http://r.example/crates/serde/1.0.214/download".to_string(),
+                scheme: UrlSchemeRule::PlaintextTolerated {
+                    reason: CARGO_DL_SCHEME_REASON,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn download_legs_are_none_for_a_version_the_index_does_not_list() {
+        let resolution = cargo_legs(
+            Some("9.9.9"),
+            vec![
+                serde_index(),
+                br#"{"dl":"https://static.crates.io/crates"}"#.to_vec(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            matches!(&resolution, DownloadResolution::NoLegs { reason } if reason.contains("9.9.9")),
+            "got {resolution:?}"
+        );
+    }
+
+    #[test]
+    fn download_legs_are_none_when_config_json_composes_no_usable_url() {
+        for config in [&br#"{}"#[..], br#"{"dl":"ftp://r.example/crates"}"#] {
+            let resolution =
+                cargo_legs(Some("1.0.214"), vec![serde_index(), config.to_vec()]).unwrap();
+            assert!(
+                matches!(resolution, DownloadResolution::NoLegs { .. }),
+                "config {:?}: got {resolution:?}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn download_legs_refuse_coords_without_a_version() {
+        let err = cargo_legs(None, vec![]).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn download_legs_pass_a_delivery_failure_through() {
+        let err = cargo_legs(Some("1.0.214"), vec![serde_index()]).unwrap_err();
+        assert!(err.to_string().contains("not delivered"), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_probed_checksum_is_refused_because_cargo_never_probes() {
+        let err = handler()
+            .parse_probed_checksum(HashAlgorithm::Sha256, &mut &b"00"[..])
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
     }
 
     // -- parse_index_cksum ---------------------------------------------------
@@ -2911,17 +3142,7 @@ version = "1.0.0"
         assert_eq!(handler().resolve_range_max("^1.0", &[]).expect("Ok"), None);
     }
 
-    // -- download_config_path / compose_download_url_from_config -------------
-
-    #[test]
-    fn download_config_path_is_config_json() {
-        // cargo's download URL is config.json-driven: the prefetch
-        // orchestrator must fetch `/config.json` from the index host.
-        assert_eq!(
-            handler().download_config_path(),
-            Some("/config.json".to_string())
-        );
-    }
+    // -- compose_download_url_from_config ------------------------------------
 
     #[test]
     fn compose_download_url_from_config_crates_io_uses_dl_field_not_index_host() {

@@ -1235,8 +1235,12 @@ mod tests {
         RepositoryType,
     };
     use hort_domain::events::system_actor;
+    use hort_domain::ports::format_handler::{
+        DownloadMetadataRequest, DownloadResolution, FetchedMetadata,
+    };
     use hort_domain::ports::format_handler::{VersionDiscovery, VersionOrdering};
     use hort_domain::ports::jobs_repository::{JobRow, JobStatus, KindFields};
+    use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 
     use crate::use_cases::test_support::{
         DottedNumericOrdering, MockArtifactRepository, MockJobsRepository,
@@ -1540,25 +1544,26 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             test_resolve_range_max(range, available)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
+            _coords: &hort_domain::types::ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            _coords: &hort_domain::types::ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
         }
-        fn resolve_download_url_from_metadata(
+        fn parse_probed_checksum(
             &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
+        ) -> DomainResult<UpstreamPublishedChecksum> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
@@ -1632,25 +1637,26 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             test_resolve_range_max(range, available)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
+            _coords: &hort_domain::types::ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            _coords: &hort_domain::types::ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
         }
-        fn resolve_download_url_from_metadata(
+        fn parse_probed_checksum(
             &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
+        ) -> DomainResult<UpstreamPublishedChecksum> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
@@ -1721,25 +1727,26 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             test_resolve_range_max(range, available)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
+            _coords: &hort_domain::types::ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            _coords: &hort_domain::types::ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
         }
-        fn resolve_download_url_from_metadata(
+        fn parse_probed_checksum(
             &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
+        ) -> DomainResult<UpstreamPublishedChecksum> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
@@ -1812,25 +1819,26 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             test_resolve_range_max(range, available)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
+            _coords: &hort_domain::types::ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            _coords: &hort_domain::types::ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
         }
-        fn resolve_download_url_from_metadata(
+        fn parse_probed_checksum(
             &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
+        ) -> DomainResult<UpstreamPublishedChecksum> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
@@ -1946,25 +1954,26 @@ mod tests {
         ) -> DomainResult<Option<String>> {
             Ok(None)
         }
-        fn download_config_path(&self) -> Option<String> {
-            None
-        }
-        fn compose_download_url_from_config(
+        fn download_metadata_requests(
             &self,
-            _body: &mut dyn std::io::Read,
-            _package: &str,
-            _version: &str,
-            _cksum_hex: Option<&str>,
-        ) -> DomainResult<String> {
+            _coords: &hort_domain::types::ArtifactCoords,
+        ) -> Vec<DownloadMetadataRequest> {
+            Vec::new()
+        }
+        fn download_legs(
+            &self,
+            _coords: &hort_domain::types::ArtifactCoords,
+            _documents: &dyn FetchedMetadata,
+        ) -> DomainResult<DownloadResolution> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
         }
-        fn resolve_download_url_from_metadata(
+        fn parse_probed_checksum(
             &self,
+            _algorithm: HashAlgorithm,
             _body: &mut dyn std::io::Read,
-            _coords: &hort_domain::types::ArtifactCoords,
-        ) -> DomainResult<String> {
+        ) -> DomainResult<UpstreamPublishedChecksum> {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
