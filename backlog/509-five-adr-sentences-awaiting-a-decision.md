@@ -171,3 +171,98 @@ pages before the initiative closes. With the feature branch abandoned, nothing
 pushes that along any more: **it has to be scheduled, not assumed.** The
 distillation is a larger piece of work than this queue and belongs in its own
 item.
+
+---
+
+# Added 2026-12-07 from Item 9 — one ADR sentence and three decisions
+
+## 6. ADR 0069, line 62 — tense it, like item 1
+
+Reported by Item 9's unit, which correctly did not edit it: it is the ADR's
+**evidence**, the same paragraph family as item 1 above.
+
+- old: *"The same shape recurs at `TIER1_PROVENANCE_CAPABLE_FORMATS` (one
+  definition in the wrong crate, wired through an optional builder beside a
+  required one), at three per-format field-effectivity tuples …"*
+- proposed: *"The same shape **recurred, when this decision was taken,** at
+  `TIER1_PROVENANCE_CAPABLE_FORMATS` (…)"*, plus a closing clause for that
+  instance: *"the provenance set is now joined from each verifier's leaf claim
+  and wired as a required parameter."*
+
+**Deliberately not tensed as a whole**, and this restraint is the unit's, not an
+oversight: the sentence lists three further instances — the per-format
+field-effectivity tuples, the OCI auth carve-out, `layer_media_type_is_openable`
+— whose state no one has checked. Tensing the whole sentence on one instance's
+evidence would assert three things nobody measured. Items 11 and 16 cover two of
+them; the sentence can be tensed fully when they land.
+
+## 7. **Decision taken: the capability question should be asked about the protocol, not the key — and both sides must move together**
+
+**My verdict: do it, as its own unit, before the first Tier-2 verifier. Not
+urgent, and not a defect.**
+
+Today the join and the orchestrator both ask `applies_to(repo.format)` — the
+**declared key**. Item 9's unit chose this deliberately and it is *correct*,
+because it makes the capability set equal runtime dispatch **by construction**.
+The alternative — `applies_to(handler.format_key())` in **both** the join and
+the dispatch — changes `ProvenancePort::applies_to`'s contract from "the
+repository format" to "the protocol".
+
+**Why the alternative is better:** under today's contract, every verifier must
+know the alias set. A Tier-2 PGP verifier for Maven would have to answer `true`
+for `"maven"` **and** `"gradle"`; an npm verifier for `"npm"`, `"yarn"` and
+`"pnpm"`; a PyPI one for `"pypi"` and `"poetry"`. That is a format-registry fact
+leaking into every verifier — precisely the leak this initiative exists to
+remove, and the same shape as Item 5's finding that a format's serving crate,
+not a central list, owns what it serves.
+
+**Why it is not urgent:** behaviour-neutral today, because OCI has no alias.
+
+**The one hard constraint, which is why this is a unit and not a tweak:**
+changing only the join is a **fail-open**. Item 9's unit measured the
+consequence — row 7 would accept a `Required` gradle policy whose
+`provenance-verify` jobs the orchestrator skips as `SkippedNoVerifier`, holding
+every artifact forever, the exact outcome row 7 exists to refuse. Join and
+dispatch move in one commit or not at all.
+
+## 8. **Decision taken: row 7's operator message must render the derived set**
+
+**My verdict: do it. It is operator-observable, so it owes a `CHANGELOG` line.**
+
+`static_validate.rs` ~1372–1378 still hand-states the content of the set this
+item just derived: *"…static backend→format capability map; Tier 1 covers `oci`
+via cosign … npm/PyPI/cargo/Maven verifiers are not yet implemented."*
+
+It is now **the last restatement of the derived set**, and the first Tier-2
+verifier makes it lie — while the set itself stays correct, so nothing fails and
+nobody notices. A hand-written claim standing beside a derived fact is "one
+fact, two definitions", which is the defect this whole initiative removes. Row
+19 already renders its set from the derivation (Item 5); row 7 should do the
+same.
+
+Item 9's unit correctly left it: changing operator-visible text would have made
+a refactor operator-observable, which its own changelog verdict ruled out.
+
+## 9. For the maintainer — a finding in the ADR 0015 family, **not** a decision of mine
+
+Item 9's unit observed, and I confirmed the shape: **the provenance orchestrator
+dispatches by `applies_to` and never reads a policy's `provenanceBackends`
+names.** Those names feed only `validate_provenance_config`'s keyed/identity
+rules, and apply does **not** check them against the build's verifiers —
+scanners have `KNOWN_SCAN_BACKENDS` for exactly that check.
+
+**Consequence:** an operator who writes `provenanceBackends: ["pgp"]` has the
+value accepted at apply and then ignored at dispatch. They do not get PGP
+verification; they get whatever `applies_to` says for that format, or nothing.
+A threat-model decision an operator expressed in config is silently not the one
+that runs.
+
+That is the shape CLAUDE.md calls a hard block — *a policy field accepted at
+apply and not enforced by the consuming use case* (ADR 0015). It is **not** the
+"inert" variant exactly, since the names are validated for shape; it is the
+sharper one, because the field reads as selecting a verifier and selects
+nothing.
+
+Each verifier now carries a claim with a `name`, so the missing apply-time check
+has a natural source for the first time. **Whether this becomes a ticket is
+yours** — I am recording it rather than opening one.
