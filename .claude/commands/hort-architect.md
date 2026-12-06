@@ -44,6 +44,28 @@ explicitly "none". If a standing decision covers the case, the default is to
 apply or amend that decision, not to build around it; complexity added to
 avoid touching an ADR is a smell, not a kindness.
 
+**A unit that falsifies a factual sentence in an ADR corrects it in the same
+commit** (maintainer, 2026-12-06). ADRs record decisions, and they also
+describe the state those decisions have reached; the second kind of sentence
+goes stale the moment a unit changes that state, and leaving a knowingly-false
+sentence standing until a separate conversation happens is worse than the
+correction. Three conditions, all of them:
+
+- the sentence describes the **shipped state**, not the decision, its
+  rationale, an operator surface or a protocol reading;
+- the unit **demonstrably falsifies it** — established at the code, not
+  inferred from the direction of travel;
+- the commit body **quotes the old and the new text**, so the correction is
+  reviewable where it is made rather than hunted for in a diff.
+
+Anything outside those three stays what it was: a conversation with the
+maintainer before it lands, with the touched text quoted and classified. An
+amendment that records a *consequence of an ADR's own reasoning* is **not**
+covered by this — that is the broader self-approval rule the maintainer
+declined in 2026-10, and the reading it forces is the point of asking.
+ADRs carry no drafting history either way: correct the sentence, do not
+annotate it with what it used to say.
+
 **Deviations from the design require an "objectively better" case, not a "defensible" one.** The design wins by default. An implementation that does not match the design (a plan document, an initiative backlog item, an explicit "mirror X" instruction, or established codebase precedent) must declare the deviation in its PR / commit body AND justify why the chosen alternative is *concretely* better — not merely possible, not merely arguable. "Defensible," "plausible," and "I can construct an argument for it" are hedges, not verdicts; if that is all you can say, follow the design. See CLAUDE.md → *Implementation Discipline — when to deviate from the design* for the full criterion and worked examples.
 
 Primary design objectives (in priority order):
