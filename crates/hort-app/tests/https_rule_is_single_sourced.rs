@@ -90,7 +90,10 @@
 //! * every known call site still calls the rule, with the per-file counts
 //!   pinned in [`EXPECTED_CALL_SITES`]. Deleting the call from the
 //!   prefetch handler — the regression this unit closed — fails here even
-//!   though the single-definition scan would still be green.
+//!   though the single-definition scan would still be green;
+//! * every call site takes its subject from the format: it names a
+//!   `MetadataUrlSubject` variant, or forwards the one a download leg
+//!   declares ([`SUBJECT_FORWARD`]).
 //!
 //! ## Blind spots — read these before trusting a green run
 //!
@@ -125,6 +128,11 @@ const DEFINITION_FILE: &str = "crates/hort-domain/src/ports/format_handler.rs";
 /// emptying the scan.
 const RULE_FN: &str = "require_https_metadata_url";
 const RULE_SUBJECT_ENUM: &str = "MetadataUrlSubject";
+
+/// How a call site that names no subject variant itself forwards the one a
+/// download leg declares (`UrlSchemeRule::Https(subject)`, which the format
+/// handler built from a `MetadataUrlSubject` variant of its own).
+const SUBJECT_FORWARD: &str = "UrlSchemeRule::Https(";
 
 /// How a URL *string* gets tested against the `https` scheme. The prefix
 /// test is what all five pre-unit copies spelled; `strip_prefix` is the
@@ -166,8 +174,10 @@ const EXPECTED_CALL_SITES: &[(&str, usize)] = &[
     // cached projections.
     ("crates/hort-http-npm/src/upstream_pull.rs", 1),
     ("crates/hort-http-pypi/src/upstream_pull.rs", 1),
-    // The autonomous path — the consumer that had no copy of the rule.
-    ("crates/hort-app/src/task_handlers/prefetch_ingest.rs", 2),
+    // The autonomous path — the consumer that had no copy of the rule. One
+    // call: the prefetch download-leg caller, applying the rule to every
+    // absolute URL whose leg declares it, whatever the format.
+    ("crates/hort-app/src/task_handlers/prefetch_ingest.rs", 1),
 ];
 
 fn workspace_root() -> PathBuf {
@@ -407,13 +417,16 @@ fn the_scanned_corpus_is_real() {
          closed set that carries each format's refusal wording"
     );
 
-    // And the subject enum is actually used at the call sites — a rule
+    // And every call site takes its subject from the format — a rule
     // called with a single hard-coded subject would render one format's
-    // wording for the other's refusal.
+    // wording for the other's refusal. A site either names the variant
+    // itself or forwards the one the format's download leg declares.
     for (rel, _) in EXPECTED_CALL_SITES {
         assert!(
-            count_in_file(&root, rel, &format!("{RULE_SUBJECT_ENUM}::")) > 0,
-            "{rel} calls the rule but names no `{RULE_SUBJECT_ENUM}` variant"
+            count_in_file(&root, rel, &format!("{RULE_SUBJECT_ENUM}::")) > 0
+                || count_in_file(&root, rel, SUBJECT_FORWARD) > 0,
+            "{rel} calls the rule but neither names a `{RULE_SUBJECT_ENUM}` variant \
+             nor forwards one a download leg declares"
         );
     }
 }

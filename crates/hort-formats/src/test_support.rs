@@ -167,6 +167,58 @@ pub fn build_maven_jar_without_descriptor() -> Vec<u8> {
     ])
 }
 
+/// Download-leg metadata documents held in memory, in request order, for
+/// driving a handler's `VersionDiscovery::download_legs` without an
+/// upstream. An index past the end is a **delivery** failure — the `Err` a
+/// caller's own `FetchedMetadata` returns when it cannot open a fetched
+/// body — so a test can tell the handler passing it through from the
+/// handler refusing a document it did read.
+pub struct InMemoryDocuments(pub Vec<Vec<u8>>);
+
+impl hort_domain::ports::format_handler::FetchedMetadata for InMemoryDocuments {
+    fn with_document(
+        &self,
+        index: usize,
+        op: &mut dyn FnMut(&mut dyn std::io::Read) -> hort_domain::error::DomainResult<()>,
+    ) -> hort_domain::error::DomainResult<()> {
+        let body = self.0.get(index).ok_or_else(|| {
+            hort_domain::error::DomainError::Validation(format!(
+                "fetched metadata document {index} was not delivered"
+            ))
+        })?;
+        op(&mut body.as_slice())
+    }
+}
+
+/// Coords as the prefetch download-leg caller builds them: a package and a
+/// version, and no request path.
+pub fn download_leg_coords(
+    name: &str,
+    version: Option<&str>,
+    format: hort_domain::entities::repository::RepositoryFormat,
+) -> hort_domain::types::ArtifactCoords {
+    hort_domain::types::ArtifactCoords {
+        name: name.to_string(),
+        name_as_published: name.to_string(),
+        version: version.map(str::to_string),
+        path: String::new(),
+        format,
+        metadata: serde_json::Value::Null,
+    }
+}
+
+/// The legs of a resolution the handler was expected to answer with legs.
+pub fn legs_of(
+    resolution: hort_domain::error::DomainResult<
+        hort_domain::ports::format_handler::DownloadResolution,
+    >,
+) -> Vec<hort_domain::error::DomainResult<hort_domain::ports::format_handler::DownloadLeg>> {
+    match resolution.expect("the handler refused the coords") {
+        hort_domain::ports::format_handler::DownloadResolution::Legs(legs) => legs,
+        other => panic!("expected legs, got {other:?}"),
+    }
+}
+
 /// An artifact row carrying nothing but a `path`, for exercising
 /// [`FormatHandler::scan_kind`](hort_domain::ports::format_handler::FormatHandler::scan_kind).
 ///

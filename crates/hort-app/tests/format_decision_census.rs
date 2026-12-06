@@ -578,9 +578,6 @@ const INVENTORY: &[Decision] = &[
                              naming npm and PyPI goes.",
         ),
         sites: r#"
-        hort-app/src/task_handlers/prefetch_ingest.rs
-            npm_resolve_and_pull: MetadataUrlSubject::NpmTarballUrl
-            pypi_per_distribution_fanout: MetadataUrlSubject::PypiFileUrl
         hort-domain/src/ports/format_handler.rs
             MetadataUrlSubject::refusal_clause: MetadataUrlSubject::{NpmTarballUrl PypiFileUrl}
         "#,
@@ -672,30 +669,6 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "prefetch-download-leg",
-        fact: "How prefetch downloads one version of each format and checks it.",
-        owner: "The format: how its upstream publishes a version's bytes and their checksum.",
-        disposition: Remedy(
-            "A prefetch download-leg member, specified first and then implemented \
-                             for all four arms, replaces the per-format branch.",
-        ),
-        sites: r#"
-        hort-app/src/task_handlers/prefetch_ingest.rs
-            MAVEN_SIDECAR_PREFERENCE: lit:{sha1 sha256 sha512}
-            PrefetchIngestHandler::run: RepositoryFormat::{Cargo Maven Npm Pypi}
-            cargo_resolve_and_pull: fn
-            content_type_for: RepositoryFormat::{Cargo Npm}
-            maven_artifact_id: fn
-            maven_parse_sidecar: fn
-            maven_pull_one: fn lit:prefetch_leaf_pull_maven
-            maven_resolve_and_pull: fn
-            maven_strongest_sidecar: fn
-            npm_resolve_and_pull: fn
-            pypi_per_distribution_fanout: fn RepositoryFormat::Pypi lit:{filename
-                prefetch_leaf_pull_pypi url urls}
-        "#,
-    },
-    Decision {
         id: "prefetch-refusal",
         fact: "Which formats self-service prefetch refuses.",
         owner: "The format handler, through whether it offers version discovery.",
@@ -727,6 +700,25 @@ const INVENTORY: &[Decision] = &[
             layer_media_type_is_openable: const:{DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE
                 OCI_LAYER_TAR_GZIP_MEDIA_TYPE OCI_LAYER_TAR_MEDIA_TYPE
                 OCI_LAYER_TAR_ZSTD_MEDIA_TYPE}
+        "#,
+    },
+    Decision {
+        id: "prefetch-content-type",
+        fact: "Which Content-Type a prefetched artifact is stored, and later served, with.",
+        owner: "The format's serving crate, whose own pull-through stores the same value.",
+        disposition: Unresolved(
+            "The prefetch download leg no longer decides by format, but the \
+                                 stored content type still does — and it is read back: the \
+                                 serving crates send it as the download's Content-Type. Cargo's \
+                                 is `application/x-tar`, and Maven's prefetch stores \
+                                 `application/octet-stream` where its own pull-through stores a \
+                                 per-extension type. Does the content type become a fact the \
+                                 format declares, or does prefetch take it from where the \
+                                 pull-through takes it?",
+        ),
+        sites: r#"
+        hort-app/src/task_handlers/prefetch_ingest.rs
+            content_type_for: RepositoryFormat::{Cargo Npm}
         "#,
     },
     Decision {
@@ -920,10 +912,7 @@ const INVENTORY: &[Decision] = &[
             OciIndexChildIngestHandler::ingest_child: VerifiedIngestRequest::ProtocolNative
             OciIndexChildIngestHandler::warm_child_blobs: VerifiedIngestRequest::ProtocolNative
         hort-app/src/task_handlers/prefetch_ingest.rs
-            MAVEN_SIDECAR_PREFERENCE: HashAlgorithm::{Sha1 Sha256 Sha512}
-            fetch_and_ingest_one: VerifiedIngestRequest::UpstreamPublished
-            maven_pull_one: VerifiedIngestRequest::UpstreamPublished
-            pypi_per_distribution_fanout: VerifiedIngestRequest::UpstreamPublished
+            pull_leg: VerifiedIngestRequest::UpstreamPublished
         hort-app/src/use_cases/ingest_use_case.rs
             IngestUseCase::ingest_verified: HashAlgorithm::{Sha1 Sha256 Sha512}
                 VerifiedIngestRequest::{ProtocolNative UpstreamPublished}
@@ -1184,9 +1173,9 @@ const INVENTORY: &[Decision] = &[
                 member:protocol_native_integrity member:resolve_mutable_version member:scan_kind
                 member:upstream_checksum_metadata_path member:version_discovery
             PayloadSbom: member:extract_sbom_from_payload
-            VersionDiscovery: member:compose_download_url_from_config member:download_config_path
+            VersionDiscovery: member:download_legs member:download_metadata_requests
                 member:extract_dependency_specs member:extract_upstream_versions
-                member:path_carries_dependency_specs member:resolve_download_url_from_metadata
+                member:parse_probed_checksum member:path_carries_dependency_specs
                 member:resolve_range_max member:upstream_metadata_accept
                 member:upstream_metadata_path member:version_ordering
         "#,

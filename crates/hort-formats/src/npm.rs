@@ -2,8 +2,10 @@ use base64::Engine as _;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
-    require_https_metadata_url, DependencySpec, FormatHandler, MetadataStrategy,
-    MetadataUrlSubject, VersionDiscovery, VersionOrdering,
+    read_fetched_document, require_https_metadata_url, ChecksumSource, DependencySpec, DownloadLeg,
+    DownloadMetadataRequest, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
+    MetadataHost, MetadataStrategy, MetadataUrlSubject, UrlSchemeRule, VersionDiscovery,
+    VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
@@ -784,13 +786,7 @@ impl FormatHandler for NpmFormatHandler {
     }
 
     /// `Some(self)` — npm implements [`VersionDiscovery`]. See that impl
-    /// block below for `extract_upstream_versions` /
-    /// `upstream_metadata_path` / `extract_dependency_specs` /
-    /// `resolve_range_max` / `resolve_download_url_from_metadata` (npm
-    /// does not implement `upstream_metadata_accept` /
-    /// `download_config_path` / `compose_download_url_from_config` — its
-    /// own `VersionDiscovery` impl returns the same inert values those
-    /// methods used to inherit as `FormatHandler` defaults).
+    /// block below for which members it participates in.
     fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
         Some(self)
     }
@@ -886,16 +882,11 @@ impl FormatHandler for NpmFormatHandler {
     }
 }
 
-/// npm's [`VersionDiscovery`] participation — 5 of 8 members
-/// (`extract_upstream_versions`, `upstream_metadata_path`,
-/// `extract_dependency_specs`, `resolve_range_max`,
-/// `resolve_download_url_from_metadata`). `upstream_metadata_accept` /
-/// `download_config_path` / `compose_download_url_from_config` are not
-/// implemented — npm has no content-negotiation, no separate download-
-/// config document, so these return the same inert values the
-/// `FormatHandler` trait-level defaults used to supply before the
-/// VersionDiscovery extraction (issue #58). Preserved exactly, not
-/// filled in — closing that gap is out of scope (design §5).
+/// npm's [`VersionDiscovery`] participation. `upstream_metadata_accept` is
+/// the one inert member — npm has no content negotiation, so it returns the
+/// empty list the `FormatHandler` trait-level default used to supply before
+/// the VersionDiscovery extraction. The download leg reads both its
+/// checksum and its tarball URL from the one packument.
 impl VersionDiscovery for NpmFormatHandler {
     /// [`NpmSemverOrdering`] — semver §11 precedence.
     fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
@@ -1106,6 +1097,85 @@ impl VersionDiscovery for NpmFormatHandler {
         Ok(resolve_semver_range_max(range, available))
     }
 
+    /// The packument, from the repository's own upstream: it carries both
+    /// the version's `dist.integrity` and its `dist.tarball`.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        self.upstream_checksum_metadata_path(coords)
+            .into_iter()
+            .map(|path| DownloadMetadataRequest {
+                path,
+                host: MetadataHost::Base,
+            })
+            .collect()
+    }
+
+    /// One leg: the publisher-asserted `versions[version].dist.tarball`,
+    /// verified against the same version's `dist.integrity`.
+    ///
+    /// The packument is read twice — once per memory-bounded walk, each
+    /// capturing one field of one version — rather than buffered once: it
+    /// can run to tens of megabytes (ADR 0026). A version the packument
+    /// does not list, a missing `dist.integrity` or `dist.tarball`, and a
+    /// tarball that is not `https://` are upstream conditions, so each is
+    /// [`DownloadResolution::NoLegs`]. The leg still declares
+    /// [`UrlSchemeRule::Https`], so the caller applies the rule whatever
+    /// this resolver did.
+    fn download_legs(
+        &self,
+        coords: &ArtifactCoords,
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
+        let version = coords.version.as_deref().ok_or_else(|| {
+            DomainError::Validation("an npm download leg needs a version".to_string())
+        })?;
+        let logical_path = self.build_artifact_logical_path(&coords.name, version, None)?;
+        let checksum = match read_fetched_document(documents, 0, |body| {
+            self.parse_upstream_checksum(body, coords)
+        })? {
+            Ok(checksum) => checksum,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        let url = match read_fetched_document(documents, 0, |body| {
+            self.resolve_download_url_from_metadata(body, coords)
+        })? {
+            Ok(url) => url,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        Ok(DownloadResolution::Legs(vec![Ok(DownloadLeg {
+            logical_path,
+            filename: None,
+            reference: DownloadRef::AbsoluteUrl {
+                url,
+                scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+            },
+            checksum: ChecksumSource::Published(checksum),
+            gates_the_remaining_legs: false,
+        })]))
+    }
+
+    /// npm never probes: its checksum is the packument's
+    /// `dist.integrity`, handed over as [`ChecksumSource::Published`].
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        let _ = (algorithm, body);
+        Err(DomainError::Validation(
+            "npm publishes its checksum in the packument and probes no sidecar".to_string(),
+        ))
+    }
+}
+
+impl NpmFormatHandler {
     /// Resolve the authoritative tarball URL for `coords.version` from the
     /// already-fetched packument — `versions[version].dist.tarball`, the
     /// publisher-asserted origin (NOT a conventional `{base}/{pkg}/-/...`
@@ -1113,10 +1183,9 @@ impl VersionDiscovery for NpmFormatHandler {
     /// the client-driven pull-through resolves, so prefetch and serve-site
     /// cannot diverge.
     ///
-    /// **Streaming.** `body` is a reader over the same packument the
-    /// orchestrator fetched for
-    /// [`FormatHandler::parse_upstream_checksum`], so one
-    /// fetch yields both the checksum and the URL. The walk captures only
+    /// **Streaming.** `body` is a reader over the same packument
+    /// [`download_legs`](VersionDiscovery::download_legs) reads the
+    /// checksum from, so one fetch yields both the checksum and the URL. The walk captures only
     /// the target version's `dist.tarball` (memory bounded the same way the
     /// checksum walk is — the 50 MiB packument never lands in a
     /// `serde_json::Value` tree), under the streaming plausibility cap.
@@ -1180,31 +1249,6 @@ impl VersionDiscovery for NpmFormatHandler {
         require_https_metadata_url(&tarball, MetadataUrlSubject::NpmTarballUrl)?;
 
         Ok(tarball)
-    }
-
-    /// npm has no separate download-config document — the download URL
-    /// comes from `resolve_download_url_from_metadata` instead. Same
-    /// fail-safe value the `FormatHandler` trait-level default used to
-    /// supply; a format that returns `None` from `download_config_path`
-    /// must never reach `compose_download_url_from_config`.
-    fn download_config_path(&self) -> Option<String> {
-        None
-    }
-
-    /// Unreachable for npm — see [`download_config_path`](Self::download_config_path).
-    /// Same fail-safe `Validation` error the `FormatHandler` trait-level
-    /// default used to supply.
-    fn compose_download_url_from_config(
-        &self,
-        body: &mut dyn std::io::Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
-        let _ = (body, package, version, cksum_hex);
-        Err(DomainError::Validation(
-            "compose_download_url_from_config not supported for npm".into(),
-        ))
     }
 }
 
@@ -1767,6 +1811,7 @@ fn invalid_path(path: &str) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::legs_of;
 
     fn handler() -> NpmFormatHandler {
         NpmFormatHandler
@@ -4064,6 +4109,115 @@ mod tests {
     #[test]
     fn resolve_range_max_npm_empty_available_returns_none() {
         assert_eq!(handler().resolve_range_max("^1.0", &[]).expect("Ok"), None);
+    }
+
+    // -- download legs -------------------------------------------------------
+
+    const ZERO_SHA512_INTEGRITY: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+    fn npm_legs(
+        name: &str,
+        version: Option<&str>,
+        documents: Vec<Vec<u8>>,
+    ) -> DomainResult<DownloadResolution> {
+        let coords = crate::test_support::download_leg_coords(name, version, RepositoryFormat::Npm);
+        handler().download_legs(&coords, &crate::test_support::InMemoryDocuments(documents))
+    }
+
+    fn one_version_packument(dist: &str) -> Vec<u8> {
+        format!(r#"{{"versions":{{"1.0.0":{{"dist":{dist}}}}}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn download_metadata_requests_ask_the_repository_upstream_for_the_packument() {
+        let coords = crate::test_support::download_leg_coords(
+            "@scope/pkg",
+            Some("1.0.0"),
+            RepositoryFormat::Npm,
+        );
+        assert_eq!(
+            handler().download_metadata_requests(&coords),
+            vec![DownloadMetadataRequest {
+                path: "/@scope%2fpkg".to_string(),
+                host: MetadataHost::Base,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_take_the_tarball_and_integrity_the_packument_publishes() {
+        let body = include_bytes!("../tests/fixtures/npm/express_4.18.2.packument.json").to_vec();
+        let coords = coords_for("express", Some("4.18.2"), "");
+        let published = handler()
+            .parse_upstream_checksum(&mut &body[..], &coords)
+            .unwrap();
+        let legs = legs_of(npm_legs("express", Some("4.18.2"), vec![body]));
+        assert_eq!(
+            legs.into_iter().collect::<DomainResult<Vec<_>>>().unwrap(),
+            vec![DownloadLeg {
+                logical_path: handler()
+                    .build_artifact_logical_path("express", "4.18.2", None)
+                    .unwrap(),
+                filename: None,
+                reference: DownloadRef::AbsoluteUrl {
+                    url: "https://registry.npmjs.org/express/-/express-4.18.2.tgz".to_string(),
+                    scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                },
+                checksum: ChecksumSource::Published(published),
+                gates_the_remaining_legs: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_are_none_when_the_packument_cannot_supply_both_halves() {
+        let cases = [
+            (
+                "version not listed",
+                r#"{"versions":{"2.0.0":{"dist":{}}}}"#.as_bytes().to_vec(),
+            ),
+            (
+                "no integrity",
+                one_version_packument(r#"{"tarball":"https://r.example/p.tgz"}"#),
+            ),
+            (
+                "no tarball",
+                one_version_packument(&format!(r#"{{"integrity":"{ZERO_SHA512_INTEGRITY}"}}"#)),
+            ),
+            (
+                "plaintext tarball",
+                one_version_packument(&format!(
+                    r#"{{"integrity":"{ZERO_SHA512_INTEGRITY}","tarball":"http://r.example/p.tgz"}}"#
+                )),
+            ),
+        ];
+        for (case, body) in cases {
+            let resolution = npm_legs("pkg", Some("1.0.0"), vec![body]).unwrap();
+            assert!(
+                matches!(resolution, DownloadResolution::NoLegs { .. }),
+                "{case}: got {resolution:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_legs_refuse_coords_without_a_version() {
+        let err = npm_legs("pkg", None, vec![]).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn download_legs_pass_a_delivery_failure_through() {
+        let err = npm_legs("pkg", Some("1.0.0"), vec![]).unwrap_err();
+        assert!(err.to_string().contains("not delivered"), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_probed_checksum_is_refused_because_npm_never_probes() {
+        let err = handler()
+            .parse_probed_checksum(HashAlgorithm::Sha512, &mut &b"00"[..])
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
     }
 
     // -- resolve_download_url_from_metadata -------------------------------

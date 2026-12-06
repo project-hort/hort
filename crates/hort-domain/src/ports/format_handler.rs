@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
-use crate::types::checksum::UpstreamPublishedChecksum;
+use crate::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, Sbom};
 
 /// How a format handler wants ingest to persist its payload metadata.
@@ -246,23 +246,23 @@ pub trait VersionOrdering {
 }
 
 /// Discovering a format's upstream-published versions and resolving their
-/// download URLs — the **VersionDiscovery** capability group (ADR 0005).
+/// download legs — the **VersionDiscovery** capability group (ADR 0005).
 ///
 /// A format that cannot do this does not implement the trait at all;
 /// absence (via [`FormatHandler::version_discovery`] returning `None`) is
 /// the declaration, not a defaulted no-op. See ADR 0005's `VersionDiscovery`
-/// realisation note (issue #58) for the extraction history — eight methods
+/// realisation note for the extraction history — eight methods
 /// that used to live directly on [`FormatHandler`] as defaulted no-ops,
 /// indistinguishable from "not yet implemented."
 ///
 /// **No default method bodies.** Every method here is required for any
 /// format that implements the trait at all — the group either fully
 /// participates or is fully absent. A participating format that does not
-/// need a particular member (e.g. npm has no `download_config_path`
-/// concept) writes the same inert value the old trait-level default used
-/// to supply (`None` / `Vec::new()` / `Ok(None)`, per method) directly in
-/// its own impl; see each format's `impl VersionDiscovery for
-/// …FormatHandler` block for exactly which members it participates in.
+/// need a particular member (e.g. cargo's sparse index negotiates no
+/// `upstream_metadata_accept` content type) writes the inert answer
+/// directly in its own impl (`None` / `Vec::new()` / `Ok(None)`, per
+/// method); see each format's `impl VersionDiscovery for …FormatHandler`
+/// block for exactly which members it participates in.
 ///
 /// Members and their semantics are unchanged from their pre-extraction
 /// `FormatHandler` doc comments (reproduced below); only the "default"
@@ -283,6 +283,20 @@ pub trait VersionOrdering {
 /// [`version_ordering`](VersionDiscovery::version_ordering) followed for
 /// the same reason: a participant that could not order the versions it
 /// discovers would be one whose accepted prefetch policy plans nothing.
+///
+/// The prefetch download leg is three members —
+/// [`download_metadata_requests`](VersionDiscovery::download_metadata_requests),
+/// [`download_legs`](VersionDiscovery::download_legs) and
+/// [`parse_probed_checksum`](VersionDiscovery::parse_probed_checksum) —
+/// and none of them has an inert answer either: a participant that
+/// "resolves no download legs" is one whose prefetch does nothing while
+/// reporting completion, and an empty request list is Maven's deliberate
+/// answer, which a default would make indistinguishable from an unwritten
+/// one. They replace three of the extracted eight —
+/// `download_config_path`, `compose_download_url_from_config` and
+/// `resolve_download_url_from_metadata` — each of which spoke for one
+/// format's way of naming its download URL, behind a per-format branch in
+/// the caller that decided which of them to call.
 pub trait VersionDiscovery: Send + Sync {
     /// Extract the set of upstream-published version identifiers from a
     /// just-fetched upstream metadata body.
@@ -546,78 +560,244 @@ pub trait VersionDiscovery: Send + Sync {
     /// not "unparseable input" (which is the silent-`None` path).
     fn resolve_range_max(&self, range: &str, available: &[&str]) -> DomainResult<Option<String>>;
 
-    /// The path, relative to the upstream index host, of the registry
-    /// configuration document this format must fetch to learn its download
-    /// URL. `Some(path)` tells the prefetch orchestrator to fetch that
-    /// document and hand its body to
-    /// [`compose_download_url_from_config`](Self::compose_download_url_from_config);
-    /// `None` means the format's download URL comes from the
-    /// already-fetched upstream metadata via
-    /// [`resolve_download_url_from_metadata`](Self::resolve_download_url_from_metadata)
-    /// instead (npm) or from a per-distribution fan-out the orchestrator
-    /// special-cases (pypi).
+    /// The upstream documents needed to resolve `coords`' download legs, in
+    /// fetch order — the first half of the prefetch download leg.
     ///
-    /// cargo returns `Some("/config.json")` — the sparse-registry index
-    /// config (<https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration>),
-    /// whose `dl` field is the authoritative download-URL template. npm and
-    /// pypi's own impls return `None` (the same inert value the old
-    /// trait-level default used to supply).
-    fn download_config_path(&self) -> Option<String>;
+    /// Resolution needs upstream fetches and the handler may not perform
+    /// them: the mapping, the index-host override, the cache handle and
+    /// ADR 0026's streaming are the application layer's. So the member is
+    /// **declare-then-read**: this method says which documents to fetch,
+    /// the caller fetches every one of them, and
+    /// [`download_legs`](Self::download_legs) turns them into legs.
+    ///
+    /// Every path is known from the coordinate alone — no document's path
+    /// depends on another's content, which is what lets this be one
+    /// declaration instead of a resolver loop. An **empty vector is a
+    /// complete answer**: Maven composes its legs from the coordinate and
+    /// needs no document. That is also why this member has no default: an
+    /// empty answer a participant wrote and one it inherited would be
+    /// indistinguishable.
+    ///
+    /// `coords` carries the package, the concrete version and the
+    /// repository's declared format; its `path` is empty, because what is
+    /// being resolved is a version, not one of its files.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest>;
 
-    /// Compose the absolute download URL for `(package, version)` from a
-    /// separately-fetched registry configuration document — cargo's
-    /// `config.json` (`dl` field), as identified by
-    /// [`download_config_path`](Self::download_config_path).
+    /// Turn the fetched documents into this version's download legs.
     ///
-    /// `body` is a streaming reader over the config document, mirroring the
-    /// other `FormatHandler`/`VersionDiscovery` body methods (ADR 0026 — the
-    /// body never lands in a buffer at the port boundary). The config
-    /// document is tiny and fixed (`{"dl":…,"api":…}`), so the impl reads
-    /// it under a small bounded cap (defence-in-depth above the fetch-time
-    /// storage backstop); a body over the cap is rejected as `Validation`.
+    /// `documents` serves the bodies of
+    /// [`download_metadata_requests`](Self::download_metadata_requests)'
+    /// answer in request order, re-openable: a body may be read more than
+    /// once (npm reads its packument twice) and no body is ever buffered
+    /// whole to make a second read possible.
     ///
-    /// `cksum_hex` is the verified upstream checksum hex (consumed by the
-    /// `{sha256-checksum}` `dl` placeholder for registries that template on
-    /// it; `None` leaves the placeholder unsubstituted so the upstream
-    /// request 404s naturally rather than routing to a wrong URL).
+    /// **Three verdicts, and the handler is the one that tells them apart.**
     ///
-    /// cargo parses the body and substitutes the spec's five `dl`
-    /// placeholders (or appends the spec-default `/{crate}/{version}/download`
-    /// suffix when the template has none).
+    /// - [`DownloadResolution::Legs`] — every leg the documents name. The
+    ///   caller, not the handler, bounds how many it fetches
+    ///   ([`MAX_METADATA_FILES_PER_VERSION`]), so the handler returns them
+    ///   all. A leg the document names but the handler cannot compose is an
+    ///   `Err` in its own slot, failing that leg alone.
+    /// - [`DownloadResolution::NoLegs`] — an upstream condition: the
+    ///   documents do not name anything this version can be fetched from
+    ///   (cargo's `config.json` carried no `dl`, the packument has no such
+    ///   version). The caller completes the item and records the
+    ///   short-circuit.
+    /// - `Err` — the handler refuses the coordinate it was handed. It had
+    ///   every byte it asked for and still cannot compose a leg, so a
+    ///   retry would refuse it again: the caller fails the item without
+    ///   retry. Maven's malformed `groupId:artifactId` is the case.
     ///
-    /// A format that returns `None` from `download_config_path` (or does not
-    /// implement `VersionDiscovery` at all) must never reach this method.
-    fn compose_download_url_from_config(
+    /// An `Err` returned by [`FetchedMetadata::with_document`] means the
+    /// caller could not deliver a document; the handler passes it through
+    /// and the caller, which knows it failed to deliver, does not read it
+    /// as a refusal.
+    ///
+    /// The legs carry paths and filenames, never [`ArtifactCoords`]: the
+    /// caller stamps the repository's declared format on what it ingests,
+    /// which is what lets an alias repository's prefetch be admitted.
+    fn download_legs(
         &self,
-        body: &mut dyn std::io::Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String>;
-
-    /// Resolve the authoritative absolute download URL for `coords.version`
-    /// from the already-fetched upstream metadata body — npm's packument
-    /// `versions[version].dist.tarball`, the publisher-asserted tarball
-    /// origin (NOT a conventional path the registry happens to serve).
-    ///
-    /// `body` is a streaming reader over the same metadata document the
-    /// orchestrator fetched for
-    /// [`parse_upstream_checksum`](FormatHandler::parse_upstream_checksum), so the
-    /// npm arm resolves the URL and the checksum from one fetch. The parse
-    /// is memory-bounded the same way `parse_upstream_checksum` is (it
-    /// captures only the target version's `dist.tarball`, never the whole
-    /// packument). The resolved URL must be `https://` — a non-`https`
-    /// origin is rejected as `Validation` so no downgrade target is ever
-    /// promoted to a fetch URL.
-    ///
-    /// A format that resolves its download URL another way (cargo via
-    /// config, pypi via per-distribution fan-out), or does not implement
-    /// `VersionDiscovery` at all, must never reach this method.
-    fn resolve_download_url_from_metadata(
-        &self,
-        body: &mut dyn std::io::Read,
         coords: &ArtifactCoords,
-    ) -> DomainResult<String>;
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution>;
+
+    /// Parse one probed checksum-sidecar body for `algorithm`.
+    ///
+    /// Called only for a [`ChecksumSource::Probe`] candidate this handler
+    /// returned, so a handler that never probes never has it called — and
+    /// answers that it does not probe rather than inheriting an answer.
+    /// `Err` falls through to the next candidate.
+    ///
+    /// **Streaming contract (ADR 0026).** `body` is a streaming reader over
+    /// the fetched sidecar.
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum>;
+}
+
+// ---------------------------------------------------------------------------
+// The prefetch download leg
+// ---------------------------------------------------------------------------
+
+/// Which upstream host serves a metadata document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataHost {
+    /// The repository's upstream mapping.
+    Base,
+    /// The repository's `index_upstream_url` when set, else
+    /// [`Base`](Self::Base). Only a protocol that separates its index host
+    /// from its download host asks for this; that separation is a protocol
+    /// fact, which is why the handler states it.
+    IndexOverride,
+}
+
+/// A metadata document needed to resolve a version's download legs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadMetadataRequest {
+    /// Path relative to [`host`](Self::host).
+    pub path: String,
+    pub host: MetadataHost,
+}
+
+/// Where a leg's bytes are fetched from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadRef {
+    /// An absolute URL recovered from an upstream document. The caller
+    /// applies the scheme rule the reference declares — at one place, so a
+    /// new format cannot forget it.
+    AbsoluteUrl {
+        url: String,
+        /// Which scheme rule governs this reference. Carried by the leg
+        /// because a call site in the application layer cannot name a
+        /// format crate's refusal wording (ADR 0008).
+        scheme: UrlSchemeRule,
+    },
+    /// A path relative to the repository's upstream mapping, composed by
+    /// the handler. Not a URL, so no scheme rule reaches it.
+    MappedPath(String),
+}
+
+/// Which scheme rule governs a [`DownloadRef::AbsoluteUrl`].
+///
+/// Two arms rather than an `Option<MetadataUrlSubject>`, because the
+/// absence of the https rule must be *stated* rather than defaulted: a
+/// `None` is what the consumer of the rule with no request behind it did
+/// when it carried no copy of the rule at all, which is the gap
+/// `https_rule_is_single_sourced` exists to keep closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSchemeRule {
+    /// [`require_https_metadata_url`] governs this reference, reporting
+    /// under `subject`.
+    Https(MetadataUrlSubject),
+    /// The https rule does not reach this reference, and the handler says
+    /// why. A format choosing this arm is choosing a plaintext-tolerant
+    /// download reference — an operator contract, so a decision rather than
+    /// an implementation detail, and the written reason is what puts it in
+    /// front of a reviewer.
+    PlaintextTolerated { reason: &'static str },
+}
+
+/// How the caller obtains the checksum the ingest verifies against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecksumSource {
+    /// Recovered by the handler from a document it already asked for.
+    Published(UpstreamPublishedChecksum),
+    /// Fetch each candidate in order (against the repository's upstream
+    /// mapping) and take the first body
+    /// [`VersionDiscovery::parse_probed_checksum`] accepts. Every candidate
+    /// is optional: absent, untransportable or malformed falls through to
+    /// the next, and exhausting the list fails this leg alone.
+    Probe(Vec<ChecksumCandidate>),
+}
+
+/// One checksum sidecar a [`ChecksumSource::Probe`] may try.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumCandidate {
+    /// Path relative to the repository's upstream mapping.
+    pub path: String,
+    pub algorithm: HashAlgorithm,
+}
+
+/// One artifact to fetch and ingest for a version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadLeg {
+    /// The artifact's logical path inside the repository, composed by the
+    /// handler — so path composition and its validation stay with the
+    /// format.
+    pub logical_path: String,
+    /// The per-leg filename, when the format names one per leg (PyPI's
+    /// distributions); `None` when the version's artifact is named by the
+    /// path alone.
+    pub filename: Option<String>,
+    pub reference: DownloadRef,
+    pub checksum: ChecksumSource,
+    /// When true, the legs after this one are attempted only if this one
+    /// ingested. Maven's jar follows its POM; for a format whose legs are
+    /// independent — or that resolves one leg — this is `false`.
+    pub gates_the_remaining_legs: bool,
+}
+
+/// The outcome of resolving one version's download legs.
+#[derive(Debug)]
+pub enum DownloadResolution {
+    /// Every leg the documents name, in fetch order. A slot holding `Err`
+    /// is a leg the document names that the handler could not compose —
+    /// a PyPI distribution whose `urls[]` entry carries no SHA-256 digest:
+    /// the caller fails that leg alone, as it does a fetch that failed,
+    /// and the rest of the cohort proceeds. An `Err` slot gates nothing.
+    Legs(Vec<DomainResult<DownloadLeg>>),
+    /// Upstream says this version has nothing to fetch. The caller
+    /// completes the item as a short-circuit and logs `reason`.
+    NoLegs { reason: String },
+}
+
+/// The already-fetched metadata documents
+/// [`VersionDiscovery::download_legs`] reads, in request order.
+///
+/// Implemented by the application layer, which holds the fetched bodies:
+/// each read opens a fresh stream over the same bytes, so a second read
+/// re-reads rather than buffers (ADR 0026). The port exists because
+/// *opening* a fetched body is I/O, which the domain does not do.
+pub trait FetchedMetadata {
+    /// Run `op` over a fresh stream of document `index`.
+    ///
+    /// `Err` is either the caller failing to deliver the document (no such
+    /// index, an unreadable body) or `op`'s own `Err`, passed through.
+    fn with_document(
+        &self,
+        index: usize,
+        op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+    ) -> DomainResult<()>;
+}
+
+/// Read fetched document `index` once with `read`, returning what `read`
+/// returned — the `FnOnce` shape a handler wants, over the `FnMut` the
+/// object-safe [`FetchedMetadata::with_document`] takes.
+///
+/// The outer `Err` is the delivery failure; `read`'s own result is the
+/// inner value, so a handler can tell an upstream condition it parsed from
+/// a document it was never handed.
+pub fn read_fetched_document<T>(
+    documents: &dyn FetchedMetadata,
+    index: usize,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> DomainResult<T> {
+    let mut read = Some(read);
+    let mut out = None;
+    documents.with_document(index, &mut |body| {
+        if let Some(read) = read.take() {
+            out = Some(read(body));
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| {
+        DomainError::Invariant(format!(
+            "fetched metadata document {index} was reported read but never opened"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,6 +1925,87 @@ mod tests {
             split_metadata_files_per_version(MAX_METADATA_FILES_PER_VERSION + 3),
             (MAX_METADATA_FILES_PER_VERSION, 3),
         );
+    }
+
+    // -- the prefetch download leg's document port -------------------------
+
+    /// A `FetchedMetadata` over in-memory bodies, recording how often `op`
+    /// was entered so a test can tell "read once" from "never opened".
+    struct InMemoryDocuments {
+        bodies: Vec<&'static [u8]>,
+        /// How many times to call `op` per `with_document` — `1` is an
+        /// honest implementation; `0` and `2` are the two ways one can lie.
+        calls_per_read: usize,
+    }
+
+    impl FetchedMetadata for InMemoryDocuments {
+        fn with_document(
+            &self,
+            index: usize,
+            op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+        ) -> DomainResult<()> {
+            let body = self
+                .bodies
+                .get(index)
+                .ok_or_else(|| DomainError::Validation(format!("no fetched document {index}")))?;
+            for _ in 0..self.calls_per_read {
+                op(&mut std::io::Cursor::new(*body))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn read_all(body: &mut dyn std::io::Read) -> String {
+        let mut s = String::new();
+        body.read_to_string(&mut s).expect("in-memory read");
+        s
+    }
+
+    #[test]
+    fn read_fetched_document_returns_what_the_read_returned() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"first", b"second"],
+            calls_per_read: 1,
+        };
+        assert_eq!(read_fetched_document(&docs, 1, read_all).unwrap(), "second");
+        // Re-openable: the same document reads again, whole.
+        assert_eq!(read_fetched_document(&docs, 0, read_all).unwrap(), "first");
+        assert_eq!(read_fetched_document(&docs, 0, read_all).unwrap(), "first");
+    }
+
+    #[test]
+    fn read_fetched_document_surfaces_a_delivery_failure_as_the_outer_err() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"only"],
+            calls_per_read: 1,
+        };
+        let err = read_fetched_document(&docs, 3, read_all).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn read_fetched_document_refuses_a_port_that_never_opened_the_document() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"body"],
+            calls_per_read: 0,
+        };
+        let err = read_fetched_document(&docs, 0, read_all).unwrap_err();
+        assert!(matches!(err, DomainError::Invariant(_)), "{err:?}");
+    }
+
+    #[test]
+    fn read_fetched_document_runs_the_read_once_however_often_op_is_entered() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"body"],
+            calls_per_read: 2,
+        };
+        let mut runs = 0;
+        let out = read_fetched_document(&docs, 0, |body| {
+            runs += 1;
+            read_all(body)
+        })
+        .unwrap();
+        assert_eq!((out.as_str(), runs), ("body", 1));
     }
 
     /// Compile-time assertion that `FormatHandler` is dyn-compatible.

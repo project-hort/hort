@@ -129,50 +129,81 @@ roles:
 `PrefetchIngestHandler`
 (`crates/hort-app/src/task_handlers/prefetch_ingest.rs`) consumes the
 leaf kind. Per claimed row it loads the repository and format handler,
-resolves the catch-all upstream mapping (`path_prefix = ""`), fetches
-the upstream metadata body so `FormatHandler::parse_upstream_checksum`
-can recover the upstream-published checksum, resolves the
-**authoritative** download URL from that upstream metadata, and per URL
-runs `UpstreamProxy::fetch_artifact` → `IngestUseCase::ingest_verified`
-with the upstream-published checksum as the integrity target.
+resolves the catch-all upstream mapping (`path_prefix = ""`), and asks
+the handler's `VersionDiscovery` download members for the version's
+**download legs**: `download_metadata_requests` names the upstream
+documents the handler needs, the leaf fetches every one of them, and
+`download_legs` reads them — inside one `spawn_blocking`, streaming each
+body from its cache file (ADR 0026) — into the legs to fetch. Each leg
+carries its logical path, an **authoritative** reference (an absolute
+URL or a path under the mapping) and the checksum to verify it against:
+one an upstream document published, or a list of sidecars for the leaf
+to probe, strongest first. Per leg the leaf runs
+`UpstreamProxy::fetch_artifact` → `IngestUseCase::ingest_verified` with
+that checksum as the integrity target. A format whose handler does not
+discover versions has no legs and short-circuits.
 
-The download URL is never a heuristic — each format resolves the URL
-its protocol spec defines, the same resolution the client-driven
+The handler answers in one of three ways, and the leaf keeps the
+consequence of each:
+
+- **legs** — fetched in order. A leg the handler could not compose
+  fails alone, and a leg that *gates* the rest (Maven's POM) stops the
+  remaining legs when it does not ingest.
+- **no legs** — an upstream condition (the version is not listed, its
+  checksum is missing, its download reference is unusable): the item
+  completes, short-circuited, and nothing is fetched.
+- **an error** — the handler refuses the coordinate it was handed: the
+  item fails without retry.
+
+The leaf also keeps the rules that are not the format's to make: which
+host a metadata request goes to (the mapping's, or
+`repository.index_upstream_url` for a request that asks for the index
+host), the per-version fan-out cap, and the https rule. A leg whose
+absolute URL came out of an upstream metadata document declares
+`require_https_metadata_url`'s rule, and the leaf applies it to that leg
+— one call, whatever the format — so this path, which has no request
+behind it, refuses a downgrade target exactly as the inbound
+pull-through paths do.
+
+The download reference is never a heuristic — each format resolves the
+one its protocol spec defines, the same resolution the client-driven
 pull-through uses, so prefetch and serve-site cannot diverge:
 
 - **cargo** — the URL comes from the sparse-index `config.json` `dl`
-  field, not the index host. The leaf fetches `config.json`
-  (`FormatHandler::download_config_path`, honouring
-  `repository.index_upstream_url` for the metadata legs) and composes
-  via `FormatHandler::compose_download_url_from_config` — which parses
+  field, not the index host. Both the version's index entry (for its
+  `cksum`) and `config.json` are requested from the index host, so
+  `repository.index_upstream_url` applies to them; the handler parses
   the `dl` template and substitutes the spec's five placeholders, or
   appends the spec-default `/{crate}/{version}/download` suffix when the
   template has none (crates.io's shape →
   `https://static.crates.io/crates/{crate}/{version}/download`). The
   download leg follows the resolved (absolute) `dl` URL, so the
-  index-host override never affects it.
+  index-host override never affects it. A `dl` on `http://` is admitted
+  on purpose — cargo plaintext is the operator-tracked
+  `insecure_upstream_url` opt-in — and the leg says so; every other
+  scheme is refused by the handler.
 - **npm** — the URL is the packument's
-  `versions[version].dist.tarball`, the publisher-asserted origin
-  (`FormatHandler::resolve_download_url_from_metadata`), recovered from
-  the same packument body already fetched for the checksum (one fetch,
+  `versions[version].dist.tarball`, the publisher-asserted origin,
+  recovered from the same packument the checksum comes from (one fetch,
   two memory-bounded streaming walks). A non-`https` tarball is
   rejected.
-- **PyPI** — the multi-distribution special case: one version maps to
-  many files (sdist + wheels) with per-file checksums, so the leaf fans
-  out over the per-version JSON manifest's `urls[]` array, one verified
-  ingest per distribution. That fan-out is bounded by
+- **PyPI** — the multi-distribution case: one version maps to many
+  files (sdist + wheels) with per-file checksums, so the handler names
+  one leg per entry of the per-version JSON manifest's `urls[]` array,
+  one verified ingest per distribution. That fan-out is bounded by
   `MAX_METADATA_FILES_PER_VERSION` (128,
-  `hort_domain::ports::format_handler`): nothing in the protocol bounds
-  how many entries the manifest carries, so without a ceiling the only
-  limit is the metadata body's storage backstop — 64 MiB by default, on
-  the order of a million entries. The same ceiling bounds the hot-path
-  trigger's per-version file fan-out. A version over it warms its
-  admitted prefix and reports the refused tail
-  (`urls_refused_over_cap`); it is not skipped whole.
-- **Maven** — no resolution method at all: the repository layout IS the
-  URL, so the leaf composes the GAV path directly (POM always, jar when
-  present) and verifies each file against its strongest upstream
-  checksum sidecar.
+  `hort_domain::ports::format_handler`), applied by the leaf over the
+  legs the handler named: nothing in the protocol bounds how many
+  entries the manifest carries, so without a ceiling the only limit is
+  the metadata body's storage backstop — 64 MiB by default, on the order
+  of a million entries. The same ceiling bounds the hot-path trigger's
+  per-version file fan-out. A version over it warms its admitted prefix
+  and reports the refused tail (`urls_refused_over_cap`); it is not
+  skipped whole.
+- **Maven** — no metadata document at all: the repository layout IS the
+  URL, so the handler composes the GAV paths directly (the POM, then the
+  jar, which is attempted only once the POM ingested) and hands the leaf
+  the upstream checksum sidecars to probe for each, strongest first.
 - **Other formats** (OCI, generic) inherit no resolution method
   and short-circuit — they have no compose-style prefetch URL.
 
@@ -524,9 +555,10 @@ constructor for that string: it embeds `normalize_name(name)` — the
 registry's own identity rule (PEP 503 for PyPI, lowercase-only for
 cargo, case-preserving for npm) — as the name segment and assembles
 the format's path shape. `parse_download_path` (the read side),
-publish, on-demand pull, and the prefetch leaf
-(`prefetch_ingest.rs`, `leaf_logical_path`) all delegate to it,
-so read and write cannot drift apart. The default implementation
+publish, on-demand pull, and the prefetch leaf (each handler's
+`VersionDiscovery::download_legs` composes every leg's `logical_path`
+with the same constructor) all delegate to it, so read and write cannot
+drift apart. The default implementation
 fails loudly (`Err(Validation)`) for formats without a logical-path
 projection (OCI is digest-addressed), rather than writing a wrong
 path.
@@ -560,9 +592,9 @@ best-effort, and starvable.
 ## Related pages
 
 - [Format handlers](format-handlers.md) — the `FormatHandler` port the
-  pipeline leans on (`normalize_name`, `download_config_path` /
-  `compose_download_url_from_config` /
-  `resolve_download_url_from_metadata`, `parse_upstream_checksum`,
+  pipeline leans on (`normalize_name`, `parse_upstream_checksum`, and
+  the `VersionDiscovery` group's `download_metadata_requests` /
+  `download_legs` / `parse_probed_checksum`,
   `extract_dependency_specs`, `resolve_range_max`).
 - [Content-addressable storage](cas-storage.md) — where the warmed
   bytes land.
