@@ -446,9 +446,10 @@ pub(crate) async fn try_upstream_tarball_pull(
     let blob_coords = coords;
     let blob_upstream_checksum = upstream_checksum;
     let blob_handler = handler;
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_blob_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             // `fetch_artifact` returns an `ArtifactFetch` envelope;
             // extract `stream`. The `upstream_published_at` was derived
             // from the packument body's `time[<version>]` field (see
@@ -851,7 +852,7 @@ mod tests {
         RepositoryUpstreamMapping, UpstreamAuth,
     };
     use hort_domain::types::checksum::HashAlgorithm;
-    use hort_http_core::test_support::{build_mock_ctx, MockPorts};
+    use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs, MockPorts};
 
     use super::*;
 
@@ -873,6 +874,14 @@ mod tests {
     }
 
     fn seed_mapping(mocks: &MockPorts, repo_id: Uuid) -> Uuid {
+        seed_mapping_with_not_found_ttl(mocks, repo_id, None)
+    }
+
+    fn seed_mapping_with_not_found_ttl(
+        mocks: &MockPorts,
+        repo_id: Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let now = Utc::now();
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
@@ -892,7 +901,7 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
         });
@@ -1137,6 +1146,57 @@ mod tests {
             matches!(err, UpstreamPullError::UpstreamUnavailable { .. }),
             "expected UpstreamUnavailable, got {err:?}"
         );
+    }
+
+    // ---- The per-upstream not-found TTL reaches both npm legs --------------
+
+    /// An npm mapping's `notFoundCacheSeconds` reaches both pull-through
+    /// legs' negative-cache windows: the packument fetch (a metadata key
+    /// per repository and package) and the tarball fetch (keyed by the
+    /// packument's declared integrity). The window is read back out of
+    /// the store, so a leg that dropped the override reports the 30 s
+    /// deployment default here instead.
+    #[tokio::test]
+    async fn per_upstream_not_found_ttl_reaches_the_packument_and_tarball_legs() {
+        for (declared, expected_secs, label) in [
+            (Some(3600u32), 3600u64, "per-upstream hour"),
+            (None, 30u64, "deployment default"),
+        ] {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = npm_proxy_repo("npm-mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+
+            // Packument leg: the upstream has no `left-pad` at all.
+            try_upstream_tarball_pull(&ctx, &repo, "left-pad", "1.3.0", "left-pad-1.3.0.tgz")
+                .await
+                .expect_err("an absent package is a miss");
+            let packument_key = DedupKey::metadata("npm", repo.id, "/left-pad");
+            let window = not_found_window_secs(&mocks, &packument_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the packument leg's window must be ~{expected_secs}s, got {window}s"
+            );
+
+            // Tarball leg: the packument lists the version, the tarball
+            // itself is gone.
+            let sri = sri_sha512(b"bytes the upstream no longer serves");
+            let url = "https://registry.npmjs.org/express/-/express-4.18.2.tgz";
+            mocks.upstream_proxy.insert_metadata(
+                "",
+                "/express",
+                packument_json("4.18.2", &sri, url),
+            );
+            try_upstream_tarball_pull(&ctx, &repo, "express", "4.18.2", "express-4.18.2.tgz")
+                .await
+                .expect_err("an absent tarball is a miss");
+            let tarball_key = DedupKey::blob_by_hash("sha512", &sri);
+            let window = not_found_window_secs(&mocks, &tarball_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the tarball leg's window must be ~{expected_secs}s, got {window}s"
+            );
+        }
     }
 
     // ---- Branch 5: filename mismatch short-circuits before artifact fetch ---

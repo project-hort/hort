@@ -2966,7 +2966,7 @@ skill rule "result enums live with the emitting layer".
 
 **Tunable knobs** (parsed in `hort-server::config`):
 
-- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL.
+- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL. The deployment default: an `UpstreamMapping` declaring `spec.notFoundCacheSeconds` overrides it for that upstream, on every format's pull-through legs.
 - `HORT_PULL_DEDUP_TTL_UNAVAILABLE_SECS` (default `10`) — `Failed(RateLimited | Upstream5xx | Upstream4xx | Unauthorized)`.
 - `HORT_PULL_DEDUP_TTL_TIMEOUT_SECS` (default `10`) — `Failed(Timeout | NetworkError)`.
 - `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (default `60`) — `Failed(ChecksumMismatch | ParseError | BodyTooLarge | PinMismatch | CaUnknown)`.

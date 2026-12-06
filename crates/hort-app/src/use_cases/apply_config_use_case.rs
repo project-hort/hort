@@ -5459,18 +5459,6 @@ mod tests {
         env
     }
 
-    /// `notFoundCacheSeconds` is Maven-effective today, and the same
-    /// cross-spec validator rejects it elsewhere, so the TTL tests need
-    /// a Maven variant for the same reason the name-prefix tests need
-    /// an OCI one.
-    pub(in crate::use_cases::apply_config_use_case) fn maven_repo_env(
-        name: &str,
-    ) -> Envelope<RepositorySpec> {
-        let mut env = repo_env(name, "proxy");
-        env.spec.format = "maven".into();
-        env
-    }
-
     // ===================================================================
     // Authz audit events on gitops apply
     // (NIS2 Art. 21(2)(h)). The audit-completeness regression

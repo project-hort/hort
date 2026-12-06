@@ -275,14 +275,16 @@ pub struct RepositoryUpstreamMapping {
     ///
     /// # Consumer
     ///
-    /// `PullDedup`'s negative-cache TTL resolution, reached by the
-    /// pull-through caller that already holds this mapping
-    /// (`coalesce_metadata_with_not_found_ttl` /
-    /// `coalesce_blob_with_not_found_ttl`). Both the cluster-wide
-    /// negative-cache entry and the in-process broadcast to Layer-A
-    /// followers are computed from the same override, so an in-process
-    /// follower and a second replica cannot disagree about how long one
-    /// coordinate stays absent.
+    /// `PullDedup`'s negative-cache TTL resolution, reached through
+    /// [`Self::not_found_ttl`] by every format's pull-through legs, each
+    /// of which already holds this mapping. The override is a mandatory
+    /// parameter of every `PullDedup` coalesce entry point
+    /// (`coalesce_metadata` / `coalesce_blob` / `coalesce_to_hash`), so
+    /// no leg can omit it by calling a shorter form. Both the
+    /// cluster-wide negative-cache entry and the in-process broadcast to
+    /// Layer-A followers are computed from the same override, so an
+    /// in-process follower and a second replica cannot disagree about
+    /// how long one coordinate stays absent.
     pub not_found_cache_seconds: Option<u32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -646,6 +648,22 @@ impl RepositoryUpstreamMapping {
             created_at: args.created_at,
             updated_at: args.updated_at,
         })
+    }
+
+    /// The negative-cache TTL this upstream declares for a `404`, in the
+    /// `Option<Duration>` shape `PullDedup`'s coalesce entry points take
+    /// as their mandatory not-found override. `None` — the mapping
+    /// omitting [`Self::not_found_cache_seconds`] — is the
+    /// deployment-wide `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`.
+    ///
+    /// One conversion, read by every format's pull-through legs: a `404`
+    /// means the same thing in every protocol, so no leg has a reason to
+    /// read the field differently from another, and a second spelling
+    /// of the seconds-to-`Duration` step per crate is a place for one
+    /// leg to quietly drift from the rest.
+    pub fn not_found_ttl(&self) -> Option<std::time::Duration> {
+        self.not_found_cache_seconds
+            .map(|secs| std::time::Duration::from_secs(u64::from(secs)))
     }
 }
 
@@ -1544,6 +1562,25 @@ mod tests {
             msg.contains("not_found_cache_seconds") && msg.contains("integer"),
             "the message must name the field and why the bound exists, got `{msg}`"
         );
+    }
+
+    /// The override the pull-through legs hand to `PullDedup` is the
+    /// declared value in seconds, and an undeclared one stays `None` —
+    /// the deployment default — rather than any concrete duration.
+    #[test]
+    fn not_found_ttl_is_the_declared_seconds_and_none_when_undeclared() {
+        let undeclared = RepositoryUpstreamMapping::new(args_with_not_found_ttl(None)).unwrap();
+        assert_eq!(undeclared.not_found_ttl(), None);
+
+        for seconds in [1u32, 3600, i32::MAX as u32] {
+            let declared =
+                RepositoryUpstreamMapping::new(args_with_not_found_ttl(Some(seconds))).unwrap();
+            assert_eq!(
+                declared.not_found_ttl(),
+                Some(std::time::Duration::from_secs(u64::from(seconds))),
+                "{seconds}s must reach PullDedup unchanged"
+            );
+        }
     }
 
     /// The shared rule, asserted on its own so the gitops validator's

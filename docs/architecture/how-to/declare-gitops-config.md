@@ -1464,16 +1464,23 @@ refuted checksum are statements about upstream health rather than about
 absence, and keep the deployment-wide
 `HORT_PULL_DEDUP_TTL_*` knobs.
 
-**The field is Maven-effective today, and declaring it elsewhere is
-rejected.** The value is read by the pull-through caller that already
-resolved the mapping, and only the Maven legs pass it to the coalescing
-window; the other formats' legs pass the deployment default. So a
-mapping declaring `notFoundCacheSeconds` against a repository of any
-other format is refused at validate time, exactly as
-`spec.upstreamNamePrefix` is refused outside OCI — storing it would mean
-an operator declaring an hour and getting 30 s. Wiring another format is
-a call-site change, and the rejection for that format goes away in the
-same change.
+**The field takes effect on every format.** A `404` means the same
+thing in every protocol, so every pull-through leg — Maven's metadata
+sidecars and artifacts, npm packuments and tarballs, the PyPI simple
+index, per-version JSON and files, the cargo `config.json`, sparse index
+and `.crate` downloads, and OCI manifests (by tag and by digest) and
+blobs — negative-caches a miss from this upstream for the declared
+window. Unlike `spec.upstreamNamePrefix`, which only OCI consumes, there
+is no format the field is refused on.
+
+One reach to be aware of: a leg that knows the artifact's digest before
+fetching it (an OCI blob or digest-pinned manifest, an npm tarball with a
+declared `integrity`, a PyPI file, a `.crate`, a Maven artifact verified
+by SHA-256 or SHA-512) coalesces on that digest across every repository
+that asks for it. A `404` on such a leg is cached under the digest, for
+the window the mapping that saw it declares, so another repository
+asking an upstream that does carry those bytes inside that window gets
+the cached miss.
 
 ---
 

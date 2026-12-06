@@ -629,8 +629,12 @@ pub struct AppContext {
     /// [`EphemeralKeyspaceClass::Evictable`](hort_app::ephemeral_keyspace::EphemeralKeyspaceClass::Evictable).
     /// Held as `Arc<PullDedup>` (an application-layer service,
     /// not a concrete adapter) so format crates compose around it
-    /// uniformly via `ctx.pull_dedup.coalesce_metadata(...)` /
-    /// `ctx.pull_dedup.coalesce_blob(...)`.
+    /// uniformly via `ctx.pull_dedup.coalesce_metadata(key, ttl, fetch)`,
+    /// `coalesce_blob(key, ttl, fetch)` or `coalesce_to_hash(key, ttl,
+    /// fetch)`. `ttl` is mandatory on all three: it is the not-found
+    /// negative-cache TTL the leg's resolved upstream mapping declares
+    /// (`mapping.not_found_ttl()`), `None` only where no mapping is in
+    /// hand.
     pub pull_dedup: Arc<PullDedup>,
     /// **Durable** `EphemeralStore` slot. Wired
     /// to stateful and security-critical consumers (auth lockout, PAT
