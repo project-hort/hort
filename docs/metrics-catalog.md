@@ -3398,10 +3398,20 @@ and are per-*backend*, not per-transition-failure:
   only configured backend the artifact is held `scan_indeterminate`
   (fail-closed, [ADR 0007](adr/0007-fail-closed-quarantine-release-predicate.md)
   — see the scanning-pipeline page's *"Nothing analysable" is not
-  "clean"*). A sustained non-zero rate on this label means a repository is
-  paired with a backend that cannot adjudicate its format, and every
-  artifact there is being held rather than scanned — the fix is the
-  policy's `scanBackends`, not the scanner.
+  "clean"*). A sustained non-zero rate on this label has **two** causes, and
+  they need opposite responses:
+
+  - **A pairing the backend cannot adjudicate at all** — every artifact in the
+    repository is held rather than scanned. The fix is the policy's
+    `scanBackends`, not the scanner. The accompanying `warn!` names
+    format × backend × kind, which is how the two are told apart.
+  - **The backend ran and claimed nothing** — a Java archive, wheel, npm
+    tarball or sdist whose analyzers recognised no package surface. Here
+    `scanBackends` is **not** the fix: the pairing is correct and the artifact
+    is genuinely unassessed, so the response is to look at the artifact
+    (is it the shape it claims to be?) and then either accept the hold or
+    `hort-cli curation block artifact` it. Reading this as a pairing problem and
+    widening `scanBackends` adds a backend that will abstain too.
 
   The *format* is deliberately not a label: the actionable pairing goes on
   the accompanying `warn!` (which names format × backend × kind), and a

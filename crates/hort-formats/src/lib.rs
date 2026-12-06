@@ -614,9 +614,11 @@ mod scan_kind_classification_tests {
                 at_root(ArchiveContainer::Zip),
                 installed,
             )),
+            // A source distribution: its declarations and, where a
+            // setuptools build left it, its egg metadata.
             ArtifactKind::PySdist => Some(PayloadLayout::new(
                 at_root(ArchiveContainer::GzipTar),
-                installed,
+                installed.with(EvidenceClass::Declaration),
             )),
             ArtifactKind::OciBlob => Some(PayloadLayout::new(PayloadShape::Opaque, installed)),
             ArtifactKind::OciManifest | ArtifactKind::Other => None,
@@ -639,22 +641,25 @@ mod scan_kind_classification_tests {
         }
     }
 
-    /// **The behaviour-preservation proof, from the format's side.** Every
-    /// declared layout reads its bytes for exactly one evidence class —
-    /// one target for any backend that maps a class to one — and there are
-    /// seven of them, one per shape a scanner was handed a plan for before
-    /// the declaration moved here.
+    /// **Which declared layouts are read for more than one evidence
+    /// class.** A backend that maps each class to a target of its own runs
+    /// one invocation per class over the one materialised tree, so the
+    /// census is stated rather than left to fall out: the source
+    /// distribution is read for both its declarations and the egg metadata
+    /// a setuptools build leaves beside them, and every other of the seven
+    /// laid-out shapes for one class.
     #[test]
-    fn every_declared_layout_reads_for_exactly_one_evidence_class() {
+    fn only_a_source_distribution_is_read_for_more_than_one_evidence_class() {
         let mut declared = 0;
         for kind in ALL_KINDS {
             let Some(layout) = expected_layout(*kind) else {
                 continue;
             };
             declared += 1;
+            let classes = if *kind == ArtifactKind::PySdist { 2 } else { 1 };
             assert_eq!(
                 layout.evidence().iter().count(),
-                1,
+                classes,
                 "{kind}: {:?}",
                 layout.evidence()
             );

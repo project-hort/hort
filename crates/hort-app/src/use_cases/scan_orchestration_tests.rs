@@ -6272,6 +6272,8 @@ async fn run_scan_returns_nothing_analysable_not_a_clean_completion() {
         NotAnalysable::UnusableArchive,
         NotAnalysable::UnsupportedContainer,
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
     ] {
         let scanner = Arc::new(MockScanner::with_analysis(
             "trivy",
@@ -6724,19 +6726,21 @@ async fn run_scan_all_not_applicable_is_a_completed_not_applicable_assessment() 
 
 /// Pins the specific regression observed in staging UAT: a Trivy `rootfs`
 /// scan of a package-less OCI layer (a CA-certificate-only layer, no
-/// package database) reports an empty result, the adapter abstains
-/// `NotApplicable`, and that abstention must release the layer — never
-/// hold it as `scan_indeterminate`. This is the same partition
-/// `run_scan_all_not_applicable_is_a_completed_not_applicable_assessment`
-/// pins generically, kept as its own test because it is the exact shape
-/// (`OciBlob`, single backend) that hung every multi-layer image before
-/// the fix.
+/// package database) reports an empty result, and that abstention must
+/// release the layer — never hold it as `scan_indeterminate`. The stub
+/// answers what the Trivy adapter answers for that report over a tree it
+/// walked whole: an absence of analysis, which on a composition
+/// constituent is the composition's to carry. Kept as its own test because
+/// it is the exact shape (`OciBlob`, single backend) that hung every
+/// multi-layer image before the fix — and because the same abstention on
+/// a row that is nobody's constituent is a hold, so what releases the
+/// layer here is its role and nothing else.
 #[tokio::test]
 async fn run_scan_releases_a_package_less_layer_whose_rootfs_scan_came_back_empty() {
     let scanner = Arc::new(MockScanner::with_analysis(
         "trivy",
         Ok(ScanAnalysis::NothingAnalysable(
-            NotAnalysable::NotApplicable,
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
         )),
     ));
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
@@ -6745,7 +6749,7 @@ async fn run_scan_releases_a_package_less_layer_whose_rootfs_scan_came_back_empt
         composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = sample_scan_job(artifact_id, 1);
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {
@@ -6763,9 +6767,10 @@ async fn run_scan_releases_a_package_less_layer_whose_rootfs_scan_came_back_empt
 /// The false-authority case the scanner capability map closes.
 ///
 /// An OCI repository policed by `[trivy, osv]` on a package-less layer:
-/// Trivy walks the root filesystem, finds no package surface and abstains
-/// `NotApplicable`; `osv` has no SBOM to read, because OCI has no SBOM
-/// source at all. The outcome must be a completed **not-applicable**
+/// Trivy walks the root filesystem, no analyzer claims anything in it, and
+/// it abstains with that empty report's own cause, which does not hold a
+/// layer; `osv` has no SBOM to read, because OCI has no SBOM source at
+/// all. The outcome must be a completed **not-applicable**
 /// assessment — the honest "nothing to assess".
 ///
 /// What must not happen is a clean `ScanCompleted`. An empty finding
@@ -6781,7 +6786,7 @@ async fn run_scan_on_an_oci_layer_neither_backend_can_read_records_not_applicabl
     let trivy = Arc::new(MockScanner::with_analysis(
         "trivy",
         Ok(ScanAnalysis::NothingAnalysable(
-            NotAnalysable::NotApplicable,
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
         )),
     ));
     // The OSV adapter's own no-SBOM answer: an abstention, not a clean
@@ -6803,7 +6808,7 @@ async fn run_scan_on_an_oci_layer_neither_backend_can_read_records_not_applicabl
         composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = sample_scan_job(artifact_id, 1);
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {

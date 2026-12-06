@@ -42,23 +42,32 @@
 //!   finding list, empty or not, is the verdict.
 //! - **Nothing to analyse** — the format declares no layout for the row, the
 //!   payload's container could not be safely opened, a composed image
-//!   could not be assembled, or Trivy returned a
-//!   report with no `Results` at all. There is no verdict. An empty
-//!   report from an `fs`-mode invocation is a surface that went
-//!   unassessed, so the orchestrator holds the artifact fail-closed (ADR
-//!   0007) rather than recording a clean scan of bytes nothing examined.
-//!   An empty report from a `rootfs`-mode invocation is different: that
-//!   invocation reads *one layer* as a whole filesystem, and its empty
-//!   result is a completed "not applicable" fact about those bytes rather
-//!   than a hold — the layer's package surface belongs to the composition
-//!   it is part of (ADR 0064, amending ADR 0007). An empty report from an
-//!   `image`-mode invocation is the same completed fact, and it needs no
-//!   completeness check of its own: the only layout that invocation can
+//!   could not be assembled, or every target Trivy was run under returned
+//!   a report with no `Results` at all. There is no verdict. An empty
+//!   report from an `fs`- or a `rootfs`-mode invocation is a surface that
+//!   went unassessed — each target runs only its own analyzer set, and
+//!   the other's may read the same bytes — so the orchestrator holds the
+//!   artifact fail-closed (ADR 0007) rather than recording a clean scan of
+//!   bytes nothing examined. On an image layer that absence is the
+//!   composition's to carry, which the abstention's gate reads off the
+//!   row's role (ADR 0064 D2). An empty report from an `image`-mode
+//!   invocation is different: it is the analyzers agreeing the composed
+//!   filesystem carries no package surface, a completed fact that needs no
+//!   completeness check of its own — the only layout that invocation can
 //!   be reached with is one [`oci_layout::write_image_layout`] wrote
 //!   whole, so there is no unread surface for the empty report to be
-//!   about and the analyzers agreeing is a fact about the image.
+//!   about.
 //! - **A failure** — the binary is missing, the child timed out, the
 //!   report blew its cap. `Err`, and retryable.
+//!
+//! A layout read for several evidence classes is read under several
+//! targets — a source distribution under `fs` and `rootfs` — and every one
+//! of them reads the **one** materialised tree. Their reports fold into
+//! the backend's answer by the rule the orchestrator applies across
+//! backends: a verdict from any target is the verdict, carrying every
+//! verdict's findings; only every target abstaining is no verdict, and it
+//! says so (`NoAnalyzerCause::AllTargetsAbstained`); an error from any
+//! target is the backend's error.
 //!
 //! Module layout:
 //! - [`severity`] — Trivy severity string → `SeverityThreshold` (pure)
@@ -96,7 +105,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::parse::{aggregate_findings, parse_trivy_report};
-use crate::workspace::{materialise, Materialised};
+use crate::workspace::{materialise, Materialised, ScanWorkspace};
 use hort_scanner_claim_trivy::ScanMode;
 
 /// Drain `pipe` into a `Vec`, bounded to
@@ -552,6 +561,243 @@ fn stderr_tail(stderr: &[u8]) -> String {
     String::from_utf8_lossy(&stderr[start..]).trim().to_string()
 }
 
+/// What one target's invocation produced, before the targets are folded
+/// into the backend's one answer ([`fold_targets`]).
+#[derive(Debug, PartialEq)]
+enum TargetReport {
+    /// The report named at least one analysed target: its findings, empty
+    /// or not, are this target's verdict.
+    Verdict(Vec<Finding>),
+    /// The report named no analysed target: the abstention that means for
+    /// the target that produced it.
+    Abstained(NotAnalysable),
+}
+
+/// Read one target's report over the materialised workspace.
+///
+/// No `Results` section at all means no analyzer claimed anything in the
+/// workspace — this target found nothing to analyse, which is NOT the same
+/// fact as "analysed and found no vulnerabilities" (that comes back as a
+/// `Results` entry with an empty `Vulnerabilities` list). Collapsing the
+/// two is the defect this distinction exists to remove: the first has no
+/// verdict to give.
+async fn read_report(
+    target: &ScanTarget<'_>,
+    ws: &ScanWorkspace,
+    mode: ScanMode,
+    report: &parse::TrivyReport,
+    stderr: &[u8],
+) -> DomainResult<TargetReport> {
+    if report.results.is_empty() {
+        // The two facts that make every branch's log actionable: what the
+        // scanner said on its way to saying nothing, and what the tree it
+        // was pointed at actually contained. Without them the outcomes
+        // below are indistinguishable from a materialisation this adapter
+        // got wrong — which is why the listing survives at `debug!` on the
+        // arm whose outcome is not a hold.
+        //
+        // Both are computed *before* the macros: a `.await` inside
+        // `warn!`/`info!`/`debug!` would hold the event's `Arguments`
+        // across it and make the whole future non-`Send`.
+        let materialised = ws.listing().await;
+        // And `kind` beside them, for the same reason one level down:
+        // inside a macro body the call is skipped whenever that level is
+        // disabled, so the sites below would each compute it only when
+        // someone is listening.
+        let kind = target.kind.as_str();
+        let why = match mode {
+            // A composition that reports nothing is the analyzers agreeing
+            // the composed filesystem carries no package surface — a
+            // completed fact about the image. A from-scratch image is the
+            // population: `registry.k8s.io/pause:3.10` is three blobs and
+            // Trivy answers `Results: null` over it with an empty stderr
+            // and exit 0.
+            //
+            // **"The scanner did not read what hort assembled" cannot
+            // reach this line**, and that is a structural property of the
+            // materialisation rather than a judgement about images:
+            // [`oci_layout`]'s `write_image_layout` returns `Ok` only once
+            // every constituent the manifest declared (the manifest, the
+            // config and each layer) was read from CAS through the
+            // verified read path and written into the layout. Every
+            // failure is a `LayoutRefusal` the materialiser splits in two,
+            // and neither half arrives here: a transient one becomes an
+            // `Err` the orchestrator reschedules under the scan job's
+            // attempt budget, and a deterministic one becomes
+            // `NotAnalysable::IncompleteComposition`, which gates
+            // unconditionally and is a different outcome with a different
+            // name. So this arm's only reachable input is a layout that
+            // was written whole, and the image is the one target here
+            // that is a composition's only one: no other target's
+            // analyzers read these bytes beside it.
+            //
+            // The listing stays available for an operator who doubts the
+            // fact, at `debug!` because the outcome is not a hold; the
+            // fact itself is one `info!`.
+            ScanMode::Image => {
+                tracing::debug!(
+                    scanner = "trivy",
+                    kind,
+                    materialised,
+                    "trivy adapter: composed image layout listing"
+                );
+                tracing::info!(
+                    scanner = "trivy",
+                    kind,
+                    format = target.format,
+                    subcommand = mode.subcommand(),
+                    stderr_tail = stderr_tail(stderr),
+                    "trivy adapter: composed image assembled whole and carries no package \
+                     surface — nothing to assess"
+                );
+                NotAnalysable::NotApplicable
+            }
+            // `rootfs` runs the post-build analyzers over the whole tree,
+            // and an empty report there is those analyzers claiming
+            // nothing — **not** the tree having no package surface. A
+            // pre-build declaration beside them (`requirements.txt`,
+            // `uv.lock`) is read only under `fs`, and the OS-package
+            // analyzer does not run over a package database with no OS
+            // marker beside it. So it is an absence of analysis, which is
+            // whose to carry the row's role decides
+            // (`NotAnalysable::gates_release`): a layer's belongs to the
+            // composition that binds it, while a row of its own — a Java
+            // archive, a wheel, an npm tarball, an sdist — is held for it.
+            //
+            // `info!` rather than `warn!` because this adapter does not
+            // know the role: the orchestrator logs the hold where it is
+            // one. The listing rides on the line, because where it is a
+            // hold it is what tells "nothing here to claim" from a tree
+            // this adapter built wrong.
+            ScanMode::Rootfs if ws.skipped_links() == 0 => {
+                tracing::info!(
+                    scanner = "trivy",
+                    kind,
+                    format = target.format,
+                    subcommand = mode.subcommand(),
+                    stderr_tail = stderr_tail(stderr),
+                    materialised,
+                    skipped_links = 0,
+                    "trivy adapter: root filesystem walked whole and no analyzer claimed \
+                     anything — no verdict from this target"
+                );
+                NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport)
+            }
+            // **Over a tree that was not materialised whole the empty
+            // report is not even about the archive.** The extractor never
+            // creates a symlink or hardlink entry, so a tree whose
+            // `skipped_links` is nonzero is missing paths the archive
+            // declared — and Trivy selects analyzers by *path*, so an
+            // analyzer-visible package path that existed only as a link
+            // (`var/lib/dpkg/status` -> elsewhere in the same layer) is
+            // absent from what the analyzers walked. Its own cause, so an
+            // operator reads which of the two happened. The link skip
+            // itself stays — a link carries no bytes of its own and
+            // materialising one is the escape-through-a-symlink hazard
+            // the extractor exists to refuse.
+            ScanMode::Rootfs => {
+                tracing::warn!(
+                    scanner = "trivy",
+                    kind,
+                    format = target.format,
+                    subcommand = mode.subcommand(),
+                    stderr_tail = stderr_tail(stderr),
+                    materialised,
+                    skipped_links = ws.skipped_links(),
+                    "trivy adapter: root filesystem walked and nothing was analysed, but link \
+                     entries were not materialised — the tree the analyzers saw is not the \
+                     whole archive, so this is no verdict",
+                );
+                NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped)
+            }
+            // `fs` reads the declarations the bytes were materialised for;
+            // an empty report here means that surface went unassessed,
+            // which still fails closed.
+            ScanMode::Fs => {
+                tracing::warn!(
+                    scanner = "trivy",
+                    kind,
+                    format = target.format,
+                    subcommand = mode.subcommand(),
+                    stderr_tail = stderr_tail(stderr),
+                    materialised,
+                    skipped_links = ws.skipped_links(),
+                    "trivy adapter: report carries no analysed target; no verdict from this \
+                     target"
+                );
+                NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport)
+            }
+        };
+        return Ok(TargetReport::Abstained(why));
+    }
+
+    // Lower into Vec<Finding>. A finding this adapter cannot represent
+    // refuses the whole report rather than being dropped from it (see
+    // `aggregate_findings`), so the `?` here is the fail-closed path —
+    // never a shorter finding list than the scanner produced, and never
+    // the empty one that would read as clean.
+    let findings = aggregate_findings(report)?;
+
+    tracing::info!(
+        scanner = "trivy",
+        content_hash = %target.subject_hash(),
+        kind = target.kind.as_str(),
+        subcommand = mode.subcommand(),
+        analysed_targets = report.results.len(),
+        finding_count = findings.len(),
+        "trivy adapter: scan completed"
+    );
+    Ok(TargetReport::Verdict(findings))
+}
+
+/// Fold the targets' reports into the backend's one answer.
+///
+/// It is the rule the orchestrator already applies across backends
+/// (`ScanOrchestrationUseCase::run_scan`), applied across the targets of
+/// one backend, because a target is to a layout what a backend is to an
+/// artifact — one reader of part of its surface:
+///
+/// - **One target produced a verdict → that is the verdict.** Findings
+///   are unioned across every target that produced one, in target order;
+///   the orchestrator's merge deduplicates an advisory two targets both
+///   read. An abstention beside a verdict is not a hold: the targets are
+///   complementary, and the surface it speaks for is the one its own
+///   analyzers read — a setuptools sdist's egg metadata reads under
+///   `rootfs` and nothing under `fs`, a flit-core one the other way
+///   round.
+/// - **Every target abstained → no verdict.** A single target's
+///   abstention is returned as it is, so its own cause survives. Several
+///   targets abstaining is [`NoAnalyzerCause::AllTargetsAbstained`], so
+///   the record says every target of the layout was run and none claimed
+///   anything — distinguishable from one target's own abstention, which
+///   with a verdict beside it is no abstention at all.
+///
+/// `AllTargetsAbstained` holds exactly where any of the abstentions it
+/// replaces would: a layout's targets are `fs` and `rootfs` alone
+/// ([`hort_scanner_claim_trivy::target_of`]), and an empty report under
+/// either is a [`NotAnalysable::NoAnalyzerMatched`] whose answer is the
+/// row's role. The `image` target, whose empty report releases, is a
+/// composition's only target and never has a sibling.
+fn fold_targets(reports: Vec<TargetReport>) -> ScanAnalysis {
+    let mut verdict: Option<Vec<Finding>> = None;
+    let mut abstentions: Vec<NotAnalysable> = Vec::new();
+    for report in reports {
+        match report {
+            TargetReport::Verdict(findings) => {
+                verdict.get_or_insert_with(Vec::new).extend(findings);
+            }
+            TargetReport::Abstained(why) => abstentions.push(why),
+        }
+    }
+    match (verdict, abstentions.as_slice()) {
+        (Some(findings), _) => ScanAnalysis::Analysed(findings),
+        (None, [why]) => ScanAnalysis::NothingAnalysable(*why),
+        (None, _) => ScanAnalysis::NothingAnalysable(NotAnalysable::NoAnalyzerMatched(
+            NoAnalyzerCause::AllTargetsAbstained,
+        )),
+    }
+}
+
 impl ScannerPort for TrivyAdapter {
     /// [`hort_scanner_claim_trivy::CLAIM`]'s name — the one a consumer that
     /// holds no adapter joins coverage under.
@@ -560,8 +806,8 @@ impl ScannerPort for TrivyAdapter {
     }
 
     /// Trivy's claim, stated in its own leaf crate and returned here
-    /// unchanged: the composition by role, and any other row whose
-    /// declared layout one Trivy target reads
+    /// unchanged: the composition by role, and any other row with a
+    /// declared layout, which every target its evidence needs reads
     /// ([`hort_scanner_claim_trivy::produces_verdict_for`]). The plan this
     /// adapter executes maps classes to targets through the same leaf, so
     /// a shape claimed here is a shape [`workspace`] has a plan for.
@@ -590,212 +836,36 @@ impl ScannerPort for TrivyAdapter {
         _sbom: Option<&'a Sbom>,
     ) -> BoxFuture<'a, DomainResult<ScanAnalysis>> {
         Box::pin(async move {
-            // 1. Materialise the declared layout into a TempDir. RAII
+            // 1. Materialise the declared layout into a TempDir, once. RAII
             //    drop on success / error / panic removes the directory
             //    tree. A row with no layout, or a payload whose
             //    container cannot be safely opened, ends here with no
             //    verdict — never with an empty finding list.
-            let (ws, mode) =
+            let (ws, targets) =
                 match materialise(&self.storage, target, self.config.max_artifact_size).await? {
-                    Materialised::Ready { ws, mode } => (ws, mode),
+                    Materialised::Ready { ws, targets } => (ws, targets),
                     Materialised::Nothing(reason) => {
                         return Ok(ScanAnalysis::NothingAnalysable(reason));
                     }
                 };
             let dir = ws.dir().to_string_lossy().into_owned();
 
-            // 2. Run Trivy against the materialised tree.
-            let (report, stderr) = self.run_scan(mode, &dir).await?;
-
-            // 3. No `Results` section at all means no analyzer claimed
-            //    anything in the workspace — Trivy found nothing to
-            //    analyse, which is NOT the same fact as "analysed and
-            //    found no vulnerabilities" (that comes back as a
-            //    `Results` entry with an empty `Vulnerabilities` list).
-            //    Collapsing the two is the defect this distinction
-            //    exists to remove: the first has no verdict to give.
-            if report.results.is_empty() {
-                // The two facts that make every branch's log actionable:
-                // what the scanner said on its way to saying nothing, and
-                // what the tree it was pointed at actually contained.
-                // Without them the outcomes below are indistinguishable
-                // from a materialisation this adapter got wrong — which
-                // is why the listing survives at `debug!` on the arms
-                // whose outcome is not a hold.
-                //
-                // Both are computed *before* the macros: a `.await` inside
-                // `warn!`/`info!`/`debug!` would hold the event's
-                // `Arguments` across it and make the whole future
-                // non-`Send`.
-                let materialised = ws.listing().await;
-                // And `kind` beside them, for the same reason one level down:
-                // inside a macro body the call is skipped whenever that level
-                // is disabled, so the six sites below would each compute it
-                // only when someone is listening.
-                let kind = target.kind.as_str();
-                match mode {
-                    // A composition that reports nothing is the
-                    // analyzers agreeing the composed filesystem carries
-                    // no package surface — a completed fact about the
-                    // image, with the reasoning the `rootfs` arm below
-                    // states. A from-scratch image is the population:
-                    // `registry.k8s.io/pause:3.10` is three blobs and
-                    // Trivy answers `Results: null` over it with an
-                    // empty stderr and exit 0.
-                    //
-                    // **The two readings this arm used to call
-                    // indistinguishable are not.** The second of them —
-                    // "the scanner did not read what hort assembled" —
-                    // cannot reach this line, and that is a structural
-                    // property of the materialisation rather than a
-                    // judgement about images: [`oci_layout`]'s
-                    // `write_image_layout` returns `Ok` only once every
-                    // constituent the manifest declared (the manifest,
-                    // the config and each layer) was read from CAS
-                    // through the verified read path and written into
-                    // the layout. Every failure is a `LayoutRefusal` the
-                    // materialiser splits in two, and neither half
-                    // arrives here: a transient one becomes an `Err`
-                    // the orchestrator reschedules under the scan job's
-                    // attempt budget, and a deterministic one becomes
-                    // `NotAnalysable::IncompleteComposition`, which
-                    // gates unconditionally and is a different outcome
-                    // with a different name. So this arm's only
-                    // reachable input is a layout that was written
-                    // whole, which is why — unlike the `rootfs` arm,
-                    // whose tree *can* be returned partial — there is
-                    // no completeness condition to check here.
-                    //
-                    // The listing stays available for an operator who
-                    // doubts the fact, at `debug!` because the outcome
-                    // is no longer a hold; the fact itself is one
-                    // `info!`.
-                    ScanMode::Image => {
-                        tracing::debug!(
-                            scanner = "trivy",
-                            kind,
-                            materialised,
-                            "trivy adapter: composed image layout listing"
-                        );
-                        tracing::info!(
-                            scanner = "trivy",
-                            kind,
-                            format = target.format,
-                            subcommand = mode.subcommand(),
-                            stderr_tail = stderr_tail(&stderr),
-                            "trivy adapter: composed image assembled whole and carries no \
-                             package surface — nothing to assess"
-                        );
-                        return Ok(ScanAnalysis::NothingAnalysable(
-                            NotAnalysable::NotApplicable,
-                        ));
-                    }
-                    // `rootfs` runs every OS-package, language and binary
-                    // analyzer over the whole extracted tree. An empty
-                    // report there is not a pairing mismatch — it is the
-                    // analyzers agreeing the tree has no package surface at
-                    // all, which is a completed fact about the artifact,
-                    // not an unassessed one. The listing is still worth
-                    // keeping for an operator who doubts that fact, so it
-                    // moves to `debug!` instead of dropping out of the log
-                    // entirely.
-                    //
-                    // **That reading is only available over a tree that
-                    // was materialised whole.** The extractor never
-                    // creates a symlink or hardlink entry, so a tree
-                    // whose `skipped_links` is nonzero is missing paths
-                    // the archive declared — and Trivy selects analyzers
-                    // by *path*, so an analyzer-visible package path that
-                    // existed only as a link (`var/lib/dpkg/status` ->
-                    // elsewhere in the same layer) is absent from what
-                    // the analyzers walked. "Every analyzer agreed there
-                    // is no package surface" is then a statement about a
-                    // tree that is not the artifact, so the narrowing is
-                    // withdrawn and the empty report means what it means
-                    // everywhere else: a surface that went unassessed,
-                    // which fails closed (ADR 0007). The link skip
-                    // itself stays — a link carries no bytes of its own
-                    // and materialising one is the escape-through-a-
-                    // symlink hazard the extractor exists to refuse.
-                    ScanMode::Rootfs if ws.skipped_links() == 0 => {
-                        tracing::debug!(
-                            scanner = "trivy",
-                            kind,
-                            materialised,
-                            "trivy adapter: root filesystem listing"
-                        );
-                        tracing::info!(
-                            scanner = "trivy",
-                            kind,
-                            format = target.format,
-                            subcommand = mode.subcommand(),
-                            stderr_tail = stderr_tail(&stderr),
-                            skipped_links = 0,
-                            "trivy adapter: root filesystem walked, no package surface — nothing to assess"
-                        );
-                        return Ok(ScanAnalysis::NothingAnalysable(
-                            NotAnalysable::NotApplicable,
-                        ));
-                    }
-                    ScanMode::Rootfs => {
-                        tracing::warn!(
-                            scanner = "trivy",
-                            kind,
-                            format = target.format,
-                            subcommand = mode.subcommand(),
-                            stderr_tail = stderr_tail(&stderr),
-                            materialised,
-                            skipped_links = ws.skipped_links(),
-                            "trivy adapter: root filesystem walked and nothing was analysed, \
-                             but link entries were not materialised — the tree the analyzers \
-                             saw is not the whole archive, so this is no verdict",
-                        );
-                        return Ok(ScanAnalysis::NothingAnalysable(
-                            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped),
-                        ));
-                    }
-                    // `fs` targets one artifact whose analyzer either
-                    // engages or does not; an empty report here means the
-                    // surface this kind was materialised for went
-                    // unassessed, which still fails closed.
-                    ScanMode::Fs => {
-                        tracing::warn!(
-                            scanner = "trivy",
-                            kind,
-                            format = target.format,
-                            subcommand = mode.subcommand(),
-                            stderr_tail = stderr_tail(&stderr),
-                            materialised,
-                            skipped_links = ws.skipped_links(),
-                            "trivy adapter: report carries no analysed target; no verdict"
-                        );
-                        return Ok(ScanAnalysis::NothingAnalysable(
-                            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
-                        ));
-                    }
-                }
+            // 2. One invocation per target the layout needs, every one
+            //    over the same tree: the targets run different analyzer
+            //    sets over identical bytes, so a second materialisation
+            //    would only double the CAS read and the disk. An error
+            //    from any target is the backend's error — a verdict over
+            //    some of the targets is a verdict over some of the
+            //    declared surface, which is a partial assessment arriving
+            //    as a whole one.
+            let mut reports = Vec::with_capacity(targets.len());
+            for mode in targets {
+                let (report, stderr) = self.run_scan(mode, &dir).await?;
+                reports.push(read_report(target, &ws, mode, &report, &stderr).await?);
             }
 
-            // 4. Lower into Vec<Finding>. A finding this adapter
-            //    cannot represent refuses the whole report rather than
-            //    being dropped from it (see `aggregate_findings`), so
-            //    the `?` here is the fail-closed path — never a
-            //    shorter finding list than the scanner produced, and
-            //    never the empty one that would read as clean.
-            let findings = aggregate_findings(&report)?;
-
-            tracing::info!(
-                scanner = "trivy",
-                content_hash = %target.subject_hash(),
-                kind = target.kind.as_str(),
-                subcommand = mode.subcommand(),
-                analysed_targets = report.results.len(),
-                finding_count = findings.len(),
-                "trivy adapter: scan completed"
-            );
-
-            // 5. ws drops here — TempDir cleanup runs.
-            Ok(ScanAnalysis::Analysed(findings))
+            // 3. ws drops at the end of this block — TempDir cleanup runs.
+            Ok(fold_targets(reports))
         })
     }
 
@@ -1271,7 +1341,7 @@ mod tests {
             (RowShape::new(CompositionRole::Neither, Some(&jar)), true),
             (
                 RowShape::new(CompositionRole::Neither, Some(&two_targets)),
-                false,
+                true,
             ),
             (RowShape::new(CompositionRole::Neither, None), false),
             (RowShape::new(CompositionRole::Constituent, None), false),
@@ -1667,12 +1737,18 @@ mod tests {
     }
 
     /// A report with no `Results` section means no analyzer claimed
-    /// anything in the workspace. In `Rootfs` mode that is a completed
-    /// "no package surface" fact, not the absence of a verdict — it must
-    /// NOT hold the artifact.
+    /// anything in the workspace. In `Rootfs` mode that is the post-build
+    /// analyzers claiming nothing, not the artifact having no package
+    /// surface — so over a Java archive, a row that is nobody's
+    /// constituent, it holds the artifact rather than releasing it.
+    ///
+    /// The line it logs carries the tree it walked: where the row is held,
+    /// that listing is what tells "nothing here to claim" from a tree this
+    /// adapter built wrong.
     #[cfg(unix)]
+    #[tracing_test::traced_test]
     #[tokio::test]
-    async fn a_report_with_no_results_in_rootfs_mode_is_not_applicable() {
+    async fn a_report_with_no_results_in_rootfs_mode_holds_a_row_of_its_own() {
         if !std::path::Path::new("/bin/sh").exists() {
             return;
         }
@@ -1681,19 +1757,25 @@ mod tests {
                 .await
                 .expect("the child exited 0, so the scan itself succeeded");
             assert_eq!(
-                analysis,
-                ScanAnalysis::NothingAnalysable(NotAnalysable::NotApplicable),
-                "report {report} over a rootfs target must read as nothing to assess, not a hold"
+                as_the_gate_reads_it(&analysis),
+                Err((
+                    NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+                    true
+                )),
+                "report {report} over a rootfs target is an absence of analysis, which holds \
+                 a JAR"
             );
         }
+        assert!(logs_contain("no analyzer claimed anything"));
+        assert!(logs_contain("materialised="));
     }
 
-    /// **The S9b-2 regression.** The `rootfs` narrowing above rests on
-    /// the analyzers having walked the whole archive. The extractor
-    /// never materialises a link entry, so a layer whose only
+    /// **The S9b-2 regression.** What an empty `rootfs` report is about
+    /// rests on the analyzers having walked the whole archive. The
+    /// extractor never materialises a link entry, so a layer whose only
     /// analyzer-visible package path is a symlink is handed to Trivy
-    /// *without that path*: the report comes back empty and the
-    /// narrowing would read it as "the artifact has no package surface".
+    /// *without that path*: the report comes back empty and is about a
+    /// tree that is not the artifact, which its own cause says.
     ///
     /// The fixture is the shape that makes it concrete — a package
     /// database reachable only as `var/lib/dpkg/status`, a symlink to a
@@ -1710,6 +1792,7 @@ mod tests {
     /// database read (ADR 0064 D2). On every other kind it is the
     /// fail-closed hold this test was written for.
     #[cfg(unix)]
+    #[tracing_test::traced_test]
     #[tokio::test]
     async fn a_rootfs_report_with_no_results_over_a_tree_missing_link_entries_is_a_hold() {
         if !std::path::Path::new("/bin/sh").exists() {
@@ -1747,18 +1830,21 @@ mod tests {
         assert_ne!(
             analysis,
             ScanAnalysis::NothingAnalysable(NotAnalysable::NotApplicable),
-            "the `rootfs` no-package-surface narrowing must not apply to a partial tree"
+            "a partial tree's empty report is no statement that the layer has no package surface"
         );
+        assert!(logs_contain("link entries were not materialised"));
+        assert!(logs_contain("skipped_links=1"));
     }
 
-    /// The other half of the same claim, so the fix is a narrowing and
-    /// not a blanket: an extracted layer with **no** link entries and an
-    /// empty report keeps reading as a completed "no package surface"
-    /// fact. Asserted over the same extracting target as the test above,
-    /// because the single-file `jar` target cannot tell the two apart.
+    /// The other half of the same claim: an extracted layer with **no**
+    /// link entries and an empty report is the plain empty-report
+    /// abstention, its own value — and on a layer, whose filesystem the
+    /// composition binding it assesses, it does not hold. Asserted over the
+    /// same extracting target as the test above, because the single-file
+    /// `jar` target cannot tell the two apart.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_rootfs_report_with_no_results_over_a_whole_tree_is_still_not_applicable() {
+    async fn a_rootfs_report_with_no_results_over_a_whole_tree_does_not_hold_a_layer() {
         if !std::path::Path::new("/bin/sh").exists() {
             return;
         }
@@ -1772,10 +1858,15 @@ mod tests {
         )
         .await
         .expect("the child exited 0, so the scan itself succeeded");
+        let why = NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport);
         assert_eq!(
             analysis,
-            ScanAnalysis::NothingAnalysable(NotAnalysable::NotApplicable),
-            "every entry was materialised, so the analyzers really did walk the archive"
+            ScanAnalysis::NothingAnalysable(why),
+            "every entry was materialised, so this is the walk's own empty report"
+        );
+        assert!(
+            !why.gates_release(hort_domain::types::CompositionRole::Constituent),
+            "a layer's absent analysis belongs to the composition that binds it"
         );
     }
 
@@ -1784,6 +1875,7 @@ mod tests {
     /// verdict — it must NOT come back as an empty finding list (a clean
     /// verdict) nor as `NotApplicable` (no hold).
     #[cfg(unix)]
+    #[tracing_test::traced_test]
     #[tokio::test]
     async fn a_report_with_no_results_in_fs_mode_is_nothing_analysable_not_clean() {
         if !std::path::Path::new("/bin/sh").exists() {
@@ -1803,6 +1895,8 @@ mod tests {
                 "report {report} over an fs target must not be read as a clean verdict"
             );
         }
+        assert!(logs_contain("report carries no analysed target"));
+        assert!(logs_contain("subcommand=\"fs\""));
     }
 
     /// The composite's own answer to the same question: an assembled
@@ -1821,6 +1915,7 @@ mod tests {
     /// Were a partial layout ever returnable as assembled, those two
     /// would be the tests that notice.
     #[cfg(unix)]
+    #[tracing_test::traced_test]
     #[tokio::test]
     async fn a_report_with_no_results_in_image_mode_is_a_completed_not_applicable_fact() {
         if !std::path::Path::new("/bin/sh").exists() {
@@ -1845,6 +1940,10 @@ mod tests {
                 "an image with no package surface anywhere has nothing for a hold to wait on"
             );
         }
+        assert!(logs_contain(
+            "carries no package surface — nothing to assess"
+        ));
+        assert!(logs_contain("composed image layout listing"));
     }
 
     /// **Pin 1 of the guarantee the arm above rests on.** A composition
@@ -1952,6 +2051,7 @@ mod tests {
 
     /// And a report carrying a vulnerability lowers into findings.
     #[cfg(unix)]
+    #[tracing_test::traced_test]
     #[tokio::test]
     async fn a_report_with_a_vulnerability_is_a_verdict_with_findings() {
         if !std::path::Path::new("/bin/sh").exists() {
@@ -1969,6 +2069,380 @@ mod tests {
             }
             other => panic!("expected a verdict with findings, got {other:?}"),
         }
+        assert!(logs_contain("scan completed"));
+        assert!(logs_contain("finding_count=1"));
+    }
+
+    // -- a source distribution: two targets over one materialisation -----
+
+    /// What the measurement saw `rootfs` answer over a PEP 517 sdist with
+    /// no egg metadata: no analysed target at all.
+    const NO_RESULTS: &str = r#"{"Results":null}"#;
+
+    /// What `fs` answers over the same tree: the declaration the project
+    /// keeps beside its source, read by the analyzer the `rootfs` target
+    /// does not run.
+    const JINJA2_UNDER_FS: &str = r#"{"Results":[{"Target":"flask-3.1.3/requirements/docs.txt",
+        "Class":"lang-pkgs","Type":"pip","Vulnerabilities":[{"VulnerabilityID":"CVE-2019-10906",
+        "PkgName":"jinja2","InstalledVersion":"2.10","Severity":"HIGH"}]}]}"#;
+
+    /// What `rootfs` answers over a setuptools sdist: the egg metadata
+    /// only that target reads — here naming a vulnerable release of the
+    /// distribution itself.
+    const SIX_UNDER_ROOTFS: &str = r#"{"Results":[{"Target":"six-1.17.0/six.egg-info/PKG-INFO",
+        "Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[{"VulnerabilityID":"CVE-0000-0001",
+        "PkgName":"six","InstalledVersion":"1.17.0","Severity":"LOW"}]}]}"#;
+
+    /// The egg metadata analysed, with nothing to report against it.
+    const SIX_CLEAN_UNDER_ROOTFS: &str = r#"{"Results":[{"Target":"six-1.17.0/six.egg-info/PKG-INFO",
+        "Class":"lang-pkgs","Type":"python-pkg"}]}"#;
+
+    /// A PyPI sdist's coordinates, as a PyPI repository stores the row.
+    fn sdist_coords() -> hort_domain::types::ArtifactCoords {
+        hort_domain::types::ArtifactCoords {
+            name: "flask".to_string(),
+            name_as_published: "flask".to_string(),
+            version: Some("3.1.3".to_string()),
+            path: "simple/flask/flask-3.1.3.tar.gz".to_string(),
+            format: hort_domain::entities::repository::RepositoryFormat::Pypi,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    /// The layout the PyPI handler declares for that row — read off the
+    /// registered handler, never written here, so these tests exercise
+    /// the declaration production executes.
+    fn sdist_layout(coords: &hort_domain::types::ArtifactCoords) -> PayloadLayout {
+        let handlers = hort_formats::compiled_in_format_handlers();
+        let handler = handlers.get("pypi").expect("compiled in");
+        let mut row = hort_formats::test_support::artifact_row_at(&coords.path);
+        row.name.clone_from(&coords.name);
+        row.version.clone_from(&coords.version);
+        let kind = handler.scan_kind(&row);
+        assert_eq!(kind, hort_domain::types::ArtifactKind::PySdist);
+        hort_domain::ports::format_handler::payload_layout_of(handler.as_ref(), kind, &row)
+            .expect("an sdist has a layout")
+    }
+
+    fn sdist_target<'a>(
+        hash: &'a Ch,
+        coords: &'a hort_domain::types::ArtifactCoords,
+        layout: &'a PayloadLayout,
+    ) -> ScanTarget<'a> {
+        ScanTarget {
+            unit: ScanUnit::Blob(hash),
+            format: "pypi",
+            coords,
+            kind: hort_domain::types::ArtifactKind::PySdist,
+            layout: Some(layout),
+            layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
+        }
+    }
+
+    /// An sdist a PEP 517 backend that writes no `*.egg-info/` built —
+    /// flit-core and hatchling among them: `PKG-INFO` at the root, the
+    /// source, and the declarations the project keeps beside it. The shape
+    /// `flask 3.1.3` has.
+    fn pep517_sdist() -> Vec<u8> {
+        let regular = tar::EntryType::Regular;
+        gzip_tar_typed(&[
+            (
+                "flask-3.1.3/PKG-INFO",
+                regular,
+                b"Metadata-Version: 2.4\nName: Flask\nVersion: 3.1.3\n",
+            ),
+            (
+                "flask-3.1.3/pyproject.toml",
+                regular,
+                b"[build-system]\nbuild-backend = \"flit_core.buildapi\"\n",
+            ),
+            (
+                "flask-3.1.3/requirements/docs.txt",
+                regular,
+                b"jinja2==2.10\n",
+            ),
+            ("flask-3.1.3/src/flask/__init__.py", regular, b""),
+        ])
+    }
+
+    /// [`scan_against_fake_trivy_with_payload`] with one report per
+    /// subcommand, returning the fake's invocation log beside the outcome:
+    /// one `<subcommand> <directory> <files>` line per invocation, in the
+    /// order they ran.
+    #[cfg(unix)]
+    async fn scan_against_fake_trivy_per_target(
+        reports: &[(&str, &str)],
+        target: &ScanTarget<'_>,
+        payload: &[u8],
+    ) -> (DomainResult<ScanAnalysis>, Vec<String>) {
+        // An assertion rather than the skip the single-report tests above
+        // use: these are the evidence that an sdist's findings are
+        // reachable, and a skip would report them `ok` without having run.
+        assert!(
+            std::path::Path::new("/bin/sh").exists(),
+            "the fake Trivy is a /bin/sh script"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (subcommand, report) in reports {
+            let path = dir.path().join(format!("report-{subcommand}.json"));
+            std::fs::write(path, format!("{report}\n")).expect("write fake Trivy report");
+        }
+        let c = TrivyConfig {
+            trivy_bin: fake_trivy_link(&dir, "report"),
+            ..TrivyConfig::default()
+        };
+        let outcome = trivy(c, StubStorage::bytes(payload))
+            .scan(target, None)
+            .await;
+        let log = std::fs::read_to_string(dir.path().join("invocations.log")).unwrap_or_default();
+        (outcome, log.lines().map(str::to_owned).collect())
+    }
+
+    /// What a scan of a row that is no composition's constituent comes to
+    /// at the release gate: the advisories it produced, or the abstention
+    /// and whether that abstention holds the row. One value, so a failing
+    /// assertion prints the whole chain.
+    fn as_the_gate_reads_it(analysis: &ScanAnalysis) -> Result<Vec<String>, (NotAnalysable, bool)> {
+        match analysis {
+            ScanAnalysis::Analysed(findings) => Ok(findings
+                .iter()
+                .map(|f| f.vulnerability_id.clone())
+                .collect()),
+            ScanAnalysis::NothingAnalysable(why) => Err((
+                *why,
+                why.gates_release(hort_domain::types::CompositionRole::Neither),
+            )),
+        }
+    }
+
+    /// **The measured defect.** A PEP 517 sdist carries no egg metadata,
+    /// so `rootfs` — the one target the sdist used to be read under —
+    /// reports no analysed target, while `fs` over the *same tree* reads
+    /// the declaration beside the source and reports an advisory. The
+    /// finding is one the configured scanner delivers; reading the empty
+    /// `rootfs` report as "nothing to assess" released the sdist without
+    /// it ever being reachable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pep517_sdist_yields_the_finding_its_declarations_carry() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, _) = scan_against_fake_trivy_per_target(
+            &[("rootfs", NO_RESULTS), ("fs", JINJA2_UNDER_FS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        let analysis = analysis.expect("every child exited 0");
+        assert_eq!(
+            as_the_gate_reads_it(&analysis),
+            Ok(vec!["CVE-2019-10906".to_string()]),
+            "the advisory is reachable under `fs` over these bytes; an empty `rootfs` report \
+             read as nothing to assess, which holds nothing, releases the sdist without it"
+        );
+    }
+
+    /// **And when no target claims anything, the sdist is held.** Neither
+    /// target's empty report is a statement that the sdist has no package
+    /// surface — `fs` and `rootfs` each read only their own half of it —
+    /// so every target abstaining is an expected surface nobody judged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_sdist_no_target_claims_anything_in_is_held() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, _) = scan_against_fake_trivy_per_target(
+            &[("rootfs", NO_RESULTS), ("fs", NO_RESULTS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        let seen = as_the_gate_reads_it(&analysis.expect("every child exited 0"));
+        assert!(
+            matches!(seen, Err((_, true))),
+            "no target produced a verdict, so the sdist must be held, not released: {seen:?}"
+        );
+    }
+
+    /// **Two invocations, one materialisation.** Both targets read the
+    /// one extracted tree — the same directory, the same files — so the
+    /// CAS read and the extraction happen once and the two reports cannot
+    /// disagree about the bytes. `fs` runs first: targets are run in
+    /// their set order.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn both_targets_read_one_materialised_tree() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, invocations) = scan_against_fake_trivy_per_target(
+            &[("rootfs", NO_RESULTS), ("fs", JINJA2_UNDER_FS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        analysis.expect("every child exited 0");
+        let ran: Vec<(&str, &str)> = invocations
+            .iter()
+            .filter_map(|line| line.split_once(' '))
+            .collect();
+        let subcommands: Vec<&str> = ran.iter().map(|(sub, _)| *sub).collect();
+        assert_eq!(subcommands, ["fs", "rootfs"], "{invocations:?}");
+        assert_eq!(
+            ran[0].1, ran[1].1,
+            "one directory and one tree under both targets: {invocations:?}"
+        );
+        assert!(
+            ran[0].1.contains("./flask-3.1.3/requirements/docs.txt"),
+            "the tree is the extracted sdist: {invocations:?}"
+        );
+    }
+
+    /// **The targets are complementary, not ranked.** A setuptools sdist
+    /// ships egg metadata only `rootfs` reads, and `fs` finds nothing in
+    /// it — so the verdict `rootfs` produces stands, and `fs`'s empty
+    /// report beside it holds nothing. Swapping the target rather than
+    /// adding one would lose exactly this.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_sdist_whose_egg_metadata_only_rootfs_reads_keeps_that_verdict() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, _) = scan_against_fake_trivy_per_target(
+            &[("rootfs", SIX_CLEAN_UNDER_ROOTFS), ("fs", NO_RESULTS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        assert_eq!(
+            as_the_gate_reads_it(&analysis.expect("every child exited 0")),
+            Ok(Vec::new()),
+            "one target's verdict is the verdict; the other's abstention beside it is not a hold"
+        );
+    }
+
+    /// **Findings are unioned.** Each target reads its own half of the
+    /// package surface, so the verdict carries both halves' advisories,
+    /// in target order.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_findings_of_both_targets_are_unioned() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, _) = scan_against_fake_trivy_per_target(
+            &[("rootfs", SIX_UNDER_ROOTFS), ("fs", JINJA2_UNDER_FS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        assert_eq!(
+            as_the_gate_reads_it(&analysis.expect("every child exited 0")),
+            Ok(vec![
+                "CVE-2019-10906".to_string(),
+                "CVE-0000-0001".to_string()
+            ]),
+        );
+    }
+
+    /// **"Every target abstained" is its own value**, so the record of a
+    /// held sdist says that both targets ran and neither claimed anything —
+    /// not one target's cause, which would read as though only that one
+    /// had been run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn when_every_target_abstains_the_abstention_says_all_of_them_did() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        let (analysis, invocations) = scan_against_fake_trivy_per_target(
+            &[("rootfs", NO_RESULTS), ("fs", NO_RESULTS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        assert_eq!(
+            analysis.expect("every child exited 0"),
+            ScanAnalysis::NothingAnalysable(NotAnalysable::NoAnalyzerMatched(
+                NoAnalyzerCause::AllTargetsAbstained
+            ))
+        );
+        assert_eq!(invocations.len(), 2, "{invocations:?}");
+    }
+
+    /// **A target that errors fails the backend, verdict beside it or
+    /// not.** The verdict of the target that ran would be a verdict over
+    /// part of the declared surface; the error takes the retry path the
+    /// orchestrator already has, bounded by the scan job's attempt budget.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_that_fails_fails_the_scan_even_beside_a_verdict() {
+        let h = sample_hash();
+        let coords = sdist_coords();
+        let layout = sdist_layout(&coords);
+        // No `rootfs` report and no shared one: that invocation exits
+        // non-zero, after `fs` has produced its verdict.
+        let (analysis, invocations) = scan_against_fake_trivy_per_target(
+            &[("fs", JINJA2_UNDER_FS)],
+            &sdist_target(&h, &coords, &layout),
+            &pep517_sdist(),
+        )
+        .await;
+        let refused = analysis.expect_err("a partial assessment must not arrive as a whole one");
+        assert!(refused.to_string().contains("scan failed"), "{refused}");
+        assert_eq!(invocations.len(), 2, "{invocations:?}");
+    }
+
+    /// The fold over reports, pure: a verdict anywhere is the verdict and
+    /// carries every verdict's findings; one abstention alone keeps its
+    /// cause; several abstentions are all of them.
+    #[test]
+    fn the_fold_is_the_backend_rule_applied_to_targets() {
+        let finding = |id: &str| {
+            parse_findings_from_json(
+                format!(
+                    r#"{{"Results":[{{"Target":"t","Class":"lang-pkgs","Type":"pip",
+                    "Vulnerabilities":[{{"VulnerabilityID":"{id}","PkgName":"p",
+                    "InstalledVersion":"1","Severity":"LOW"}}]}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("a well-formed report")
+        };
+        let fs_empty = NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport);
+        let rootfs_empty = NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport);
+        assert_eq!(
+            fold_targets(vec![
+                TargetReport::Verdict(finding("A")),
+                TargetReport::Abstained(rootfs_empty),
+                TargetReport::Verdict(finding("B")),
+            ]),
+            ScanAnalysis::Analysed([finding("A"), finding("B")].concat())
+        );
+        assert_eq!(
+            fold_targets(vec![
+                TargetReport::Abstained(fs_empty),
+                TargetReport::Verdict(Vec::new()),
+            ]),
+            ScanAnalysis::clean(),
+            "an analysed target with nothing to report is a verdict, and it stands"
+        );
+        assert_eq!(
+            fold_targets(vec![TargetReport::Abstained(rootfs_empty)]),
+            ScanAnalysis::NothingAnalysable(rootfs_empty)
+        );
+        assert_eq!(
+            fold_targets(vec![
+                TargetReport::Abstained(fs_empty),
+                TargetReport::Abstained(rootfs_empty),
+            ]),
+            ScanAnalysis::NothingAnalysable(NotAnalysable::NoAnalyzerMatched(
+                NoAnalyzerCause::AllTargetsAbstained
+            ))
+        );
     }
 
     /// A row whose format declares no layout for it never spawns the CLI

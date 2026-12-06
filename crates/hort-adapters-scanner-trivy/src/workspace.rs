@@ -58,16 +58,16 @@
 //! | `Opaque` | the container recognised from the leading bytes ([`sniff_container`]); a tar becomes the tree, anything else is not scanned or is refused |
 //! | no layout | nothing — no CAS read, no scanner invocation |
 //!
-//! The compiled-in formats' declarations, and the target each therefore
-//! gets — one per row, which is the whole of today's behaviour:
+//! The compiled-in formats' declarations, and the targets each therefore
+//! gets:
 //!
-//! | row shape (format) | declared layout | evidence | target |
-//! |--------------------|-----------------|----------|--------|
+//! | row shape (format) | declared layout | evidence | targets |
+//! |--------------------|-----------------|----------|---------|
 //! | `MavenJar` (maven) | one file keeping its `.jar`/`.war`/`.ear`/`.par` name | `Installed` | `rootfs` |
 //! | `MavenPom` (maven) | one file named `pom.xml` | `Declaration` | `fs` |
 //! | `NpmTarball` (npm) | gzip-tar under `node_modules/<name>/`, root stripped | `Installed` | `rootfs` |
 //! | `CargoCrate` (cargo) | gzip-tar at the root | `Declaration` | `fs` |
-//! | `PySdist` (pypi) | gzip-tar at the root | `Installed` | `rootfs` |
+//! | `PySdist` (pypi) | gzip-tar at the root | `Declaration`, `Installed` | `fs`, then `rootfs` |
 //! | `PyWheel` (pypi) | ZIP at the root | `Installed` | `rootfs` |
 //! | `OciBlob` (oci) | opaque | `Installed` | `rootfs`, unless the role says it is not a layer |
 //! | `OciManifest` (oci), `Other` | none | — | — |
@@ -111,10 +111,22 @@
 //! blob is recognised as a JSON document or as empty, never inferred from
 //! "it did not look like an archive" ([`sniff_container`]).
 //!
+//! # Several targets, one materialisation
+//!
+//! A layout whose classes need more than one target is materialised
+//! **once**, and every target reads that one tree. The targets run
+//! different analyzer sets over identical bytes, so a second extraction
+//! would double the CAS read and the disk for nothing — and would let two
+//! reports disagree about bytes that are identical by construction. How
+//! the targets' reports become the backend's one answer is the adapter's
+//! fold (`fold_targets` in the crate root): a verdict from any target is
+//! the verdict, with every verdict's findings, and only every target
+//! abstaining is no verdict.
+//!
 //! # A plan this adapter cannot execute is refused, as an error
 //!
-//! Two declarations are representable and not executable here, and both
-//! end in an `Err` — the outcome the orchestrator retries under the scan
+//! One declaration is representable and not executable here, and it ends
+//! in an `Err` — the outcome the orchestrator retries under the scan
 //! job's attempt budget and, once that is spent, records as a fail-closed
 //! hold — never in a substitute plan:
 //!
@@ -129,17 +141,11 @@
 //!   reported as one. It is not a fallback name, because a name this
 //!   adapter invented would drop exactly what the format's name was for —
 //!   a Java archive renamed without its extension reaches no analyzer, and
-//!   an empty `rootfs` report is a completed "no package surface" that
-//!   releases the artifact. And it is not
+//!   the empty report that follows reads as an absence of analysis in the
+//!   artifact rather than the defect in this adapter it is. And it is not
 //!   [`NotAnalysable::UnusableArchive`], because the bytes are not at
 //!   fault: that value tells an operator to distrust a payload nothing is
 //!   wrong with.
-//! - **A layout whose classes need more than one target.** How several
-//!   targets' reports combine into one verdict — above all, what one
-//!   target's empty report means beside another's — is a decision this
-//!   module does not take on a format's behalf. No compiled-in format
-//!   declares such a layout; the change that first does brings the fold
-//!   with it.
 //!
 //! # Only a layer is a filesystem
 //!
@@ -201,8 +207,7 @@ use hort_domain::oci::ImageBudget;
 use hort_domain::ports::scanner::{ComposedImage, LayerRole, NotAnalysable, ScanTarget, ScanUnit};
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::types::{
-    ArchiveContainer, ContentHash, EvidenceClasses, PathSegment, PayloadLayout, PayloadShape,
-    Placement,
+    ArchiveContainer, ContentHash, PathSegment, PayloadLayout, PayloadShape, Placement,
 };
 pub(crate) use hort_scanner_claim_trivy::ScanMode;
 use hort_scanner_claim_trivy::{targets_of, COMPOSITION_TARGET};
@@ -335,16 +340,21 @@ impl ScanWorkspace {
 /// Outcome of materialising one [`ScanTarget`].
 #[derive(Debug)]
 pub(crate) enum Materialised {
-    /// The workspace is ready; invoke Trivy in `mode` against
-    /// `ws.dir()`.
-    Ready { ws: ScanWorkspace, mode: ScanMode },
+    /// The workspace is ready; invoke Trivy once per target in
+    /// `targets`, in order, every time against the one `ws.dir()`.
+    /// Never empty: a layout declares at least one evidence class, and a
+    /// composition has its one target.
+    Ready {
+        ws: ScanWorkspace,
+        targets: Vec<ScanMode>,
+    },
     /// No scanner invocation applies. Carries the reason the caller
     /// surfaces as `ScanAnalysis::NothingAnalysable`.
     Nothing(NotAnalysable),
 }
 
-/// How one row's bytes are put on disk, paired with the Trivy target that
-/// reads that layout.
+/// How one row's bytes are put on disk, paired with the Trivy targets
+/// that read that layout — one materialisation, however many targets.
 ///
 /// Derived purely from the declared [`PayloadLayout`] and the layer role
 /// ([`plan_for`]), so the whole derivation is unit-testable without
@@ -354,20 +364,23 @@ pub(crate) enum Materialised {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     /// Write the bytes, unopened, as one file at `leaf`.
-    SingleFile { leaf: ContainedPath, mode: ScanMode },
+    SingleFile {
+        leaf: ContainedPath,
+        targets: Vec<ScanMode>,
+    },
     /// Extract `container` into the target directory — or, when `under`
     /// is set, into a staging directory first and then into `under`,
     /// stripping the archive's own single root directory on the way.
     Tree {
         container: ArchiveContainer,
         under: Option<ContainedPath>,
-        mode: ScanMode,
+        targets: Vec<ScanMode>,
     },
     /// Bytes whose container the format could not name, and which no
     /// manifest declares not to be an image layer: the container decides.
-    /// A tar (plain or gzip) becomes the tree `mode` reads; anything else
-    /// is not layer content, or is refused.
-    Sniffed { mode: ScanMode },
+    /// A tar (plain or gzip) becomes the tree `targets` read; anything
+    /// else is not layer content, or is refused.
+    Sniffed { targets: Vec<ScanMode> },
     /// Opaque bytes hort's own manifests positively declare **not** to be
     /// an image layer — an artifact manifest's payload layer, or a blob
     /// named only as an image config.
@@ -422,10 +435,6 @@ enum PlanRefusal {
     /// A path segment the containment guard refused. Reachable only by a
     /// value that broke the domain path type's own invariant.
     UncontainedPath { segment: String },
-    /// The layout's evidence classes need more than one Trivy target, and
-    /// how several targets' reports fold into one verdict is not decided
-    /// here.
-    SeveralTargets,
 }
 
 impl std::fmt::Display for PlanRefusal {
@@ -435,10 +444,6 @@ impl std::fmt::Display for PlanRefusal {
                 f,
                 "the declared layout names a path segment that does not stay inside the scan \
                  workspace: {segment:?}"
-            ),
-            Self::SeveralTargets => f.write_str(
-                "the declared layout's evidence classes need more than one scan target, and \
-                 this adapter has no fold of several targets' reports into one verdict",
             ),
         }
     }
@@ -484,15 +489,6 @@ fn contained_plan_path<'s>(
     Ok(ContainedPath(path))
 }
 
-/// The one target a layout's evidence classes need, or the refusal for a
-/// layout that needs several.
-fn single_target_of(evidence: EvidenceClasses) -> Result<ScanMode, PlanRefusal> {
-    match targets_of(evidence).as_slice() {
-        [mode] => Ok(*mode),
-        _ => Err(PlanRefusal::SeveralTargets),
-    }
-}
-
 /// Decide the materialisation for a single stored object from the layout
 /// its format declared and the role hort's manifests give it.
 ///
@@ -514,11 +510,14 @@ fn plan_for(layout: Option<&PayloadLayout>, role: LayerRole) -> Result<Plan, Pla
     let Some(layout) = layout else {
         return Ok(Plan::NotApplicable);
     };
-    let mode = single_target_of(layout.evidence())?;
+    // Every target the declared classes need, over the one tree the shape
+    // materialises: the classes are read by different analyzer sets, so a
+    // target dropped here is a declared surface nothing reads.
+    let targets = targets_of(layout.evidence());
     Ok(match layout.shape() {
         PayloadShape::SingleFile { leaf } => Plan::SingleFile {
             leaf: contained_plan_path([leaf.as_str()])?,
-            mode,
+            targets,
         },
         PayloadShape::Tree {
             container,
@@ -531,7 +530,7 @@ fn plan_for(layout: Option<&PayloadLayout>, role: LayerRole) -> Result<Plan, Pla
                     dest.segments().iter().map(PathSegment::as_str),
                 )?),
             },
-            mode,
+            targets,
         },
         // A layer *is* a root filesystem and only the `rootfs` target
         // reads its OS package database — but that is true of a layer,
@@ -543,7 +542,7 @@ fn plan_for(layout: Option<&PayloadLayout>, role: LayerRole) -> Result<Plan, Pla
         // evidence about these bytes.
         PayloadShape::Opaque => {
             if role.permits_rootfs_materialisation() {
-                Plan::Sniffed { mode }
+                Plan::Sniffed { targets }
             } else {
                 Plan::NotAnImageLayer
             }
@@ -733,7 +732,7 @@ async fn materialise_image(
                     // archive entry to have skipped.
                     skipped_links: 0,
                 },
-                mode: COMPOSITION_TARGET,
+                targets: vec![COMPOSITION_TARGET],
             })
         }
         Err(refusal) if refusal.is_transient() => {
@@ -846,7 +845,7 @@ async fn materialise_blob(
 
     match plan {
         Plan::NotApplicable | Plan::NotAnImageLayer => unreachable!("handled above"),
-        Plan::SingleFile { leaf, mode } => {
+        Plan::SingleFile { leaf, targets } => {
             // The guard's return value, never the format's segment.
             let path = target_dir.join(leaf.as_path());
             stream_to_file(storage, content_hash, &path, max_artifact_size).await?;
@@ -856,7 +855,7 @@ async fn materialise_blob(
                     target_dir,
                     skipped_links: 0,
                 },
-                mode,
+                targets,
             })
         }
         Plan::Tree { .. } | Plan::Sniffed { .. } => {
@@ -881,7 +880,7 @@ async fn materialise_blob(
             };
 
             match outcome {
-                Ok(Some((mode, stats))) => {
+                Ok(Some((targets, stats))) => {
                     tracing::debug!(
                         scanner = "trivy",
                         kind = kind.as_str(),
@@ -896,7 +895,7 @@ async fn materialise_blob(
                             target_dir,
                             skipped_links: stats.skipped_links,
                         },
-                        mode,
+                        targets,
                     })
                 }
                 Ok(None) => {
@@ -981,7 +980,8 @@ fn refusal_of(error: &ExtractError) -> NotAnalysable {
 
 /// The blocking half of extraction.
 ///
-/// `Ok(Some((mode, stats)))` — a tree was produced, scan it in `mode`.
+/// `Ok(Some((targets, stats)))` — a tree was produced, scan it under
+/// each of `targets`.
 /// `Ok(None)` — the payload was positively identified as holding no
 /// package surface (an OCI config, an empty blob); no scan applies.
 /// `Err` — the archive was refused, which an unidentifiable blob is one
@@ -993,7 +993,7 @@ fn extract_blocking(
     target_dir: &Path,
     staging_dir: &Path,
     bounds: ExtractBounds,
-) -> Result<Option<(ScanMode, ExtractStats)>, ExtractError> {
+) -> Result<Option<(Vec<ScanMode>, ExtractStats)>, ExtractError> {
     let open = || {
         std::fs::File::open(download)
             .map_err(|e| ExtractError::Malformed(format!("downloaded payload unreadable: {e}")))
@@ -1002,21 +1002,22 @@ fn extract_blocking(
         Plan::Tree {
             container,
             under: None,
-            mode,
+            targets,
         } => extract_container(*container, open()?, size, target_dir, bounds)
-            .map(|stats| Some((*mode, stats))),
+            .map(|stats| Some((targets.clone(), stats))),
         Plan::Tree {
             container,
             under: Some(dest),
-            mode,
+            targets,
         } => {
             let file = open()?;
             std::fs::create_dir_all(staging_dir)
                 .map_err(|e| ExtractError::Malformed(format!("staging directory: {e}")))?;
             let stats = extract_container(*container, file, size, staging_dir, bounds)?;
-            relocate_extracted(staging_dir, target_dir, dest).map(|()| Some((*mode, stats)))
+            relocate_extracted(staging_dir, target_dir, dest)
+                .map(|()| Some((targets.clone(), stats)))
         }
-        Plan::Sniffed { mode } => {
+        Plan::Sniffed { targets } => {
             let mut file = open()?;
             let mut head = vec![0u8; 512];
             let read = read_head(&mut file, &mut head)?;
@@ -1025,11 +1026,12 @@ fn extract_blocking(
                 Container::Gzip => {
                     let file = open()?;
                     extract_tar(flate2::read::GzDecoder::new(file), size, target_dir, bounds)
-                        .map(|stats| Some((*mode, stats)))
+                        .map(|stats| Some((targets.clone(), stats)))
                 }
                 Container::Tar => {
                     let file = open()?;
-                    extract_tar(file, size, target_dir, bounds).map(|stats| Some((*mode, stats)))
+                    extract_tar(file, size, target_dir, bounds)
+                        .map(|stats| Some((targets.clone(), stats)))
                 }
                 // A layer this adapter could scan if it could decompress
                 // it. Refusing names the gap instead of silently
@@ -1286,8 +1288,8 @@ mod tests {
     use hort_domain::ports::storage::{PutResult, StoragePort};
     use hort_domain::ports::BoxFuture;
     use hort_domain::types::{
-        ArtifactCoords, ArtifactKind, ByteRange, CompositionRole, EvidenceClass, RelativePath,
-        RowShape,
+        ArtifactCoords, ArtifactKind, ByteRange, CompositionRole, EvidenceClass, EvidenceClasses,
+        RelativePath, RowShape,
     };
     use tokio::io::AsyncRead;
 
@@ -1663,9 +1665,9 @@ mod tests {
         materialise_kind_as(kind, coords, bytes, LayerRole::Unknown).await
     }
 
-    fn expect_ready(m: Materialised) -> (ScanWorkspace, ScanMode) {
+    fn expect_ready(m: Materialised) -> (ScanWorkspace, Vec<ScanMode>) {
         match m {
-            Materialised::Ready { ws, mode } => (ws, mode),
+            Materialised::Ready { ws, targets } => (ws, targets),
             Materialised::Nothing(reason) => {
                 panic!("expected a materialised workspace, got Nothing({reason})")
             }
@@ -1698,7 +1700,9 @@ mod tests {
     /// the same file name, the same extraction, the same placement and the
     /// same subcommand. The `Tree` arms are what the old per-container
     /// arms were (`GzipTar`, `Zip`, and the relocated gzip-tar), and the
-    /// sniffed arm is what the old OCI-blob arm was.
+    /// sniffed arm is what the old OCI-blob arm was. The one row whose
+    /// targets grew is the sdist, whose format now declares both of the
+    /// classes it is read for.
     #[test]
     fn each_compiled_in_declaration_plans_what_this_adapter_used_to_choose() {
         let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
@@ -1708,14 +1712,14 @@ mod tests {
             declared_plan(ArtifactKind::MavenJar, &c, unknown),
             Plan::SingleFile {
                 leaf: contained("a-1.0.jar"),
-                mode: ScanMode::Rootfs,
+                targets: vec![ScanMode::Rootfs],
             }
         );
         assert_eq!(
             declared_plan(ArtifactKind::MavenPom, &pom, unknown),
             Plan::SingleFile {
                 leaf: contained("pom.xml"),
-                mode: ScanMode::Fs,
+                targets: vec![ScanMode::Fs],
             }
         );
         assert_eq!(
@@ -1727,7 +1731,7 @@ mod tests {
             Plan::Tree {
                 container: ArchiveContainer::GzipTar,
                 under: Some(contained("node_modules/lodash")),
-                mode: ScanMode::Rootfs,
+                targets: vec![ScanMode::Rootfs],
             }
         );
         assert_eq!(
@@ -1743,7 +1747,7 @@ mod tests {
             Plan::Tree {
                 container: ArchiveContainer::GzipTar,
                 under: None,
-                mode: ScanMode::Fs,
+                targets: vec![ScanMode::Fs],
             }
         );
         assert_eq!(
@@ -1759,8 +1763,10 @@ mod tests {
             Plan::Tree {
                 container: ArchiveContainer::GzipTar,
                 under: None,
-                mode: ScanMode::Rootfs,
-            }
+                targets: vec![ScanMode::Fs, ScanMode::Rootfs],
+            },
+            "a source distribution is read for its declarations and for its built \
+             metadata, over the one extracted tree"
         );
         assert_eq!(
             declared_plan(
@@ -1775,7 +1781,7 @@ mod tests {
             Plan::Tree {
                 container: ArchiveContainer::Zip,
                 under: None,
-                mode: ScanMode::Rootfs,
+                targets: vec![ScanMode::Rootfs],
             }
         );
         // The OCI blob is the one row whose plan reads the role as well
@@ -1787,7 +1793,7 @@ mod tests {
             assert_eq!(
                 declared_plan(ArtifactKind::OciBlob, &blob, role),
                 Plan::Sniffed {
-                    mode: ScanMode::Rootfs
+                    targets: vec![ScanMode::Rootfs]
                 },
                 "{role}: an absent declaration is not evidence that these bytes are \
                  not a layer"
@@ -1815,58 +1821,60 @@ mod tests {
         );
     }
 
-    /// **The seven arms are single-element target sets**, which is what
-    /// makes the declaration-driven plan the old one: every compiled-in
-    /// layout's evidence classes need exactly one Trivy target, and it is
-    /// the target the coverage matrix assigns that row — post-build
-    /// artifacts to `rootfs`, pre-build declarations to `fs`. Taken under
-    /// the role that asks nothing of the registry, because the target is a
-    /// property of what the bytes are read for and the role decides only
-    /// whether the scan happens at all.
+    /// **Each compiled-in layout's targets are the ones the coverage
+    /// matrix assigns what its row is read for** — post-build artifacts to
+    /// `rootfs`, pre-build declarations to `fs`, and a source distribution,
+    /// which carries both, to both. Taken under the role that asks nothing
+    /// of the registry, because the targets are a property of what the
+    /// bytes are read for and the role decides only whether the scan
+    /// happens at all.
     #[test]
-    fn every_compiled_in_layout_needs_exactly_the_one_target_it_always_had() {
+    fn every_compiled_in_layout_needs_the_targets_its_evidence_names() {
+        let rootfs: &[ScanMode] = &[ScanMode::Rootfs];
+        let fs: &[ScanMode] = &[ScanMode::Fs];
         for (kind, c, expected) in [
             // Post-build artifacts: Image and Rootfs targets only.
             (
                 ArtifactKind::MavenJar,
                 coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar"),
-                ScanMode::Rootfs,
+                rootfs,
             ),
             (
                 ArtifactKind::PyWheel,
                 coords("p", Some("1.0"), "simple/p/p-1.0-py3-none-any.whl"),
-                ScanMode::Rootfs,
-            ),
-            (
-                ArtifactKind::PySdist,
-                coords("p", Some("1.0"), "simple/p/p-1.0.tar.gz"),
-                ScanMode::Rootfs,
+                rootfs,
             ),
             (
                 ArtifactKind::NpmTarball,
                 coords("lodash", Some("1.0.0"), "lodash/-/lodash-1.0.0.tgz"),
-                ScanMode::Rootfs,
+                rootfs,
             ),
             (
                 ArtifactKind::OciBlob,
                 coords("library/nginx", None, "blobs/sha256:aa"),
-                ScanMode::Rootfs,
+                rootfs,
             ),
             // Pre-build declarations: Filesystem and Repository targets.
             (
                 ArtifactKind::MavenPom,
                 coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom"),
-                ScanMode::Fs,
+                fs,
             ),
             (
                 ArtifactKind::CargoCrate,
                 coords("c", Some("1.0.0"), "crates/c/1.0.0/c-1.0.0.crate"),
-                ScanMode::Fs,
+                fs,
+            ),
+            // Both: the declarations a source tree keeps, and the egg
+            // metadata a setuptools build writes beside them.
+            (
+                ArtifactKind::PySdist,
+                coords("p", Some("1.0"), "simple/p/p-1.0.tar.gz"),
+                &[ScanMode::Fs, ScanMode::Rootfs],
             ),
         ] {
             let layout = declared_layout(kind, &c).expect("each of the seven declares a layout");
-            assert_eq!(targets_of(layout.evidence()), [expected], "{kind}");
-            assert_eq!(single_target_of(layout.evidence()), Ok(expected), "{kind}");
+            assert_eq!(targets_of(layout.evidence()), expected, "{kind}");
         }
         // And the two shapes with no surface declare no layout at all.
         for (kind, c) in [
@@ -1947,14 +1955,13 @@ mod tests {
         );
     }
 
-    /// A layout whose classes need two targets is refused rather than
-    /// narrowed to one of them: picking a target would drop the other
-    /// class's evidence without a word, and folding two reports is a
-    /// decision this adapter does not take.
+    /// A layout whose classes need two targets plans **both**, over one
+    /// materialisation, rather than being narrowed to one of them: picking
+    /// a target would drop the other class's evidence without a word, and
+    /// the two read different halves of the same bytes.
     #[test]
-    fn a_layout_needing_several_targets_is_refused_not_narrowed() {
+    fn a_layout_needing_several_targets_plans_all_of_them_over_one_tree() {
         let both = EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration);
-        assert_eq!(single_target_of(both), Err(PlanRefusal::SeveralTargets));
         let layout = PayloadLayout::new(
             PayloadShape::Tree {
                 container: ArchiveContainer::GzipTar,
@@ -1969,7 +1976,11 @@ mod tests {
         ] {
             assert_eq!(
                 plan_for(Some(&layout), role),
-                Err(PlanRefusal::SeveralTargets)
+                Ok(Plan::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    under: None,
+                    targets: vec![ScanMode::Fs, ScanMode::Rootfs],
+                })
             );
         }
     }
@@ -2036,17 +2047,20 @@ mod tests {
         }
     }
 
-    /// **The refusal is an error, raised before any CAS read** — neither a
-    /// substitute plan nor a statement about the payload. Reachable today
-    /// only by a layout no compiled-in format declares.
+    /// **A layout needing several targets is executed, not refused** —
+    /// once. The opaque shape, whose container the bytes decide, is the
+    /// one no compiled-in format pairs with two classes, so it is the one
+    /// asserted here: one CAS read, one extracted tree, both targets.
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn an_unexecutable_layout_is_an_error_before_any_cas_read() {
+    async fn an_opaque_layout_needing_two_targets_is_materialised_once_for_both() {
         let layout = PayloadLayout::new(
             PayloadShape::Opaque,
             EvidenceClasses::only(EvidenceClass::Declaration).with(EvidenceClass::Installed),
         );
-        let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(Get::Forbidden));
+        let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(Get::Bytes(gzip_tar(&[(
+            "srv/requirements.txt",
+            b"jinja2==2.10\n",
+        )]))));
         let hash = sample_hash();
         let c = coords("library/nginx", None, "blobs/sha256:aa");
         let target = ScanTarget {
@@ -2057,19 +2071,12 @@ mod tests {
             layout: Some(&layout),
             layer_role: LayerRole::Unknown,
         };
-        let refused = materialise(&storage, &target, u64::MAX)
+        let m = materialise(&storage, &target, u64::MAX)
             .await
-            .expect_err("the declaration is refused as an error");
-        assert!(matches!(refused, DomainError::Invariant(_)), "{refused:?}");
-        assert_eq!(
-            refused.to_string(),
-            format!("trivy adapter: {}", PlanRefusal::SeveralTargets)
-        );
-        // The operator's signal that only a code change resolves this.
-        assert!(logs_contain(
-            "trivy adapter: the declared layout cannot be executed"
-        ));
-        assert!(logs_contain("more than one scan target"));
+            .expect("a two-target layout is a plan this adapter executes");
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Fs, ScanMode::Rootfs]);
+        assert!(ws.dir().join("srv/requirements.txt").exists());
     }
 
     /// **The containment guard refuses — never normalises — every segment
@@ -2135,9 +2142,6 @@ mod tests {
         }
         .to_string();
         assert!(path.contains("\"../x\""), "{path}");
-        assert!(PlanRefusal::SeveralTargets
-            .to_string()
-            .contains("more than one scan target"));
     }
 
     #[test]
@@ -2222,10 +2226,10 @@ mod tests {
         let m = materialise_kind(ArtifactKind::MavenJar, &c, b"PK\x03\x04fake jar".to_vec())
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
+        let (ws, targets) = expect_ready(m);
         assert_eq!(
-            mode,
-            ScanMode::Rootfs,
+            targets,
+            [ScanMode::Rootfs],
             "a Java archive is post-build; only the Image and Rootfs targets run its analyzer"
         );
         let written =
@@ -2239,8 +2243,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::MavenPom, &c, b"<project/>".to_vec())
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Fs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Fs]);
         assert_eq!(
             std::fs::read(ws.dir().join("pom.xml")).expect("pom.xml must be written"),
             b"<project/>"
@@ -2268,8 +2272,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::NpmTarball, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
         assert_eq!(
             std::fs::read(ws.dir().join("node_modules/lodash/package.json")).expect("read"),
             br#"{"name":"lodash"}"#
@@ -2298,8 +2302,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::NpmTarball, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
         assert_eq!(
             std::fs::read(ws.dir().join("node_modules/@types/node/package.json")).expect("read"),
             br#"{"name":"@types/node"}"#
@@ -2340,17 +2344,20 @@ mod tests {
         let m = materialise_kind(ArtifactKind::PyWheel, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
+        let (ws, targets) = expect_ready(m);
         assert_eq!(
-            mode,
-            ScanMode::Rootfs,
+            targets,
+            [ScanMode::Rootfs],
             "a wheel's dist-info is post-build metadata; only Image and Rootfs read it"
         );
         assert!(ws.dir().join("urllib3-1.26.4.dist-info/METADATA").exists());
     }
 
+    /// An sdist is extracted **once**, and that one tree is handed to both
+    /// targets: `fs` for the declarations beside the source, `rootfs` for
+    /// the egg metadata a setuptools build leaves.
     #[tokio::test]
-    async fn an_sdist_is_extracted_in_rootfs_mode() {
+    async fn an_sdist_is_extracted_once_for_both_targets() {
         let c = coords(
             "evidence",
             Some("1.0.0"),
@@ -2363,8 +2370,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::PySdist, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Fs, ScanMode::Rootfs]);
         assert!(ws
             .dir()
             .join("evidence-1.0.0/evidence.egg-info/PKG-INFO")
@@ -2388,10 +2395,10 @@ mod tests {
         let m = materialise_kind(ArtifactKind::CargoCrate, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
+        let (ws, targets) = expect_ready(m);
         assert_eq!(
-            mode,
-            ScanMode::Fs,
+            targets,
+            [ScanMode::Fs],
             "Cargo.lock is read by every target, and fs also reads the pre-build side"
         );
         assert!(ws.dir().join("evidence-1.0.0/Cargo.lock").exists());
@@ -2404,10 +2411,10 @@ mod tests {
         let m = materialise_kind(ArtifactKind::OciBlob, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
+        let (ws, targets) = expect_ready(m);
         assert_eq!(
-            mode,
-            ScanMode::Rootfs,
+            targets,
+            [ScanMode::Rootfs],
             "a layer's package database is only read by the rootfs target"
         );
         assert!(ws.dir().join("var/lib/dpkg/status").exists());
@@ -2420,8 +2427,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::OciBlob, &c, bytes)
             .await
             .expect("materialise");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
         assert!(ws.dir().join("lib/apk/db/installed").exists());
     }
 
@@ -2442,8 +2449,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::OciBlob, &c, bytes)
             .await
             .expect("an absolute symlink target must not refuse the archive");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
         assert!(ws.dir().join("bin/busybox").exists());
         assert!(ws.dir().join("lib/apk/db/installed").exists());
         assert!(
@@ -2479,8 +2486,8 @@ mod tests {
         let m = materialise_kind(ArtifactKind::OciBlob, &c, bytes)
             .await
             .expect("absolute member names must not refuse the archive");
-        let (ws, mode) = expect_ready(m);
-        assert_eq!(mode, ScanMode::Rootfs);
+        let (ws, targets) = expect_ready(m);
+        assert_eq!(targets, [ScanMode::Rootfs]);
         assert_eq!(
             std::fs::read(ws.dir().join("lib/apk/db/installed")).expect("read the package db"),
             b"P:musl\n",
@@ -2686,8 +2693,8 @@ mod tests {
         ] {
             let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(get));
             match materialise(&storage, &target, u64::MAX).await {
-                Ok(Materialised::Ready { mode, .. }) => panic!(
-                    "{label} handed the scanner a {mode:?} workspace; an empty report over \
+                Ok(Materialised::Ready { targets, .. }) => panic!(
+                    "{label} handed the scanner a {targets:?} workspace; an empty report over \
                      one of those reads as a completed fact about the image"
                 ),
                 // Which refusal it is, and that it gates, is the two
@@ -2780,10 +2787,10 @@ mod tests {
             let m = materialise_kind_as(ArtifactKind::OciBlob, &c, layer.clone(), role)
                 .await
                 .expect("materialise");
-            let (ws, mode) = expect_ready(m);
+            let (ws, targets) = expect_ready(m);
             assert_eq!(
-                mode,
-                ScanMode::Rootfs,
+                targets,
+                [ScanMode::Rootfs],
                 "{role}: a layer is a root filesystem and only that target reads \
                  its OS package database"
             );

@@ -1118,15 +1118,18 @@ impl PayloadMaterialisation for PyPiFormatHandler {
     ///   an installer copies into `site-packages` — **installed** package
     ///   metadata, which an analyzer reads where installed packages are
     ///   read. Its evidence is [`EvidenceClass::Installed`].
-    /// - **A gzip sdist** is a tar whose `PKG-INFO` and, where the build
-    ///   left one, `*.egg-info/` are read the same way, so its evidence is
-    ///   [`EvidenceClass::Installed`] too. That is today's claim, and it
-    ///   is measured incomplete: an sdist is a *source* distribution, and
-    ///   the pre-build declarations a modern one carries are not read
-    ///   under it at all — a package whose post-build metadata reads
-    ///   empty can still have findings there. Whether the set grows to
-    ///   include [`EvidenceClass::Declaration`] is a separate change from
-    ///   this declaration, because it is one that changes verdicts.
+    /// - **A gzip sdist** is a *source* distribution, read for both
+    ///   classes. Where the build left one, its `*.egg-info/` is built
+    ///   package metadata read as installed metadata is
+    ///   ([`EvidenceClass::Installed`]); and the project's own pre-build
+    ///   declarations — `requirements*.txt`, `uv.lock`, `poetry.lock` —
+    ///   ship beside the source and are read only where declarations are
+    ///   ([`EvidenceClass::Declaration`]). Neither class covers the
+    ///   other: a setuptools sdist's egg metadata yields what a reading
+    ///   of its declarations does not, and a flit-core or hatchling one,
+    ///   which writes no egg metadata at all, yields findings only from
+    ///   its declarations. Declaring one class would leave the other's
+    ///   findings unreachable.
     ///
     /// The long-tail sdist containers (`.zip`, `.tar.bz2`, `.egg`) are not
     /// given these shapes by `scan_kind`, so they have no layout.
@@ -1147,7 +1150,7 @@ impl PayloadMaterialisation for PyPiFormatHandler {
             )),
             ArtifactKind::PySdist => Some(LayoutRule::new(
                 tree(ArchiveContainer::GzipTar),
-                EvidenceClasses::only(EvidenceClass::Installed),
+                EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration),
             )),
             ArtifactKind::MavenJar
             | ArtifactKind::MavenPom
@@ -7769,15 +7772,15 @@ Long description body.\n" as &[u8];
         assert!(PyPiFormatHandler.payload_materialisation().is_some());
     }
 
-    /// **A gzip sdist declares `{Installed}` — today's claim, and a
-    /// measured-incomplete one.** An sdist is a source distribution, and the
-    /// pre-build declarations a modern one carries are not read under this
-    /// claim. Growing the set to include `Declaration` is the change that
-    /// owns that gap — a one-line data change at this declaration, made in
-    /// its own unit because it changes verdicts. When it lands, this test is
-    /// the one that should change with it.
+    /// **A gzip sdist declares both classes.** It is a source distribution:
+    /// the egg metadata a setuptools build leaves is read as installed
+    /// metadata, and the declarations every build ships beside the source
+    /// are read only as declarations. Either class alone leaves the other's
+    /// findings unreachable — a flit-core sdist carries no egg metadata at
+    /// all, and a setuptools one's egg metadata yields what its
+    /// declarations do not.
     #[test]
-    fn a_gzip_sdist_declares_only_installed_evidence_which_is_todays_incomplete_claim() {
+    fn a_gzip_sdist_is_read_for_its_declarations_and_its_built_metadata() {
         let row = crate::test_support::artifact_row_at("simple/p/p-1.0.tar.gz");
         let layout = payload_layout_of(&PyPiFormatHandler, ArtifactKind::PySdist, &row)
             .expect("a gzip sdist has a layout");
@@ -7790,9 +7793,8 @@ Long description body.\n" as &[u8];
         );
         assert_eq!(
             layout.evidence(),
-            EvidenceClasses::only(EvidenceClass::Installed)
+            EvidenceClasses::only(EvidenceClass::Declaration).with(EvidenceClass::Installed)
         );
-        assert!(!layout.evidence().contains(EvidenceClass::Declaration));
     }
 
     #[test]
