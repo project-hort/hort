@@ -85,7 +85,7 @@ use crate::use_cases::composite_scan::{
 use crate::use_cases::layer_role_resolution::resolve_layer_role;
 use crate::use_cases::policy_resolution::resolve_active_policy_for_repo;
 use crate::use_cases::quarantine_use_case::QuarantineUseCase;
-use crate::use_cases::scan_kind_resolution::{composition_role_of, scan_kind_of};
+use crate::use_cases::scan_kind_resolution::{composition_role_of, scan_shape_of};
 
 /// True when a scanner backend's error
 /// is the distinguishable "report exceeded cap" failure (the adapter
@@ -634,12 +634,13 @@ impl ScanOrchestrationUseCase {
         // decision taken by this function rather than by the artifact's
         // handler.
         //
-        // `kind` — what the bytes are, so an adapter can materialise them
-        // the way its analyzers expect: a content scanner selects
-        // analyzers by file name and directory layout, and a bare content
-        // hash cannot answer "under what name?". `Other` when no handler
-        // is registered for the format — the honest "no materialisation
-        // applies" answer.
+        // `kind` and `layout` — the shape the handler gives the row and the
+        // payload layout its format declares for that shape, so an adapter
+        // can materialise the bytes the way its analyzers expect: a
+        // content scanner selects analyzers by file name and directory
+        // layout, and a bare content hash cannot answer "under what
+        // name?". `(Other, None)` when no handler is registered for the
+        // format — the honest "no materialisation applies" answer.
         //
         // `role` — the part the row plays in a composition, as its
         // format's composite capability answers it for that shape: the
@@ -663,7 +664,7 @@ impl ScanOrchestrationUseCase {
         // trait's fail-closed default applies: no evidence was gathered
         // that would take authority away from a finding.
         let handler = self.handlers.get(&job.format);
-        let kind = scan_kind_of(&self.handlers, &job.format, &artifact);
+        let (kind, layout) = scan_shape_of(&self.handlers, &job.format, &artifact);
         let role = composition_role_of(&self.handlers, &job.format, &artifact);
 
         // Step 2: resolve active policy and derive backends.
@@ -797,6 +798,7 @@ impl ScanOrchestrationUseCase {
             format: &job.format,
             coords: &subject.coords,
             kind,
+            layout: layout.as_ref(),
             layer_role,
         };
 

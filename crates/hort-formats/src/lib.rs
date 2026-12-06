@@ -348,6 +348,12 @@ mod scan_kind_classification_tests {
     //!    fail-open case — a constituent whose format supplies no
     //!    composition — is asserted unreachable over those rows and every
     //!    registered handler, not only over test doubles.
+    //! 5. **Each shape's layout is the one its format declares, and the
+    //!    role consumers answer per shape as they did.** The layout a
+    //!    scanner executes is read off the format's own declaration
+    //!    ([`payload_layout_of`]), so the declaration per shape is pinned
+    //!    here — and so are the two consumers of the row's role, which a
+    //!    change to how the shape is classified would move with it.
 
     use crate::cargo::CargoFormatHandler;
     use crate::maven::MavenFormatHandler;
@@ -355,8 +361,12 @@ mod scan_kind_classification_tests {
     use crate::oci::OciFormatHandler;
     use crate::pypi::PyPiFormatHandler;
     use crate::test_support::artifact_row_at;
-    use hort_domain::ports::format_handler::FormatHandler;
-    use hort_domain::types::{ArtifactKind, CompositionRole};
+    use hort_domain::ports::format_handler::{payload_layout_of, FormatHandler};
+    use hort_domain::ports::scanner::NotAnalysable;
+    use hort_domain::types::{
+        ArchiveContainer, ArtifactKind, CompositionRole, EvidenceClass, EvidenceClasses, Finding,
+        PathSegment, PayloadLayout, PayloadShape, Placement, RelativePath,
+    };
 
     fn handler(key: &str) -> Box<dyn FormatHandler> {
         match key {
@@ -557,6 +567,193 @@ mod scan_kind_classification_tests {
             NoOverrides.scan_kind(&artifact_row_at("anything/at/all.jar")),
             ArtifactKind::Other
         );
+    }
+
+    /// The registered handler for `key` — the one the composition roots
+    /// wire, so these assertions are about the declarations production
+    /// executes.
+    fn registered(key: &str) -> std::sync::Arc<dyn FormatHandler> {
+        crate::compiled_in_format_handlers()
+            .remove(key)
+            .expect("every representative row's format is compiled in")
+    }
+
+    /// The layout each shape's format declares for its representative row.
+    ///
+    /// Exhaustive with **no `_` arm**: a new shape states its layout here
+    /// before this module compiles.
+    fn expected_layout(kind: ArtifactKind) -> Option<PayloadLayout> {
+        let installed = EvidenceClasses::only(EvidenceClass::Installed);
+        let declaration = EvidenceClasses::only(EvidenceClass::Declaration);
+        let at_root = |container| PayloadShape::Tree {
+            container,
+            placement: Placement::AtRoot,
+        };
+        match kind {
+            ArtifactKind::MavenJar => Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("log4j-core-2.14.1.jar"),
+                },
+                installed,
+            )),
+            ArtifactKind::MavenPom => Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("pom.xml"),
+                },
+                declaration,
+            )),
+            ArtifactKind::NpmTarball => Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    // `artifact_row_at` names every row `fixture`.
+                    placement: Placement::Under(
+                        RelativePath::new(vec![
+                            PathSegment::literal("node_modules"),
+                            PathSegment::literal("fixture"),
+                        ])
+                        .expect("non-empty"),
+                    ),
+                },
+                installed,
+            )),
+            ArtifactKind::CargoCrate => Some(PayloadLayout::new(
+                at_root(ArchiveContainer::GzipTar),
+                declaration,
+            )),
+            ArtifactKind::PyWheel => Some(PayloadLayout::new(
+                at_root(ArchiveContainer::Zip),
+                installed,
+            )),
+            ArtifactKind::PySdist => Some(PayloadLayout::new(
+                at_root(ArchiveContainer::GzipTar),
+                installed,
+            )),
+            ArtifactKind::OciBlob => Some(PayloadLayout::new(PayloadShape::Opaque, installed)),
+            ArtifactKind::OciManifest | ArtifactKind::Other => None,
+        }
+    }
+
+    /// The registered handler's declaration for every shape's
+    /// representative row, through the resolver the scan path calls.
+    #[test]
+    fn every_shape_is_declared_the_layout_its_format_gives_it() {
+        for kind in ALL_KINDS {
+            let (key, path) = representative_row(*kind);
+            let h = registered(key);
+            let row = artifact_row_at(path);
+            assert_eq!(
+                payload_layout_of(h.as_ref(), h.scan_kind(&row), &row),
+                expected_layout(*kind),
+                "{key} at {path}"
+            );
+        }
+    }
+
+    /// **The behaviour-preservation proof, from the format's side.** Every
+    /// declared layout reads its bytes for exactly one evidence class —
+    /// one target for any backend that maps a class to one — and there are
+    /// seven of them, one per shape a scanner was handed a plan for before
+    /// the declaration moved here.
+    #[test]
+    fn every_declared_layout_reads_for_exactly_one_evidence_class() {
+        let mut declared = 0;
+        for kind in ALL_KINDS {
+            let Some(layout) = expected_layout(*kind) else {
+                continue;
+            };
+            declared += 1;
+            assert_eq!(
+                layout.evidence().iter().count(),
+                1,
+                "{kind}: {:?}",
+                layout.evidence()
+            );
+        }
+        assert_eq!(declared, 7);
+    }
+
+    /// A handler that carries the capability gives at least one of its own
+    /// rows a layout — a capability that answers `None` for every row would
+    /// make a scanner claim a format it never reads — and every compiled-in
+    /// handler carries it.
+    #[test]
+    fn every_registered_handler_declares_a_layout_for_one_of_its_own_rows() {
+        let mut materialising = 0;
+        for (key, h) in crate::compiled_in_format_handlers() {
+            if h.format_key() != key {
+                // An alias entry: the same handler, asserted under its own key.
+                continue;
+            }
+            assert!(
+                h.payload_materialisation().is_some(),
+                "{key} lost its materialisation"
+            );
+            materialising += 1;
+            let laid_out = ALL_KINDS
+                .iter()
+                .map(|kind| representative_row(*kind))
+                .filter(|(row_key, _)| *row_key == key)
+                .filter(|(_, path)| {
+                    let row = artifact_row_at(path);
+                    payload_layout_of(h.as_ref(), h.scan_kind(&row), &row).is_some()
+                })
+                .count();
+            assert!(laid_out > 0, "{key} declares the capability and no layout");
+        }
+        assert_eq!(materialising, 5);
+    }
+
+    /// A filesystem-scoped finding — the one statement whose authority the
+    /// row's role decides (ADR 0064 D2).
+    fn filesystem_finding() -> Finding {
+        serde_json::from_value(serde_json::json!({
+            "purl": "pkg:generic/x@1",
+            "vulnerability_id": "CVE-0000-0000",
+            "severity": "High",
+            "cvss_score": null,
+            "title": "t",
+            "fixed_versions": [],
+            "source_scanner": "trivy",
+            "references": [],
+            "aliases": [],
+            "informational_class": null,
+            "statement": "filesystem",
+        }))
+        .expect("a valid finding")
+    }
+
+    /// **The role consumers answer per shape exactly as they did.** For
+    /// every shape, through its registered handler: the row's role, whether
+    /// a filesystem finding may condemn it, and whether an absent
+    /// assessment of its surface holds it. The format's only input to both
+    /// consumers is the role, so the role is pinned per shape and each
+    /// consumer's answer beside it.
+    #[test]
+    fn the_role_consumers_answer_per_shape_as_they_did() {
+        let finding = filesystem_finding();
+        for kind in ALL_KINDS {
+            let (key, path) = representative_row(*kind);
+            let h = registered(key);
+            let role = CompositionRole::of(h.as_ref(), h.scan_kind(&artifact_row_at(path)));
+            let (expected_role, condemns, holds) = match kind {
+                ArtifactKind::OciBlob => (CompositionRole::Constituent, false, false),
+                ArtifactKind::OciManifest => (CompositionRole::Composition, true, true),
+                ArtifactKind::MavenJar
+                | ArtifactKind::MavenPom
+                | ArtifactKind::NpmTarball
+                | ArtifactKind::CargoCrate
+                | ArtifactKind::PyWheel
+                | ArtifactKind::PySdist
+                | ArtifactKind::Other => (CompositionRole::Neither, true, true),
+            };
+            assert_eq!(role, expected_role, "{kind}");
+            assert_eq!(finding.may_condemn_artifact(role), condemns, "{kind}");
+            assert_eq!(
+                NotAnalysable::UnsupportedContainer.gates_release(role),
+                holds,
+                "{kind}"
+            );
+        }
     }
 
     /// **The fail-open case, unreachable over the rows hort stores.** For

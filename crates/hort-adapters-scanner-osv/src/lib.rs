@@ -615,6 +615,9 @@ mod tests {
             format: "npm",
             coords,
             kind: hort_domain::types::ArtifactKind::NpmTarball,
+            // This backend reads the SBOM, never the bytes, so it asks
+            // nothing of a layout.
+            layout: None,
             layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
         }
     }

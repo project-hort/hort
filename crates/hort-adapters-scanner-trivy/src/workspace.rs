@@ -11,9 +11,19 @@
 //! together below. The materialisation is therefore not a detail of this
 //! module — it *is* the scan's evidence.
 //!
-//! # Materialisation by kind
+//! # Materialisation by declared layout
 //!
-//! The mode column is not a free choice. Trivy's coverage matrix
+//! How a row's bytes go on disk is **not decided here**. Each format
+//! declares it for its own rows as a [`PayloadLayout`]
+//! ([`FormatHandler::payload_materialisation`](hort_domain::ports::format_handler::FormatHandler::payload_materialisation)),
+//! and the layout travels to this adapter on [`ScanTarget::layout`]. It
+//! carries two of the format's facts — the **shape** (one file under a
+//! name, an archive unpacked into a tree, or bytes whose container the
+//! format cannot name) and the **evidence classes** the bytes are read for
+//! — and this module adds the one fact that is Trivy's: which target reads
+//! which class.
+//!
+//! That map is not a free choice. Trivy's coverage matrix
 //! (<https://trivy.dev/docs/latest/coverage/language/>) states, per
 //! analyzer, which of its four **targets** — Container Image, Filesystem,
 //! Rootfs, Repository — runs it, and the split falls almost exactly along
@@ -23,80 +33,117 @@
 //! and Rootfs only**, while a **pre-build declaration** (`pom.xml`,
 //! `package-lock.json`, `requirements.txt`, `poetry.lock`, `uv.lock`,
 //! `gradle.lockfile`) is analysed by **Filesystem and Repository only**.
-//! `Cargo.lock` is read by all four. Picking the wrong one means the
-//! analyzer never runs: the report comes back with no analysed target and
-//! the artifact can never get a verdict.
+//! Picking the wrong one means the analyzer never runs: the report comes
+//! back with no analysed target and the artifact can never get a verdict.
+//! So:
 //!
-//! The table below is the **per-blob** path, and its mode column is
-//! therefore `rootfs` or `fs`. There is a third mode, and it is not in
-//! the table because it is not chosen by a kind: an image manifest
-//! together with the config and layers its bytes name is materialised as
-//! an OCI image layout and scanned with `trivy image --input`
-//! (ADR 0064 D1, [`crate::oci_layout`]). That the Container Image target
-//! was once written off here — "hort has no container image to scan" —
-//! was a derivation, not a decision: hort holds the manifest, the config
-//! and every layer, and the manifest bytes name them in order. The
-//! material was always present; it was never assembled.
+//! | evidence class | Trivy target | why |
+//! |----------------|--------------|-----|
+//! | `Declaration`  | `fs`         | a pre-build declaration is read by the Filesystem and Repository targets only |
+//! | `Installed`    | `rootfs`     | built-package metadata is read by the Image and Rootfs targets only |
 //!
-//! | [`ArtifactKind`]              | on disk                                  | Trivy mode | why that mode |
-//! |-------------------------------|------------------------------------------|------------|---------------|
-//! | `MavenJar`                    | one file, keeping its `.jar`/`.war`/`.ear`/`.par` name | `rootfs` | a Java archive is post-build: Image and Rootfs targets only |
-//! | `MavenPom`                    | one file named `pom.xml`                 | `fs`       | `pom.xml` is pre-build: Filesystem and Repository targets only |
-//! | `NpmTarball`                  | gzip-tar extracted to `node_modules/<name>/`, the archive's own root directory stripped | `rootfs` | a `package.json` is only claimed under `node_modules`, and that analyzer is Image/Rootfs only |
-//! | `CargoCrate`                  | gzip-tar extracted into the workspace    | `fs`       | the evidence a `.crate` can carry is `Cargo.lock`, read by every target; `fs` keeps the pre-build `Cargo.toml` side readable too |
-//! | `PySdist`                     | gzip-tar extracted into the workspace    | `rootfs`   | an sdist's `*.egg-info/PKG-INFO` is a post-build egg: Image and Rootfs targets only |
-//! | `PyWheel`                     | ZIP extracted into the workspace         | `rootfs`   | a wheel's `*.dist-info/METADATA` is post-build: Image and Rootfs targets only |
-//! | `OciBlob` (a tar layer, role not `NotAnImageLayer`) | tar/gzip-tar extracted as a root filesystem | `rootfs` | a layer *is* a root filesystem; only that target reads its OS package database |
-//! | `OciBlob` (role `NotAnImageLayer`) | nothing — not even a CAS read     | —          | no manifest here composes an image from these bytes, so they are not a filesystem; see *Only a layer is a filesystem* below |
-//! | `OciBlob` (JSON, or no bytes) | nothing — no scanner invocation          | —          | an image config carries no package surface |
-//! | `OciBlob` (unidentifiable)    | nothing — the blob is refused            | —          | unknown bytes are not an absence of package surface; see *Fail-closed* below |
-//! | `OciManifest`                 | nothing — no scanner invocation          | —          | a manifest carries no package surface |
-//! | `Other`                       | nothing — no scanner invocation          | —          | no handler claims these bytes |
+//! A layout's targets are the union over its classes ([`targets_of`]).
+//! `Cargo.lock` is read by all four targets, so a layout declaring only
+//! `Installed` would still have it read under `rootfs` — but that is a
+//! cover this adapter *may* exploit, never a statement a format makes, and
+//! it is not applied: a declaration is read where declarations are read.
 //!
-//! Why each layout is what it is:
+//! The shape decides what lands on disk:
 //!
-//! - A **Java archive** needs only its extension. Trivy's JAR analyzer
-//!   opens the archive itself and reads the embedded
-//!   `META-INF/maven/**/pom.properties` coordinates
-//!   (<https://trivy.dev/latest/docs/coverage/language/java/>), so a
-//!   single correctly-named file is the whole materialisation.
-//! - A **POM** is claimed by the Maven analyzer, which keys on the name
-//!   `pom.xml` (same page). The artifact's own file name
-//!   (`log4j-core-2.14.1.pom`) matches nothing.
-//! - **Wheels and sdists** are claimed through paths *inside* them —
-//!   `*.dist-info/METADATA` for a wheel, `PKG-INFO` for an sdist
-//!   (<https://trivy.dev/latest/docs/coverage/language/python/>) — and
-//!   Trivy will not reach inside the container, so the container has to
-//!   be opened here.
-//! - An **npm tarball** needs both halves: extraction, *and* the
-//!   installed layout. Trivy claims a `package.json` only when its path
-//!   lies under `node_modules`, so the package is planted at
-//!   `node_modules/<name>/` with the tarball's own root directory
-//!   (conventionally `package/`) stripped — which is exactly what
-//!   `npm install` does with the same bytes.
+//! | shape | on disk |
+//! |-------|---------|
+//! | `SingleFile { leaf }` | the bytes, unopened, as one file named `leaf` |
+//! | `Tree { container, placement: AtRoot }` | the archive extracted into the scan directory |
+//! | `Tree { container, placement: Under(dest) }` | the archive extracted, its single root directory stripped, planted at `dest` |
+//! | `Opaque` | the container recognised from the leading bytes ([`sniff_container`]); a tar becomes the tree, anything else is not scanned or is refused |
+//! | no layout | nothing — no CAS read, no scanner invocation |
+//!
+//! The compiled-in formats' declarations, and the target each therefore
+//! gets — one per row, which is the whole of today's behaviour:
+//!
+//! | row shape (format) | declared layout | evidence | target |
+//! |--------------------|-----------------|----------|--------|
+//! | `MavenJar` (maven) | one file keeping its `.jar`/`.war`/`.ear`/`.par` name | `Installed` | `rootfs` |
+//! | `MavenPom` (maven) | one file named `pom.xml` | `Declaration` | `fs` |
+//! | `NpmTarball` (npm) | gzip-tar under `node_modules/<name>/`, root stripped | `Installed` | `rootfs` |
+//! | `CargoCrate` (cargo) | gzip-tar at the root | `Declaration` | `fs` |
+//! | `PySdist` (pypi) | gzip-tar at the root | `Installed` | `rootfs` |
+//! | `PyWheel` (pypi) | ZIP at the root | `Installed` | `rootfs` |
+//! | `OciBlob` (oci) | opaque | `Installed` | `rootfs`, unless the role says it is not a layer |
+//! | `OciManifest` (oci), `Other` | none | — | — |
+//!
+//! There is a third mode, and it is not in either table because no layout
+//! chooses it: an image manifest together with the config and layers its
+//! bytes name is materialised as an OCI image layout and scanned with
+//! `trivy image --input` (ADR 0064 D1, [`crate::oci_layout`]). That the
+//! Container Image target was once written off here — "hort has no
+//! container image to scan" — was a derivation, not a decision: hort holds
+//! the manifest, the config and every layer, and the manifest bytes name
+//! them in order. The material was always present; it was never
+//! assembled.
+//!
+//! Why the compiled-in layouts are what they are is each format's to say,
+//! beside its handler. What this module answers for is that the layout it
+//! was handed is the one it executes: it adds no name, no directory and no
+//! extraction a format did not declare, and when a declaration is one it
+//! cannot execute it refuses rather than substituting one it can. Two
+//! notes on what the resulting trees offer, which bound what any verdict
+//! over them can say:
+//!
 //! - A **`.crate` file** exposes `<dir>/Cargo.toml` once extracted, plus
-//!   `Cargo.lock` when the crate ships one. Note what that buys: a
-//!   manifest declares dependency *ranges*, not a resolved set, so a
-//!   library crate yields package identity and licences but no lockfile
-//!   to match advisories against. That is the honest ceiling for the
-//!   format, not a gap in this module.
+//!   `Cargo.lock` when the crate ships one. A manifest declares
+//!   dependency *ranges*, not a resolved set, so a library crate yields
+//!   package identity and licences but no lockfile to match advisories
+//!   against. That is the honest ceiling for the format, not a gap here.
 //! - An **OCI layer** is a root filesystem, and its package evidence is
 //!   the distro package database (`var/lib/dpkg/status`,
 //!   `lib/apk/db/installed`, `var/lib/rpm/*`) plus any language
 //!   lockfiles it ships. `trivy rootfs` is the subcommand documented for
 //!   exactly that shape
 //!   (<https://trivy.dev/latest/docs/target/rootfs/>).
-//! - **Manifests, image configs and unclaimed payloads** have no package
-//!   surface at all. They are not materialised and no scanner is spawned:
-//!   spawning one would produce an empty report that the caller could
-//!   only read as "nothing analysed" anyway, at the cost of a process and
-//!   a CAS read. For an OCI blob that reading has to be *earned* — the
-//!   blob is recognised as a JSON document or as empty, never inferred
-//!   from "it did not look like an archive" ([`sniff_container`]).
+//!
+//! **Rows with no layout** — manifests and unclaimed payloads — have no
+//! package surface at all. They are not materialised and no scanner is
+//! spawned: spawning one would produce an empty report that the caller
+//! could only read as "nothing analysed" anyway, at the cost of a process
+//! and a CAS read. An image config does have a layout — it is an opaque
+//! blob like a layer — and for it that reading has to be *earned*: the
+//! blob is recognised as a JSON document or as empty, never inferred from
+//! "it did not look like an archive" ([`sniff_container`]).
+//!
+//! # A plan this adapter cannot execute is refused, as an error
+//!
+//! Two declarations are representable and not executable here, and both
+//! end in an `Err` — the outcome the orchestrator retries under the scan
+//! job's attempt budget and, once that is spent, records as a fail-closed
+//! hold — never in a substitute plan:
+//!
+//! - **A path the containment guard refuses** ([`contained_plan_path`]).
+//!   A plan's leaf and placement are joined onto the scan directory, and
+//!   only the guard's *return value* is ever joined — never the segment a
+//!   format supplied — at both join sites: the single file's
+//!   `target_dir.join`, and the relocation's. The domain type a format
+//!   builds its paths from already cannot hold an absolute path, a parent
+//!   reference or an embedded separator, so the guard is reached only by a
+//!   value that broke that type's invariant: a **programming error**, and
+//!   reported as one. It is not a fallback name, because a name this
+//!   adapter invented would drop exactly what the format's name was for —
+//!   a Java archive renamed without its extension reaches no analyzer, and
+//!   an empty `rootfs` report is a completed "no package surface" that
+//!   releases the artifact. And it is not
+//!   [`NotAnalysable::UnusableArchive`], because the bytes are not at
+//!   fault: that value tells an operator to distrust a payload nothing is
+//!   wrong with.
+//! - **A layout whose classes need more than one target.** How several
+//!   targets' reports combine into one verdict — above all, what one
+//!   target's empty report means beside another's — is a decision this
+//!   module does not take on a format's behalf. No compiled-in format
+//!   declares such a layout; the change that first does brings the fold
+//!   with it.
 //!
 //! # Only a layer is a filesystem
 //!
-//! The `rootfs` row above is scoped by the **declared role**
+//! The opaque layout's `rootfs` target is scoped by the **declared role**
 //! ([`LayerRole`]) and not by the container shape, and that is ADR 0064
 //! D6 rather than an optimisation. A package-vulnerability finding is a
 //! statement about an installed package tree that runs; a blob no image
@@ -117,6 +164,12 @@
 //! container-decides path exactly as before, because an absent manifest
 //! is not evidence about these bytes and a layer is routinely scanned
 //! before the manifest naming it exists.
+//!
+//! The role is read on an **opaque** layout and on no other. A format that
+//! names its container has made a statement about its own bytes, which no
+//! other artifact's manifest can revise; the role is the composition's
+//! statement about bytes whose row could not say what they are, and the
+//! opaque shape is exactly that row.
 //!
 //! # Fail-closed, not best-effort
 //!
@@ -139,14 +192,18 @@
 //! with a running byte count — no full-artifact RAM buffer — bounded by
 //! `max_artifact_size` from [`TrivyConfig`](crate::TrivyConfig).
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::oci::ImageBudget;
 use hort_domain::ports::scanner::{ComposedImage, LayerRole, NotAnalysable, ScanTarget, ScanUnit};
 use hort_domain::ports::storage::StoragePort;
-use hort_domain::types::{ArtifactCoords, ArtifactKind, ContentHash};
+use hort_domain::types::{
+    ArchiveContainer, ContentHash, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout,
+    PayloadShape, Placement,
+};
 use tempfile::{Builder, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -174,17 +231,6 @@ const DOWNLOAD_FILENAME: &str = "payload.download";
 /// directory only ever holds the finished shape.
 const STAGING_SUBDIR: &str = "staging";
 
-/// Directory Trivy requires a `package.json` to sit under before its
-/// Node analyzer will claim it
-/// (<https://trivy.dev/docs/latest/coverage/language/nodejs/>).
-const NODE_MODULES_DIR: &str = "node_modules";
-
-/// Package directory used when an npm artifact's coordinates yield no
-/// safe name. Keeps the package under `node_modules` — which is the part
-/// that decides whether the analyzer runs at all — without inventing a
-/// name that could name a path.
-const FALLBACK_NPM_PACKAGE_NAME: &str = "package";
-
 /// Relative file names listed in the "no analysed target" diagnostic.
 /// Enough to recognise the shape of a tree (a `package.json` at the
 /// wrong depth, an archive that unpacked to one stray file) without
@@ -196,18 +242,10 @@ const MAX_LISTED_FILES: usize = 20;
 /// refused-but-extracted tree can hold hundreds of thousands of entries.
 const MAX_WALKED_ENTRIES: usize = 4096;
 
-/// Fallback file name for a Java archive whose coordinates yield nothing
-/// usable. Keeps the extension — which is the entire point of the
-/// single-file materialisation — without inventing a coordinate.
-const FALLBACK_JAVA_ARCHIVE_NAME: &str = "artifact.jar";
-
-/// File extensions Trivy's Java-archive analyzer claims
-/// (<https://trivy.dev/latest/docs/coverage/language/java/>). An artifact
-/// materialised under any other suffix is never inspected.
-const JAVA_ARCHIVE_EXTENSIONS: &[&str] = &["jar", "war", "ear", "par"];
-
 /// Which Trivy subcommand the materialised workspace is meant for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Ordered only so a set of targets has one spelling ([`targets_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ScanMode {
     /// `trivy fs <dir>` — language-manifest and single-file analyzers.
     Fs,
@@ -336,39 +374,44 @@ pub(crate) enum Materialised {
     Nothing(NotAnalysable),
 }
 
-/// How a kind's bytes are put on disk, paired with the Trivy target that
-/// reads that layout. Derived purely from the [`ScanTarget`], so the
-/// whole table is unit-testable without storage — and lives in one match
-/// so a layout can never drift away from the mode that reads it.
+/// How one row's bytes are put on disk, paired with the Trivy target that
+/// reads that layout.
+///
+/// Derived purely from the declared [`PayloadLayout`] and the layer role
+/// ([`plan_for`]), so the whole derivation is unit-testable without
+/// storage — and every path a plan carries has already been through the
+/// containment guard, so the executor below has nothing left to check
+/// and nothing unchecked to join.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
-    /// Write the bytes as a single file under this name.
-    SingleFile { name: String, mode: ScanMode },
-    /// Extract a gzip-tar into the target directory.
-    GzipTar { mode: ScanMode },
-    /// Extract a gzip-tar into `dest` (relative to the target directory),
+    /// Write the bytes, unopened, as one file at `leaf`.
+    SingleFile { leaf: ContainedPath, mode: ScanMode },
+    /// Extract `container` into the target directory — or, when `under`
+    /// is set, into a staging directory first and then into `under`,
     /// stripping the archive's own single root directory on the way.
-    Relocated { dest: String, mode: ScanMode },
-    /// Extract a ZIP into the target directory.
-    Zip { mode: ScanMode },
-    /// An OCI blob **a manifest declares to be an image layer**, or one
-    /// nothing has said either way about: the container decides. A tar
-    /// (plain or gzip) becomes a root filesystem; anything else is not
-    /// layer content.
-    OciBlob,
-    /// An OCI blob hort's own manifests positively declare **not** to be
+    Tree {
+        container: ArchiveContainer,
+        under: Option<ContainedPath>,
+        mode: ScanMode,
+    },
+    /// Bytes whose container the format could not name, and which no
+    /// manifest declares not to be an image layer: the container decides.
+    /// A tar (plain or gzip) becomes the tree `mode` reads; anything else
+    /// is not layer content, or is refused.
+    Sniffed { mode: ScanMode },
+    /// Opaque bytes hort's own manifests positively declare **not** to be
     /// an image layer — an artifact manifest's payload layer, or a blob
     /// named only as an image config.
     ///
     /// A separate arm from [`Self::NotApplicable`] even though both end
     /// the materialisation the same way, because the two are different
     /// statements and the log line has to be able to tell them apart: a
-    /// manifest's bytes have no package surface *by construction*, while
+    /// row with no layout has no package surface *by construction*, while
     /// these bytes may be an archive full of files and simply are not a
     /// root filesystem (ADR 0064 D6 — a package finding read out of one
     /// is "a statement about nothing").
     NotAnImageLayer,
-    /// Nothing a scanner can analyse.
+    /// The format declares no layout: nothing a scanner can analyse.
     NotApplicable,
 }
 
@@ -385,145 +428,169 @@ impl Plan {
     }
 }
 
-/// Whether this adapter has a materialisation for `kind` at all — the
-/// kind axis of the capability map.
+/// A relative path this adapter has checked stays inside whatever
+/// directory it is joined onto — the containment guard's **return value**.
 ///
-/// Exhaustive by construction so a future [`ArtifactKind`] has to state
-/// its answer rather than inherit one, and pinned against [`plan_for`]
-/// by `kind_materialisation_agrees_with_the_plan_table` so the two can
-/// never drift: a kind that maps to [`Plan::NotApplicable`] is a kind no
-/// scanner invocation is attempted for, which is exactly the kind this
-/// predicate must call unanalysable.
-///
-/// This is a statement about the **kind**, so it is taken under the role
-/// that asks nothing of the registry ([`LayerRole::Unknown`]). A format's
-/// place in the capability map must not depend on what some other
-/// artifact declares about one row: `oci` is analysable because an image
-/// layer is a shape this adapter materialises, and it stays analysable on
-/// a day when every OCI blob in a repository happens to be an artifact
-/// manifest's payload.
-fn kind_is_materialisable(kind: ArtifactKind) -> bool {
-    match kind {
-        ArtifactKind::MavenJar
-        | ArtifactKind::MavenPom
-        | ArtifactKind::NpmTarball
-        | ArtifactKind::CargoCrate
-        | ArtifactKind::PySdist
-        | ArtifactKind::PyWheel
-        // An OCI blob a manifest declares to be an image layer becomes a
-        // root filesystem; one declared otherwise, or one whose container
-        // excludes a package surface, yields `NotApplicable`. The format
-        // is analysable because the first shape exists, and that is what
-        // a per-format answer can say.
-        | ArtifactKind::OciBlob => true,
-        ArtifactKind::OciManifest | ArtifactKind::Other => false,
+/// Constructible only through [`contained_plan_path`], and the only path
+/// type [`Plan`] holds, so a join in this module can be handed nothing a
+/// format supplied directly: what reaches `target_dir.join` is what the
+/// guard returned, never what it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContainedPath(PathBuf);
+
+impl ContainedPath {
+    fn as_path(&self) -> &Path {
+        &self.0
     }
 }
 
-/// The artifact kinds each compiled-in format handler declares through
-/// `FormatHandler::scan_kind`.
-///
-/// The adapter is handed only the format string, and it must not depend
-/// on `hort-formats` (a scanner adapter depends on `hort-domain` alone),
-/// so the association is static here. The worker's parity guard is what
-/// keeps it honest: it asks every registered handler for its key and
-/// compares this adapter's answer against the static record the apply
-/// path reads, so a handler whose kinds change without this table
-/// changing fails the build's test gate rather than silently shrinking
-/// the map.
-const FORMAT_KINDS: &[(&str, &[ArtifactKind])] = &[
-    ("oci", &[ArtifactKind::OciBlob, ArtifactKind::OciManifest]),
-    ("maven", &[ArtifactKind::MavenJar, ArtifactKind::MavenPom]),
-    ("pypi", &[ArtifactKind::PyWheel, ArtifactKind::PySdist]),
-    ("npm", &[ArtifactKind::NpmTarball]),
-    ("cargo", &[ArtifactKind::CargoCrate]),
-];
-
-/// Whether Trivy can produce a verdict for at least one artifact kind of
-/// `format` — the adapter's own half of the scanner capability map.
-///
-/// Two conditions, and both are load-bearing:
-///
-/// 1. **Materialisation.** At least one of the format's kinds has a
-///    [`Plan`] other than [`Plan::NotApplicable`]. Derived here from
-///    [`FORMAT_KINDS`] × [`kind_is_materialisable`] rather than
-///    hand-listed, so the answer is computed from the very table that
-///    decides what lands on disk.
-/// 2. **Evidence.** A test materialises a known-vulnerable fixture of
-///    that format through this adapter and gets back at least one
-///    finding. Materialisation alone only proves bytes reach the
-///    scanner, not that an analyzer claims them — and a format whose
-///    bytes no analyzer claims is a pairing that would accept at apply
-///    and analyse nothing at runtime. The evidence per format lives in
-///    `tests/materialisation_evidence.rs`:
-///
-///    | format  | evidence test |
-///    |---------|---------------|
-///    | `oci`   | `an_oci_layer_with_an_os_package_database_yields_findings` |
-///    | `maven` | `a_known_vulnerable_jar_yields_its_cve`, `a_pom_is_analysed_rather_than_ignored` |
-///    | `pypi`  | `a_known_vulnerable_wheel_yields_at_least_one_finding` |
-///    | `npm`   | `a_known_vulnerable_npm_tarball_yields_its_own_advisory` |
-///    | `cargo` | `a_binary_crate_with_a_lockfile_yields_a_dependency_advisory` |
-///
-/// Every format in [`FORMAT_KINDS`] currently carries such a test, so
-/// the second condition adds no exclusion today. It is stated because
-/// removing a cell is the correct response to losing its evidence — not
-/// leaving the cell standing on the materialisation half alone.
-pub(crate) fn format_is_analysable(format: &str) -> bool {
-    FORMAT_KINDS
-        .iter()
-        .any(|(f, kinds)| *f == format && kinds.iter().copied().any(kind_is_materialisable))
+/// Why a declared layout cannot be executed by this adapter. Every value
+/// is a defect in the declaration rather than a fact about the payload,
+/// and surfaces as an `Err` — see the module docs for why neither a
+/// fallback nor a payload refusal is the honest answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlanRefusal {
+    /// A path segment the containment guard refused. Reachable only by a
+    /// value that broke the domain path type's own invariant.
+    UncontainedPath { segment: String },
+    /// The layout's evidence classes need more than one Trivy target, and
+    /// how several targets' reports fold into one verdict is not decided
+    /// here.
+    SeveralTargets,
 }
 
-/// Decide the materialisation for a single stored object. The module
-/// doc's table is this function; the "why that mode" column cites Trivy's
-/// coverage matrix, which is the authority on which target runs which
-/// analyzer.
+impl std::fmt::Display for PlanRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UncontainedPath { segment } => write!(
+                f,
+                "the declared layout names a path segment that does not stay inside the scan \
+                 workspace: {segment:?}"
+            ),
+            Self::SeveralTargets => f.write_str(
+                "the declared layout's evidence classes need more than one scan target, and \
+                 this adapter has no fold of several targets' reports into one verdict",
+            ),
+        }
+    }
+}
+
+/// The containment guard for a path a plan names: every segment must be
+/// exactly one plain name — no root, no prefix, no `.` or `..`, no
+/// embedded separator of either kind, no NUL — and there must be at least
+/// one.
 ///
-/// Takes the kind, the coords and the layer role rather than the whole
+/// It **refuses** rather than normalises. `extract.rs`'s guard for archive
+/// entry names drops a leading `/` because an absolute member name is the
+/// normal shape of an image layer, but a plan path is a statement a format
+/// made about where its bytes belong, and re-rooting it would execute a
+/// different statement from the one made. Applying a normaliser and then
+/// joining the *raw* value is the escape this guard exists to close:
+/// `Path::join("/etc/x")` replaces the base. So the caller joins this
+/// function's return value and nothing else.
+fn contained_plan_path<'s>(
+    segments: impl IntoIterator<Item = &'s str>,
+) -> Result<ContainedPath, PlanRefusal> {
+    let mut path = PathBuf::new();
+    for segment in segments {
+        let refused = || PlanRefusal::UncontainedPath {
+            segment: segment.to_owned(),
+        };
+        if segment.contains(['\\', '\0']) {
+            return Err(refused());
+        }
+        let mut components = Path::new(segment).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) if name == OsStr::new(segment) => {
+                path.push(name);
+            }
+            _ => return Err(refused()),
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(PlanRefusal::UncontainedPath {
+            segment: String::new(),
+        });
+    }
+    Ok(ContainedPath(path))
+}
+
+/// Trivy's map from what bytes are read for to the target that reads it —
+/// the one fact about a layout that is Trivy's rather than the format's.
+///
+/// Exhaustive with no wildcard arm: a new class has to state which target
+/// reads it before this compiles, rather than inheriting one. And total,
+/// which is what lets [`TrivyAdapter::applies_to`](crate::TrivyAdapter)
+/// treat every declared layout as one this adapter has a target for.
+fn target_of(class: EvidenceClass) -> ScanMode {
+    match class {
+        // `pom.xml`, `Cargo.lock`, `package-lock.json`, `requirements.txt`
+        // and their kin: the Filesystem and Repository targets.
+        EvidenceClass::Declaration => ScanMode::Fs,
+        // `*.dist-info/METADATA`, an egg's `PKG-INFO`, a `package.json`
+        // under `node_modules`, a Java archive, an OS package database:
+        // the Image and Rootfs targets.
+        EvidenceClass::Installed => ScanMode::Rootfs,
+    }
+}
+
+/// The targets a layout's evidence classes need — the union of each
+/// class's [`target_of`], as a set: in target order, without repeats.
+fn targets_of(evidence: EvidenceClasses) -> Vec<ScanMode> {
+    let mut targets: Vec<ScanMode> = evidence.iter().map(target_of).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+/// The one target a layout's evidence classes need, or the refusal for a
+/// layout that needs several.
+fn single_target_of(evidence: EvidenceClasses) -> Result<ScanMode, PlanRefusal> {
+    match targets_of(evidence).as_slice() {
+        [mode] => Ok(*mode),
+        _ => Err(PlanRefusal::SeveralTargets),
+    }
+}
+
+/// Decide the materialisation for a single stored object from the layout
+/// its format declared and the role hort's manifests give it.
+///
+/// Takes the layout and the role rather than the whole
 /// [`ScanTarget`](hort_domain::ports::scanner::ScanTarget) because the
-/// table is about one blob: a composed image is materialised from its own
+/// plan is about one blob: a composed image is materialised from its own
 /// resolved description (see [`crate::oci_layout`]) and never reaches
 /// here.
 ///
-/// `role` is read on exactly one kind, and that is the kind axis of
-/// ADR 0064 D6: an OCI blob is the only row whose filesystem belongs to
-/// a composition, so it is the only row where "is presenting these bytes
-/// as a root filesystem a statement about anything?" is a question at
-/// all. Every other kind's materialisation is a statement about its own
-/// bytes and the role is `Unknown` by construction.
-fn plan_for(kind: ArtifactKind, coords: &ArtifactCoords, role: LayerRole) -> Plan {
-    match kind {
-        // A Java archive is a post-build artifact, claimed only by the
-        // Image and Rootfs targets.
-        ArtifactKind::MavenJar => Plan::SingleFile {
-            name: java_archive_filename(coords),
-            mode: ScanMode::Rootfs,
+/// `role` is read on an opaque layout and on nothing else, and that is
+/// the kind axis of ADR 0064 D6 restated over layouts: an OCI blob is the
+/// only row whose format cannot name its container and whose filesystem
+/// belongs to a composition, so it is the only row where "is presenting
+/// these bytes as a root filesystem a statement about anything?" is a
+/// question at all. A layout that names its container is a statement about
+/// its own bytes, and the role every other row carries is `Unknown` by
+/// construction.
+fn plan_for(layout: Option<&PayloadLayout>, role: LayerRole) -> Result<Plan, PlanRefusal> {
+    let Some(layout) = layout else {
+        return Ok(Plan::NotApplicable);
+    };
+    let mode = single_target_of(layout.evidence())?;
+    Ok(match layout.shape() {
+        PayloadShape::SingleFile { leaf } => Plan::SingleFile {
+            leaf: contained_plan_path([leaf.as_str()])?,
+            mode,
         },
-        // Trivy's Maven analyzer keys on the literal name `pom.xml`; the
-        // artifact's own `<artifactId>-<version>.pom` matches nothing.
-        // A POM is a pre-build declaration: Filesystem and Repository.
-        ArtifactKind::MavenPom => Plan::SingleFile {
-            name: "pom.xml".to_string(),
-            mode: ScanMode::Fs,
-        },
-        // A `package.json` is claimed only under `node_modules`, and only
-        // by the Image and Rootfs targets.
-        ArtifactKind::NpmTarball => Plan::Relocated {
-            dest: npm_package_dir(coords),
-            mode: ScanMode::Rootfs,
-        },
-        // A `.crate`'s analysable content is `Cargo.toml` plus, when the
-        // crate ships one, `Cargo.lock` — which every target reads.
-        ArtifactKind::CargoCrate => Plan::GzipTar { mode: ScanMode::Fs },
-        // An sdist's `*.egg-info/PKG-INFO` is post-build egg metadata:
-        // Image and Rootfs.
-        ArtifactKind::PySdist => Plan::GzipTar {
-            mode: ScanMode::Rootfs,
-        },
-        // A wheel's `*.dist-info/METADATA` likewise.
-        ArtifactKind::PyWheel => Plan::Zip {
-            mode: ScanMode::Rootfs,
+        PayloadShape::Tree {
+            container,
+            placement,
+        } => Plan::Tree {
+            container: *container,
+            under: match placement {
+                Placement::AtRoot => None,
+                Placement::Under(dest) => Some(contained_plan_path(
+                    dest.segments().iter().map(PathSegment::as_str),
+                )?),
+            },
+            mode,
         },
         // A layer *is* a root filesystem and only the `rootfs` target
         // reads its OS package database — but that is true of a layer,
@@ -533,95 +600,13 @@ fn plan_for(kind: ArtifactKind, coords: &ArtifactCoords, role: LayerRole) -> Pla
         // here, before the CAS read; an undeclared blob keeps the
         // container-decides path, because an absent manifest is not
         // evidence about these bytes.
-        ArtifactKind::OciBlob => {
+        PayloadShape::Opaque => {
             if role.permits_rootfs_materialisation() {
-                Plan::OciBlob
+                Plan::Sniffed { mode }
             } else {
                 Plan::NotAnImageLayer
             }
         }
-        ArtifactKind::OciManifest | ArtifactKind::Other => Plan::NotApplicable,
-    }
-}
-
-/// The directory an npm package is planted in, relative to the scan
-/// target directory: `node_modules/<name>`, keeping a scoped package's
-/// `@scope/` directory.
-///
-/// The `node_modules` prefix is load-bearing rather than cosmetic —
-/// Trivy's Node analyzer refuses a `package.json` outside it — so a name
-/// that cannot be used safely falls back to
-/// [`FALLBACK_NPM_PACKAGE_NAME`] rather than dropping the prefix.
-///
-/// A published npm name is at most one `@scope/` segment plus the
-/// package segment, and every segment is checked for being a single,
-/// contained file name: a registry name is repository data, and a name
-/// with a `..` or a separator in it must never reach a `join`.
-fn npm_package_dir(coords: &ArtifactCoords) -> String {
-    let segments: Vec<&str> = coords.name.split('/').collect();
-    let usable = match segments.as_slice() {
-        [name] => is_safe_filename(name),
-        [scope, name] => {
-            scope.starts_with('@') && is_safe_filename(scope) && is_safe_filename(name)
-        }
-        _ => false,
-    };
-    if usable {
-        format!("{NODE_MODULES_DIR}/{}", coords.name)
-    } else {
-        format!("{NODE_MODULES_DIR}/{FALLBACK_NPM_PACKAGE_NAME}")
-    }
-}
-
-/// The file name a Java archive is materialised under.
-///
-/// Preference order:
-///
-/// 1. The last segment of the artifact's stored path, when it is a plain
-///    file name with a Java-archive extension. This is the artifact's
-///    real name (`log4j-core-2.14.1.jar`), which is what shows up in the
-///    scanner's report target — worth far more to whoever reads the
-///    finding than a digest.
-/// 2. `<artifactId>-<version>.jar` reconstructed from the coordinates,
-///    for a row whose path is unexpected.
-/// 3. [`FALLBACK_JAVA_ARCHIVE_NAME`].
-///
-/// Every candidate is checked for being a single, contained file name: a
-/// stored path is repository data, and a name with a separator or a `..`
-/// in it must never reach a `join`.
-fn java_archive_filename(coords: &ArtifactCoords) -> String {
-    let basename = coords.path.rsplit('/').next().unwrap_or(&coords.path);
-    if is_safe_filename(basename) && has_java_archive_extension(basename) {
-        return basename.to_string();
-    }
-    // `groupId:artifactId` → `artifactId`; the group adds nothing to a
-    // file name and its dots would read as extensions.
-    let artifact_id = coords.name.rsplit(':').next().unwrap_or(&coords.name);
-    let version = coords.version.as_deref().unwrap_or("unknown");
-    let reconstructed = format!("{artifact_id}-{version}.jar");
-    if is_safe_filename(&reconstructed) {
-        return reconstructed;
-    }
-    FALLBACK_JAVA_ARCHIVE_NAME.to_string()
-}
-
-/// Whether `name` is a single path segment safe to `join` onto a
-/// directory: non-empty, no separator, not a relative-path token, no NUL.
-fn is_safe_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-}
-
-/// Whether `name` ends in one of the extensions Trivy's Java-archive
-/// analyzer claims.
-fn has_java_archive_extension(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, ext)| {
-        let ext = ext.to_ascii_lowercase();
-        JAVA_ARCHIVE_EXTENSIONS.contains(&ext.as_str())
     })
 }
 
@@ -737,9 +722,9 @@ pub(crate) async fn materialise(
     match target.unit {
         // A composition is materialised from its own resolved
         // description and from nothing else. Note what the per-blob
-        // table below would make of the same row: an image manifest's
-        // kind is `OciManifest`, whose plan is `NotApplicable`, because
-        // the manifest's *own* bytes carry no package surface. The
+        // path below would make of the same row: an image manifest has no
+        // declared layout, so its plan is `NotApplicable`, because the
+        // manifest's *own* bytes carry no package surface. The
         // composition it names does, and it is a different input.
         ScanUnit::Image(image) => materialise_image(storage, target, image).await,
         ScanUnit::Blob(hash) => materialise_blob(storage, target, hash, max_artifact_size).await,
@@ -849,15 +834,33 @@ async fn materialise_image(
     }
 }
 
-/// Materialise one stored object by its [`ArtifactKind`] — the per-blob
-/// path, unchanged, bounded per artifact by `max_artifact_size`.
+/// Materialise one stored object as its format's declared layout — the
+/// per-blob path, bounded per artifact by `max_artifact_size`.
 async fn materialise_blob(
     storage: &Arc<dyn StoragePort>,
     target: &ScanTarget<'_>,
     content_hash: &ContentHash,
     max_artifact_size: u64,
 ) -> DomainResult<Materialised> {
-    let plan = plan_for(target.kind, target.coords, target.layer_role);
+    let plan = match plan_for(target.layout, target.layer_role) {
+        Ok(plan) => plan,
+        Err(refusal) => {
+            // `error!`: nothing about the payload or the worker is wrong —
+            // a format declared a layout this adapter cannot execute, and
+            // only a code change resolves it. Refused before the CAS read,
+            // and as an `Err` rather than a substitute plan or a payload
+            // refusal (see the module docs): the job's attempt budget
+            // bounds the retries and its exhaustion is a fail-closed hold.
+            tracing::error!(
+                scanner = "trivy",
+                kind = target.kind.as_str(),
+                format = target.format,
+                refusal = %refusal,
+                "trivy adapter: the declared layout cannot be executed; no scan will run"
+            );
+            return Err(DomainError::Invariant(format!("trivy adapter: {refusal}")));
+        }
+    };
     if plan.spawns_nothing() {
         // No CAS read at all: nothing here will be materialised, so
         // paying a storage round-trip — and, for a non-layer archive, an
@@ -902,8 +905,9 @@ async fn materialise_blob(
 
     match plan {
         Plan::NotApplicable | Plan::NotAnImageLayer => unreachable!("handled above"),
-        Plan::SingleFile { name, mode } => {
-            let path = target_dir.join(&name);
+        Plan::SingleFile { leaf, mode } => {
+            // The guard's return value, never the format's segment.
+            let path = target_dir.join(leaf.as_path());
             stream_to_file(storage, content_hash, &path, max_artifact_size).await?;
             Ok(Materialised::Ready {
                 ws: ScanWorkspace {
@@ -914,7 +918,7 @@ async fn materialise_blob(
                 mode,
             })
         }
-        Plan::GzipTar { .. } | Plan::Relocated { .. } | Plan::Zip { .. } | Plan::OciBlob => {
+        Plan::Tree { .. } | Plan::Sniffed { .. } => {
             let download = tmp.path().join(DOWNLOAD_FILENAME);
             let size = stream_to_file(storage, content_hash, &download, max_artifact_size).await?;
             let bounds = ExtractBounds::default_for_scan_materialisation();
@@ -1054,28 +1058,24 @@ fn extract_blocking(
             .map_err(|e| ExtractError::Malformed(format!("downloaded payload unreadable: {e}")))
     };
     let result = match plan {
-        Plan::GzipTar { mode } => {
-            let file = open()?;
-            extract_tar(flate2::read::GzDecoder::new(file), size, target_dir, bounds)
-                .map(|stats| Some((*mode, stats)))
-        }
-        Plan::Relocated { dest, mode } => {
+        Plan::Tree {
+            container,
+            under: None,
+            mode,
+        } => extract_container(*container, open()?, size, target_dir, bounds)
+            .map(|stats| Some((*mode, stats))),
+        Plan::Tree {
+            container,
+            under: Some(dest),
+            mode,
+        } => {
             let file = open()?;
             std::fs::create_dir_all(staging_dir)
                 .map_err(|e| ExtractError::Malformed(format!("staging directory: {e}")))?;
-            let stats = extract_tar(
-                flate2::read::GzDecoder::new(file),
-                size,
-                staging_dir,
-                bounds,
-            )?;
+            let stats = extract_container(*container, file, size, staging_dir, bounds)?;
             relocate_extracted(staging_dir, target_dir, dest).map(|()| Some((*mode, stats)))
         }
-        Plan::Zip { mode } => {
-            let file = open()?;
-            extract_zip(file, size, target_dir, bounds).map(|stats| Some((*mode, stats)))
-        }
-        Plan::OciBlob => {
+        Plan::Sniffed { mode } => {
             let mut file = open()?;
             let mut head = vec![0u8; 512];
             let read = read_head(&mut file, &mut head)?;
@@ -1084,12 +1084,11 @@ fn extract_blocking(
                 Container::Gzip => {
                     let file = open()?;
                     extract_tar(flate2::read::GzDecoder::new(file), size, target_dir, bounds)
-                        .map(|stats| Some((ScanMode::Rootfs, stats)))
+                        .map(|stats| Some((*mode, stats)))
                 }
                 Container::Tar => {
                     let file = open()?;
-                    extract_tar(file, size, target_dir, bounds)
-                        .map(|stats| Some((ScanMode::Rootfs, stats)))
+                    extract_tar(file, size, target_dir, bounds).map(|stats| Some((*mode, stats)))
                 }
                 // A layer this adapter could scan if it could decompress
                 // it. Refusing names the gap instead of silently
@@ -1139,14 +1138,31 @@ fn extract_blocking(
     result
 }
 
+/// Extract `file`, packed in `container`, into `dir` through the bounded
+/// extractor — the one route either container takes onto disk.
+fn extract_container(
+    container: ArchiveContainer,
+    file: std::fs::File,
+    size: u64,
+    dir: &Path,
+    bounds: ExtractBounds,
+) -> Result<ExtractStats, ExtractError> {
+    match container {
+        ArchiveContainer::GzipTar => {
+            extract_tar(flate2::read::GzDecoder::new(file), size, dir, bounds)
+        }
+        ArchiveContainer::Zip => extract_zip(file, size, dir, bounds),
+    }
+}
+
 /// Move a staged tree into `target_dir/dest`, stripping the archive's own
 /// single root directory.
 ///
 /// A registry tarball wraps its content in one root directory —
 /// conventionally `package/` for npm — that is not part of the installed
-/// path: `npm install` strips it, and Trivy reads the *installed* layout,
-/// `node_modules/<name>/package.json`. Leaving the wrapper in place would
-/// put the manifest one level too deep.
+/// path: `npm install` strips it, and a [`Placement::Under`] declaration
+/// states the installed path, `node_modules/<name>/package.json`. Leaving
+/// the wrapper in place would put the manifest one level too deep.
 ///
 /// The wrapper is identified structurally (exactly one entry in the
 /// staged root, and it is a directory) rather than by name, because the
@@ -1155,13 +1171,16 @@ fn extract_blocking(
 ///
 /// The move is a `rename` within the one temp directory, so it is a
 /// single metadata operation rather than a second copy of the tree.
+///
+/// `dest` is the containment guard's return value — the second of this
+/// module's two joins, and like the first it is handed nothing else.
 fn relocate_extracted(
     staging_dir: &Path,
     target_dir: &Path,
-    dest: &str,
+    dest: &ContainedPath,
 ) -> Result<(), ExtractError> {
     let source = single_child_directory(staging_dir).unwrap_or_else(|| staging_dir.to_path_buf());
-    let full = target_dir.join(dest);
+    let full = target_dir.join(dest.as_path());
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             ExtractError::Malformed(format!("could not create the package directory: {e}"))
@@ -1325,7 +1344,7 @@ mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
     use hort_domain::ports::storage::{PutResult, StoragePort};
     use hort_domain::ports::BoxFuture;
-    use hort_domain::types::{ByteRange, CompositionRole};
+    use hort_domain::types::{ArtifactCoords, ArtifactKind, ByteRange, CompositionRole};
     use tokio::io::AsyncRead;
 
     /// What the one test storage stub does when the materialiser calls
@@ -1622,24 +1641,69 @@ mod tests {
         buf
     }
 
-    /// Materialise `bytes` for `kind` under `role` and return the
-    /// outcome.
+    /// The compiled-in format whose handler gives a row the shape `kind`.
+    ///
+    /// Exhaustive with no wildcard arm, so a new shape has to name the
+    /// format that produces it before these tests compile. `Other` is
+    /// produced by every format; Maven's sidecars stand for it.
+    fn format_of(kind: ArtifactKind) -> &'static str {
+        match kind {
+            ArtifactKind::MavenJar | ArtifactKind::MavenPom | ArtifactKind::Other => "maven",
+            ArtifactKind::NpmTarball => "npm",
+            ArtifactKind::CargoCrate => "cargo",
+            ArtifactKind::PyWheel | ArtifactKind::PySdist => "pypi",
+            ArtifactKind::OciBlob | ArtifactKind::OciManifest => "oci",
+        }
+    }
+
+    /// The layout the **registered handler** declares for a row of shape
+    /// `kind` at `coords` — never one written down here, so every test
+    /// below exercises the declaration production executes.
+    fn declared_layout(kind: ArtifactKind, coords: &ArtifactCoords) -> Option<PayloadLayout> {
+        let handlers = hort_formats::compiled_in_format_handlers();
+        let handler = handlers
+            .get(format_of(kind))
+            .expect("every shape's format is compiled in");
+        let mut row = hort_formats::test_support::artifact_row_at(&coords.path);
+        row.name.clone_from(&coords.name);
+        row.name_as_published.clone_from(&coords.name_as_published);
+        row.version.clone_from(&coords.version);
+        hort_domain::ports::format_handler::payload_layout_of(handler.as_ref(), kind, &row)
+    }
+
+    /// Materialise `bytes` as `layout` under `role` and return the
+    /// outcome. `kind` rides along for attribution only, as it does in
+    /// production.
+    async fn materialise_layout_as(
+        kind: ArtifactKind,
+        layout: Option<&PayloadLayout>,
+        bytes: Vec<u8>,
+        role: LayerRole,
+    ) -> DomainResult<Materialised> {
+        let storage = storage_of(bytes);
+        let hash = sample_hash();
+        let c = coords("attribution", None, "attribution");
+        let target = ScanTarget {
+            unit: ScanUnit::Blob(&hash),
+            format: format_of(kind),
+            coords: &c,
+            kind,
+            layout,
+            layer_role: role,
+        };
+        materialise(&storage, &target, u64::MAX).await
+    }
+
+    /// Materialise `bytes` for a row of shape `kind` at `coords`, as its
+    /// format declares it, under `role`.
     async fn materialise_kind_as(
         kind: ArtifactKind,
         coords: &ArtifactCoords,
         bytes: Vec<u8>,
         role: LayerRole,
     ) -> DomainResult<Materialised> {
-        let storage = storage_of(bytes);
-        let hash = sample_hash();
-        let target = ScanTarget {
-            unit: ScanUnit::Blob(&hash),
-            format: "maven",
-            coords,
-            kind,
-            layer_role: role,
-        };
-        materialise(&storage, &target, u64::MAX).await
+        let layout = declared_layout(kind, coords);
+        materialise_layout_as(kind, layout.as_ref(), bytes, role).await
     }
 
     /// Materialise `bytes` for `kind` and return the outcome.
@@ -1673,303 +1737,416 @@ mod tests {
 
     // -- plan derivation (pure) ----------------------------------------
 
+    /// A plan path, as the guard would return it.
+    fn contained(path: &str) -> ContainedPath {
+        contained_plan_path(path.split('/')).expect("a contained test path")
+    }
+
+    /// The plan the registered handler's declaration yields for a row of
+    /// shape `kind` at `c` under `role`.
+    fn declared_plan(kind: ArtifactKind, c: &ArtifactCoords, role: LayerRole) -> Plan {
+        plan_for(declared_layout(kind, c).as_ref(), role).expect("an executable declaration")
+    }
+
+    /// **Behaviour preservation, per row shape.** Every compiled-in
+    /// format's declaration, taken from its registered handler, yields
+    /// exactly the plan this adapter used to choose for that shape itself:
+    /// the same file name, the same extraction, the same placement and the
+    /// same subcommand. The `Tree` arms are what the old per-container
+    /// arms were (`GzipTar`, `Zip`, and the relocated gzip-tar), and the
+    /// sniffed arm is what the old OCI-blob arm was.
     #[test]
-    fn plan_per_kind_matches_the_materialisation_table() {
+    fn each_compiled_in_declaration_plans_what_this_adapter_used_to_choose() {
         let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
+        let pom = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom");
+        let unknown = LayerRole::Unknown;
         assert_eq!(
-            plan_for(ArtifactKind::MavenJar, &c, LayerRole::Unknown),
+            declared_plan(ArtifactKind::MavenJar, &c, unknown),
             Plan::SingleFile {
-                name: "a-1.0.jar".to_string(),
+                leaf: contained("a-1.0.jar"),
                 mode: ScanMode::Rootfs,
             }
         );
         assert_eq!(
-            plan_for(ArtifactKind::MavenPom, &c, LayerRole::Unknown),
+            declared_plan(ArtifactKind::MavenPom, &pom, unknown),
             Plan::SingleFile {
-                name: "pom.xml".to_string(),
+                leaf: contained("pom.xml"),
                 mode: ScanMode::Fs,
             }
         );
         assert_eq!(
-            plan_for(
+            declared_plan(
                 ArtifactKind::NpmTarball,
-                &coords("lodash", Some("4.17.21"), ""),
-                LayerRole::Unknown
+                &coords("lodash", Some("4.17.21"), "lodash/-/lodash-4.17.21.tgz"),
+                unknown
             ),
-            Plan::Relocated {
-                dest: "node_modules/lodash".to_string(),
+            Plan::Tree {
+                container: ArchiveContainer::GzipTar,
+                under: Some(contained("node_modules/lodash")),
                 mode: ScanMode::Rootfs,
             }
         );
         assert_eq!(
-            plan_for(ArtifactKind::CargoCrate, &c, LayerRole::Unknown),
-            Plan::GzipTar { mode: ScanMode::Fs }
-        );
-        assert_eq!(
-            plan_for(ArtifactKind::PySdist, &c, LayerRole::Unknown),
-            Plan::GzipTar {
-                mode: ScanMode::Rootfs
+            declared_plan(
+                ArtifactKind::CargoCrate,
+                &coords(
+                    "tokio",
+                    Some("1.35.1"),
+                    "crates/tokio/1.35.1/tokio-1.35.1.crate"
+                ),
+                unknown
+            ),
+            Plan::Tree {
+                container: ArchiveContainer::GzipTar,
+                under: None,
+                mode: ScanMode::Fs,
             }
         );
         assert_eq!(
-            plan_for(ArtifactKind::PyWheel, &c, LayerRole::Unknown),
-            Plan::Zip {
-                mode: ScanMode::Rootfs
+            declared_plan(
+                ArtifactKind::PySdist,
+                &coords(
+                    "urllib3",
+                    Some("1.26.4"),
+                    "simple/urllib3/urllib3-1.26.4.tar.gz"
+                ),
+                unknown
+            ),
+            Plan::Tree {
+                container: ArchiveContainer::GzipTar,
+                under: None,
+                mode: ScanMode::Rootfs,
+            }
+        );
+        assert_eq!(
+            declared_plan(
+                ArtifactKind::PyWheel,
+                &coords(
+                    "urllib3",
+                    Some("1.26.4"),
+                    "simple/urllib3/urllib3-1.26.4-py2.py3-none-any.whl"
+                ),
+                unknown
+            ),
+            Plan::Tree {
+                container: ArchiveContainer::Zip,
+                under: None,
+                mode: ScanMode::Rootfs,
             }
         );
         // The OCI blob is the one row whose plan reads the role as well
-        // as the kind (ADR 0064 D6): a declared image layer and a blob
+        // as the layout (ADR 0064 D6): a declared image layer and a blob
         // nothing has spoken about both take the container-decides path,
         // and only a positively-declared non-layer stops.
+        let blob = coords("library/nginx", None, "blobs/sha256:aa");
         for role in [LayerRole::ImageLayer, LayerRole::Unknown] {
             assert_eq!(
-                plan_for(ArtifactKind::OciBlob, &c, role),
-                Plan::OciBlob,
+                declared_plan(ArtifactKind::OciBlob, &blob, role),
+                Plan::Sniffed {
+                    mode: ScanMode::Rootfs
+                },
                 "{role}: an absent declaration is not evidence that these bytes are \
                  not a layer"
             );
         }
         assert_eq!(
-            plan_for(ArtifactKind::OciBlob, &c, LayerRole::NotAnImageLayer),
+            declared_plan(ArtifactKind::OciBlob, &blob, LayerRole::NotAnImageLayer),
             Plan::NotAnImageLayer
         );
         assert_eq!(
-            plan_for(ArtifactKind::OciManifest, &c, LayerRole::Unknown),
+            declared_plan(
+                ArtifactKind::OciManifest,
+                &coords("library/nginx", None, "manifests/sha256:aa"),
+                unknown
+            ),
             Plan::NotApplicable
         );
         assert_eq!(
-            plan_for(ArtifactKind::Other, &c, LayerRole::Unknown),
+            declared_plan(
+                ArtifactKind::Other,
+                &coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar.sha1"),
+                unknown
+            ),
             Plan::NotApplicable
         );
     }
 
-    /// **Criterion 9, at the plan table** — the role is read on the OCI
-    /// blob and on nothing else.
+    /// **The seven arms are single-element target sets**, which is what
+    /// makes the declaration-driven plan the old one: every compiled-in
+    /// layout's evidence classes need exactly one Trivy target, and it is
+    /// the target the coverage matrix assigns that row — post-build
+    /// artifacts to `rootfs`, pre-build declarations to `fs`. Taken under
+    /// the role that asks nothing of the registry, because the target is a
+    /// property of what the bytes are read for and the role decides only
+    /// whether the scan happens at all.
+    #[test]
+    fn every_compiled_in_layout_needs_exactly_the_one_target_it_always_had() {
+        for (kind, c, expected) in [
+            // Post-build artifacts: Image and Rootfs targets only.
+            (
+                ArtifactKind::MavenJar,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar"),
+                ScanMode::Rootfs,
+            ),
+            (
+                ArtifactKind::PyWheel,
+                coords("p", Some("1.0"), "simple/p/p-1.0-py3-none-any.whl"),
+                ScanMode::Rootfs,
+            ),
+            (
+                ArtifactKind::PySdist,
+                coords("p", Some("1.0"), "simple/p/p-1.0.tar.gz"),
+                ScanMode::Rootfs,
+            ),
+            (
+                ArtifactKind::NpmTarball,
+                coords("lodash", Some("1.0.0"), "lodash/-/lodash-1.0.0.tgz"),
+                ScanMode::Rootfs,
+            ),
+            (
+                ArtifactKind::OciBlob,
+                coords("library/nginx", None, "blobs/sha256:aa"),
+                ScanMode::Rootfs,
+            ),
+            // Pre-build declarations: Filesystem and Repository targets.
+            (
+                ArtifactKind::MavenPom,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom"),
+                ScanMode::Fs,
+            ),
+            (
+                ArtifactKind::CargoCrate,
+                coords("c", Some("1.0.0"), "crates/c/1.0.0/c-1.0.0.crate"),
+                ScanMode::Fs,
+            ),
+        ] {
+            let layout = declared_layout(kind, &c).expect("each of the seven declares a layout");
+            assert_eq!(targets_of(layout.evidence()), [expected], "{kind}");
+            assert_eq!(single_target_of(layout.evidence()), Ok(expected), "{kind}");
+        }
+        // And the two shapes with no surface declare no layout at all.
+        for (kind, c) in [
+            (
+                ArtifactKind::OciManifest,
+                coords("library/nginx", None, "manifests/sha256:aa"),
+            ),
+            (
+                ArtifactKind::Other,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar.sha1"),
+            ),
+        ] {
+            assert_eq!(declared_layout(kind, &c), None, "{kind}");
+        }
+    }
+
+    /// Trivy's class map, cell by cell: a declaration is read where
+    /// declarations are read, installed metadata where it is.
+    #[test]
+    fn each_evidence_class_maps_to_the_target_the_coverage_matrix_runs_it_under() {
+        assert_eq!(target_of(EvidenceClass::Declaration), ScanMode::Fs);
+        assert_eq!(target_of(EvidenceClass::Installed), ScanMode::Rootfs);
+        assert_eq!(
+            targets_of(
+                EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration)
+            ),
+            [ScanMode::Fs, ScanMode::Rootfs],
+            "the union, in target order"
+        );
+    }
+
+    /// **Criterion 9, at the plan** — the role is read on an opaque layout
+    /// and on nothing else.
     ///
-    /// Asserted over every other kind under every role rather than over
-    /// the interesting pair, because the scoping is the claim: ADR 0064
-    /// decides the OCI image and says of every other format "not decided
-    /// here", so a kind that started reading the role would take a
-    /// decision nobody took — and it would do so silently, since the
+    /// Asserted over every compiled-in layout under every role rather than
+    /// over the interesting pair, because the scoping is the claim: ADR
+    /// 0064 decides the OCI image and says of every other format "not
+    /// decided here", so a layout that started reading the role would take
+    /// a decision nobody took — and it would do so silently, since the
     /// materialisation would simply stop happening.
     #[test]
-    fn only_the_oci_blobs_plan_depends_on_the_layer_role() {
-        let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
-        for kind in [
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PySdist,
-            ArtifactKind::PyWheel,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
+    fn only_an_opaque_layout_depends_on_the_layer_role() {
+        for (kind, c) in [
+            (
+                ArtifactKind::MavenJar,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar"),
+            ),
+            (
+                ArtifactKind::MavenPom,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom"),
+            ),
+            (
+                ArtifactKind::NpmTarball,
+                coords("lodash", Some("1.0.0"), "lodash/-/lodash-1.0.0.tgz"),
+            ),
+            (
+                ArtifactKind::CargoCrate,
+                coords("c", Some("1.0.0"), "crates/c/1.0.0/c-1.0.0.crate"),
+            ),
+            (
+                ArtifactKind::PySdist,
+                coords("p", Some("1.0"), "simple/p/p-1.0.tar.gz"),
+            ),
+            (
+                ArtifactKind::PyWheel,
+                coords("p", Some("1.0"), "simple/p/p-1.0-py3-none-any.whl"),
+            ),
+            (
+                ArtifactKind::OciManifest,
+                coords("library/nginx", None, "manifests/sha256:aa"),
+            ),
+            (
+                ArtifactKind::Other,
+                coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar.sha1"),
+            ),
         ] {
-            let baseline = plan_for(kind, &c, LayerRole::Unknown);
+            let baseline = declared_plan(kind, &c, LayerRole::Unknown);
             for role in [LayerRole::ImageLayer, LayerRole::NotAnImageLayer] {
                 assert_eq!(
-                    plan_for(kind, &c, role),
+                    declared_plan(kind, &c, role),
                     baseline,
                     "{kind} must not read the layer role: ADR 0064 scopes the \
                      composition to the OCI image"
                 );
             }
         }
+        let blob = coords("library/nginx", None, "blobs/sha256:aa");
         assert_ne!(
-            plan_for(ArtifactKind::OciBlob, &c, LayerRole::NotAnImageLayer),
-            plan_for(ArtifactKind::OciBlob, &c, LayerRole::Unknown),
-            "the OCI blob is the kind the role decides, so the two must differ \
-             here or the scan above is vacuous"
+            declared_plan(ArtifactKind::OciBlob, &blob, LayerRole::NotAnImageLayer),
+            declared_plan(ArtifactKind::OciBlob, &blob, LayerRole::Unknown),
+            "the opaque layout is the one the role decides, so the two must differ \
+             here or the sweep above is vacuous"
         );
     }
 
-    /// The whole point of this item: the subcommand a kind is scanned
-    /// with decides whether any analyzer runs at all. Trivy's coverage
-    /// matrix puts every post-build artifact behind the Image and Rootfs
-    /// targets and every pre-build declaration behind Filesystem and
-    /// Repository, so a post-build kind on `fs` can never produce a
-    /// verdict — which is exactly the shape of the defect this pins.
+    /// A layout whose classes need two targets is refused rather than
+    /// narrowed to one of them: picking a target would drop the other
+    /// class's evidence without a word, and folding two reports is a
+    /// decision this adapter does not take.
     #[test]
-    fn scan_mode_per_kind_follows_the_coverage_matrix() {
-        let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
-        // Taken under the role that asks nothing of the registry, which
-        // is what makes this a statement about the kind: the mode a kind
-        // is scanned with is a property of its bytes, and the role
-        // decides only whether the scan happens at all.
-        let subcommand_of = |kind| match plan_for(kind, &c, LayerRole::Unknown) {
-            Plan::SingleFile { mode, .. }
-            | Plan::GzipTar { mode }
-            | Plan::Relocated { mode, .. }
-            | Plan::Zip { mode } => Some(mode.subcommand()),
-            // An OCI blob that turns out to be a layer is always a root
-            // filesystem; one that does not is never scanned.
-            Plan::OciBlob => Some(ScanMode::Rootfs.subcommand()),
-            Plan::NotApplicable | Plan::NotAnImageLayer => None,
+    fn a_layout_needing_several_targets_is_refused_not_narrowed() {
+        let both = EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration);
+        assert_eq!(single_target_of(both), Err(PlanRefusal::SeveralTargets));
+        let layout = PayloadLayout::new(
+            PayloadShape::Tree {
+                container: ArchiveContainer::GzipTar,
+                placement: Placement::AtRoot,
+            },
+            both,
+        );
+        for role in [
+            LayerRole::Unknown,
+            LayerRole::ImageLayer,
+            LayerRole::NotAnImageLayer,
+        ] {
+            assert_eq!(
+                plan_for(Some(&layout), role),
+                Err(PlanRefusal::SeveralTargets)
+            );
+        }
+    }
+
+    /// **The refusal is an error, raised before any CAS read** — neither a
+    /// substitute plan nor a statement about the payload. Reachable today
+    /// only by a layout no compiled-in format declares.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn an_unexecutable_layout_is_an_error_before_any_cas_read() {
+        let layout = PayloadLayout::new(
+            PayloadShape::Opaque,
+            EvidenceClasses::only(EvidenceClass::Declaration).with(EvidenceClass::Installed),
+        );
+        let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(Get::Forbidden));
+        let hash = sample_hash();
+        let c = coords("library/nginx", None, "blobs/sha256:aa");
+        let target = ScanTarget {
+            unit: ScanUnit::Blob(&hash),
+            format: "oci",
+            coords: &c,
+            kind: ArtifactKind::OciBlob,
+            layout: Some(&layout),
+            layer_role: LayerRole::Unknown,
         };
-        for (kind, expected) in [
-            // Post-build artifacts: Image and Rootfs targets only.
-            (ArtifactKind::MavenJar, Some("rootfs")),
-            (ArtifactKind::PyWheel, Some("rootfs")),
-            (ArtifactKind::PySdist, Some("rootfs")),
-            (ArtifactKind::NpmTarball, Some("rootfs")),
-            (ArtifactKind::OciBlob, Some("rootfs")),
-            // Pre-build declarations: Filesystem and Repository targets.
-            (ArtifactKind::MavenPom, Some("fs")),
-            // `Cargo.lock` is read by every target.
-            (ArtifactKind::CargoCrate, Some("fs")),
-            // No package surface, no invocation.
-            (ArtifactKind::OciManifest, None),
-            (ArtifactKind::Other, None),
-        ] {
-            assert_eq!(subcommand_of(kind), expected, "{kind}");
-        }
+        let refused = materialise(&storage, &target, u64::MAX)
+            .await
+            .expect_err("the declaration is refused as an error");
+        assert!(matches!(refused, DomainError::Invariant(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            format!("trivy adapter: {}", PlanRefusal::SeveralTargets)
+        );
+        // The operator's signal that only a code change resolves this.
+        assert!(logs_contain(
+            "trivy adapter: the declared layout cannot be executed"
+        ));
+        assert!(logs_contain("more than one scan target"));
     }
 
-    // -- capability map (pure) -----------------------------------------
-
-    /// The kind axis of the capability map must not drift from the plan
-    /// table it summarises: a kind with no plan is a kind no invocation
-    /// is attempted for, so it can never yield a verdict.
+    /// **The containment guard refuses — never normalises — every segment
+    /// that would not stay where it is joined.** This is the refusal F5
+    /// is about, reached at the guard's own entry: the domain path type a
+    /// format builds from cannot hold any of these values, so a plan can
+    /// carry one only through a broken invariant, which is why the
+    /// caller reports it as a programming error rather than a fallback.
     #[test]
-    fn kind_materialisation_agrees_with_the_plan_table() {
-        let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
-        for kind in [
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PySdist,
-            ArtifactKind::PyWheel,
-            ArtifactKind::OciBlob,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
+    fn the_containment_guard_refuses_every_segment_that_would_escape() {
+        for segments in [
+            vec!["/etc", "x"], // `Path::join` replaces the base
+            vec!["/etc/x"],    // the measured escape, as one segment
+            vec![".."],        // the parent
+            vec!["a", ".."],   // the parent, after a name
+            vec!["."],         // the directory itself
+            vec![""],          // likewise
+            vec!["a/b"],       // two components spelled as one
+            vec!["a/"],        // a name with a separator on it
+            vec!["./a"],       // a relative-path token in front of one
+            vec!["a\\b"],      // a separator on another platform
+            vec!["a\0b"],      // truncates at the system call
+            vec![],            // no path at all
         ] {
-            assert_eq!(
-                kind_is_materialisable(kind),
-                !plan_for(kind, &c, LayerRole::Unknown).spawns_nothing(),
-                "{kind}: the capability answer must follow the plan table"
-            );
-        }
-    }
-
-    /// Pin the format set. A change here is a deliberate capability
-    /// change — a cell gained or lost its known-vulnerable-fixture
-    /// evidence — and the worker's parity guard makes the static record
-    /// the apply path reads move with it.
-    #[test]
-    fn analysable_formats_are_the_five_compiled_in_handler_keys() {
-        for format in ["oci", "maven", "pypi", "npm", "cargo"] {
-            assert!(format_is_analysable(format), "{format} must be analysable");
-        }
-        // No compiled-in handler serves these, so every artifact under
-        // them is kind `Other` and no materialisation applies.
-        for format in ["conda", "generic", "nuget", "", "OCI"] {
+            let refused = contained_plan_path(segments.iter().copied());
             assert!(
-                !format_is_analysable(format),
-                "{format} has no materialisable kind"
+                matches!(refused, Err(PlanRefusal::UncontainedPath { .. })),
+                "{segments:?} must be refused, got {refused:?}"
             );
         }
-    }
-
-    /// The format axis is derived, not hand-listed: every entry in the
-    /// table owes its "yes" to a kind the plan table materialises.
-    #[test]
-    fn every_analysable_format_owes_its_answer_to_a_materialisable_kind() {
-        let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
-        for (format, kinds) in FORMAT_KINDS {
-            let materialisable: Vec<ArtifactKind> = kinds
-                .iter()
-                .copied()
-                .filter(|k| !plan_for(*k, &c, LayerRole::Unknown).spawns_nothing())
-                .collect();
-            assert!(
-                !materialisable.is_empty(),
-                "{format} claims coverage but no kind of it has a plan"
-            );
-            assert!(format_is_analysable(format));
-        }
-    }
-
-    #[test]
-    fn npm_package_dir_keeps_a_scope_directory_and_refuses_unsafe_names() {
-        let dir = |name: &str| npm_package_dir(&coords(name, Some("1.0.0"), ""));
-        assert_eq!(dir("lodash"), "node_modules/lodash");
-        assert_eq!(dir("@types/node"), "node_modules/@types/node");
-        // A name that is not a registry name: the package still has to
-        // land under node_modules or no analyzer will look at it, so the
-        // prefix survives and only the leaf is replaced.
-        assert_eq!(dir("../../evil"), "node_modules/package");
-        assert_eq!(dir("scope/pkg"), "node_modules/package");
-        assert_eq!(dir("@scope/a/b"), "node_modules/package");
-        assert_eq!(dir(""), "node_modules/package");
-        assert_eq!(dir(".."), "node_modules/package");
-    }
-
-    #[test]
-    fn java_archive_filename_prefers_the_artifacts_own_name() {
-        for (path, expected) in [
-            (
-                "org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar",
-                "log4j-core-2.14.1.jar",
-            ),
-            ("com/example/app/1.0/app-1.0.war", "app-1.0.war"),
-            ("com/example/app/1.0/app-1.0.EAR", "app-1.0.EAR"),
-        ] {
-            assert_eq!(
-                java_archive_filename(&coords("com.example:app", Some("1.0"), path)),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn java_archive_filename_reconstructs_from_coordinates_when_the_path_is_unusable() {
-        // A path whose last segment is not a Java archive name at all.
         assert_eq!(
-            java_archive_filename(&coords(
-                "org.apache.logging.log4j:log4j-core",
-                Some("2.14.1"),
-                "org/apache/logging/log4j/log4j-core/2.14.1/"
-            )),
-            "log4j-core-2.14.1.jar"
-        );
-        // No version recorded.
-        assert_eq!(
-            java_archive_filename(&coords("g:a", None, "")),
-            "a-unknown.jar"
+            contained_plan_path(["..", "x"]),
+            Err(PlanRefusal::UncontainedPath {
+                segment: "..".to_string()
+            }),
+            "the refusal names the segment that failed"
         );
     }
 
-    /// The reconstructed name must never smuggle a path separator out of
-    /// repository data.
+    /// What the guard returns is the path both join sites join, and it is
+    /// the plan's own names, in order, below the root.
     #[test]
-    fn java_archive_filename_falls_back_when_coordinates_are_unsafe() {
+    fn the_containment_guard_returns_the_path_both_joins_use() {
+        let path = contained_plan_path(["node_modules", "@types", "node"]).expect("contained");
+        assert_eq!(path.as_path(), Path::new("node_modules/@types/node"));
+        let root = Path::new("/workspace/target");
         assert_eq!(
-            java_archive_filename(&coords("g:../../evil", Some("1.0"), "no-extension")),
-            FALLBACK_JAVA_ARCHIVE_NAME
+            root.join(path.as_path()),
+            Path::new("/workspace/target/node_modules/@types/node")
+        );
+        assert_eq!(
+            contained_plan_path(["log4j-core-2.14.1.jar"])
+                .expect("contained")
+                .as_path(),
+            Path::new("log4j-core-2.14.1.jar")
         );
     }
 
     #[test]
-    fn is_safe_filename_refuses_separators_and_relative_tokens() {
-        assert!(is_safe_filename("a-1.0.jar"));
-        assert!(!is_safe_filename(""));
-        assert!(!is_safe_filename("."));
-        assert!(!is_safe_filename(".."));
-        assert!(!is_safe_filename("a/b.jar"));
-        assert!(!is_safe_filename("a\\b.jar"));
-        assert!(!is_safe_filename("a\0b.jar"));
-    }
-
-    #[test]
-    fn java_archive_extension_matching_is_case_insensitive_and_exact() {
-        assert!(has_java_archive_extension("a.jar"));
-        assert!(has_java_archive_extension("a.WAR"));
-        assert!(has_java_archive_extension("a.Ear"));
-        assert!(has_java_archive_extension("a.par"));
-        assert!(!has_java_archive_extension("a.aar"));
-        assert!(!has_java_archive_extension("a.jar.sha1"));
-        assert!(!has_java_archive_extension("jar"));
+    fn a_plan_refusal_says_what_was_refused() {
+        let path = PlanRefusal::UncontainedPath {
+            segment: "../x".to_string(),
+        }
+        .to_string();
+        assert!(path.contains("\"../x\""), "{path}");
+        assert!(PlanRefusal::SeveralTargets
+            .to_string()
+            .contains("more than one scan target"));
     }
 
     #[test]
@@ -2335,7 +2512,7 @@ mod tests {
             .expect("read_dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec![NODE_MODULES_DIR.to_string()]);
+        assert_eq!(entries, vec!["node_modules".to_string()]);
     }
 
     /// The staging directory an npm tarball is unpacked into before the
@@ -2415,6 +2592,7 @@ mod tests {
                 format: "oci",
                 coords: &c,
                 kind,
+                layout: None,
                 layer_role: LayerRole::Unknown,
             };
             let m = materialise(&storage, &target, u64::MAX)
@@ -2441,6 +2619,7 @@ mod tests {
             format: "oci",
             coords: &c,
             kind: ArtifactKind::OciManifest,
+            layout: None,
             layer_role: LayerRole::Unknown,
         };
         let m = materialise(&storage, &target, u64::MAX)
@@ -2463,6 +2642,7 @@ mod tests {
             format: "oci",
             coords: &c,
             kind: ArtifactKind::OciManifest,
+            layout: None,
             layer_role: LayerRole::Unknown,
         };
         let r = materialise(&storage, &target, u64::MAX).await;
@@ -2499,6 +2679,7 @@ mod tests {
             format: "oci",
             coords: &c,
             kind: ArtifactKind::OciManifest,
+            layout: None,
             layer_role: LayerRole::Unknown,
         };
         let bytes = b"constituent bytes".to_vec();
@@ -2566,11 +2747,13 @@ mod tests {
         let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(Get::Forbidden));
         let hash = sample_hash();
         let c = coords("library/nginx", None, "blobs/sha256:aa");
+        let layout = declared_layout(ArtifactKind::OciBlob, &c);
         let target = ScanTarget {
             unit: ScanUnit::Blob(&hash),
             format: "oci",
             coords: &c,
             kind: ArtifactKind::OciBlob,
+            layout: layout.as_ref(),
             layer_role: LayerRole::NotAnImageLayer,
         };
         let m = materialise(&storage, &target, u64::MAX)
@@ -2895,11 +3078,13 @@ mod tests {
         let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
         let storage = storage_of(vec![0xAB; 64]);
         let hash = sample_hash();
+        let layout = declared_layout(ArtifactKind::MavenJar, &c);
         let target = ScanTarget {
             unit: ScanUnit::Blob(&hash),
             format: "maven",
             coords: &c,
             kind: ArtifactKind::MavenJar,
+            layout: layout.as_ref(),
             layer_role: LayerRole::Unknown,
         };
         match materialise(&storage, &target, 16).await {
@@ -2922,11 +3107,13 @@ mod tests {
         let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
         let storage = storage_of(payload.clone());
         let hash = sample_hash();
+        let layout = declared_layout(ArtifactKind::MavenJar, &c);
         let target = ScanTarget {
             unit: ScanUnit::Blob(&hash),
             format: "maven",
             coords: &c,
             kind: ArtifactKind::MavenJar,
+            layout: layout.as_ref(),
             layer_role: LayerRole::Unknown,
         };
         let m = materialise(&storage, &target, 32)
@@ -2944,11 +3131,13 @@ mod tests {
         let storage: Arc<dyn StoragePort> = Arc::new(StubStorage(Get::NotFound));
         let hash = sample_hash();
         let c = coords("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
+        let layout = declared_layout(ArtifactKind::MavenJar, &c);
         let target = ScanTarget {
             unit: ScanUnit::Blob(&hash),
             format: "maven",
             coords: &c,
             kind: ArtifactKind::MavenJar,
+            layout: layout.as_ref(),
             layer_role: LayerRole::Unknown,
         };
         let r = materialise(&storage, &target, u64::MAX).await;

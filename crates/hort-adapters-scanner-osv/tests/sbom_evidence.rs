@@ -122,10 +122,11 @@ async fn scan_sbom(coords: &ArtifactCoords, sbom: &Sbom) -> Option<DomainResult<
             _ => "oci",
         },
         coords,
-        // This backend reads only the SBOM, so neither the kind nor the
-        // layer role is consulted; both are carried for trait
-        // conformance.
+        // This backend reads only the SBOM, so neither the kind, the
+        // layout nor the layer role is consulted; all three are carried
+        // for trait conformance.
         kind: ArtifactKind::Other,
+        layout: None,
         layer_role: LayerRole::Unknown,
     };
     Some(adapter.scan(&target, Some(sbom)).await)

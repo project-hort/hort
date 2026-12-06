@@ -13,6 +13,7 @@ pub mod checksum;
 pub mod composition_role;
 pub mod finding;
 pub mod idempotency_key;
+pub mod payload_layout;
 pub mod sbom;
 pub mod task_tier;
 
@@ -27,6 +28,10 @@ pub use finding::{
     Finding, FindingStatement, SeverityBasis,
 };
 pub use idempotency_key::IdempotencyKey;
+pub use payload_layout::{
+    ArchiveContainer, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout, PayloadShape,
+    Placement, RelativePath,
+};
 pub use sbom::{Ecosystem, PayloadAccess, Sbom, SbomComponent, SeekableRead};
 pub use task_tier::{queue_priority, scan_queue_priority, TaskTier};
 

@@ -6,8 +6,12 @@ use std::io::Read;
 use hort_domain::entities::artifact::Artifact;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::oci::{parse_oci_artifact_path, ManifestBlobRef, OciArtifactRole};
-use hort_domain::ports::format_handler::{CompositeFormat, FormatHandler, GroupMembership};
-use hort_domain::types::{ArtifactCoords, ArtifactKind};
+use hort_domain::ports::format_handler::{
+    CompositeFormat, FormatHandler, GroupMembership, PayloadMaterialisation,
+};
+use hort_domain::types::{
+    ArtifactCoords, ArtifactKind, EvidenceClass, EvidenceClasses, PayloadLayout, PayloadShape,
+};
 
 /// Upper bound on the manifest bytes [`OciFormatHandler::extract_oci_manifest_blob_refs`]
 /// reads from the caller's stream before parsing. Mirrors the write path's
@@ -86,6 +90,12 @@ impl FormatHandler for OciFormatHandler {
     /// gives are answered by the same implementation that gives the shapes
     /// they are answered for — see the [`CompositeFormat`] impl below.
     fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        Some(self)
+    }
+
+    /// `Some(self)` — a blob has a layout a content scanner reads; see the
+    /// [`PayloadMaterialisation`] impl below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
         Some(self)
     }
 
@@ -231,6 +241,44 @@ impl CompositeFormat for OciFormatHandler {
             | ArtifactKind::PyWheel
             | ArtifactKind::PySdist
             | ArtifactKind::Other => false,
+        }
+    }
+}
+
+/// How an OCI row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for OciFormatHandler {
+    /// - **A blob** is [`PayloadShape::Opaque`]: the row cannot say whether
+    ///   it is a `tar+gzip` layer, an uncompressed tar or a JSON config
+    ///   (see `scan_kind`), so the consumer recognises the container from
+    ///   the bytes. What a layer is read for is the installed package
+    ///   database of the root filesystem it is a step towards, so its
+    ///   evidence is [`EvidenceClass::Installed`]. Whether a tar blob is
+    ///   such a step at all is the role the manifests declare for it
+    ///   (ADR 0064 D6), which travels beside the layout rather than in it:
+    ///   it is a statement about other rows, not about this one's bytes.
+    /// - **A manifest** has no layout. It is the composition (ADR 0064 D4),
+    ///   materialised from its constituents' own descriptors rather than
+    ///   from the manifest's bytes — which carry no package content.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(&self, kind: ArtifactKind, _artifact: &Artifact) -> Option<PayloadLayout> {
+        match kind {
+            ArtifactKind::OciBlob => Some(PayloadLayout::new(
+                PayloadShape::Opaque,
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::OciManifest
+            | ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::Other => None,
         }
     }
 }
@@ -515,6 +563,35 @@ mod tests {
             h.scan_kind(&artifact_at("referrers/sha256:abc")),
             ArtifactKind::Other
         );
+    }
+
+    /// A blob is opaque — the bytes, not the row, say which container it is
+    /// — and read for the installed tree it is a step towards. A manifest
+    /// has none: it is the composition, assembled from its constituents.
+    #[test]
+    fn only_a_blob_has_a_layout_and_it_is_opaque() {
+        let h = handler();
+        let row = artifact_at("blobs/sha256:abc");
+        assert_eq!(
+            h.layout(ArtifactKind::OciBlob, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Opaque,
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(h.payload_materialisation().is_some());
+        for kind in [
+            ArtifactKind::OciManifest,
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(h.layout(kind, &row), None, "{kind}");
+        }
     }
 
     // -- composite_format ----------------------------------------------------

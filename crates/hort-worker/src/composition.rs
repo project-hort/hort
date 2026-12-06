@@ -438,7 +438,7 @@ pub async fn build_app_context(
             max_report_size: trivy_max_report_size,
             ..TrivyConfig::default()
         };
-        Arc::new(TrivyAdapter::new(trivy_cfg, storage.clone()))
+        trivy_adapter(trivy_cfg, storage.clone())
     };
     let osv: Arc<dyn ScannerPort> = {
         let osv_cfg = OsvScannerConfig {
@@ -1788,6 +1788,25 @@ pub async fn build_app_context(
 // Helpers
 // -----------------------------------------------------------------
 
+/// The Trivy adapter over `config` and `storage`, handed the compiled-in
+/// format handlers — the same set the scan path dispatches to (step 7) —
+/// because it reads which formats it covers off each handler's own
+/// materialisation declaration.
+///
+/// Pulled out of [`build_app_context`] so the wiring is unit-testable
+/// without Postgres: an adapter handed no handlers applies to no format,
+/// and every scan would then skip Trivy as an inert pairing.
+pub(crate) fn trivy_adapter(
+    config: TrivyConfig,
+    storage: Arc<dyn StoragePort>,
+) -> Arc<dyn ScannerPort> {
+    Arc::new(TrivyAdapter::new(
+        config,
+        storage,
+        compiled_in_format_handlers().values().map(AsRef::as_ref),
+    ))
+}
+
 /// Apply the load-bearing scanner `enabled` flags BEFORE the `--version`
 /// health probe.
 ///
@@ -2982,6 +3001,23 @@ BBBB
         let storage = build_storage(&cfg).expect("filesystem storage builds");
         // Cheap shape check — the trait object is constructed.
         let _: Arc<dyn StoragePort> = storage;
+    }
+
+    /// The worker's Trivy adapter covers exactly the formats whose
+    /// compiled-in handler declares a payload layout — and an adapter
+    /// wired without the handlers would cover none, which is what this
+    /// pins.
+    #[test]
+    fn the_trivy_adapter_covers_the_formats_the_handlers_declare_a_layout_for() {
+        let storage = build_storage(&StorageConfig::Filesystem {
+            root: PathBuf::from("/tmp/hort-test"),
+        })
+        .expect("filesystem storage builds");
+        let trivy = trivy_adapter(TrivyConfig::default(), storage);
+        for format in ["cargo", "maven", "npm", "oci", "pypi"] {
+            assert!(trivy.applies_to(format), "{format}");
+        }
+        assert!(!trivy.applies_to("generic"));
     }
 
     /// `MockScanner` — minimal `ScannerPort` carrying a name + a

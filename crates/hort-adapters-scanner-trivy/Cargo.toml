@@ -36,6 +36,14 @@ flate2     = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
+tracing-test = "0.2"
+# Test-only. The layouts this adapter executes are the format handlers'
+# declarations, so the tests that pin what each compiled-in format's rows
+# become — and the evidence tests that prove an analyzer claims them —
+# take those declarations from the registered handlers rather than
+# restating them. The production graph is unchanged: the adapter still
+# depends on `hort-domain` alone.
+hort-formats = { path = "../hort-formats", features = ["test-support"] }
 
 [features]
 # Optional: integration tests against a real `trivy` CLI on PATH.

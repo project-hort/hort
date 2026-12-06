@@ -13,18 +13,23 @@
 //! and it does not open archives. A directory holding one opaque blob
 //! therefore yields a report with no `Results` — which, read as a finding
 //! list, is an empty one, indistinguishable from a clean scan. So the
-//! adapter materialises **by artifact kind**: a Java archive keeps its
-//! extension, a POM becomes `pom.xml`, an npm tarball is planted under
+//! adapter materialises each row **as its format declares**
+//! ([`PayloadLayout`](hort_domain::types::PayloadLayout), carried on
+//! [`ScanTarget::layout`]): a Java archive keeps its extension, a POM
+//! becomes `pom.xml`, an npm tarball is planted under
 //! `node_modules/<name>/`, wheels and sdists and `.crate` files are
-//! extracted, an OCI layer becomes a root filesystem.
+//! extracted, an OCI layer becomes a root filesystem. The names and the
+//! placements are the formats'; the bytes, the bounds and the disk are
+//! this adapter's.
 //!
-//! The **subcommand** comes from the kind too, and for the same reason.
-//! Trivy's coverage matrix runs each analyzer under only some of its four
-//! targets: a post-build artifact (Java archive, wheel/egg,
-//! `package.json` under `node_modules`) is claimed by the Image and
-//! Rootfs targets, a pre-build declaration (`pom.xml`, lockfiles) by
-//! Filesystem and Repository. Pointing `trivy fs` at a JAR runs no
-//! analyzer at all. [`workspace`] holds the table and the reasoning.
+//! The **subcommand** is this adapter's fact, chosen from what the bytes
+//! are declared to be read *for*. Trivy's coverage matrix runs each
+//! analyzer under only some of its four targets: a post-build artifact
+//! (Java archive, wheel/egg, `package.json` under `node_modules`) is
+//! claimed by the Image and Rootfs targets, a pre-build declaration
+//! (`pom.xml`, lockfiles) by Filesystem and Repository. Pointing
+//! `trivy fs` at a JAR runs no analyzer at all. [`workspace`] holds the
+//! map and the reasoning.
 //!
 //! # "Nothing analysable" is not "clean"
 //!
@@ -35,7 +40,7 @@
 //!
 //! - **A verdict** — Trivy reported at least one analysed target. The
 //!   finding list, empty or not, is the verdict.
-//! - **Nothing to analyse** — no materialisation applies to this kind, the
+//! - **Nothing to analyse** — the format declares no layout for the row, the
 //!   payload's container could not be safely opened, a composed image
 //!   could not be assembled, or Trivy returned a
 //!   report with no `Results` at all. There is no verdict. An empty
@@ -60,7 +65,7 @@
 //! - [`purl`] — Trivy `Type` + `PkgName` + `InstalledVersion` → PURL (pure)
 //! - [`parse`] — Trivy JSON wire types + finding mapper (pure)
 //! - [`extract`] — bounded, path-safe archive extraction
-//! - [`workspace`] — materialisation by kind (adapter-internal I/O)
+//! - [`workspace`] — materialisation of a declared layout (adapter-internal I/O)
 //! - [`oci_layout`] — materialisation of a composed OCI image as an
 //!   image layout, under a whole-image budget (ADR 0064 D1)
 //! - this module — `TrivyAdapter` itself + the `ScannerPort` impl
@@ -74,12 +79,14 @@ mod purl;
 mod severity;
 mod workspace;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hort_domain::error::{DomainError, DomainResult};
+use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::scanner::{
     EvidenceBasis, NoAnalyzerCause, NotAnalysable, ScanAnalysis, ScanTarget, ScannerPort,
     SCAN_REPORT_TOO_LARGE_MARKER,
@@ -288,14 +295,45 @@ impl Default for TrivyConfig {
 pub struct TrivyAdapter {
     config: TrivyConfig,
     storage: Arc<dyn StoragePort>,
+    /// The format keys whose handler declares a payload materialisation —
+    /// the format half of [`ScannerPort::applies_to`], taken from the
+    /// handlers themselves at construction.
+    materialising_formats: BTreeSet<String>,
 }
 
 impl TrivyAdapter {
-    /// Construct the adapter from a [`TrivyConfig`] and a `StoragePort`
-    /// handle. The composition root wires `storage` to the same CAS
-    /// the server writes to so the worker reads identical bytes.
-    pub fn new(config: TrivyConfig, storage: Arc<dyn StoragePort>) -> Self {
-        Self { config, storage }
+    /// Construct the adapter from a [`TrivyConfig`], a `StoragePort`
+    /// handle and the format handlers whose rows it may be handed.
+    ///
+    /// The composition root wires `storage` to the same CAS the server
+    /// writes to so the worker reads identical bytes, and hands over its
+    /// handler registry so this adapter's coverage is read off each
+    /// format's own declaration
+    /// ([`FormatHandler::payload_materialisation`]) instead of a copy of
+    /// it kept here. A required argument rather than a setter: an adapter
+    /// constructed without it would cover no format at all, and every
+    /// construction site has to say which handlers it means.
+    ///
+    /// Each handler is recorded under its **own** key
+    /// ([`FormatHandler::format_key`]). A registry also holds a handler
+    /// under every alias it lists; those entries are the same handler
+    /// under a repository format this adapter is not asked about by that
+    /// name, and passing them is harmless.
+    pub fn new<'h>(
+        config: TrivyConfig,
+        storage: Arc<dyn StoragePort>,
+        handlers: impl IntoIterator<Item = &'h dyn FormatHandler>,
+    ) -> Self {
+        let materialising_formats = handlers
+            .into_iter()
+            .filter(|handler| handler.payload_materialisation().is_some())
+            .map(|handler| handler.format_key().to_owned())
+            .collect();
+        Self {
+            config,
+            storage,
+            materialising_formats,
+        }
     }
 
     /// Build the argv vector for `trivy <fs|rootfs|image> --format json …`.
@@ -549,14 +587,35 @@ impl ScannerPort for TrivyAdapter {
         "trivy"
     }
 
-    /// Trivy's half of the scanner capability map, answered from this
-    /// adapter's own materialisation truth: a format is analysable when
-    /// one of its artifact kinds has a materialisation plan *and* a
-    /// known-vulnerable fixture of that format has been shown to yield a
-    /// finding through it. [`workspace::format_is_analysable`] holds the
-    /// table and names the evidence test behind each cell.
+    /// Trivy's half of the scanner capability map: the join of the
+    /// format's declaration and this adapter's own reach.
+    ///
+    /// - **The format's half** — its handler declares a payload
+    ///   materialisation ([`FormatHandler::payload_materialisation`]), so
+    ///   at least one of its rows has a layout. Read off the handler
+    ///   rather than listed here: a list here was a second copy of every
+    ///   handler's classification, which only a test kept in step.
+    /// - **This adapter's half** — every evidence class has a target.
+    ///   Trivy maps each class to a subcommand and the map is total
+    ///   (`workspace::target_of`), so any class a layout declares is one
+    ///   this adapter has a subcommand for. A layout needing two targets
+    ///   at once is refused at scan time instead (see `workspace`); no
+    ///   compiled-in format declares one, and one that did would read as
+    ///   covered here while its rows failed closed — a hold, never a
+    ///   release.
+    ///
+    /// A "yes" further stands on evidence: a known-vulnerable fixture of
+    /// the format, materialised through its handler's own declaration,
+    /// yields a finding (`tests/materialisation_evidence.rs`, one case per
+    /// compiled-in format — and the place a contributed format's case
+    /// goes). Materialisation alone only proves bytes reach the scanner,
+    /// not that an analyzer claims them.
+    ///
+    /// Asked by the format string a repository is configured with, and
+    /// answered for each handler's own key only — an alias key is a
+    /// different string, and today's answer for it is no.
     fn applies_to(&self, format: &str) -> bool {
-        workspace::format_is_analysable(format)
+        self.materialising_formats.contains(format)
     }
 
     /// This adapter pulls the artifact's bytes out of `StoragePort`,
@@ -573,9 +632,9 @@ impl ScannerPort for TrivyAdapter {
         _sbom: Option<&'a Sbom>,
     ) -> BoxFuture<'a, DomainResult<ScanAnalysis>> {
         Box::pin(async move {
-            // 1. Materialise by kind into a TempDir. RAII drop on
-            //    success / error / panic removes the directory tree. A
-            //    kind with no materialisation, or a payload whose
+            // 1. Materialise the declared layout into a TempDir. RAII
+            //    drop on success / error / panic removes the directory
+            //    tree. A row with no layout, or a payload whose
             //    container cannot be safely opened, ends here with no
             //    verdict — never with an empty finding list.
             let (ws, mode) =
@@ -820,7 +879,10 @@ mod tests {
     use hort_domain::ports::scanner::{ComposedImage, ScanUnit};
     use hort_domain::ports::storage::{PutResult, StoragePort as P};
     use hort_domain::ports::BoxFuture as Bf;
-    use hort_domain::types::{ByteRange, ContentHash as Ch};
+    use hort_domain::types::{
+        ByteRange, ContentHash as Ch, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout,
+        PayloadShape,
+    };
     use tokio::io::AsyncRead;
 
     #[test]
@@ -1030,6 +1092,76 @@ mod tests {
         )
     }
 
+    /// The layouts the Maven and OCI handlers declare for the rows these
+    /// fixtures stand for, spelled out because a target borrows its
+    /// layout. `the_fixture_layouts_are_what_the_handlers_declare` keeps
+    /// them from drifting off the declarations production executes.
+    static JAR_LAYOUT: PayloadLayout = PayloadLayout::new(
+        PayloadShape::SingleFile {
+            leaf: PathSegment::literal("app-1.0.0.jar"),
+        },
+        EvidenceClasses::only(EvidenceClass::Installed),
+    );
+    static POM_LAYOUT: PayloadLayout = PayloadLayout::new(
+        PayloadShape::SingleFile {
+            leaf: PathSegment::literal("pom.xml"),
+        },
+        EvidenceClasses::only(EvidenceClass::Declaration),
+    );
+    static OCI_BLOB_LAYOUT: PayloadLayout = PayloadLayout::new(
+        PayloadShape::Opaque,
+        EvidenceClasses::only(EvidenceClass::Installed),
+    );
+
+    #[test]
+    fn the_fixture_layouts_are_what_the_handlers_declare() {
+        let jar = jar_coords();
+        let pom = pom_coords();
+        // The blob fixtures' path is not a digest the OCI handler parses;
+        // the blob layout reads nothing off the row, so a parseable one
+        // stands in for classification.
+        let blob_path = format!("blobs/sha256:{}", "a".repeat(64));
+        let handlers = hort_formats::compiled_in_format_handlers();
+        for (format, kind, name, version, path, fixture) in [
+            (
+                "maven",
+                hort_domain::types::ArtifactKind::MavenJar,
+                &jar.name,
+                &jar.version,
+                &jar.path,
+                &JAR_LAYOUT,
+            ),
+            (
+                "maven",
+                hort_domain::types::ArtifactKind::MavenPom,
+                &pom.name,
+                &pom.version,
+                &pom.path,
+                &POM_LAYOUT,
+            ),
+            (
+                "oci",
+                hort_domain::types::ArtifactKind::OciBlob,
+                &oci_blob_coords().name,
+                &None,
+                &blob_path,
+                &OCI_BLOB_LAYOUT,
+            ),
+        ] {
+            let handler = handlers.get(format).expect("compiled in");
+            let mut row = hort_formats::test_support::artifact_row_at(path);
+            row.name.clone_from(name);
+            row.version.clone_from(version);
+            assert_eq!(handler.scan_kind(&row), kind, "{path}");
+            assert_eq!(
+                hort_domain::ports::format_handler::payload_layout_of(handler.as_ref(), kind, &row)
+                    .as_ref(),
+                Some(fixture),
+                "{kind}"
+            );
+        }
+    }
+
     fn composite_target<'a>(
         coords: &'a hort_domain::types::ArtifactCoords,
         image: &'a ComposedImage,
@@ -1039,6 +1171,7 @@ mod tests {
             format: "oci",
             coords,
             kind: hort_domain::types::ArtifactKind::OciManifest,
+            layout: None,
             // A manifest is the composition, not a layer of one.
             layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
         }
@@ -1053,6 +1186,7 @@ mod tests {
             format: "maven",
             coords,
             kind: hort_domain::types::ArtifactKind::MavenJar,
+            layout: Some(&JAR_LAYOUT),
             layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
         }
     }
@@ -1066,6 +1200,7 @@ mod tests {
             format: "maven",
             coords,
             kind: hort_domain::types::ArtifactKind::MavenPom,
+            layout: Some(&POM_LAYOUT),
             layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
         }
     }
@@ -1093,6 +1228,7 @@ mod tests {
             format: "oci",
             coords,
             kind: hort_domain::types::ArtifactKind::OciBlob,
+            layout: Some(&OCI_BLOB_LAYOUT),
             // The layer fixtures stand in for a manifest declaring these
             // bytes among an image's layers — which is the only thing
             // that earns the rootfs materialisation (ADR 0064 D6).
@@ -1141,8 +1277,79 @@ mod tests {
         }
     }
 
+    /// The adapter as the worker builds it: over every compiled-in
+    /// handler.
+    fn trivy(config: TrivyConfig, storage: Arc<dyn P>) -> TrivyAdapter {
+        let handlers = hort_formats::compiled_in_format_handlers();
+        TrivyAdapter::new(config, storage, handlers.values().map(AsRef::as_ref))
+    }
+
     fn adapter() -> TrivyAdapter {
-        TrivyAdapter::new(cfg(), StubStorage::unused())
+        trivy(cfg(), StubStorage::unused())
+    }
+
+    // -- applies_to: the format's declaration, read off its handler -------
+
+    /// Pin the format set. A change here is a deliberate capability
+    /// change — a compiled-in handler gained or lost its declaration — and
+    /// the worker's parity guard makes the static record the apply path
+    /// reads move with it.
+    #[test]
+    fn applies_to_the_five_compiled_in_handler_keys() {
+        let a = adapter();
+        for format in ["oci", "maven", "pypi", "npm", "cargo"] {
+            assert!(a.applies_to(format), "{format} must be analysable");
+        }
+        // No compiled-in handler serves these, so nothing declares how
+        // their rows' bytes are laid out.
+        for format in ["conda", "generic", "nuget", "", "OCI"] {
+            assert!(!a.applies_to(format), "{format} has no declaration");
+        }
+    }
+
+    /// A handler is recorded under its own key only. The registry also
+    /// holds it under each alias, and the answer for an alias key stays
+    /// what it was: no.
+    #[test]
+    fn applies_to_answers_no_for_an_alias_key() {
+        let a = adapter();
+        for alias in ["gradle", "yarn", "pnpm", "poetry"] {
+            assert!(!a.applies_to(alias), "{alias}");
+        }
+    }
+
+    /// The answer is the handlers' and nothing else: no handlers, no
+    /// format; a handler without the capability, not its format.
+    #[test]
+    fn applies_to_follows_only_the_handlers_it_was_given() {
+        let none = TrivyAdapter::new(cfg(), StubStorage::unused(), std::iter::empty());
+        for format in ["oci", "maven", "pypi", "npm", "cargo"] {
+            assert!(!none.applies_to(format), "{format}");
+        }
+
+        struct Undeclared;
+        impl FormatHandler for Undeclared {
+            fn format_key(&self) -> &str {
+                "maven"
+            }
+            fn parse_download_path(
+                &self,
+                _path: &str,
+            ) -> DomainResult<hort_domain::types::ArtifactCoords> {
+                Err(DomainError::Validation("unused".into()))
+            }
+            fn normalize_name(&self, name: &str) -> String {
+                name.to_string()
+            }
+        }
+        // A working handler in every other respect — it names a format the
+        // compiled-in set covers and answers its required members — so the
+        // `false` below is the missing capability's and nothing else's.
+        assert_eq!(Undeclared.format_key(), "maven");
+        assert_eq!(Undeclared.normalize_name("g:a"), "g:a");
+        assert!(Undeclared.parse_download_path("g/a/1.0/a-1.0.jar").is_err());
+        let undeclared = TrivyAdapter::new(cfg(), StubStorage::unused(), [&Undeclared as _]);
+        assert!(!undeclared.applies_to("maven"));
     }
 
     #[test]
@@ -1187,7 +1394,7 @@ mod tests {
     fn scan_argv_omits_cache_dir_when_db_dir_unset() {
         let mut c = cfg();
         c.db_dir = None;
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
         let argv = a.scan_argv(ScanMode::Fs, "/tmp/scan");
         assert!(
             !argv.iter().any(|s| s == "--cache-dir"),
@@ -1212,7 +1419,7 @@ mod tests {
     fn scan_argv_omits_severity_filter_when_empty() {
         let mut c = cfg();
         c.severity_filter = Vec::new();
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
         let argv = a.scan_argv(ScanMode::Fs, "/tmp/scan");
         assert!(!argv.iter().any(|s| s == "--severity"), "argv: {argv:?}");
     }
@@ -1325,7 +1532,7 @@ mod tests {
         let mut c = cfg();
         c.subprocess_ca_bundle = Some(bundle_path.clone());
 
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
 
         // Spawn `sh -c 'echo ${SSL_CERT_FILE:-unset}'` through
         // apply_subprocess_ca to confirm the env-var lands on the
@@ -1352,7 +1559,7 @@ mod tests {
     /// don't set `HORT_EXTRA_CA_BUNDLE`.
     #[tokio::test]
     async fn apply_subprocess_ca_default_leaves_ssl_cert_file_untouched() {
-        let a = TrivyAdapter::new(cfg(), StubStorage::unused());
+        let a = trivy(cfg(), StubStorage::unused());
 
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "printf %s \"${SSL_CERT_FILE:-unset}\""])
@@ -1372,7 +1579,7 @@ mod tests {
 
     #[tokio::test]
     async fn scan_propagates_storage_get_failure() {
-        let a = TrivyAdapter::new(TrivyConfig::default(), Arc::new(StubStorage(Get::NotFound)));
+        let a = trivy(TrivyConfig::default(), Arc::new(StubStorage(Get::NotFound)));
         let h = sample_hash();
         let c = jar_coords();
         let r = a.scan(&jar_target(&h, &c), None).await;
@@ -1385,7 +1592,7 @@ mod tests {
             trivy_bin: PathBuf::from("/no/such/trivy/binary/exists/here"),
             ..TrivyConfig::default()
         };
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
         let r = a.health_check().await;
         match r {
             Err(DomainError::Invariant(msg)) => {
@@ -1463,7 +1670,7 @@ mod tests {
             max_report_size: 1024,
             ..TrivyConfig::default()
         };
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
         match a.run_scan(ScanMode::Fs, "/tmp/ignored").await {
             Err(DomainError::Invariant(msg)) => {
                 assert!(
@@ -1511,7 +1718,7 @@ mod tests {
             trivy_bin: script,
             ..TrivyConfig::default()
         };
-        let a = TrivyAdapter::new(c, StubStorage::bytes(payload));
+        let a = trivy(c, StubStorage::bytes(payload));
         a.scan(target, None).await
     }
 
@@ -1722,7 +1929,7 @@ mod tests {
             trivy_bin: PathBuf::from("/no/such/trivy/binary/exists/here"),
             ..TrivyConfig::default()
         };
-        let adapter = TrivyAdapter::new(
+        let adapter = trivy(
             c,
             Arc::new(StubStorage(Get::AllButAbsent(
                 b"constituent bytes".to_vec(),
@@ -1771,7 +1978,7 @@ mod tests {
             trivy_bin: PathBuf::from("/no/such/trivy/binary/exists/here"),
             ..TrivyConfig::default()
         };
-        let adapter = TrivyAdapter::new(
+        let adapter = trivy(
             c,
             Arc::new(StubStorage(Get::AllButBroken(
                 b"constituent bytes".to_vec(),
@@ -1830,16 +2037,16 @@ mod tests {
         }
     }
 
-    /// A kind with no materialisation never spawns the CLI at all — the
-    /// bogus binary path proves it, since reaching the invocation would
-    /// surface as a "not found" `Invariant`.
+    /// A row whose format declares no layout for it never spawns the CLI
+    /// at all — the bogus binary path proves it, since reaching the
+    /// invocation would surface as a "not found" `Invariant`.
     #[tokio::test]
-    async fn an_unclaimed_kind_abstains_without_invoking_the_cli() {
+    async fn a_row_without_a_layout_abstains_without_invoking_the_cli() {
         let c = TrivyConfig {
             trivy_bin: PathBuf::from("/no/such/trivy/binary/exists/here"),
             ..TrivyConfig::default()
         };
-        let a = TrivyAdapter::new(c, StubStorage::unused());
+        let a = trivy(c, StubStorage::unused());
         let h = sample_hash();
         let coords = jar_coords();
         let target = ScanTarget {
@@ -1847,6 +2054,7 @@ mod tests {
             format: "oci",
             coords: &coords,
             kind: hort_domain::types::ArtifactKind::OciManifest,
+            layout: None,
             layer_role: hort_domain::ports::scanner::LayerRole::Unknown,
         };
         let r = a.scan(&target, None).await.expect("no CLI, no error");
@@ -1864,7 +2072,7 @@ mod tests {
             trivy_bin: PathBuf::from("/no/such/trivy/binary/exists/here"),
             ..TrivyConfig::default()
         };
-        let a = TrivyAdapter::new(c, StubStorage::bytes(&[]));
+        let a = trivy(c, StubStorage::bytes(&[]));
         let h = sample_hash();
         let c = jar_coords();
         let r = a.scan(&jar_target(&h, &c), None).await;

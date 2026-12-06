@@ -17,13 +17,15 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     read_fetched_document, ChecksumSource, DependencySpec, DownloadLeg, DownloadMetadataRequest,
-    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, MetadataHost, PayloadSbom,
-    PayloadSbomExtraction, SbomResolution, UrlSchemeRule, VersionDiscovery, VersionOrdering,
+    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, MetadataHost,
+    PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction, SbomResolution, UrlSchemeRule,
+    VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
+    PayloadAccess, PayloadLayout, PayloadShape, Placement, Sbom, SbomComponent,
 };
 
 use crate::npm::NpmSemverOrdering;
@@ -539,6 +541,12 @@ impl FormatHandler for CargoFormatHandler {
         Some(self)
     }
 
+    /// `Some(self)` — the `.crate` file has a layout a content scanner
+    /// reads; see the [`PayloadMaterialisation`] impl below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+
     /// Extract a deterministic SBOM from the cargo metadata the handler
     /// captured at ingest. Pure function — does not read `payload`.
     ///
@@ -658,6 +666,47 @@ impl FormatHandler for CargoFormatHandler {
             subject: Some(subject),
             components,
         }))
+    }
+}
+
+/// How a cargo row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for CargoFormatHandler {
+    /// **The `.crate` file** is a gzip tar, unpacked as it is named — its
+    /// `<name>-<version>/` root kept, because nothing installs a crate
+    /// anywhere: cargo builds it from source. What a scanner reads out of
+    /// it is `Cargo.toml` and, for a binary crate, the maintainer's
+    /// `Cargo.lock` — the **declaration** of what a build resolves, not
+    /// an installed set — so its evidence is
+    /// [`EvidenceClass::Declaration`]. Anything else a cargo repository
+    /// stores is index or API metadata, which has no layout.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(
+        &self,
+        kind: ArtifactKind,
+        _artifact: &hort_domain::entities::artifact::Artifact,
+    ) -> Option<PayloadLayout> {
+        match kind {
+            ArtifactKind::CargoCrate => Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: Placement::AtRoot,
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration),
+            )),
+            ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
     }
 }
 
@@ -3793,6 +3842,36 @@ dependencies = [
                 ArtifactKind::Other,
                 "{path}"
             );
+        }
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    #[test]
+    fn a_crate_is_a_gzip_tree_at_the_root_read_as_a_declaration() {
+        let row = crate::test_support::artifact_row_at("crates/c/1.0.0/c-1.0.0.crate");
+        assert_eq!(
+            CargoFormatHandler.layout(ArtifactKind::CargoCrate, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: Placement::AtRoot,
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration)
+            ))
+        );
+        assert!(CargoFormatHandler.payload_materialisation().is_some());
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(CargoFormatHandler.layout(kind, &row), None, "{kind}");
         }
     }
 }

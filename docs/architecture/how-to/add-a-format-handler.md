@@ -764,6 +764,36 @@ assert pypi/cargo/npm inherit the `None`/`Ok(None)` defaults, and
 `maven_overrides_multifile_defaults_tests` asserts Maven overrides both. Adding a
 new multi-file format means adding it to the overrides guard.
 
+### Content scanning — the shape, and the `PayloadMaterialisation` trait
+
+| Method | Default | Override when |
+|---|---|---|
+| `scan_kind(&self, artifact) -> ArtifactKind` | `Other` | the format distinguishes its stored rows for scanning — a Maven path's extension, an OCI row's path prefix. The answer is the **shape key** the format's own capabilities below answer by; it carries no answer itself. A format that distinguishes none of its rows keeps `Other` and answers for it. |
+| `payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation>` | `None` | a content scanner can read the format's bytes. Return `Some(self)` after a separate `impl PayloadMaterialisation for …FormatHandler` block **beside the handler**. |
+
+`PayloadMaterialisation::layout(&self, kind, artifact) -> Option<PayloadLayout>`
+**declares** how a row's bytes are laid out for a scanner and what they are
+read for. It performs no I/O and names no destination path: the scanner
+adapter executes the declaration with its own bounded extraction.
+
+- **Shape** — `SingleFile { leaf }` (written unopened under one name),
+  `Tree { container: GzipTar | Zip, placement }` (unpacked, at the root or
+  under a directory with the archive's single root stripped), or `Opaque`
+  (the consumer recognises the container from the bytes). Names are
+  `PathSegment`s, which cannot hold a separator or a relative-path token.
+- **Evidence classes** — a set over `{ Declaration, Installed }`:
+  pre-build manifests and lockfiles, or post-build package metadata and
+  archives. Which scanner target reads each class is the **adapter's**
+  fact, never the format's.
+
+Match on `kind` with **no wildcard arm**: a layout answered `None` by
+default is a row no scanner reads, and the abstention that follows does not
+hold it. The capability also decides whether Trivy reports the format as
+analysable (`ScannerPort::applies_to`), so a "yes" needs evidence: add a
+known-vulnerable fixture of the format, materialised through your handler's
+declaration, to
+`crates/hort-adapters-scanner-trivy/tests/materialisation_evidence.rs`.
+
 ## Verification matrix: Case A, Case B, and the SHA-1 floor
 
 Upstream-checksum verification is a type-system invariant

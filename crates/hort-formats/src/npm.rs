@@ -4,12 +4,14 @@ use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     read_fetched_document, require_https_metadata_url, ChecksumSource, DependencySpec, DownloadLeg,
     DownloadMetadataRequest, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
-    MetadataHost, MetadataStrategy, MetadataUrlSubject, UrlSchemeRule, VersionDiscovery,
-    VersionOrdering,
+    MetadataHost, MetadataStrategy, MetadataUrlSubject, PayloadMaterialisation, UrlSchemeRule,
+    VersionDiscovery, VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
+    PathSegment, PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, Sbom,
+    SbomComponent,
 };
 
 use hort_domain::ports::upstream_proxy::MetadataProjector;
@@ -536,6 +538,12 @@ impl FormatHandler for NpmFormatHandler {
         false
     }
 
+    /// `Some(self)` — the package tarball has a layout a content scanner
+    /// reads; see the [`PayloadMaterialisation`] impl below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+
     /// Parse a tarball download path into coordinates.
     ///
     /// Accepts both shapes:
@@ -897,6 +905,76 @@ impl FormatHandler for NpmFormatHandler {
             components,
         }))
     }
+}
+
+/// The directory npm installs every package beneath, and the only one a
+/// content scanner's Node analyzer reads a `package.json` under
+/// (<https://trivy.dev/docs/latest/coverage/language/nodejs/>).
+const NODE_MODULES: PathSegment = PathSegment::literal("node_modules");
+
+/// The package directory used when a row's name yields no contained one.
+/// Keeps the package under [`NODE_MODULES`] — which is what decides whether
+/// an analyzer reads it at all — without inventing a name that could name a
+/// path.
+const FALLBACK_PACKAGE_DIR: PathSegment = PathSegment::literal("package");
+
+/// How an npm row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for NpmFormatHandler {
+    /// **The package tarball** is a gzip tar whose single `package/` root
+    /// npm strips on install, planting the contents at
+    /// `node_modules/<name>/` ([`installed_package_dir`]). Placed there,
+    /// it reads as the installed package it becomes — a `package.json`
+    /// anywhere else is not one a Node analyzer claims — so its evidence
+    /// is [`EvidenceClass::Installed`]. Anything else an npm repository
+    /// stores is a packument, which has no layout.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(
+        &self,
+        kind: ArtifactKind,
+        artifact: &hort_domain::entities::artifact::Artifact,
+    ) -> Option<PayloadLayout> {
+        match kind {
+            ArtifactKind::NpmTarball => Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: Placement::Under(installed_package_dir(&artifact.name)),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
+
+/// `node_modules/<name>` for a registry name — `node_modules/@scope/pkg`
+/// for a scoped one, the scope directory kept because npm keeps it — and
+/// `node_modules/package` for a name that is neither a contained name nor
+/// an `@scope/name` pair of them. The fallback keeps the package under
+/// `node_modules`, so an unusable name costs the package its own directory
+/// name and not its analysis.
+fn installed_package_dir(name: &str) -> RelativePath {
+    let package: Option<Vec<PathSegment>> = match name.split('/').collect::<Vec<_>>().as_slice() {
+        [name] => PathSegment::new(name).map(|name| vec![name]),
+        [scope, name] if scope.starts_with('@') => PathSegment::new(scope)
+            .zip(PathSegment::new(name))
+            .map(|(s, n)| vec![s, n]),
+        _ => None,
+    };
+    let mut segments = vec![NODE_MODULES];
+    segments.extend(package.unwrap_or_else(|| vec![FALLBACK_PACKAGE_DIR]));
+    RelativePath::new(segments).expect("node_modules is always the first segment")
 }
 
 /// npm's [`VersionDiscovery`] participation. `upstream_metadata_accept` is
@@ -4412,6 +4490,69 @@ mod tests {
                 ArtifactKind::Other,
                 "{path}"
             );
+        }
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    fn package_dir(name: &str) -> String {
+        installed_package_dir(name)
+            .segments()
+            .iter()
+            .map(PathSegment::as_str)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[test]
+    fn a_package_is_planted_where_npm_installs_it_and_nowhere_else() {
+        assert_eq!(package_dir("lodash"), "node_modules/lodash");
+        assert_eq!(package_dir("@types/node"), "node_modules/@types/node");
+        // A name that is not a registry name: the package still has to
+        // land under node_modules or no analyzer will look at it, so the
+        // prefix survives and only the package directory is replaced.
+        for unusable in [
+            "../../evil",
+            "scope/pkg",
+            "@scope/a/b",
+            "",
+            "..",
+            "@scope/..",
+        ] {
+            assert_eq!(
+                package_dir(unusable),
+                "node_modules/package",
+                "{unusable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tarball_is_a_gzip_tree_under_its_installed_directory_read_as_installed() {
+        let mut row = crate::test_support::artifact_row_at("lodash/-/lodash-4.17.21.tgz");
+        row.name = "lodash".to_string();
+        assert_eq!(
+            NpmFormatHandler.layout(ArtifactKind::NpmTarball, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: Placement::Under(installed_package_dir("lodash")),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(NpmFormatHandler.payload_materialisation().is_some());
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(NpmFormatHandler.layout(kind, &row), None, "{kind}");
         }
     }
 }
