@@ -129,8 +129,9 @@ rules (the operator-facing mechanics are in
   classification *is* the dependency-confusion security boundary (rule 2b), and
   copy-pasting it per format would let a single transcription slip silently re-open
   the confusion window for one format with nothing structural to catch it. A new
-  format joins by adding a shim + a `VIRTUAL_SERVE_SUPPORTED_FORMATS` entry — it
-  must NOT re-implement the classification.
+  format joins by adding a shim and naming the format in its serving crate's
+  `VIRTUAL_SERVE_FORMATS` declaration — it must NOT re-implement the
+  classification.
 - **Ownership-first on both paths — no owned-name leak to upstreams.** Index
   aggregation (`aggregate_virtual_index`) probes the non-proxy members first and
   **skips proxy fetches entirely when the name is owned** — mirroring the

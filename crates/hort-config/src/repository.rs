@@ -434,38 +434,6 @@ fn is_posix_env_var_name(s: &str) -> bool {
         .all(|&b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// Formats whose `type: virtual` **serve-time** member resolution has
-/// shipped. A `type: virtual` repo whose `format` is **not** in this set
-/// is rejected at gitops apply (see [`validate_repository`]).
-///
-/// This is the structural close for the ADR 0015 "apply-accepted,
-/// runtime-inert field" anti-pattern that `virtualMembers` was the
-/// canonical instance of: until a format's serve path consults the
-/// members, accepting + persisting the membership edges while serving
-/// nothing is exactly the inert-field violation. Rejecting at apply makes
-/// the operator surface honest until resolution lands.
-///
-/// **Grows per format as serve-time resolution ships** (ADR 0031). Phase 1
-/// added `Npm`, Phase 2 `Pypi`, Phase 3 `Cargo` — the three formats on the
-/// shared Source → Filter → Builder `VersionEntry` pipeline. The steady
-/// state rejects only the not-yet-specced formats (OCI/Maven/etc.), which is
-/// correct — not an inert field. A future format joins this list when its
-/// serve-time member resolution ships.
-///
-/// `pub` so later-phase serve code and tests can assert against the
-/// single source of truth rather than re-listing the supported formats.
-pub const VIRTUAL_SERVE_SUPPORTED_FORMATS: &[RepositoryFormat] = &[
-    RepositoryFormat::Npm,
-    RepositoryFormat::Pypi,
-    RepositoryFormat::Cargo,
-    // Maven + Gradle (one handler, `hort-http-maven`) ship virtual serve-time
-    // member resolution: A-level metadata merge via `aggregate_virtual_index`,
-    // V-level snapshot via the authoritative-member walk, and file download via
-    // `resolve_download` (ADR 0031).
-    RepositoryFormat::Maven,
-    RepositoryFormat::Gradle,
-];
-
 /// Per-spec validation: applies only to one envelope's content.
 ///
 /// Cross-spec rules (duplicate names, dangling members across files,
@@ -677,39 +645,16 @@ fn validate_virtual_members_entries(members: &[String], name: &str) -> Vec<Valid
     errors
 }
 
-/// `type=virtual` shape: serve-supported format, no `proxy:` block,
-/// non-empty `virtualMembers`, and per-entry validation.
-fn validate_virtual_type_shape(
-    env: &Envelope<RepositorySpec>,
-    format: &RepositoryFormat,
-    name: &str,
-) -> Vec<ValidationError> {
+/// `type=virtual` shape: no `proxy:` block, non-empty `virtualMembers`,
+/// and per-entry validation.
+///
+/// Whether the declared `format` is served virtually at all is not a
+/// per-envelope question: the serving crates declare it and the
+/// composition root supplies the set, so it is the apply-time linter's
+/// row ([`crate::desired::validate_virtual_repository_requires_virtual_serve`]).
+fn validate_virtual_type_shape(env: &Envelope<RepositorySpec>, name: &str) -> Vec<ValidationError> {
     let kind = Kind::ArtifactRepository;
     let mut errors = Vec::new();
-
-    // ADR 0015 / ADR 0031 inert-field stopgap: reject a `type: virtual` repo
-    // whose format has no serve-time member resolution yet.
-    // `VIRTUAL_SERVE_SUPPORTED_FORMATS` is the single source of truth
-    // (npm/pypi/cargo today); the set grows per format as resolution ships
-    // (see the const's doc + ADR 0031). Skip when the format itself is
-    // unknown — the `Other(_)` check already reported that and adding this
-    // on top is noise.
-    if !matches!(format, RepositoryFormat::Other(_))
-        && !VIRTUAL_SERVE_SUPPORTED_FORMATS.contains(format)
-    {
-        errors.push(ValidationError::Invalid {
-            kind,
-            name: name.to_string(),
-            detail: format!(
-                "type=virtual is not yet serve-supported for format \
-                 `{}` — virtualMembers would be accepted but never \
-                 served (ADR 0015 inert-field). Serve-time aggregation \
-                 ships per format (npm/pypi/cargo today); see ADR 0031 \
-                 and docs/architecture/how-to/declare-gitops-config.md",
-                env.spec.format
-            ),
-        });
-    }
 
     if env.spec.proxy.is_some() {
         errors.push(ValidationError::Invalid {
@@ -766,13 +711,12 @@ fn validate_hosted_or_staging_type_shape(
 /// the rules on top would produce noise.
 fn validate_type_shape(
     repo_type: RepositoryType,
-    format: &RepositoryFormat,
     env: &Envelope<RepositorySpec>,
     name: &str,
 ) -> Vec<ValidationError> {
     match repo_type {
         RepositoryType::Proxy => validate_proxy_type_shape(env, name),
-        RepositoryType::Virtual => validate_virtual_type_shape(env, format, name),
+        RepositoryType::Virtual => validate_virtual_type_shape(env, name),
         RepositoryType::Hosted | RepositoryType::Staging => {
             validate_hosted_or_staging_type_shape(env, repo_type, name)
         }
@@ -884,7 +828,7 @@ pub fn validate_repository(env: &Envelope<RepositorySpec>) -> Vec<ValidationErro
     ));
 
     if let Some(t) = repo_type {
-        errors.extend(validate_type_shape(t, &format, env, name));
+        errors.extend(validate_type_shape(t, env, name));
     }
 
     errors.extend(validate_quota_bytes_field(env.spec.quota_bytes, name));
@@ -1312,42 +1256,15 @@ spec:
             .any(|e| e.to_string().contains("must not declare virtualMembers")));
     }
 
+    /// The per-envelope shape check does not judge the format: whether a
+    /// `type: virtual` repository's format is served virtually is a fact the
+    /// serving crates declare and the composition root supplies, so it is
+    /// the apply-time linter's row, not this validator's. A virtual on a
+    /// format nothing serves virtually (`oci`) and one on an alias (`gradle`)
+    /// draw the same per-envelope verdict here: none, beyond the shape rules.
     #[test]
-    fn type_virtual_unsupported_format_is_validation_error() {
-        // ADR 0015 inert-field stopgap (spec §9 part A): a format absent from
-        // `VIRTUAL_SERVE_SUPPORTED_FORMATS` is rejected at apply rather than
-        // accepted with an inert `virtualMembers`. npm/pypi/cargo/maven/gradle
-        // are lifted; `oci` is a known, still-unsupported format — the correct
-        // steady state. The repo below is otherwise valid (members present, no
-        // dup, no self-reference), so the unsupported-format rejection is the
-        // operative error.
-        let yaml_doc = "apiVersion: project-hort.de/v1
-kind: ArtifactRepository
-metadata:
-  name: vroot
-spec:
-  name: vroot
-  format: oci
-  type: virtual
-  storage: { backend: filesystem, path: /x }
-  virtualMembers: [a, b]
-  isPublic: true
-  replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(errors
-            .iter()
-            .any(|e| e.to_string().contains("not yet serve-supported")));
-    }
-
-    #[test]
-    fn type_virtual_maven_is_serve_supported() {
-        // Maven (and Gradle, same handler) ship virtual serve-time member
-        // resolution (ADR 0031), so a valid `type: virtual` maven repo no
-        // longer trips the inert-field stopgap — `virtualMembers` is genuinely
-        // served (A-level merge + V-level authoritative + file download).
-        for format in ["maven", "gradle"] {
+    fn type_virtual_shape_does_not_judge_the_format() {
+        for format in ["oci", "gradle", "npm"] {
             let yaml_doc = format!(
                 "apiVersion: project-hort.de/v1
 kind: ArtifactRepository
@@ -1357,7 +1274,6 @@ spec:
   name: vroot
   format: {format}
   type: virtual
-  storage: {{ backend: filesystem, path: /x }}
   virtualMembers: [a, b]
   isPublic: true
   replicationPriority: immediate
@@ -1365,49 +1281,13 @@ spec:
             );
             let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
             let errors = validate_repository(&env);
-            assert!(
-                !errors
-                    .iter()
-                    .any(|e| e.to_string().contains("not yet serve-supported")),
-                "{format} virtual is serve-supported and must not trip the stopgap: {errors:?}"
-            );
+            assert!(errors.is_empty(), "{format}: {errors:?}");
         }
     }
 
+    /// An unknown format on a virtual is the format field's error alone.
     #[test]
-    fn type_virtual_npm_is_serve_supported() {
-        // Phase 1 lifted npm into `VIRTUAL_SERVE_SUPPORTED_FORMATS`, so a
-        // valid `type: virtual` npm repo no longer trips the inert-field
-        // stopgap — `virtualMembers` is now genuinely served (ADR 0031).
-        let yaml_doc = "apiVersion: project-hort.de/v1
-kind: ArtifactRepository
-metadata:
-  name: vroot
-spec:
-  name: vroot
-  format: npm
-  type: virtual
-  storage: { backend: filesystem, path: /x }
-  virtualMembers: [a, b]
-  isPublic: true
-  replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(
-            !errors
-                .iter()
-                .any(|e| e.to_string().contains("not yet serve-supported")),
-            "npm virtual is serve-supported and must not trip the stopgap: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn type_virtual_unknown_format_skips_serve_support_error() {
-        // The unsupported-format check is suppressed when the format itself is
-        // unknown (`Other(_)`) — that is reported by the format check, and
-        // stacking "not yet serve-supported" on top would be noise. Exercises
-        // the `!matches!(format, Other(_))` short-circuit (cond-false arm).
+    fn type_virtual_unknown_format_reports_only_the_format_error() {
         let yaml_doc = "apiVersion: project-hort.de/v1
 kind: ArtifactRepository
 metadata:
@@ -1416,18 +1296,22 @@ spec:
   name: vroot
   format: madeupformat
   type: virtual
-  storage: { backend: filesystem, path: /x }
   virtualMembers: [a, b]
   isPublic: true
   replicationPriority: immediate
 ";
         let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
         let errors = validate_repository(&env);
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            !errors
-                .iter()
-                .any(|e| e.to_string().contains("not yet serve-supported")),
-            "unknown format must not also raise the serve-support error"
+            matches!(
+                &errors[0],
+                ValidationError::UnknownEnumValue {
+                    field: "spec.format",
+                    ..
+                }
+            ),
+            "{errors:?}"
         );
     }
 

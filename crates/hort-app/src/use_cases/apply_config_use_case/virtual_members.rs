@@ -99,34 +99,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_rejects_virtual_repo_until_serve_supported() {
-        // ADR 0015 inert-field stopgap (spec §9 part A): applying a
-        // `type: virtual` repo fails pre-write validation when the format is
-        // absent from `VIRTUAL_SERVE_SUPPORTED_FORMATS`. npm/pypi/cargo/maven/
-        // gradle are lifted; `oci` is a known, still-unsupported format — the
-        // correct steady state — so this exercises the stopgap through the real
-        // apply path (`run_pre_write_validation` → `validate_against` → `validate`).
+    async fn apply_rejects_a_virtual_on_a_format_no_crate_serves_virtually() {
+        // ADR 0015 inert-field close: applying a `type: virtual` repo fails
+        // pre-write validation when no mounted inbound crate declares it
+        // serves the format virtually — its `virtualMembers` would be
+        // persisted and served by nothing. The harness holds the set the
+        // build's serving crates declare, in which `oci` is absent, so this
+        // exercises the rejection through the real apply path
+        // (`run_pre_write_validation` → the static validator's row 19).
+        //
+        // The member shares the virtual's format, so row 12 (member format)
+        // has nothing to say and row 19 is the row that refuses.
         let h = build_harness();
         let mut desired = DesiredState::default();
-        desired.repositories.push(repo_env("a", "hosted"));
+        let mut member = repo_env("a", "hosted");
+        member.spec.format = "oci".into();
+        desired.repositories.push(member);
         let mut vroot = virtual_env("vroot", &["a"]);
         vroot.spec.format = "oci".into();
         desired.repositories.push(vroot);
         let err = h.uc.apply(desired, env_oidc()).await.unwrap_err();
         assert!(
-            err.to_string().contains("not yet serve-supported"),
+            err.to_string()
+                .contains("type=virtual is not serve-supported for format `oci`"),
             "expected serve-support rejection, got: {err}"
+        );
+        assert!(
+            h.repos.find_by_key("vroot").await.is_err(),
+            "the rejection is pre-write: the virtual was never persisted"
         );
     }
 
     #[tokio::test]
     async fn apply_npm_virtual_passes_validation_and_reconciles_members() {
-        // npm/pypi/cargo/maven/gradle are lifted into
-        // `VIRTUAL_SERVE_SUPPORTED_FORMATS`, so a `type: virtual` npm repo
-        // passes apply validation and the member reconcile runs end-to-end
-        // through `apply()` (no longer orphaned by the stopgap). A
-        // still-unsupported format (e.g. oci) trips the stopgap — see
-        // `apply_rejects_virtual_repo_until_serve_supported`.
+        // A `type: virtual` npm repo passes apply validation — the npm
+        // crate declares it serves npm virtually — and the member reconcile
+        // runs end-to-end through `apply()`. A format no crate serves
+        // virtually (e.g. oci) is refused — see
+        // `apply_rejects_a_virtual_on_a_format_no_crate_serves_virtually`.
         let h = build_harness();
         let mut desired = DesiredState::default();
         desired.repositories.push(repo_env("a", "hosted"));
@@ -149,13 +159,62 @@ mod tests {
         );
     }
 
+    /// A `type: virtual` Gradle repository still applies. `gradle` resolves
+    /// the Maven handler, and the Maven crate serves a `gradle` repository
+    /// and declares the name — so the set the apply judges against carries
+    /// the alias, and the virtual and its member edge are reconciled. A set
+    /// keyed by protocol name would hold `maven` alone and refuse this
+    /// bundle, which the second half shows.
+    #[tokio::test]
+    async fn apply_gradle_virtual_passes_validation_and_reconciles_members() {
+        fn gradle_bundle() -> DesiredState {
+            let mut member = repo_env("gradle-hosted", "hosted");
+            member.spec.format = "gradle".into();
+            let mut vroot = virtual_env("gradle-all", &["gradle-hosted"]);
+            vroot.spec.format = "gradle".into();
+            DesiredState {
+                repositories: vec![member, vroot],
+                ..Default::default()
+            }
+        }
+
+        let h = build_harness();
+        h.uc.apply(gradle_bundle(), env_oidc()).await.unwrap();
+        let vroot = h.repos.find_by_key("gradle-all").await.unwrap();
+        let members: Vec<String> = h
+            .repos
+            .get_virtual_members(vroot.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(members, vec!["gradle-hosted".to_string()]);
+
+        let protocols_only = build_harness_with_virtual_serve(
+            ["cargo", "maven", "npm", "pypi"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        let err = protocols_only
+            .uc
+            .apply(gradle_bundle(), env_oidc())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("type=virtual is not serve-supported for format `gradle`"),
+            "{err}"
+        );
+    }
+
     // The three tests below drive `apply_virtual_members` **directly** — they
     // keep the order-aware reconcile and its edge cases (idempotent re-apply,
     // atomic replace on a list edit) covered without a full `apply()`
-    // round-trip. The end-to-end npm path is covered by
-    // `apply_npm_virtual_passes_validation_and_reconciles_members` above; the
-    // pypi/cargo formats are still stopgapped at validation, so the direct
-    // drive is the only way to exercise the reconcile for them until they lift.
+    // round-trip. The end-to-end npm and gradle paths are covered by
+    // `apply_npm_virtual_passes_validation_and_reconciles_members` and
+    // `apply_gradle_virtual_passes_validation_and_reconciles_members` above.
 
     /// Collect the ordered id lists of every `ReplaceMembers` call for `vroot`.
     fn replace_calls_for(h: &Harness, vroot_id: Uuid) -> Vec<Vec<Uuid>> {

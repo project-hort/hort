@@ -2990,6 +2990,40 @@ mod virtual_repo {
         );
     }
 
+    /// Every format this crate declares it serves virtually is served
+    /// through a virtual: the declaration is what gitops apply admits a
+    /// `type: virtual` repository against, so a format in it that the
+    /// crate did not serve would be accepted and answered 404. `gradle` is
+    /// the case no other test here reaches.
+    #[tokio::test]
+    async fn every_declared_virtual_format_is_served_through_a_virtual() {
+        assert_eq!(
+            VIRTUAL_SERVE_FORMATS,
+            [RepositoryFormat::Maven, RepositoryFormat::Gradle]
+        );
+        for format in VIRTUAL_SERVE_FORMATS {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let member = insert_repo(&mocks, "member", format.clone());
+            insert_file(
+                &mocks,
+                member.id,
+                "com.example:foo",
+                "1.0",
+                "com/example/foo/1.0/foo-1.0.jar",
+                b"JARBYTES",
+                QuarantineStatus::Released,
+            );
+            let mut virt = insert_virtual_repo(&mocks, "virt", &[&member]);
+            virt.format = format.clone();
+            mocks.repositories.insert(virt);
+            let router = router(ctx);
+
+            let (st, body) = get(&router, "/maven/virt/com/example/foo/1.0/foo-1.0.jar").await;
+            assert_eq!(st, StatusCode::OK, "{format}");
+            assert_eq!(body, b"JARBYTES", "{format}");
+        }
+    }
+
     /// A virtual file download routes through the owning member's full
     /// per-member serve path (CAS bytes returned).
     #[tokio::test]

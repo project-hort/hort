@@ -324,6 +324,24 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 pub(crate) const RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS: &str =
     "oci_repository_requires_scan_backends";
 
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// `type: virtual` repository declares a format no mounted inbound crate
+/// serves virtually. Its `virtualMembers` would be persisted as membership
+/// edges and served by nothing — the ADR 0015 inert-field block, of which
+/// `virtualMembers` was the canonical instance.
+///
+/// **Not retired by a future implementation**, like
+/// [`RULE_PREFETCH_TRIGGER_REQUIRES_VERSION_DISCOVERY`]: the row's answer
+/// is the set the serving crates declare, so a crate that starts serving a
+/// format virtually lifts the rejection for that format with no edit to the
+/// row. One increment per offending repository. Catalog entry update ships
+/// in the same change (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE: &str =
+    "virtual_repository_requires_virtual_serve";
+
 /// The snapshot-free apply-config lint rules.
 ///
 /// The discriminant is carried on every [`LintFinding`] so the apply
@@ -459,6 +477,17 @@ pub enum LinterRule {
     /// first row with findings, so a finding pushed at row 7c's position
     /// while the table entry sits last would make the two disagree.
     OciRepositoryRequiresScanBackends,
+    /// Row 19 — a `type: virtual` repository whose format is absent from
+    /// [`StaticConfigValidator::virtual_serve_capable_formats`], the formats
+    /// some mounted inbound crate declares it serves virtually. Reject +
+    /// metric. The set is a **required** [`StaticConfigValidator::new`]
+    /// parameter, so the row always runs wherever the validator does.
+    ///
+    /// Appended after row 18 for row 9's own reason: apply aborts on the
+    /// first row with error findings, so appending is the only placement
+    /// that leaves every existing config's reject message exactly as it
+    /// was.
+    VirtualRepositoryRequiresVirtualServe,
 }
 
 impl LinterRule {
@@ -507,6 +536,9 @@ impl LinterRule {
             Self::RepositoryQuotaBytesRetired => Some(RULE_REPOSITORY_QUOTA_BYTES_RETIRED),
             Self::OciRepositoryRequiresScanBackends => {
                 Some(RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS)
+            }
+            Self::VirtualRepositoryRequiresVirtualServe => {
+                Some(RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE)
             }
             Self::SaIssuerFk
             | Self::UnderConstrainedFederatedIdentities
@@ -672,6 +704,21 @@ pub struct StaticConfigValidator {
     /// passes the map joined from the build's compiled-in claims and
     /// handler registry.
     scan_coverage: Arc<ScanCoverage>,
+    /// Row 19 — the formats some mounted inbound HTTP crate declares it
+    /// serves as a `type: virtual` repository: the union of each serving
+    /// crate's own declaration, assembled by the composition root. A
+    /// virtual is served by the crate that serves its format, so the fact
+    /// is that crate's — not the format handler's, and not a list held
+    /// here.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 19 correctly. Empty would refuse every virtual
+    /// repository, and a format list written out here would be a second
+    /// statement of what the serving crates declare — the statement that,
+    /// keyed by protocol name, refuses a `gradle` virtual the Maven crate
+    /// serves. Production (`gitops_boot` / the offline `validate-config`
+    /// CLI) passes the union of the mounted crates' declarations.
+    virtual_serve_capable_formats: Arc<HashSet<String>>,
     /// Row 7b — the deployment's effective global storage backend kind.
     /// `None` ⇒ row 7b is skipped (the apply harness / a composition that
     /// did not opt in); the CLI always supplies `Some`.
@@ -712,6 +759,7 @@ impl StaticConfigValidator {
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
         scan_coverage: Arc<ScanCoverage>,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
         effective_storage_backend: Option<EffectiveStorageBackend>,
     ) -> Self {
         Self {
@@ -719,6 +767,7 @@ impl StaticConfigValidator {
             version_discovery_capable_formats,
             composite_capable_formats,
             scan_coverage,
+            virtual_serve_capable_formats,
             effective_storage_backend,
             grant_lint_base: None,
         }
@@ -995,6 +1044,22 @@ impl StaticConfigValidator {
                 &self.composite_capable_formats,
                 &mut report,
             );
+        }
+
+        // Row 19 — a `type: virtual` repository on a format no mounted
+        // inbound crate serves virtually: its `virtualMembers` would be
+        // persisted and served by nothing (ADR 0015). Appended after row 18
+        // for row 9's own reason — apply aborts on the first row with error
+        // findings, so appending is the only placement that leaves every
+        // existing config's reject message exactly as it was.
+        for err in hort_config::desired::validate_virtual_repository_requires_virtual_serve(
+            desired,
+            self.virtual_serve_capable_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::VirtualRepositoryRequiresVirtualServe,
+                err.to_string(),
+            ));
         }
 
         report
@@ -1797,6 +1862,26 @@ fn provenance_projection_for_lint(
     }
 }
 
+/// Test doubles for the validator's capability sets.
+#[cfg(test)]
+pub(crate) mod doubles {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    /// The formats a build mounting the cargo, Maven, npm and PyPI crates
+    /// serves virtually — the set `hort-server`'s composition derives from
+    /// those crates' declarations — so row 19 judges a test configuration as
+    /// it judges a deployment's.
+    pub(crate) fn served_virtually() -> Arc<HashSet<String>> {
+        Arc::new(
+            ["cargo", "gradle", "maven", "npm", "pypi"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1828,6 +1913,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             None,
         )
     }
@@ -2481,6 +2567,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2506,6 +2593,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2550,6 +2638,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             Some(EffectiveStorageBackend::S3),
         );
         let report = v.validate(&desired);
@@ -2878,6 +2967,7 @@ mod tests {
                 &[PAYLOAD, SUPPLIED_BOM],
                 &protocols_only,
             )),
+            doubles::served_virtually(),
             None,
         );
         for alias in ["gradle", "poetry", "yarn", "pnpm"] {
@@ -3095,6 +3185,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -3260,6 +3351,7 @@ mod tests {
             formats(&[]),
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             None,
         )
         .with_grant_lint_base(LintConfig::default())
@@ -3731,6 +3823,7 @@ mod tests {
             formats(&[]),
             formats(&[]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             None,
         )
         .validate(&desired);
@@ -3756,6 +3849,7 @@ mod tests {
             formats(&[]),
             formats(&["npm"]),
             crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
             None,
         )
         .validate(&desired);
@@ -3913,6 +4007,109 @@ mod tests {
         assert_eq!(
             LinterRule::OciRepositoryRequiresScanBackends.metric_rule(),
             Some("oci_repository_requires_scan_backends"),
+        );
+    }
+
+    // ---- row 19: type: virtual × the formats served virtually -----------
+
+    /// A `type: virtual` repository on `format` aggregating one member the
+    /// bundle does not declare — row 12's dangling-member skip keeps the
+    /// member out of every other row, so row 19 is the only one judging it.
+    fn virtual_env(name: &str, format: &str) -> Envelope<RepositorySpec> {
+        let mut env = repo_env(name, format);
+        env.spec.repo_type = "virtual".into();
+        env.spec.proxy = None;
+        env.spec.virtual_members = Some(vec!["member".into()]);
+        env
+    }
+
+    fn virtual_serve_findings(report: &StaticLintReport) -> Vec<&str> {
+        report
+            .errors
+            .iter()
+            .filter(|f| f.rule == LinterRule::VirtualRepositoryRequiresVirtualServe)
+            .map(|f| f.message.as_str())
+            .collect()
+    }
+
+    /// No inbound crate serves an `oci` virtual, so its `virtualMembers`
+    /// would be served by nothing. The finding renders the set it was
+    /// judged against, so the operator reads what the build serves.
+    #[test]
+    fn row19_rejects_a_virtual_on_a_format_no_crate_serves_virtually() {
+        let desired = DesiredState {
+            repositories: vec![virtual_env("all-oci", "oci")],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = virtual_serve_findings(&report);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`all-oci`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    /// A `gradle` virtual is served by the Maven crate, which declares the
+    /// name; a validator handed the protocol names alone refuses it. The
+    /// second half is what makes the first worth asserting.
+    #[test]
+    fn row19_accepts_a_gradle_virtual_the_maven_crate_serves() {
+        let desired = DesiredState {
+            repositories: vec![virtual_env("all-gradle", "gradle")],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        assert!(
+            virtual_serve_findings(&report).is_empty(),
+            "{:?}",
+            report.errors
+        );
+
+        let protocols_only = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            formats(&["cargo", "maven", "npm", "pypi"]),
+            None,
+        );
+        assert_eq!(
+            virtual_serve_findings(&protocols_only.validate(&desired)).len(),
+            1
+        );
+    }
+
+    /// Row 19 is appended: a bundle tripping row 18 AND row 19 still
+    /// rejects with row 18's message first.
+    #[test]
+    fn row19_is_appended_after_the_existing_rows() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("oci-proxy", "oci"), virtual_env("all-oci", "oci")],
+            scan_policies: vec![scan_policy_scoped("p-oci-waived", "oci-proxy", vec![])],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        assert_eq!(
+            report.errors.first().map(|f| f.rule),
+            Some(LinterRule::OciRepositoryRequiresScanBackends),
+            "row 18 must still be the first error — row 19 is appended last"
+        );
+        assert_eq!(
+            report.errors.last().map(|f| f.rule),
+            Some(LinterRule::VirtualRepositoryRequiresVirtualServe),
+        );
+    }
+
+    /// Row 19's metric key is the one the catalog and the apply's
+    /// emission site share.
+    #[test]
+    fn row19_emits_its_catalogued_linter_metric() {
+        assert_eq!(
+            LinterRule::VirtualRepositoryRequiresVirtualServe.metric_rule(),
+            Some("virtual_repository_requires_virtual_serve"),
         );
     }
 

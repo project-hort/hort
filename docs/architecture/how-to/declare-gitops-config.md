@@ -161,10 +161,15 @@ spec:
 
 **Serve-supported formats: `npm`, `pypi`, `cargo`, `maven`, `gradle`.** A
 `type: virtual` repo on any other format (`oci`, …) is **rejected at
-apply** — its `virtualMembers` would be accepted but never served (the
-ADR 0015 inert-field guard). The supported set is the single source of
-truth in `crates/hort-config/src/repository.rs`
-(`VIRTUAL_SERVE_SUPPORTED_FORMATS`).
+apply** (`virtual_repository_requires_virtual_serve`) — its
+`virtualMembers` would be accepted but never served (the ADR 0015
+inert-field guard). The supported set is whatever the inbound crates the
+binary mounts declare they serve virtually — each serving crate's
+`VIRTUAL_SERVE_FORMATS`, unioned in
+`crates/hort-server/src/format_capabilities.rs` — and the rejection
+message lists it, so the message, not this paragraph, is authoritative
+for the binary you run. `hort-server validate-config` catches the
+declaration offline.
 
 Members must reference other ArtifactRepository objects in the same
 `$HORT_CONFIG_DIR`. Mixing a managed virtual with `Local` (API-created)

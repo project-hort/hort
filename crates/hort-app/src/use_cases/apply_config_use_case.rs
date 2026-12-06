@@ -593,6 +593,16 @@ pub struct ApplyConfigUseCase {
     /// claims and handler registry
     /// ([`ScanCoverage::join`](crate::scanning::ScanCoverage::join)).
     scan_coverage: Arc<crate::scanning::ScanCoverage>,
+    /// Row 19 — the formats some mounted inbound HTTP crate declares it
+    /// serves as a `type: virtual` repository, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::version_discovery_capable_formats`]' reason: no default
+    /// answers row 19 correctly, and a set a composition root could forget
+    /// to supply would either refuse every virtual repository or accept
+    /// `virtualMembers` nothing serves. The composition root passes the
+    /// union of the mounted serving crates' own declarations.
+    virtual_serve_capable_formats: Arc<HashSet<String>>,
 }
 
 /// The retention-policy apply dependencies, installed as
@@ -808,6 +818,11 @@ const PRE_WRITE_REJECT_ROWS: &[(LinterRule, &str, RowAbort)] = &[
         "gitops apply: scanBackends linter rejected ScanPolicy envelope(s) (an empty scanBackends waives the composed-image assessment that is an OCI artifact's only verdict, and the waiver is itself the release authority)",
         RowAbort::EveryFinding,
     ),
+    (
+        LinterRule::VirtualRepositoryRequiresVirtualServe,
+        "gitops apply: type=virtual linter rejected ArtifactRepository envelope(s) (no inbound crate this build mounts serves the format virtually, so virtualMembers would be persisted and served by nothing)",
+        RowAbort::EveryFinding,
+    ),
 ];
 
 impl ApplyConfigUseCase {
@@ -832,6 +847,7 @@ impl ApplyConfigUseCase {
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
         scan_coverage: Arc<crate::scanning::ScanCoverage>,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
         retention: Option<RetentionApply>,
     ) -> Self {
         Self {
@@ -885,6 +901,7 @@ impl ApplyConfigUseCase {
             version_discovery_capable_formats,
             composite_capable_formats,
             scan_coverage,
+            virtual_serve_capable_formats,
         }
     }
 
@@ -1224,6 +1241,7 @@ impl ApplyConfigUseCase {
             self.version_discovery_capable_formats.clone(),
             self.composite_capable_formats.clone(),
             self.scan_coverage.clone(),
+            self.virtual_serve_capable_formats.clone(),
             self.effective_storage_backend,
         )
         .with_grant_lint_base(self.lint_config.clone());
@@ -3270,6 +3288,29 @@ mod tests {
     pub(in crate::use_cases::apply_config_use_case) fn build_harness_with_lint_config(
         lint: crate::lint::LintConfig,
     ) -> Harness {
+        build_harness_with(
+            lint,
+            crate::lint::static_validate::doubles::served_virtually(),
+        )
+    }
+
+    /// Harness whose row-19 set is `formats` rather than the build-shaped
+    /// one — for a test that shows what a different set of serving-crate
+    /// declarations would have decided. Permissive linter, like
+    /// [`build_harness`].
+    pub(in crate::use_cases::apply_config_use_case) fn build_harness_with_virtual_serve(
+        formats: HashSet<String>,
+    ) -> Harness {
+        build_harness_with(
+            crate::lint::LintConfig::permissive_for_tests(),
+            Arc::new(formats),
+        )
+    }
+
+    fn build_harness_with(
+        lint: crate::lint::LintConfig,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
+    ) -> Harness {
         let repos = Arc::new(MockRepositoryRepository::new());
         let claim_mappings = Arc::new(MockClaimMappingRepo::new());
         let grant_repo = Arc::new(MockPermissionGrantRepo::new());
@@ -3345,6 +3386,9 @@ mod tests {
             Arc::new(["oci".to_string()].into_iter().collect()),
             // A map shaped like the build's, so row 7c does too.
             crate::scanning::doubles::coverage(),
+            // The caller's row-19 set — the build-shaped one unless a test
+            // is showing what another set decides.
+            virtual_serve_capable_formats,
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -3449,6 +3493,9 @@ mod tests {
             Arc::new(["oci".to_string()].into_iter().collect()),
             // A map shaped like the build's, so row 7c does too.
             crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -6604,6 +6651,9 @@ mod tests {
             Arc::new(["oci".to_string()].into_iter().collect()),
             // A map shaped like the build's, so row 7c does too.
             crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -8187,6 +8237,22 @@ mod tests {
                 expect_rule: LinterRule::OciRepositoryRequiresScanBackends,
                 effective_backend: None,
             },
+            // Row 19 — a `type: virtual` repository on a format no mounted
+            // crate serves virtually. Its member is declared and shares its
+            // format, so row 0's dangling-member rule and row 12 stay quiet
+            // and row 19 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![repo_env_with_format("oci-member", "hosted", "oci"), {
+                        let mut v = repo_env_with_format("oci-virtual", "virtual", "oci");
+                        v.spec.virtual_members = Some(vec!["oci-member".into()]);
+                        v
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::VirtualRepositoryRequiresVirtualServe,
+                effective_backend: None,
+            },
         ];
 
         for case in cases {
@@ -8197,6 +8263,7 @@ mod tests {
                 Arc::new(HashSet::new()),
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 crate::scanning::doubles::coverage(),
+                crate::lint::static_validate::doubles::served_virtually(),
                 case.effective_backend,
             );
             let report = validator.validate(&case.desired);
@@ -8351,6 +8418,7 @@ mod tests {
                 Arc::new(HashSet::new()),
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 crate::scanning::doubles::coverage(),
+                crate::lint::static_validate::doubles::served_virtually(),
                 None,
             )
             .with_grant_lint_base(crate::lint::LintConfig::default());
@@ -8476,7 +8544,8 @@ mod tests {
                 | LinterRule::SaRotationTargetConflict
                 | LinterRule::ScanPolicyCompositeVerdictModeRetired
                 | LinterRule::RepositoryQuotaBytesRetired
-                | LinterRule::OciRepositoryRequiresScanBackends => Consumption::Table,
+                | LinterRule::OciRepositoryRequiresScanBackends
+                | LinterRule::VirtualRepositoryRequiresVirtualServe => Consumption::Table,
                 // Row 2 — its own abort immediately before row 4, so the
                 // cross-kind FK keeps its distinct log line and its
                 // `"; "`-joined envelope.
@@ -8514,6 +8583,7 @@ mod tests {
             LinterRule::RepositoryStoragePathDeprecated,
             LinterRule::RepositoryQuotaBytesRetired,
             LinterRule::OciRepositoryRequiresScanBackends,
+            LinterRule::VirtualRepositoryRequiresVirtualServe,
         ];
 
         let in_table: HashSet<LinterRule> =
@@ -8557,7 +8627,7 @@ mod tests {
             .count();
         assert_eq!(
             (table, dedicated, advisory),
-            (16, 1, 2),
+            (17, 1, 2),
             "the LinterRule bucket counts changed — a silent reclassification \
              (or a variant missing from ALL_RULES) is exactly what this guard \
              exists to catch"

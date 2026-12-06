@@ -428,6 +428,9 @@ mod tests {
             Arc::new(["oci".to_string()].into_iter().collect()),
             // A map shaped like the build's (same harness posture).
             crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the

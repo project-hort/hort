@@ -19,6 +19,12 @@
 //! [`scan_coverage`] is the scanner capability map row 7c reads: each
 //! compiled-in scanner backend's own claim ([`scan_backend_claims`])
 //! joined with the shapes each registered format can store.
+//!
+//! [`virtual_serve_capable_formats`] is the one fact here that is not the
+//! format handler's: which formats a `type: virtual` repository can be
+//! served for, row 19's answer. A virtual is served by the inbound HTTP
+//! crate that serves its format, so each serving crate declares it and
+//! this module only takes the union.
 
 use std::collections::HashSet;
 
@@ -67,6 +73,39 @@ pub fn composite_capable_formats() -> HashSet<String> {
         .collect()
 }
 
+/// The formats a `type: virtual` repository can be served for in this
+/// build: the union of what each inbound HTTP crate
+/// [`crate::http::build_router`] mounts declares it serves virtually —
+/// today `cargo`, `maven`, `gradle`, `npm` and `pypi`.
+///
+/// Read from the serving crates and not from the handler registry,
+/// because serving a virtual is not the format handler's capability: the
+/// member resolution runs in the inbound crate that serves the format, so
+/// a fact about it is that crate's to state. It is not a list here either
+/// — a crate that starts (or stops) serving a format virtually changes
+/// its own declaration and so row 19's verdict, with no edit here. Each
+/// crate states its own names, aliases included: the Maven crate serves a
+/// `gradle` repository and declares `gradle`, which a set derived from
+/// protocol names would leave out.
+///
+/// `hort-http-oci` is mounted and absent here because it serves no
+/// virtual repository. A crate mounted beside these four that serves
+/// virtuals and is left out of this union would have its virtuals refused
+/// at apply — a loud failure naming this set in the message, never a
+/// silent one.
+pub fn virtual_serve_capable_formats() -> HashSet<String> {
+    [
+        hort_http_cargo::VIRTUAL_SERVE_FORMATS,
+        hort_http_maven::VIRTUAL_SERVE_FORMATS,
+        hort_http_npm::VIRTUAL_SERVE_FORMATS,
+        hort_http_pypi::VIRTUAL_SERVE_FORMATS,
+    ]
+    .into_iter()
+    .flatten()
+    .map(ToString::to_string)
+    .collect()
+}
+
 /// Every scanner backend compiled into this build, as the claim its
 /// adapter returns — read from the leaf crate each adapter consumes, so
 /// the server states a backend's reach without linking the adapter.
@@ -100,20 +139,23 @@ pub fn scan_coverage() -> ScanCoverage {
 mod tests {
     use super::*;
 
-    /// Both sets name registry keys and nothing else. A set derived from
+    /// Every set names registry keys and nothing else. A set derived from
     /// a handler list written out beside the registry can hold a key the
     /// registry does not have — a repository format whose capability was
     /// decided by a list no composition root reads — and that is the
     /// failure this catches; the per-set assertions below say what each
-    /// one holds today.
+    /// one holds today. For the virtual-serve set it is a different
+    /// failure: a serving crate declaring a format no handler parses would
+    /// admit a virtual whose members' artifacts nothing can ingest.
     #[test]
-    fn both_capability_sets_name_registered_handlers() {
+    fn every_capability_set_names_registered_handlers() {
         let registered: HashSet<String> = hort_formats::compiled_in_format_handlers()
             .into_keys()
             .collect();
         for set in [
             version_discovery_capable_formats(),
             composite_capable_formats(),
+            virtual_serve_capable_formats(),
         ] {
             assert!(!set.is_empty());
             assert!(
@@ -199,6 +241,37 @@ mod tests {
         for format in ["conda", "generic", "bower"] {
             assert!(!map.any_covers(format), "{format}");
         }
+    }
+
+    /// Exactly what the four serving crates declare, and nothing the
+    /// handler registry would add: the `yarn`, `pnpm` and `poetry` names
+    /// the npm and PyPI handlers are registered under are not declared by
+    /// the npm and PyPI crates, so they are not served virtually.
+    #[test]
+    fn the_virtual_serve_set_is_what_the_serving_crates_declare() {
+        let set = virtual_serve_capable_formats();
+        let expected: HashSet<String> = ["cargo", "gradle", "maven", "npm", "pypi"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(set, expected);
+        assert!(!set.contains("oci"));
+    }
+
+    /// `gradle` is served virtually because the Maven crate declares it,
+    /// not because the Maven handler is registered under it — and a set
+    /// built from the serving crates' protocol names (each handler's
+    /// `format_key()`) would not hold it, which is the derivation this
+    /// test exists to tell apart.
+    #[test]
+    fn gradle_is_virtual_capable_because_the_maven_crate_serves_it() {
+        assert!(virtual_serve_capable_formats().contains("gradle"));
+        let registry = hort_formats::compiled_in_format_handlers();
+        let protocol_names: HashSet<String> = virtual_serve_capable_formats()
+            .iter()
+            .map(|key| registry[key].format_key().to_string())
+            .collect();
+        assert!(!protocol_names.contains("gradle"), "{protocol_names:?}");
     }
 
     #[test]

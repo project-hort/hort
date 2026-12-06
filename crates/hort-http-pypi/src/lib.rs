@@ -82,6 +82,19 @@ use hort_http_core::middleware::auth::AuthenticatedPrincipal;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Pypi;
 
+/// The repository formats this crate declares it serves as a
+/// `type: virtual` repository — the fact gitops apply checks a virtual's
+/// `format` against, through the union the composition root assembles
+/// from every mounted serving crate.
+///
+/// `pypi`, the format whose upstream-proxy instance this crate reads
+/// (`UPSTREAM_PROXY_FORMAT`): its file download, PEP 658 metadata and
+/// simple-index handlers branch on `RepositoryType::Virtual` into member
+/// resolution (`serve_virtual_pypi_file`, and `VirtualPypiSource` for the
+/// simple index; ADR 0031). This crate states no other format as its own,
+/// so it declares no other.
+pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
+
 /// Build the PyPI route tree with the default publish body limit.
 /// Mount under `/pypi` in the top-level router.
 ///
@@ -2686,6 +2699,37 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
             assert_eq!(&body[..], b"from-a");
+        }
+
+        /// Every format this crate declares it serves virtually is served
+        /// through a virtual: the declaration is what gitops apply admits a
+        /// `type: virtual` repository against, so a format in it that this
+        /// crate did not serve would be accepted and never served.
+        #[tokio::test]
+        async fn every_declared_virtual_format_is_served_through_a_virtual() {
+            assert_eq!(VIRTUAL_SERVE_FORMATS, [RepositoryFormat::Pypi]);
+            for format in VIRTUAL_SERVE_FORMATS {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let mut a = hosted_member_with_file(
+                    &mocks,
+                    "member",
+                    "req",
+                    "1.0.0",
+                    "req-1.0.0.tar.gz",
+                    b"from-a",
+                    QuarantineStatus::Released,
+                );
+                a.format = format.clone();
+                mocks.repositories.insert(a.clone());
+                let mut virt = virtual_member_repo(&mocks, "virt", &[&a]);
+                virt.format = format.clone();
+                mocks.repositories.insert(virt);
+
+                let res = get_download(ctx, "/pypi/virt/simple/req/req-1.0.0.tar.gz").await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(&body[..], b"from-a", "{format}");
+            }
         }
 
         #[tokio::test]

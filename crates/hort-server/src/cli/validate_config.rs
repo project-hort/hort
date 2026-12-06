@@ -440,8 +440,9 @@ fn validate_tree(
 /// The row-6b VersionDiscovery-capable format set, the row-18 composing
 /// format set and the row-7c scanner capability map are derived from the
 /// same compiled-in handler registry — and, for row 7c, the same
-/// compiled-in scanner claims — `gitops_boot.rs` uses (see
-/// `crate::format_capabilities`), so none of the three rows can drift
+/// compiled-in scanner claims — `gitops_boot.rs` uses, and the row-19
+/// virtual-serve set from the same serving crates' declarations (see
+/// `crate::format_capabilities`), so none of the four rows can drift
 /// either.
 /// The grant-lint base is the secure `LintConfig::default()` (the offline
 /// CLI has no composition-level operator override; the desired-side
@@ -458,6 +459,7 @@ fn static_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
         Arc::new(crate::format_capabilities::version_discovery_capable_formats()),
         Arc::new(crate::format_capabilities::composite_capable_formats()),
         Arc::new(crate::format_capabilities::scan_coverage()),
+        Arc::new(crate::format_capabilities::virtual_serve_capable_formats()),
         Some(backend),
     )
     .with_grant_lint_base(LintConfig::default())
@@ -1101,6 +1103,74 @@ spec:
         );
         let code = validate_tree(dir.path(), EffectiveStorageBackend::Filesystem, None, false);
         assert_eq!(code_str(code), success());
+    }
+
+    /// The row-12 fixture pair, both on `format`: a virtual aggregating a
+    /// hosted member of its own format, so rows 0 and 12 have nothing to
+    /// say and row 19 is the only row that can.
+    fn same_format_virtual_tree(format: &str) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "repositories/v.yaml",
+            &NPM_VIRTUAL_OVER_PY_LIB
+                .replace("py-lib", "member")
+                .replace("format: npm", &format!("format: {format}")),
+        );
+        write(
+            dir.path(),
+            "repositories/m.yaml",
+            &PYPI_HOSTED_PY_LIB
+                .replace("py-lib", "member")
+                .replace("format: pypi", &format!("format: {format}")),
+        );
+        dir
+    }
+
+    /// Row 19 — a `type: virtual` Gradle repository still validates
+    /// clean, through the validator this command builds from the
+    /// composition root's own set. `gradle` resolves Maven's handler; a
+    /// set keyed by protocol name would hold `maven` and refuse this tree.
+    #[test]
+    fn validate_tree_row_19_gradle_virtual_is_success() {
+        let dir = same_format_virtual_tree("gradle");
+        let code = validate_tree(dir.path(), EffectiveStorageBackend::Filesystem, None, false);
+        assert_eq!(code_str(code), success());
+    }
+
+    /// Row 19 — a `type: virtual` repository on a format no mounted crate
+    /// serves virtually → exit 1, attributed to row 19, with the message
+    /// naming what this build does serve.
+    #[test]
+    fn validate_tree_row_19_oci_virtual_is_exit_1_and_names_the_served_set() {
+        let dir = same_format_virtual_tree("oci");
+        let code = validate_tree(dir.path(), EffectiveStorageBackend::Filesystem, None, false);
+        assert_eq!(code_str(code), exit(1));
+
+        let files = vec![
+            (
+                PathBuf::from("v.yaml"),
+                fs::read(dir.path().join("repositories/v.yaml")).unwrap(),
+            ),
+            (
+                PathBuf::from("m.yaml"),
+                fs::read(dir.path().join("repositories/m.yaml")).unwrap(),
+            ),
+        ];
+        let desired = DesiredState::parse_files(files).unwrap();
+        let report = static_validator(EffectiveStorageBackend::Filesystem).validate(&desired);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(
+            report.errors[0].rule,
+            hort_app::lint::LinterRule::VirtualRepositoryRequiresVirtualServe
+        );
+        assert!(
+            report.errors[0]
+                .message
+                .contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
+            "{}",
+            report.errors[0].message
+        );
     }
 
     /// Row 13 — a `ScanPolicy` declaring a `maxArtifactAge` the age
