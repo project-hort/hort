@@ -1,0 +1,173 @@
+# 509 — Five ADR sentences awaiting the maintainer's yes/no
+
+**Issue:** #469 (and #471 for item 5's neighbour)
+**Status:** drafted in full, so each decision is a yes/no rather than a drafting
+task. They land as one commit when cleared.
+
+**Why this file exists.** These were staged in `docs/plans/469-format-contract.md`
+on the long-lived #469 feature branch. That branch is no longer the working base
+(see `backlog/508`'s note: it accumulated a parallel history of changes develop
+already carries squashed, so merging develop in conflicts on every commonly
+touched file). A decision queue on an abandoned branch rots silently, so it moves
+here, where it reaches develop.
+
+**The rule they all respect:** a unit corrects a shipped-state sentence it
+falsifies at the code, in the same commit, with old and new quoted. An ADR's
+**decision, rationale or judgement** is a conversation instead. Five units
+reported these and correctly left them.
+
+
+**1. ADR 0069, the "three definitions" paragraph — tense it, do not delete it.**
+
+This one is a special case worth naming: the paragraph is the ADR's **evidence**,
+not a description of today's tree. It is what justified the decision. Deleting
+it because the tree moved would remove the reason the decision exists, which is
+why "correct a falsified shipped-state sentence" does **not** straightforwardly
+apply. The minimal honest change is to tense it:
+
+- old: *"The scanner capability map — 'can backend B produce a verdict for
+  format F' — **has three definitions**: two maintained lists in `hort-app` …"*
+- new: *"The scanner capability map — 'can backend B produce a verdict for
+  format F' — **had three definitions when this decision was taken**: two
+  maintained lists in `hort-app` …"*, with one closing clause: *"All three are
+  now one derivation; the lists were deleted and the map is joined from each
+  backend's own claim."*
+
+Nothing is removed. The measurement that justified the decision stays readable
+as a measurement of its day.
+
+**2. ADR 0069, the Consequences bullet — the principle holds, the prediction was
+wrong, and what happened is a stronger statement of it.**
+
+- old: *"**A parity guard between two copies of one statement becomes a finding
+  rather than a practice.** The scanner capability map's guard **is the first to
+  go, and its deletion is the unit's evidence** that the fact has one home."*
+- new: the same first sentence, then: *"The scanner capability map's guard was
+  **kept and re-aimed**: with the copies gone it is no longer a parity guard at
+  all, but an assertion of the derivation against reality — each backend's claim
+  against its adapter's own answer, each handler's declared row range against
+  the shapes its rows actually have, and the full backend × row cell table. A
+  parity guard ends by **ceasing to be one**, which is the evidence the fact has
+  one home; deleting the file would have thrown away the measurement."*
+
+This is the correction I owe rather than a unit: my keep-the-guard decision
+contradicted the ADR's predicted *evidence*, not its decision.
+
+**3. ADR 0032, the open-integrity judgement sentence — re-aim it and keep the
+item open, with its discharge condition named.**
+
+- old: *"That asymmetry — **one format's dispatch arm shaped differently from its
+  three siblings** — is exactly what the hard-block exists to prevent, and it is
+  live in the tree today. It is tracked as an open item."*
+- new: *"That asymmetry has **inverted** and is still live. There is no longer a
+  Maven-shaped arm; instead three protocol-named arms (npm, PyPI, cargo) sit
+  beside one format-parametric branch every other participant takes. The rule
+  behind them is a **property** — does the serve path cache a typed projection
+  of the version document? — but the code still spells it as a match on three
+  protocol names, and that gap is what keeps the item open. It discharges when
+  the cache choice is read from a declared property rather than a protocol
+  match, not when the count of odd arms changes."*
+
+**My verdict on the question Item 7 left me: the item is not discharged.** The
+hard-block exists to stop a format being special-cased in dispatch, and three
+protocols are still named in a match. That the rule behind the match is a
+property is what makes it tolerable, not what makes it absent — and Item 7's own
+doc states the rule, so the next reader has the property and the match side by
+side. The discharge condition above is the honest one.
+
+**Two non-ADR items in the same queue**, for the same yes/no:
+
+- **Recording `FormatHandler::native_version_listing` in the contract.** Its
+  home is ADR 0069 (D2 is the decision it instantiates), not ADR 0005, whose
+  realisation notes inventory the capability groups' members rather than every
+  `FormatHandler` member. Proposal: one line in 0069's applications list.
+- **The backend set stated three times** — `KNOWN_SCAN_BACKENDS` in `hort-app`
+  plus a `scan_backend_claims()` in each composition root, held equal by tests.
+  One home needs a crate both roots link that may depend on the **unpublished**
+  leaf claim crates, which published `hort-app` cannot be. Proposal: an
+  unpublished aggregator crate — but a new crate is a structural decision, so it
+  waits for the word.
+
+#### Item 10 landed, and it refused to let my answer stand as written
+
+**Landed 2026-12-06**, one commit. `MetadataUrlSubject` is a newtype over
+`&'static str` with a **private** field and a `const fn new`, each format's
+clause is a `pub const` in its own `hort-formats` module, and
+`require_https_metadata_url` is untouched as the single definition of the
+verdict. The two clause strings are byte-identical — proved three ways,
+including SHA-256 of five refusals rendered through production code before and
+after.
+
+**My answer to the enum's objection was not true of the type, and the unit said
+so.** My directive wrote that a clause "defined exactly once … so no site spells
+it and no site may vary it". That is not a property of a `pub const`: nothing
+stops a site writing `MetadataUrlSubject::new("…")` inline or naming another
+format's constant. The enum's closedness was a **compile-time** guarantee and a
+newtype cannot carry it. **The backlog's own starter prompt said exactly this**
+("weaker than it looks … a review rule plus the guard's call-site census") — so
+the design doc was right and my directive weakened it.
+
+The unit made the sentence true where it can be held: in
+`https_rule_is_single_sourced`, which gains a **per-call subject pin**, a
+**leg-declaration pin**, an `EXPECTED_SUBJECTS` corpus pinning each constant's
+single literal, and a permanent in-memory mutation self-test
+(`every_check_fails_on_the_regression_it_exists_for`) so the mutation evidence
+lives in the tree rather than in a report. Still no allow-list. Ten on-disk
+mutations were run and each failed on the check that exists for it, with two
+deliberate controls staying green — a path-qualified **own** constant at a call
+site and in a leg declaration, added after a mutation exposed that the first
+version would have flagged them as violations.
+
+**Three further corrections it measured:**
+
+- **The enum doc's own premise was false.** It claimed the wording is part of
+  what "the wire mapping … read[s]". Neither 502 mapping reads it: npm's
+  `TarballUrlInvalid` and PyPI's `ParseError` both answer a fixed body with a
+  fixed `X-Hort-Reason`. The clause reaches `Display`, npm's `cause` field and
+  the `warn!` lines only. §7.3 had this right.
+- **The old guard did not check what it claimed.** "Every call site takes its
+  subject from the format" was implemented as "the file names some variant
+  somewhere", so an npm file passing `PypiFileUrl` would have passed. No such
+  site existed, so it was not a live defect — but the check was vacuous in the
+  one dimension it named.
+- **The starter prompt's stop condition was the wrong test.** It said the item
+  cannot land unless Item 6's member hands `hort-app` a validated URL. For PyPI
+  it does not — `download_legs` returns `urls[].url` unvalidated and `hort-app`
+  validates at the forwarding site. The item lands anyway, because what it needs
+  is that `hort-app` name no **format's clause**, which forwarding the declared
+  subject achieves. A literal reading would have stopped the unit for nothing.
+
+---
+
+**5. ADR 0031 — two sentences that were already false, and that Item 5 did not
+falsify.** Reported by Item 5's unit, which correctly did not edit them: they
+describe the **reach** of the decision, not a mechanism.
+
+- Status, lines 3–5: *"OCI/Maven and other formats remain apply-rejected."*
+- Consequences, lines 116–118: *"OCI/Maven and other formats remain rejected at
+  apply until separately specced."*
+
+Maven and Gradle virtuals were lifted **before** Item 5, so both sentences have
+misdescribed shipped behaviour since then. Item 5 only changed *where* the set
+comes from.
+
+The unit's proposed wording, which I endorse: *"OCI and every format no serving
+crate declares in `VIRTUAL_SERVE_FORMATS` remain apply-rejected."* It states the
+reach as a derivation rather than a list, so it cannot go stale the same way
+again.
+
+Two neighbouring sentences are **still true in substance** and need no edit —
+line 7 and rule 7 (lines 104–107) describe an apply-time linter whose supported
+set grows per format. They now describe a permanent derived row rather than a
+Phase-0 stopgap, so whether to restate them is a style call, not a correction.
+
+---
+
+## One residual this queue does not cover
+
+`docs/plans/469-format-contract.md` itself never merges, and the architect-skill
+workflow (D7) requires its durable decisions distilled into ADRs and Diátaxis
+pages before the initiative closes. With the feature branch abandoned, nothing
+pushes that along any more: **it has to be scheduled, not assumed.** The
+distillation is a larger piece of work than this queue and belongs in its own
+item.
