@@ -12,6 +12,10 @@ workspace = true
 
 [dependencies]
 hort-domain = { workspace = true }
+# The adapter's claim about which rows it verdicts, and the evidence-class
+# to target map its plans use, stated once in the leaf this adapter
+# consumes.
+hort-scanner-claim-trivy = { workspace = true }
 
 tokio      = { workspace = true, features = ["process", "io-util", "fs", "macros", "rt-multi-thread"] }
 futures    = { workspace = true }

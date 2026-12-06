@@ -137,7 +137,7 @@ use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::types::{
     severity_summary_from_findings, ArtifactCoords, ArtifactKind, CompositionRole, ContentHash,
-    Finding, Sbom,
+    Finding, RowShape, Sbom,
 };
 
 use crate::error::AppError;
@@ -1098,17 +1098,18 @@ impl CompositeScan<'_> {
             let Some(scanner) = self.scanners.get(backend) else {
                 continue;
             };
-            if !scanner.applies_to(self.format) {
-                continue;
-            }
-            // A backend whose evidence is the supplied BOM would be
+            // One question, asked by role: does this backend produce a
+            // verdict for the composition? The backend answers it for
+            // itself. A backend that materialises payloads answers by
+            // whether it can assess an assembled composition; one whose
+            // evidence is the supplied BOM answers no, because it would be
             // handed the very BOM it was already handed for the manifest
-            // row, so pointing it at the composition asks it the same
-            // question twice and spends a second invocation on an answer
-            // that cannot differ. Derived from the backend's own stated
-            // evidence rather than from a list of backend names, which is
-            // what keeps it right when a backend is added.
-            if scanner.evidence_basis() != EvidenceBasis::MaterialisedPayload {
+            // row and would spend a second invocation on an answer that
+            // cannot differ. No row layout enters the question: what is
+            // assessed here is the assembled composition, never the
+            // manifest row's own bytes, so the composition is reached by
+            // role before and independently of any layout a format ships.
+            if !scanner.produces_verdict_for(&RowShape::new(self.role, None)) {
                 continue;
             }
 
@@ -1754,8 +1755,13 @@ mod tests {
         fn name(&self) -> &str {
             &self.name_
         }
-        fn applies_to(&self, format: &str) -> bool {
-            format == "oci"
+        /// The real adapters' answers for the composition: a backend that
+        /// materialises payloads assesses it, a BOM-driven one does not.
+        fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+            match self.evidence {
+                EvidenceBasis::MaterialisedPayload => true,
+                EvidenceBasis::SuppliedSbom => shape.role != CompositionRole::Composition,
+            }
         }
         fn evidence_basis(&self) -> EvidenceBasis {
             self.evidence
@@ -3085,10 +3091,10 @@ mod tests {
         assert!(scanner.seen().is_empty());
     }
 
-    /// Three reasons a configured backend is skipped, and all three are
-    /// decided before an invocation is spent: it is not registered, it
-    /// does not cover the format, or its evidence is the supplied BOM —
-    /// which the composition does not change.
+    /// Two reasons a configured backend is skipped, both decided before an
+    /// invocation is spent: it is not registered, or it produces no
+    /// verdict for the composition — a backend whose evidence is the
+    /// supplied BOM says so, and the composition does not change its BOM.
     #[tokio::test]
     async fn the_shadow_run_skips_backends_the_composition_cannot_inform() {
         let img = TwoLayerImage::new();
@@ -3117,8 +3123,11 @@ mod tests {
         );
         assert_eq!(payload_backend.seen().len(), 1);
 
-        // And a backend that does not cover the format is not invoked
-        // either: `RecordingScanner::applies_to` answers only for `oci`.
+        // And the question is asked by role, never by the format string:
+        // whether this path applies at all was `role`'s question, answered
+        // by the format's own composite capability, so a backend that
+        // produces a verdict for the composition assesses it under any
+        // format key the row carries.
         let other_format = RecordingScanner::new("trivy", Ok(ScanAnalysis::clean()));
         shadow(
             &storage,
@@ -3132,7 +3141,7 @@ mod tests {
             &Fixture::new(),
         )
         .await;
-        assert!(other_format.seen().is_empty());
+        assert_eq!(other_format.seen().len(), 1);
     }
 
     // -- acquisition, through the shadow ---------------------------------

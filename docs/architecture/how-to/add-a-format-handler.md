@@ -788,8 +788,9 @@ adapter executes the declaration with its own bounded extraction.
 
 Match on `kind` with **no wildcard arm**: a layout answered `None` by
 default is a row no scanner reads, and the abstention that follows does not
-hold it. The capability also decides whether Trivy reports the format as
-analysable (`ScannerPort::applies_to`), so a "yes" needs evidence: add a
+hold it. The capability also decides whether Trivy covers the format — a
+row whose layout one Trivy target reads is a row it produces a verdict for
+(`ScannerPort::produces_verdict_for`) — so a "yes" needs evidence: add a
 known-vulnerable fixture of the format, materialised through your handler's
 declaration, to
 `crates/hort-adapters-scanner-trivy/tests/materialisation_evidence.rs`.

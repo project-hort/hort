@@ -1,0 +1,17 @@
+[package]
+name = "hort-scanner-claim-osv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hort — what the OSV-Scanner backend reads its evidence from (pure data, no I/O)"
+# Not published: the release set is every member whose `publish` names a registry.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The declaration is stated in the domain's vocabulary and nothing else,
+# so a consumer that must read it without running the scanner takes no
+# process or tempfile dependency by doing so.
+hort-domain = { workspace = true }

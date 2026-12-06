@@ -2432,6 +2432,7 @@ dependencies = [
  "cvss",
  "futures",
  "hort-domain",
+ "hort-scanner-claim-osv",
  "serde",
  "serde_json",
  "tempfile",
@@ -2449,6 +2450,7 @@ dependencies = [
  "futures",
  "hort-domain",
  "hort-formats",
+ "hort-scanner-claim-trivy",
  "serde",
  "serde_json",
  "tar",
@@ -3061,6 +3063,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hort-scanner-claim-osv"
+version = "0.19.1-dev"
+dependencies = [
+ "hort-domain",
+]
+
+[[package]]
+name = "hort-scanner-claim-trivy"
+version = "0.19.1-dev"
+dependencies = [
+ "hort-domain",
+]
+
+[[package]]
 name = "hort-secret-file"
 version = "0.19.1-dev"
 dependencies = [
@@ -3162,6 +3178,7 @@ dependencies = [
  "hort-config",
  "hort-domain",
  "hort-formats",
+ "hort-scanner-claim-trivy",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

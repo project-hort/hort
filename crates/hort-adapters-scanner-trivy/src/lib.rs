@@ -79,26 +79,25 @@ mod purl;
 mod severity;
 mod workspace;
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hort_domain::error::{DomainError, DomainResult};
-use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::scanner::{
     EvidenceBasis, NoAnalyzerCause, NotAnalysable, ScanAnalysis, ScanTarget, ScannerPort,
     SCAN_REPORT_TOO_LARGE_MARKER,
 };
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::BoxFuture;
-use hort_domain::types::{Finding, Sbom};
+use hort_domain::types::{Finding, RowShape, Sbom};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::parse::{aggregate_findings, parse_trivy_report};
-use crate::workspace::{materialise, Materialised, ScanMode};
+use crate::workspace::{materialise, Materialised};
+use hort_scanner_claim_trivy::ScanMode;
 
 /// Drain `pipe` into a `Vec`, bounded to
 /// `cap + 1` bytes via [`AsyncReadExt::take`]. Returns the drained
@@ -295,45 +294,16 @@ impl Default for TrivyConfig {
 pub struct TrivyAdapter {
     config: TrivyConfig,
     storage: Arc<dyn StoragePort>,
-    /// The format keys whose handler declares a payload materialisation —
-    /// the format half of [`ScannerPort::applies_to`], taken from the
-    /// handlers themselves at construction.
-    materialising_formats: BTreeSet<String>,
 }
 
 impl TrivyAdapter {
-    /// Construct the adapter from a [`TrivyConfig`], a `StoragePort`
-    /// handle and the format handlers whose rows it may be handed.
+    /// Construct the adapter from a [`TrivyConfig`] and a `StoragePort`
+    /// handle.
     ///
     /// The composition root wires `storage` to the same CAS the server
-    /// writes to so the worker reads identical bytes, and hands over its
-    /// handler registry so this adapter's coverage is read off each
-    /// format's own declaration
-    /// ([`FormatHandler::payload_materialisation`]) instead of a copy of
-    /// it kept here. A required argument rather than a setter: an adapter
-    /// constructed without it would cover no format at all, and every
-    /// construction site has to say which handlers it means.
-    ///
-    /// Each handler is recorded under its **own** key
-    /// ([`FormatHandler::format_key`]). A registry also holds a handler
-    /// under every alias it lists; those entries are the same handler
-    /// under a repository format this adapter is not asked about by that
-    /// name, and passing them is harmless.
-    pub fn new<'h>(
-        config: TrivyConfig,
-        storage: Arc<dyn StoragePort>,
-        handlers: impl IntoIterator<Item = &'h dyn FormatHandler>,
-    ) -> Self {
-        let materialising_formats = handlers
-            .into_iter()
-            .filter(|handler| handler.payload_materialisation().is_some())
-            .map(|handler| handler.format_key().to_owned())
-            .collect();
-        Self {
-            config,
-            storage,
-            materialising_formats,
-        }
+    /// writes to so the worker reads identical bytes.
+    pub fn new(config: TrivyConfig, storage: Arc<dyn StoragePort>) -> Self {
+        Self { config, storage }
     }
 
     /// Build the argv vector for `trivy <fs|rootfs|image> --format json …`.
@@ -587,35 +557,21 @@ impl ScannerPort for TrivyAdapter {
         "trivy"
     }
 
-    /// Trivy's half of the scanner capability map: the join of the
-    /// format's declaration and this adapter's own reach.
-    ///
-    /// - **The format's half** — its handler declares a payload
-    ///   materialisation ([`FormatHandler::payload_materialisation`]), so
-    ///   at least one of its rows has a layout. Read off the handler
-    ///   rather than listed here: a list here was a second copy of every
-    ///   handler's classification, which only a test kept in step.
-    /// - **This adapter's half** — every evidence class has a target.
-    ///   Trivy maps each class to a subcommand and the map is total
-    ///   (`workspace::target_of`), so any class a layout declares is one
-    ///   this adapter has a subcommand for. A layout needing two targets
-    ///   at once is refused at scan time instead (see `workspace`); no
-    ///   compiled-in format declares one, and one that did would read as
-    ///   covered here while its rows failed closed — a hold, never a
-    ///   release.
+    /// Trivy's claim, stated in its own leaf crate and returned here
+    /// unchanged: the composition by role, and any other row whose
+    /// declared layout one Trivy target reads
+    /// ([`hort_scanner_claim_trivy::produces_verdict_for`]). The plan this
+    /// adapter executes maps classes to targets through the same leaf, so
+    /// a shape claimed here is a shape [`workspace`] has a plan for.
     ///
     /// A "yes" further stands on evidence: a known-vulnerable fixture of
-    /// the format, materialised through its handler's own declaration,
-    /// yields a finding (`tests/materialisation_evidence.rs`, one case per
-    /// compiled-in format — and the place a contributed format's case
-    /// goes). Materialisation alone only proves bytes reach the scanner,
-    /// not that an analyzer claims them.
-    ///
-    /// Asked by the format string a repository is configured with, and
-    /// answered for each handler's own key only — an alias key is a
-    /// different string, and today's answer for it is no.
-    fn applies_to(&self, format: &str) -> bool {
-        self.materialising_formats.contains(format)
+    /// every compiled-in format, materialised through its handler's own
+    /// declaration, yields a finding (`tests/materialisation_evidence.rs`
+    /// — and the place a contributed format's case goes). Materialisation
+    /// alone only proves bytes reach the scanner, not that an analyzer
+    /// claims them.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+        hort_scanner_claim_trivy::produces_verdict_for(shape)
     }
 
     /// This adapter pulls the artifact's bytes out of `StoragePort`,
@@ -623,7 +579,7 @@ impl ScannerPort for TrivyAdapter {
     /// so the packages it names are the ones it found in the artifact,
     /// whether or not the SBOM happens to list them.
     fn evidence_basis(&self) -> EvidenceBasis {
-        EvidenceBasis::MaterialisedPayload
+        hort_scanner_claim_trivy::EVIDENCE_BASIS
     }
 
     fn scan<'a>(
@@ -1277,79 +1233,55 @@ mod tests {
         }
     }
 
-    /// The adapter as the worker builds it: over every compiled-in
-    /// handler.
     fn trivy(config: TrivyConfig, storage: Arc<dyn P>) -> TrivyAdapter {
-        let handlers = hort_formats::compiled_in_format_handlers();
-        TrivyAdapter::new(config, storage, handlers.values().map(AsRef::as_ref))
+        TrivyAdapter::new(config, storage)
     }
 
     fn adapter() -> TrivyAdapter {
         trivy(cfg(), StubStorage::unused())
     }
 
-    // -- applies_to: the format's declaration, read off its handler -------
+    // -- produces_verdict_for: the leaf's claim, returned unchanged -------
 
-    /// Pin the format set. A change here is a deliberate capability
-    /// change — a compiled-in handler gained or lost its declaration — and
-    /// the worker's parity guard makes the static record the apply path
-    /// reads move with it.
+    /// The member the orchestrator asks is the claim a consumer without
+    /// this adapter reads — one answer, sampled here at each of the
+    /// claim's rows (the leaf asserts it over every shape): the
+    /// composition by role, a layout one target reads, a layout needing
+    /// two, and an unlaid-out row of either other role.
     #[test]
-    fn applies_to_the_five_compiled_in_handler_keys() {
+    fn produces_verdict_for_is_the_claim_its_leaf_states() {
+        use hort_domain::types::CompositionRole;
+
+        let installed = EvidenceClasses::only(EvidenceClass::Installed);
+        let jar = PayloadLayout::new(
+            PayloadShape::SingleFile {
+                leaf: PathSegment::literal("a-1.0.jar"),
+            },
+            installed,
+        );
+        let two_targets = PayloadLayout::new(
+            PayloadShape::Opaque,
+            installed.with(EvidenceClass::Declaration),
+        );
         let a = adapter();
-        for format in ["oci", "maven", "pypi", "npm", "cargo"] {
-            assert!(a.applies_to(format), "{format} must be analysable");
+        for (shape, expected) in [
+            (RowShape::new(CompositionRole::Composition, None), true),
+            (RowShape::new(CompositionRole::Neither, Some(&jar)), true),
+            (
+                RowShape::new(CompositionRole::Neither, Some(&two_targets)),
+                false,
+            ),
+            (RowShape::new(CompositionRole::Neither, None), false),
+            (RowShape::new(CompositionRole::Constituent, None), false),
+        ] {
+            assert_eq!(a.produces_verdict_for(&shape), expected, "{shape:?}");
+            assert_eq!(
+                hort_scanner_claim_trivy::produces_verdict_for(&shape),
+                expected,
+                "{shape:?}"
+            );
         }
-        // No compiled-in handler serves these, so nothing declares how
-        // their rows' bytes are laid out.
-        for format in ["conda", "generic", "nuget", "", "OCI"] {
-            assert!(!a.applies_to(format), "{format} has no declaration");
-        }
-    }
-
-    /// A handler is recorded under its own key only. The registry also
-    /// holds it under each alias, and the answer for an alias key stays
-    /// what it was: no.
-    #[test]
-    fn applies_to_answers_no_for_an_alias_key() {
-        let a = adapter();
-        for alias in ["gradle", "yarn", "pnpm", "poetry"] {
-            assert!(!a.applies_to(alias), "{alias}");
-        }
-    }
-
-    /// The answer is the handlers' and nothing else: no handlers, no
-    /// format; a handler without the capability, not its format.
-    #[test]
-    fn applies_to_follows_only_the_handlers_it_was_given() {
-        let none = TrivyAdapter::new(cfg(), StubStorage::unused(), std::iter::empty());
-        for format in ["oci", "maven", "pypi", "npm", "cargo"] {
-            assert!(!none.applies_to(format), "{format}");
-        }
-
-        struct Undeclared;
-        impl FormatHandler for Undeclared {
-            fn format_key(&self) -> &str {
-                "maven"
-            }
-            fn parse_download_path(
-                &self,
-                _path: &str,
-            ) -> DomainResult<hort_domain::types::ArtifactCoords> {
-                Err(DomainError::Validation("unused".into()))
-            }
-            fn normalize_name(&self, name: &str) -> String {
-                name.to_string()
-            }
-        }
-        // A working handler in every other respect — it names a format the
-        // compiled-in set covers and answers its required members — so the
-        // `false` below is the missing capability's and nothing else's.
-        assert_eq!(Undeclared.format_key(), "maven");
-        assert_eq!(Undeclared.normalize_name("g:a"), "g:a");
-        assert!(Undeclared.parse_download_path("g/a/1.0/a-1.0.jar").is_err());
-        let undeclared = TrivyAdapter::new(cfg(), StubStorage::unused(), [&Undeclared as _]);
-        assert!(!undeclared.applies_to("maven"));
+        assert_eq!(a.evidence_basis(), hort_scanner_claim_trivy::EVIDENCE_BASIS);
     }
 
     #[test]

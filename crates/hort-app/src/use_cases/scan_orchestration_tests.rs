@@ -58,8 +58,8 @@ use hort_domain::ports::BoxFuture;
 use hort_domain::types::{
     ArchiveContainer, ArtifactCoords, ArtifactKind, ComponentRelation, CompositionRole,
     ContentHash, Ecosystem, EvidenceClass, EvidenceClasses, Finding, FindingStatement, PathSegment,
-    PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, Sbom, SbomComponent,
-    SeverityBasis,
+    PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, RowShape, Sbom,
+    SbomComponent, SeverityBasis,
 };
 
 use super::*;
@@ -265,11 +265,17 @@ struct MockScanner {
     /// for a target that carried none — so a test can assert the layout is
     /// the format's declaration for the row's shape rather than a default.
     seen_layout: Mutex<Option<Option<PayloadLayout>>>,
-    /// The formats this backend claims to analyse — the mock's
-    /// programmable [`ScannerPort::applies_to`]. `None` (the default)
-    /// means "every format", which is what the tests that drive
-    /// dispatch purely from the policy's backend list want.
-    covers: Option<Vec<String>>,
+    /// The rows this backend claims a verdict for — the mock's
+    /// programmable [`ScannerPort::produces_verdict_for`]. The default
+    /// claims every row, which is what the tests that drive dispatch
+    /// purely from the policy's backend list want. Only the composite path
+    /// asks it, for the composition; whether the backend is invoked on a
+    /// row is the capability map's per-format pairing, which never asks.
+    claims: fn(&RowShape) -> bool,
+    /// Every row shape the orchestrator asked this backend about, in
+    /// order — so a test can assert the per-row gate decided without
+    /// asking.
+    asked: Mutex<Vec<RowShape>>,
     /// What this backend looked at — the mock's programmable
     /// [`ScannerPort::evidence_basis`]. The default mirrors the
     /// out-of-the-box backend (`trivy`, which materialises the payload);
@@ -299,7 +305,8 @@ impl MockScanner {
             seen_path: Mutex::new(None),
             seen_units: Mutex::new(Vec::new()),
             composite_response: Mutex::new(None),
-            covers: None,
+            claims: |_| true,
+            asked: Mutex::new(Vec::new()),
             evidence: EvidenceBasis::MaterialisedPayload,
         }
     }
@@ -312,21 +319,28 @@ impl MockScanner {
         self
     }
 
-    /// Narrow this backend's capability to `formats` — the mock's half
-    /// of the scanner capability map. Used by the tests that pin the
-    /// orchestrator's consult-before-invoke behaviour, where the whole
-    /// point is a backend that answers `false` for the job's format.
-    fn covering(mut self, formats: &[&str]) -> Self {
-        self.covers = Some(formats.iter().map(|f| (*f).to_string()).collect());
+    /// Narrow the rows this backend claims a verdict for. Used by the
+    /// test that pins the per-row gate *not* consulting the claim inside a
+    /// covered pairing, where the whole point is a backend that would
+    /// answer `false` for the row.
+    fn claiming(mut self, claims: fn(&RowShape) -> bool) -> Self {
+        self.claims = claims;
         self
     }
 
     /// Declare this backend SBOM-driven: it consumes the component list
     /// it is handed and never opens the payload, the way the osv adapter
-    /// and the advisory-enrichment path do.
+    /// and the advisory-enrichment path do — and so, like the osv adapter,
+    /// claims every row but the composition, which is handed no BOM.
     fn sbom_driven(mut self) -> Self {
         self.evidence = EvidenceBasis::SuppliedSbom;
+        self.claims = |row| row.role != CompositionRole::Composition;
         self
+    }
+
+    /// The row shapes the orchestrator asked this backend about.
+    fn asked(&self) -> Vec<RowShape> {
+        self.asked.lock().unwrap().clone()
     }
 
     /// How many times `scan` was invoked — the assertion that separates
@@ -376,16 +390,14 @@ impl ScannerPort for MockScanner {
     fn name(&self) -> &str {
         &self.name_
     }
-    /// Programmable via [`MockScanner::covering`]. The default is "every
-    /// format", because most tests here drive dispatch from the policy's
-    /// backend list rather than from the capability map; the tests that
-    /// pin the orchestrator's consult narrow it deliberately. The map's
-    /// real truth is asserted against the static record and the live
-    /// adapters in the worker's parity guard.
-    fn applies_to(&self, format: &str) -> bool {
-        self.covers
-            .as_ref()
-            .is_none_or(|formats| formats.iter().any(|f| f == format))
+    /// Programmable via [`MockScanner::claiming`]. The default is "every
+    /// row", because most tests here drive dispatch from the policy's
+    /// backend list rather than from the claim; the tests that pin the
+    /// orchestrator's per-row consult narrow it deliberately. The real
+    /// adapters' claims are asserted cell by cell in the worker's guards.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+        self.asked.lock().unwrap().push(*shape);
+        (self.claims)(shape)
     }
     fn evidence_basis(&self) -> EvidenceBasis {
         self.evidence
@@ -5197,14 +5209,9 @@ mod metrics_emission_tests {
     fn run_scan_emits_inert_pairing_metric_for_the_backend_it_skips() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let trivy: Arc<dyn ScannerPort> = Arc::new(
-                    MockScanner::new("trivy", Ok(vec![]))
-                        .covering(&["oci", "maven", "pypi", "npm", "cargo"]),
-                );
-                let osv: Arc<dyn ScannerPort> = Arc::new(
-                    MockScanner::new("osv", Ok(vec![]))
-                        .covering(&["npm", "pypi", "cargo", "maven"]),
-                );
+                let trivy: Arc<dyn ScannerPort> = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+                let osv: Arc<dyn ScannerPort> =
+                    Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
                 let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
                 scanners.insert("trivy".into(), trivy);
                 scanners.insert("osv".into(), osv);
@@ -5322,8 +5329,7 @@ mod metrics_emission_tests {
     fn run_scan_emits_no_failure_metric_when_no_backend_covers_the_format() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let trivy: Arc<dyn ScannerPort> =
-                    Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
+                let trivy: Arc<dyn ScannerPort> = Arc::new(MockScanner::new("trivy", Ok(vec![])));
                 let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
                 scanners.insert("trivy".into(), trivy);
                 let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
@@ -7044,36 +7050,43 @@ fn scan_job_for_format(artifact_id: Uuid, format: &str) -> ScanJob {
     }
 }
 
-/// The built-in default `[trivy]` pointed at a format Trivy does not
-/// analyse, while another compiled-in backend does. The backend is never
-/// invoked — an invocation could only return the absence of a verdict —
-/// and the expected-but-unassessed surface holds the artifact
-/// fail-closed, exactly as a `NoAnalyzerMatched` abstention does.
+/// A backend pointed at a format the capability map says it does not
+/// analyse, while another compiled-in backend does: `osv` on an OCI
+/// repository, which exposes no SBOM. The backend is never invoked — an
+/// invocation could only return the absence of a verdict — and is not
+/// even asked about the row, because the pairing is decided per format
+/// before the backend's own claim is consulted. The
+/// expected-but-unassessed surface holds the artifact fail-closed,
+/// exactly as a `NoAnalyzerMatched` abstention does.
 #[tokio::test]
 async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
-    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
-    scanners.insert("trivy".into(), trivy.clone());
+    scanners.insert("osv".into(), osv.clone());
 
-    let (uc, _jobs, events, artifacts, repositories) = make_uc_with_handler(
-        vec!["trivy".into()],
-        scanners,
-        handler_map("npm", ArtifactKind::NpmTarball),
-    );
+    // No handler: the row has no composition role to change the gating,
+    // so the inert pairing reads as what it is — a surface left
+    // unassessed.
+    let (uc, _jobs, events, artifacts, repositories) =
+        make_uc_with_handler(vec!["osv".into()], scanners, HashMap::new());
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    // `osv` covers npm, so the pairing is a policy mistake rather than
+    // `trivy` covers oci, so the pairing is a policy mistake rather than
     // an unscannable format — the gating arm.
-    let job = scan_job_for_format(artifact_id, "npm");
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::NothingAnalysable { ref reason, .. } = outcome else {
         panic!("an inert pairing leaves the surface unassessed and must hold, got {outcome:?}");
     };
-    assert!(reason.contains("trivy=no_analyzer_matched_inert_pairing"));
+    assert!(reason.contains("osv=no_analyzer_matched_inert_pairing"));
     assert_eq!(
-        trivy.calls(),
+        osv.calls(),
         0,
         "the orchestrator must consult the capability map BEFORE spending an invocation"
+    );
+    assert!(
+        osv.asked().is_empty(),
+        "a pairing the map rules out never reaches the backend's row claim"
     );
     assert_eq!(
         uc.record_outcome(&job, outcome)
@@ -7092,8 +7105,66 @@ async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
     assert!(trail.iter().any(|entry| matches!(
         &entry.event,
         DomainEvent::ScanIndeterminate(event)
-            if event.reason.contains("trivy=no_analyzer_matched_inert_pairing")
+            if event.reason.contains("osv=no_analyzer_matched_inert_pairing")
     )));
+}
+
+/// Trivy's claim, as its leaf states it: the composition by role, any
+/// other row only with a layout to read.
+fn claims_like_trivy(row: &RowShape) -> bool {
+    row.role == CompositionRole::Composition || row.layout.is_some()
+}
+
+/// **Both pairing questions stay per format, and the row is the backend's
+/// to answer.** A covered format's row with no declared layout — a
+/// checksum sidecar, a module descriptor — under a payload backend whose
+/// own claim produces no verdict for that shape. The run does not ask the
+/// claim and does not hold the row as an inert pairing: it invokes the
+/// backend, which answers for the row itself ("not applicable", as the
+/// real adapter does before any read), and the artifact is released as not
+/// applicable. Asked per shape, the pairing would have read the row as
+/// "this backend cannot, and another can" — `osv` covers maven — and held
+/// it.
+#[tokio::test]
+async fn a_covered_formats_unlaid_out_row_is_answered_by_the_backend_not_held_as_inert() {
+    let unlaid_out = RowShape::new(CompositionRole::Neither, None);
+    assert!(
+        !claims_like_trivy(&unlaid_out),
+        "the premise: the backend's own claim produces no verdict for this shape"
+    );
+    let trivy = Arc::new(
+        MockScanner::with_analysis(
+            "trivy",
+            Ok(ScanAnalysis::NothingAnalysable(
+                NotAnalysable::NotApplicable,
+            )),
+        )
+        .claiming(claims_like_trivy),
+    );
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(trivy.clone()),
+        handler_map("maven", ArtifactKind::Other),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = scan_job_for_format(artifact_id, "maven");
+
+    let outcome = uc.run_scan(&job).await.expect("run_scan");
+    let ScanRunOutcome::Completed {
+        findings,
+        assessment,
+        ..
+    } = outcome
+    else {
+        panic!("a row with no surface must not hold, got {outcome:?}");
+    };
+    assert_eq!(assessment, ScanAssessment::NotApplicable);
+    assert!(findings.is_empty());
+    assert_eq!(trivy.calls(), 1, "the backend answers for the row itself");
+    assert!(
+        trivy.asked().is_empty(),
+        "the row gate asks the capability map, never the backend's row claim"
+    );
 }
 
 /// A covering backend's verdict stands while the inert one beside it is
@@ -7102,19 +7173,15 @@ async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
 /// Trivy's verdict alone rather than being held by OSV's abstention.
 #[tokio::test]
 async fn run_scan_keeps_the_covering_backends_verdict_and_never_invokes_the_inert_one() {
-    let trivy = Arc::new(
-        MockScanner::new(
-            "trivy",
-            Ok(vec![finding(
-                "pkg:oci/zlib1g@1.2.11",
-                "CVE-2018-25032",
-                SeverityThreshold::High,
-            )]),
-        )
-        .covering(&["oci", "maven", "pypi", "npm", "cargo"]),
-    );
-    let osv =
-        Arc::new(MockScanner::new("osv", Ok(vec![])).covering(&["npm", "pypi", "cargo", "maven"]));
+    let trivy = Arc::new(MockScanner::new(
+        "trivy",
+        Ok(vec![finding(
+            "pkg:oci/zlib1g@1.2.11",
+            "CVE-2018-25032",
+            SeverityThreshold::High,
+        )]),
+    ));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
     scanners.insert("trivy".into(), trivy.clone());
     scanners.insert("osv".into(), osv.clone());
@@ -7150,8 +7217,8 @@ async fn run_scan_keeps_the_covering_backends_verdict_and_never_invokes_the_iner
 /// assessment instead of holding forever.
 #[tokio::test]
 async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
-    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
-    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).covering(&["npm"]));
+    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
     scanners.insert("trivy".into(), trivy.clone());
     scanners.insert("osv".into(), osv.clone());
@@ -8050,7 +8117,10 @@ async fn run_scan_tags_findings_when_no_handler_is_registered() {
     let (uc, _jobs, _events, artifacts, repositories) =
         make_uc_with_handler(vec!["trivy".into()], one_scanner(scanner), HashMap::new());
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = scan_job_for_format(artifact_id, "generic");
+    // A format the payload backend covers, with its handler left out of
+    // the registry: the row reaches the backend, and nothing about it
+    // comes from a handler.
+    let job = scan_job_for_format(artifact_id, "npm");
 
     let ScanRunOutcome::Completed { findings, .. } = uc.run_scan(&job).await.expect("run_scan")
     else {

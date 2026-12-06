@@ -360,15 +360,18 @@ D1, D5 and D6.
 ### Scanner capability map
 
 Which vulnerability-scanner backend can produce a verdict for which
-repository format. Each backend owns its own row
-(`ScannerPort::applies_to` — `trivy` answers from the formats whose
-handler declares a payload layout, `osv` from the formats whose handler
-exposes an SBOM);
-`hort_app::scanning::scan_backend_applies_to` is the static mirror the
-apply path reads, because the server constructs no scanner adapters and
-so has nobody to ask, and a parity guard in `hort-worker` — the one
-crate holding both the real adapters and the handler registry — asserts
-the two never disagree.
+repository format. Each backend owns the truth its row is built from,
+stated per row shape (`ScannerPort::produces_verdict_for` — `trivy`
+claims a row whose declared payload layout one Trivy target reads, and
+the composition by its role; `osv`, which reads only the supplied SBOM,
+every row but the composition, so its format half is the formats whose
+handler exposes an SBOM);
+`hort_app::scanning::scan_backend_applies_to` is the per-format record
+the apply path and the scan run's pairing read, because the server
+constructs no scanner adapters and so has nobody to ask, and a parity
+guard in `hort-worker` — the one crate holding both the real adapters
+and the handler registry — asserts the record is the join of those
+claims over each handler's rows.
 
 The map is **binary**, and a cell is "yes" only where a test exists in
 which a known-vulnerable fixture of that format, materialised by that

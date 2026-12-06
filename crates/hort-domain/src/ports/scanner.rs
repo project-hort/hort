@@ -1,7 +1,8 @@
 use crate::error::DomainResult;
 use crate::oci::{ImageLayout, ImageLayoutLayer};
 use crate::types::{
-    ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, PayloadLayout, Sbom,
+    ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, PayloadLayout, RowShape,
+    Sbom,
 };
 
 use super::BoxFuture;
@@ -775,38 +776,58 @@ pub trait ScannerPort: Send + Sync {
     /// `"osv"`). Must match the registry name registered at startup.
     fn name(&self) -> &str;
 
-    /// Whether this backend can produce a verdict for at least one row of
-    /// the given repository format (`trivy` → every format whose handler
-    /// declares a payload layout, which it materialises; `osv` → every
-    /// format whose handler exposes an SBOM). The orchestrator does not invoke a
-    /// backend on a format it does not apply to, because such an
-    /// invocation can only ever return the absence of a verdict — an
-    /// inert pairing that would look like coverage in a policy while
-    /// analysing nothing at runtime.
+    /// Whether this backend produces a verdict for rows of `shape` — the
+    /// row's [`CompositionRole`] and its name-free layout ([`RowShape`]).
     ///
-    /// The mirror of
-    /// [`ProvenancePort::applies_to`](crate::ports::provenance::ProvenancePort::applies_to)
-    /// on the scan axis. The answer is the **adapter's own truth**: it
-    /// derives from that backend's materialisation (or SBOM) capability
-    /// and is mirrored — never duplicated by hand — by the static record
-    /// the apply path reads, which has no adapters to ask.
+    /// The question is **"do you produce a verdict for rows like this?"**,
+    /// never "do you materialise them". The two come apart at the
+    /// composition row: an OCI image manifest declares no layout and is
+    /// verdicted by assembling the image, not by reading the manifest's own
+    /// bytes (ADR 0064 D4). A materialisation-shaped answer is `false`
+    /// there, the composite scan is skipped, and every image is held
+    /// fail-closed with nothing able to clear it. So a backend whose
+    /// composition path produces the composite verdict answers `true` for
+    /// `RowShape { role: Composition, layout: None }` — by role, before
+    /// and independently of any layout a format ships.
     ///
-    /// A backend answers `true` for a format only where a test proves a
-    /// known-vulnerable fixture of that format yields at least one
-    /// finding through this backend. No such test means `false`: a cell
-    /// claimed without evidence is the false release authority the split
-    /// between a verdict and an abstention exists to prevent.
-    fn applies_to(&self, format: &str) -> bool;
+    /// **Who asks, and who does not.** The composite path asks it for the
+    /// composition, by role, before spending an invocation there. Which
+    /// backends cover a repository *format* — read by the apply path and
+    /// by the scan run's pairing, neither of which holds an adapter — is
+    /// built from it: a format is covered when a row its handler stores is
+    /// one the backend claims and, for a supplied-BOM backend, the handler
+    /// exposes a BOM. The scan run's per-row gate does **not** ask it: a
+    /// row of a covered format is the backend's to answer in
+    /// [`scan`](Self::scan). The split is not a convenience. A
+    /// supplied-BOM backend's capability is "this format's handler exposes
+    /// a BOM", a fact about the format that no row shape carries; asked per
+    /// row, a covered format's row with no layout would read as "this
+    /// backend cannot, another can" and hold as an inert pairing where it
+    /// is released as not applicable.
+    ///
+    /// A claim is what the backend can read, stated over shapes rather
+    /// than artifacts, so it is not by itself evidence that any format's
+    /// rows yield findings. That evidence is owed per format: a handler
+    /// that declares a row of a claimed shape makes its format covered by
+    /// the join, so it ships a test proving a known-vulnerable fixture of
+    /// that format yields at least one finding through this backend. A
+    /// cell claimed without that evidence is the false release authority
+    /// the split between a verdict and an abstention exists to prevent.
+    ///
+    /// Required, with no default: a defaulted answer would let a new
+    /// adapter inherit a blanket claim about every row it never checked.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool;
 
     /// What this backend looked at to produce its findings — see
     /// [`EvidenceBasis`].
     ///
     /// Required, with no default, for the same reason
-    /// [`applies_to`](Self::applies_to) is: a defaulted answer would let a
-    /// new adapter inherit a claim about its own evidence that nobody
-    /// checked. The two readings differ in what the consumer records for a
-    /// finding the SBOM does not list, so an inherited wrong answer is
-    /// silent — it produces a plausible relation on every such finding.
+    /// [`produces_verdict_for`](Self::produces_verdict_for) is: a
+    /// defaulted answer would let a new adapter inherit a claim about its
+    /// own evidence that nobody checked. The two readings differ in what
+    /// the consumer records for a finding the SBOM does not list, so an
+    /// inherited wrong answer is silent — it produces a plausible relation
+    /// on every such finding.
     fn evidence_basis(&self) -> EvidenceBasis;
 
     /// Run the scanner against the target and return what came of it.
@@ -840,20 +861,21 @@ mod tests {
         let _ = size_of::<&dyn ScannerPort>();
     }
 
-    /// `applies_to` is a required method with no default, so a new
-    /// adapter cannot inherit a blanket "yes" (or "no") for every
-    /// format: it has to state its own capability. This stub proves the
-    /// method is dispatchable through the trait object the orchestrator
-    /// holds.
+    /// `produces_verdict_for` is a required method with no default, so a
+    /// new adapter cannot inherit a blanket "yes" (or "no") for every row:
+    /// it has to state its own claim. This stub proves the method is
+    /// dispatchable through the trait object the orchestrator holds, and
+    /// that a claim can tell the composition apart from an unlaid-out row
+    /// by role alone.
     #[test]
-    fn applies_to_is_answered_per_format_through_the_trait_object() {
-        struct OnlyMaven;
-        impl ScannerPort for OnlyMaven {
+    fn produces_verdict_for_is_answered_per_shape_through_the_trait_object() {
+        struct CompositionsOnly;
+        impl ScannerPort for CompositionsOnly {
             fn name(&self) -> &str {
-                "only-maven"
+                "compositions-only"
             }
-            fn applies_to(&self, format: &str) -> bool {
-                format == "maven"
+            fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+                shape.role == CompositionRole::Composition
             }
             fn evidence_basis(&self) -> EvidenceBasis {
                 EvidenceBasis::MaterialisedPayload
@@ -869,14 +891,15 @@ mod tests {
                 Box::pin(async { Ok(()) })
             }
         }
-        let port: &dyn ScannerPort = &OnlyMaven;
-        assert!(port.applies_to("maven"));
-        assert!(!port.applies_to("oci"));
-        assert!(!port.applies_to("gradle"));
+        let port: &dyn ScannerPort = &CompositionsOnly;
+        assert!(port.produces_verdict_for(&RowShape::new(CompositionRole::Composition, None)));
+        assert!(!port.produces_verdict_for(&RowShape::new(CompositionRole::Neither, None)));
+        assert!(!port.produces_verdict_for(&RowShape::new(CompositionRole::Constituent, None)));
         // Same shape, same reason: `evidence_basis` is required, so the
         // stub had to state it, and it is dispatchable through the trait
         // object the orchestrator holds.
         assert_eq!(port.evidence_basis(), EvidenceBasis::MaterialisedPayload);
+        assert_eq!(port.name(), "compositions-only");
     }
 
     /// The two bases are distinct values and both are constructible —

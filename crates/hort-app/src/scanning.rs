@@ -9,9 +9,17 @@
 //! 2. The **scanner capability map**
 //!    ([`scan_backend_applies_to`], [`any_scan_backend_applies_to`]) —
 //!    which of them can produce a verdict for which repository format.
-//!    The backends own that truth (`ScannerPort::applies_to`); this is
-//!    the mirror the apply path reads, and the `hort-worker` parity
-//!    guard is what keeps the two from disagreeing.
+//!    The backends own the truth it is built from: each states which
+//!    **row shapes** it produces a verdict for
+//!    (`ScannerPort::produces_verdict_for`, declared in its leaf claim
+//!    crate), and a format is covered when a row its handler stores is one
+//!    of them — for a supplied-BOM backend, when the handler exposes a BOM.
+//!    This is the per-format record the apply path reads, and the
+//!    `hort-worker` parity guard is what keeps it equal to that join.
+//!
+//! At runtime the map decides each configured backend's pairing with the
+//! row's format ([`scan_pairing`]); the row itself is answered by the
+//! backend's own scan.
 //!
 //! Apply-time `ScanPolicy.scanBackends` validation
 //! ([`hort_config::desired::validate_scan_policy_backends`]) checks every
@@ -42,6 +50,8 @@
 //! When a new scanner adapter is wired (e.g. `grype`), add its `name()` here
 //! in lock-step so the apply-time validator accepts it.
 
+use hort_domain::ports::scanner::{NoAnalyzerCause, NotAnalysable};
+
 /// The vulnerability-scanner backend names compiled into this build.
 ///
 /// Each entry is the `name()` returned by a wired `ScannerPort` adapter:
@@ -51,19 +61,31 @@ pub const KNOWN_SCAN_BACKENDS: &[&str] = &["trivy", "osv"];
 
 /// The formats `trivy` can produce a verdict for.
 ///
-/// Mirrors `TrivyAdapter::applies_to`, which reads it off the handlers'
-/// own materialisation declarations. Trivy reads the payload, so its
-/// coverage is the set of formats that declare how their rows' bytes are
-/// put on disk for a scanner, each declaration backed by a
-/// known-vulnerable fixture its analyzers claim.
+/// The formats whose handler declares, for at least one of its rows, a
+/// payload layout Trivy's own claim reads
+/// (`hort_scanner_claim_trivy::produces_verdict_for`). Trivy reads the
+/// payload, so its coverage is the set of formats that declare how their
+/// rows' bytes are put on disk for a scanner, each declaration backed by a
+/// known-vulnerable fixture its analyzers claim
+/// (`hort-adapters-scanner-trivy`'s `tests/materialisation_evidence.rs`).
 const TRIVY_FORMATS: &[&str] = &["oci", "maven", "pypi", "npm", "cargo"];
 
 /// The formats `osv` can produce a verdict for.
 ///
-/// Mirrors `OsvScannerAdapter::applies_to`. This backend reads only the
-/// SBOM, so its coverage is exactly the set of formats whose compiled-in
-/// handler exposes one — `oci` has no SBOM source and is therefore
-/// absent.
+/// This backend reads only the supplied SBOM
+/// (`hort_scanner_claim_osv::EVIDENCE_BASIS`), so its coverage is exactly
+/// the set of formats whose compiled-in handler exposes one — `oci` has no
+/// SBOM source and is therefore absent: pairing `osv` with an OCI
+/// repository analyses nothing while looking, in a policy, like a second
+/// scan authority. Each cell is evidenced by a known-vulnerable SBOM in
+/// `hort-adapters-scanner-osv`'s `tests/sbom_evidence.rs`:
+///
+/// | format  | SBOM source | evidence test |
+/// |---------|-------------|---------------|
+/// | `npm`   | packument metadata → `FormatHandler::extract_sbom` | `a_known_vulnerable_npm_sbom_yields_a_finding` |
+/// | `pypi`  | the wheel's `<dist-info>/METADATA` or the sdist's `PKG-INFO` → `PayloadSbom` | `a_known_vulnerable_pypi_sbom_yields_a_finding` |
+/// | `cargo` | the `.crate`'s `Cargo.lock` → `PayloadSbom` | `a_known_vulnerable_cargo_sbom_yields_a_finding` |
+/// | `maven` | the POM's `<dependencies>` → `PayloadSbom` | `a_known_vulnerable_maven_sbom_yields_a_finding` |
 const OSV_FORMATS: &[&str] = &["npm", "pypi", "cargo", "maven"];
 
 /// Whether `backend` can produce a verdict for at least one artifact
@@ -108,8 +130,9 @@ const OSV_FORMATS: &[&str] = &["npm", "pypi", "cargo", "maven"];
 /// Keeping the record here rather than in the adapters means it can
 /// drift from them, so it does not get to: the `hort-worker` parity
 /// guard — the one crate that constructs the real adapters *and* the
-/// handler registry — asserts this function agrees with every adapter's
-/// own answer for every registered handler key.
+/// handler registry — asserts this function agrees, for every registered
+/// handler key, with the join of each adapter's own per-shape claim over
+/// the rows that handler stores.
 #[must_use]
 pub fn scan_backend_applies_to(backend: &str, format: &str) -> bool {
     match backend {
@@ -146,6 +169,69 @@ pub fn scan_backends_covering(format: &str) -> Vec<&'static str> {
         .copied()
         .filter(|backend| scan_backend_applies_to(backend, format))
         .collect()
+}
+
+/// How the capability map pairs one configured backend with a row's
+/// format — the scan run's decision before it spends an invocation.
+///
+/// Pure, and public so the `hort-worker` guard that enumerates every
+/// `(backend, format, row)` cell against the real adapters reads the same
+/// decision the orchestrator acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPairing {
+    /// The backend covers the format: it is invoked, and answers for the
+    /// row itself.
+    Covered,
+    /// The backend covers nothing of the format while another compiled-in
+    /// backend does: the policy names the wrong backend and an expected
+    /// surface goes unassessed, so the row holds (ADR 0007) — unless it is
+    /// a constituent, whose obligation is its composition's
+    /// (`NotAnalysable::gates_release`).
+    Inert,
+    /// No compiled-in backend covers the format: there is no surface any
+    /// scanner could assess, so a hold would have nothing to wait on.
+    Uncovered,
+}
+
+impl ScanPairing {
+    /// The abstention the run records instead of invoking the backend, or
+    /// `None` when it is invoked.
+    #[must_use]
+    pub fn abstention(self) -> Option<NotAnalysable> {
+        match self {
+            Self::Covered => None,
+            Self::Inert => Some(NotAnalysable::NoAnalyzerMatched(
+                NoAnalyzerCause::InertPairing,
+            )),
+            Self::Uncovered => Some(NotAnalysable::NotApplicable),
+        }
+    }
+}
+
+/// How the capability map pairs the backend configured under `backend`
+/// with a row of `format`.
+///
+/// Both questions — "does this backend cover the format?" and, when it
+/// does not, "does any backend?" — are asked **per format**, of this one
+/// record, and the row's own shape is answered by the backend's `scan`.
+/// That split is forced, not chosen. A backend's coverage is not always a
+/// fact about row shapes: a supplied-BOM backend covers "the formats
+/// whose handler exposes a BOM", which no row shape carries. Asked of the
+/// row's shape instead, a covered format's unlaid-out rows — a checksum
+/// sidecar, a module descriptor, a legacy archive — would read as "this
+/// backend cannot, and another can", and hold as an inert pairing while
+/// today they are released as not applicable. Moving the fallback to the
+/// row's shape as well does not escape it, because the supplied-BOM
+/// backend's answer for that shape is still "yes".
+#[must_use]
+pub fn scan_pairing(backend: &str, format: &str) -> ScanPairing {
+    if scan_backend_applies_to(backend, format) {
+        ScanPairing::Covered
+    } else if any_scan_backend_applies_to(format) {
+        ScanPairing::Inert
+    } else {
+        ScanPairing::Uncovered
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +342,35 @@ mod tests {
             assert!(scan_backends_covering(format).is_empty(), "{format}");
             assert!(!any_scan_backend_applies_to(format), "{format}");
         }
+    }
+
+    /// The pairing is the map's three answers: covered, mis-paired while
+    /// another backend covers the format, and covered by nobody — and a
+    /// backend this build does not compile in covers nothing.
+    #[test]
+    fn a_pairing_is_covered_inert_or_uncovered_by_the_map() {
+        assert_eq!(scan_pairing("trivy", "maven"), ScanPairing::Covered);
+        assert_eq!(scan_pairing("osv", "maven"), ScanPairing::Covered);
+        assert_eq!(scan_pairing("osv", "oci"), ScanPairing::Inert);
+        assert_eq!(scan_pairing("grype", "npm"), ScanPairing::Inert);
+        assert_eq!(scan_pairing("trivy", "conda"), ScanPairing::Uncovered);
+        assert_eq!(scan_pairing("trivy", "gradle"), ScanPairing::Uncovered);
+    }
+
+    /// Each pairing's abstention: only the inert pairing's can hold a row.
+    #[test]
+    fn each_pairing_records_the_abstention_its_reading_implies() {
+        assert_eq!(ScanPairing::Covered.abstention(), None);
+        assert_eq!(
+            ScanPairing::Inert.abstention(),
+            Some(NotAnalysable::NoAnalyzerMatched(
+                NoAnalyzerCause::InertPairing
+            ))
+        );
+        assert_eq!(
+            ScanPairing::Uncovered.abstention(),
+            Some(NotAnalysable::NotApplicable)
+        );
     }
 
     /// `any_` is the disjunction of the rows, including the row that

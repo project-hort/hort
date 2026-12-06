@@ -846,9 +846,15 @@ wrong, and that question survives the outcome being benign.
 
 Whether a backend can produce a verdict for a repository format is a
 **compiled-in fact of this build**, not an operator choice. The backends
-own it (`ScannerPort::applies_to`); `hort_app::scanning` mirrors it for
-the apply path, which constructs no adapters; and the `hort-worker`
-parity guard asserts the two never disagree.
+own the truth it is built from: each states which **row shapes** it
+produces a verdict for (`ScannerPort::produces_verdict_for`, declared in
+the leaf crate its adapter consumes — `hort-scanner-claim-trivy`,
+`hort-scanner-claim-osv`), and a format is covered when a row its handler
+stores is one of them — for `osv`, whose only input is the supplied SBOM,
+when the handler also exposes one. `hort_app::scanning` records that per
+format for the apply path, which constructs no adapters, and for the scan
+run's pairing; and the `hort-worker` parity guard asserts the record is
+that join.
 
 | backend | `oci` | `maven` | `pypi` | `npm` | `cargo` | any other format |
 |---|---|---|---|---|---|---|
@@ -899,10 +905,12 @@ belongs here, in prose, not in the type.
   catches both offline. The one thing the row never rejects is
   `scanBackends: []` — that is the operator's explicit "this repository
   is not scanned", a decision rather than an inert pairing.
-- **At scan time**, the orchestrator consults the same map before
-  invoking a backend, which covers the paths apply-time rejection cannot
-  reach: the built-in default backend list (no policy declared at all)
-  and a policy that predates the row. A backend that does not apply is
+- **At scan time**, the orchestrator consults the same map — per
+  format, for both of its questions, with the row itself answered by the
+  backend's own scan — before invoking a backend, which covers the paths
+  apply-time rejection cannot reach: the built-in default backend list
+  (no policy declared at all) and a policy that predates the row. A
+  backend that does not apply is
   never invoked; the abstention it records instead is
   `no_analyzer_matched` when another backend covers the format (the
   pairing is wrong, so the surface stays unassessed and the artifact

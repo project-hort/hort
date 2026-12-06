@@ -24,6 +24,13 @@ members = [
     "crates/hort-adapters-provenance-cosign-key",
     "crates/hort-adapters-scanner-osv",
     "crates/hort-adapters-scanner-trivy",
+    # Each scanner backend's own claim about which rows it produces a
+    # verdict for, as pure domain-typed data. A leaf beside its adapter so a
+    # consumer can read the claim without depending on the adapter that
+    # executes it; each adapter consumes its own, so the claim and the
+    # execution cannot drift apart.
+    "crates/hort-scanner-claim-osv",
+    "crates/hort-scanner-claim-trivy",
     "crates/hort-adapters-secrets",
     "crates/hort-adapters-storage",
     # Kubernetes Secret writer adapter for the fallback PAT-rotation
@@ -228,6 +235,8 @@ hort-adapters-provenance-cosign-key = { path = "crates/hort-adapters-provenance-
 hort-adapters-provenance-sigstore = { path = "crates/hort-adapters-provenance-sigstore", version = "=0.19.1-dev", registry = "hort-crates" }
 hort-adapters-scanner-osv = { path = "crates/hort-adapters-scanner-osv", version = "=0.19.1-dev", registry = "hort-crates" }
 hort-adapters-scanner-trivy = { path = "crates/hort-adapters-scanner-trivy", version = "=0.19.1-dev", registry = "hort-crates" }
+hort-scanner-claim-osv = { path = "crates/hort-scanner-claim-osv", version = "=0.19.1-dev", registry = "hort-crates" }
+hort-scanner-claim-trivy = { path = "crates/hort-scanner-claim-trivy", version = "=0.19.1-dev", registry = "hort-crates" }
 hort-adapters-secrets = { path = "crates/hort-adapters-secrets", version = "=0.19.1-dev", registry = "hort-crates" }
 hort-adapters-storage = { path = "crates/hort-adapters-storage", version = "=0.19.1-dev", registry = "hort-crates" }
 hort-adapters-upstream-http = { path = "crates/hort-adapters-upstream-http", version = "=0.19.1-dev", registry = "hort-crates" }

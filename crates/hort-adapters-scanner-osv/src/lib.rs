@@ -52,7 +52,7 @@ use hort_domain::ports::scanner::{
     SCAN_REPORT_TOO_LARGE_MARKER,
 };
 use hort_domain::ports::BoxFuture;
-use hort_domain::types::{Finding, Sbom};
+use hort_domain::types::{CompositionRole, Finding, RowShape, Sbom};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
@@ -209,39 +209,6 @@ impl Default for OsvScannerConfig {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Capability map
-// ---------------------------------------------------------------------------
-
-/// The repository formats this backend can produce a verdict for: those
-/// whose compiled-in format handler exposes an SBOM the orchestrator can
-/// hand over.
-///
-/// This backend reads nothing but the SBOM, so its coverage is exactly
-/// the set of formats that *have* one. `oci` is absent and that absence
-/// is the point: an OCI blob has no SBOM source, so pairing `osv` with
-/// an OCI repository analyses nothing — while looking, in a policy, like
-/// a second scan authority.
-///
-/// Derived from the handlers' own declarations, and — per the map's
-/// rule that a cell is "yes" only with a known-vulnerable-fixture test
-/// behind it — evidenced per format in `tests/sbom_evidence.rs`:
-///
-/// | format  | SBOM source | evidence test |
-/// |---------|-------------|---------------|
-/// | `npm`   | packument metadata → `FormatHandler::extract_sbom` | `a_known_vulnerable_npm_sbom_yields_a_finding` |
-/// | `pypi`  | the wheel's `<dist-info>/METADATA` or the sdist's `PKG-INFO` → `PayloadSbom` | `a_known_vulnerable_pypi_sbom_yields_a_finding` |
-/// | `cargo` | the `.crate`'s `Cargo.lock` → `PayloadSbom` | `a_known_vulnerable_cargo_sbom_yields_a_finding` |
-/// | `maven` | the POM's `<dependencies>` → `PayloadSbom` | `a_known_vulnerable_maven_sbom_yields_a_finding` |
-///
-/// The set is static here because a scanner adapter depends on
-/// `hort-domain` alone and cannot ask `hort-formats`. The worker's
-/// parity guard closes that gap: it asks every registered handler
-/// whether it is SBOM-capable and asserts this answer matches, so a
-/// handler gaining or losing an SBOM source without this const moving
-/// fails the test gate.
-const SBOM_CAPABLE_FORMATS: &[&str] = &["npm", "pypi", "cargo", "maven"];
 
 // ---------------------------------------------------------------------------
 // Adapter
@@ -448,11 +415,20 @@ impl ScannerPort for OsvScannerAdapter {
         "osv"
     }
 
-    /// OSV's half of the scanner capability map: the formats whose
-    /// compiled-in handler exposes an SBOM the orchestrator can hand
-    /// over. [`SBOM_CAPABLE_FORMATS`] holds the set and the reasoning.
-    fn applies_to(&self, format: &str) -> bool {
-        SBOM_CAPABLE_FORMATS.contains(&format)
+    /// Every row but the composition — the consequence of this backend's
+    /// evidence basis ([`hort_scanner_claim_osv::EVIDENCE_BASIS`]): it
+    /// reads the BOM a row's handler extracted, and the composite path
+    /// hands its backends the assembled filesystem and no BOM.
+    ///
+    /// Which **formats** it covers is not a row shape's to say. It is "the
+    /// format's handler exposes a BOM" — a fact about the format, which
+    /// the consumer's capability map holds per format, with the evidence
+    /// test behind each cell, and asks before this member. A row of a
+    /// covered format that has no BOM of its own still reaches
+    /// [`scan`](ScannerPort::scan) and comes back as the absence of a
+    /// verdict, never a clean one.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+        shape.role != CompositionRole::Composition
     }
 
     /// The supplied SBOM is this backend's entire input — it opens no
@@ -460,7 +436,7 @@ impl ScannerPort for OsvScannerAdapter {
     /// workspace module docs). Every package it can possibly name came
     /// out of the BOM it was handed.
     fn evidence_basis(&self) -> EvidenceBasis {
-        EvidenceBasis::SuppliedSbom
+        hort_scanner_claim_osv::EVIDENCE_BASIS
     }
 
     /// OSV-scanner adjudicates the **SBOM**, not the payload, so the
@@ -561,6 +537,7 @@ mod tests {
     use super::*;
 
     use hort_domain::ports::scanner::SCAN_REPORT_TOO_LARGE_MARKER;
+    use hort_domain::types::{EvidenceClass, EvidenceClasses, PayloadLayout, PayloadShape};
     use std::io::Cursor;
 
     /// Serializes every write-then-exec fixture in this test binary. An
@@ -817,20 +794,28 @@ mod tests {
         assert_ne!(r, ScanAnalysis::clean());
     }
 
-    // ----- capability map --------------------------------------------------
+    // ----- row claim -------------------------------------------------------
 
-    /// The formats whose handlers expose an SBOM, and only those. `oci`
-    /// is the cell this map exists to close: an OCI blob has no SBOM
-    /// source, so this backend can never adjudicate one.
+    /// Every row but the composition, whatever its layout: this backend
+    /// reads the supplied BOM and never the payload, so a layout says
+    /// nothing to it, and the composition is the one row handed no BOM.
     #[test]
-    fn applies_to_is_exactly_the_sbom_capable_formats() {
+    fn produces_verdict_for_every_row_but_the_composition() {
         let a = OsvScannerAdapter::new(cfg());
-        for format in ["npm", "pypi", "cargo", "maven"] {
-            assert!(a.applies_to(format), "{format} has an SBOM source");
+        let layout = PayloadLayout::new(
+            PayloadShape::Opaque,
+            EvidenceClasses::only(EvidenceClass::Installed),
+        );
+        for layout in [None, Some(&layout)] {
+            for role in [CompositionRole::Constituent, CompositionRole::Neither] {
+                assert!(
+                    a.produces_verdict_for(&RowShape::new(role, layout)),
+                    "{role:?}"
+                );
+            }
+            assert!(!a.produces_verdict_for(&RowShape::new(CompositionRole::Composition, layout)));
         }
-        for format in ["oci", "conda", "generic", "", "NPM"] {
-            assert!(!a.applies_to(format), "{format} has no SBOM source");
-        }
+        assert_eq!(a.evidence_basis(), EvidenceBasis::SuppliedSbom);
     }
 
     // ----- runtime smoke (no real binary needed) ---------------------------
