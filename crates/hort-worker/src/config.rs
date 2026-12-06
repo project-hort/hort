@@ -217,12 +217,6 @@ pub struct WorkerConfig {
     /// segment verbatim. `None` means "use the adapter's default
     /// eight-ecosystem set" (see [`OsvAdvisoryConfig::default`]).
     pub advisory_watch_ecosystems: Option<Vec<String>>,
-    /// Staging root for the `staging-sweep` task handler (the worker owns
-    /// the sweep). Mirrors `hort-server`'s
-    /// `HORT_STATEFUL_UPLOAD_STAGING_DIR` resolution: explicit env wins,
-    /// else `<filesystem_root>/stateful-upload-staging`, else fixed
-    /// `/var/lib/hort/stateful-upload-staging` for S3.
-    pub stateful_upload_staging_dir: PathBuf,
     pub poll_interval: Duration,
     /// Rows the dispatcher claims per poll across every registered kind.
     /// Parsed from `HORT_SCANNER_BATCH_SIZE`, **default `4`**.
@@ -434,7 +428,6 @@ impl std::fmt::Debug for WorkerConfig {
             advisory_osv_bulk_url,
             advisory_osv_vulns_url,
             advisory_watch_ecosystems,
-            stateful_upload_staging_dir,
             poll_interval,
             batch_size,
             max_attempts,
@@ -477,7 +470,6 @@ impl std::fmt::Debug for WorkerConfig {
             .field("advisory_osv_bulk_url", advisory_osv_bulk_url)
             .field("advisory_osv_vulns_url", advisory_osv_vulns_url)
             .field("advisory_watch_ecosystems", advisory_watch_ecosystems)
-            .field("stateful_upload_staging_dir", stateful_upload_staging_dir)
             .field("poll_interval", poll_interval)
             .field("batch_size", batch_size)
             .field("max_attempts", max_attempts)
@@ -646,7 +638,6 @@ impl WorkerConfig {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         });
-        let stateful_upload_staging_dir = parse_stateful_upload_staging_dir(&storage);
         let poll_interval =
             Duration::from_secs(parse_u64_default("HORT_SCANNER_POLL_INTERVAL_SECS", 5)?);
         let batch_size = parse_u32_default("HORT_SCANNER_BATCH_SIZE", 4)?;
@@ -841,7 +832,6 @@ impl WorkerConfig {
             advisory_osv_bulk_url,
             advisory_osv_vulns_url,
             advisory_watch_ecosystems,
-            stateful_upload_staging_dir,
             poll_interval,
             batch_size,
             max_attempts,
@@ -1154,23 +1144,6 @@ fn parse_rotation_namespaces() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Resolve the staging root for the `staging-sweep` task handler.
-/// Mirrors `hort_server::config::parse_stateful_upload_staging_dir`:
-/// explicit `HORT_STATEFUL_UPLOAD_STAGING_DIR` wins; else the filesystem
-/// CAS root's `stateful-upload-staging` sibling; else a fixed S3
-/// fallback. The sweep does not need a writable filesystem on every
-/// replica — `staging-sweep` runs at concurrency=1 and the operator is
-/// expected to override the path on S3-backed deployments via the chart.
-fn parse_stateful_upload_staging_dir(storage: &StorageConfig) -> PathBuf {
-    if let Some(v) = optional("HORT_STATEFUL_UPLOAD_STAGING_DIR") {
-        return PathBuf::from(v);
-    }
-    match storage {
-        StorageConfig::Filesystem { root } => root.join("stateful-upload-staging"),
-        StorageConfig::S3 { .. } => PathBuf::from("/var/lib/hort/stateful-upload-staging"),
-    }
-}
-
 fn parse_bool_default(var: &'static str, default: bool) -> Result<bool, ConfigError> {
     match std::env::var(var) {
         Ok(v) if !v.is_empty() => v.parse::<bool>().map_err(|e| ConfigError::InvalidValue {
@@ -1247,7 +1220,6 @@ mod tests {
         "HORT_ADVISORY_OSV_BULK_URL",
         "HORT_ADVISORY_OSV_VULNS_URL",
         "HORT_ADVISORY_WATCH_ECOSYSTEMS",
-        "HORT_STATEFUL_UPLOAD_STAGING_DIR",
         "HORT_SCANNER_POLL_INTERVAL_SECS",
         "HORT_SCANNER_BATCH_SIZE",
         "HORT_SCANNER_MAX_ATTEMPTS",
@@ -1336,11 +1308,6 @@ mod tests {
             cfg.advisory_watch_ecosystems.is_none(),
             "unset HORT_ADVISORY_WATCH_ECOSYSTEMS must propagate as None so the OSV adapter \
              falls back to its built-in default ecosystem set",
-        );
-        // Filesystem storage default → CAS-root sibling.
-        assert_eq!(
-            cfg.stateful_upload_staging_dir,
-            PathBuf::from("/var/lib/hort/cas/stateful-upload-staging"),
         );
         assert_eq!(cfg.poll_interval, Duration::from_secs(5));
         assert_eq!(cfg.batch_size, 4);
@@ -1737,22 +1704,6 @@ mod tests {
         assert_eq!(
             cfg.advisory_osv_vulns_url,
             "https://internal-osv-mirror.example.com/v1/vulns",
-        );
-    }
-
-    #[test]
-    fn stateful_upload_staging_dir_explicit_override_wins() {
-        let _g = lock_env();
-        clear_all();
-        std::env::set_var("HORT_DATABASE_URL", "postgres://x/y");
-        std::env::set_var("HORT_STORAGE_FILESYSTEM_PATH", "/tmp/hort");
-        std::env::set_var("HORT_STATEFUL_UPLOAD_STAGING_DIR", "/srv/staging-explicit");
-
-        let cfg = WorkerConfig::from_env().expect("parses with staging override");
-        assert_eq!(
-            cfg.stateful_upload_staging_dir,
-            PathBuf::from("/srv/staging-explicit"),
-            "explicit HORT_STATEFUL_UPLOAD_STAGING_DIR wins over the FS-root sibling fallback",
         );
     }
 

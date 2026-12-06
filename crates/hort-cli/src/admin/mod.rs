@@ -465,4 +465,8 @@ pub struct TaskListResponse {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct InvokeResponse {
     pub task_job_id: String,
+    /// What an in-process kind's run reported (`staging-sweep`), present
+    /// only on the response of the request that ran it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<serde_json::Value>,
 }

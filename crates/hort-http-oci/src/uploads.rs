@@ -1237,6 +1237,7 @@ mod tests {
     use hort_http_core::test_support::build_mock_ctx;
 
     use super::super::upload_session;
+    use crate::staging_owner::OCI_STAGING_OWNER;
 
     // -------------------- Harness --------------------
 
@@ -3428,7 +3429,7 @@ mod tests {
                 // expose the concrete mock in `MockPorts` but in
                 // router tests the handle is the trait object. Issue
                 // a cheap read to confirm.
-                .stream_read(session_id)
+                .stream_read(OCI_STAGING_OWNER, session_id)
                 .await
                 .is_ok();
             (
@@ -3543,7 +3544,7 @@ mod tests {
                 let staging_still_present = h
                     .ctx
                     .stateful_upload_staging
-                    .stream_read(session_id)
+                    .stream_read(OCI_STAGING_OWNER, session_id)
                     .await
                     .is_ok();
                 // A correctly-rolled-back ingest writes NO artifact

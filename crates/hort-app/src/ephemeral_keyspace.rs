@@ -140,10 +140,12 @@ pub const KEYSPACE_REGISTRY: &[(&str, EphemeralKeyspaceClass)] = &[
     ("pulldedup:", EphemeralKeyspaceClass::Evictable),
     // OCI three-phase upload session metadata (~80 B per session).
     // Bytes live on StatefulUploadStagingPort (filesystem); only the
-    // record header lands here. Sub-keys observed today:
-    // `stateful_upload:oci_v2:{sid}`, `stateful_upload:oci:{sid}`
-    // (legacy), `stateful_upload:maven:{sid}`.
-    // Source: `crates/hort-http-oci/src/upload_session.rs:117`.
+    // record header lands here. The one sub-key written today is
+    // `stateful_upload:oci_v3:{sid}`, built by `session_key` in
+    // `crates/hort-http-oci/src/upload_session.rs`; the staging sweep
+    // asks the OCI owner whether such a key still exists rather than
+    // spelling it itself. Any future stateful format lands under its
+    // own `stateful_upload:{token}:` sub-prefix of this one entry.
     ("stateful_upload:", EphemeralKeyspaceClass::Durable),
     // Auth event-store throttle keys. The literal
     // key shape today is `auth:event:throttle:{result}:{ip_bucket}`
@@ -345,8 +347,14 @@ mod tests {
 
     #[test]
     fn stateful_upload_resolves_to_durable() {
-        // All three production sub-prefixes (oci_v2, oci, maven) are
-        // subsumed by the single `stateful_upload:` registry entry.
+        // Every `stateful_upload:{token}:` sub-prefix — the written
+        // `oci_v3`, retired tokens whose records may still be expiring,
+        // a future format's — is subsumed by the single
+        // `stateful_upload:` registry entry.
+        assert_eq!(
+            keyspace_class("stateful_upload:oci_v3:0123-uuid"),
+            Some(EphemeralKeyspaceClass::Durable),
+        );
         assert_eq!(
             keyspace_class("stateful_upload:oci_v2:0123-uuid"),
             Some(EphemeralKeyspaceClass::Durable),

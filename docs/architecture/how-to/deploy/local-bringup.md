@@ -409,7 +409,7 @@ canonical cadence (matches the Helm chart's CronJob defaults — see
 
 | Task | Schedule | Notes |
 |------|----------|-------|
-| `staging-sweep` | `*:0/15` (every 15 minutes) | Cleans abandoned stateful-upload sessions |
+| `staging-sweep` | `*:0/15` (every 15 minutes) | Reclaims staged bytes of ended stateful-upload sessions; runs inside the hort-server that receives it |
 | `cron-rescan-tick` | `*-*-* 02:00:00` (nightly) | Re-scans artifacts against current advisory DB |
 | `advisory-watch-tick` | `*-*-* 03:00:00` (nightly) | Pulls fresh advisory feed |
 

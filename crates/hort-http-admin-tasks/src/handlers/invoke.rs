@@ -18,12 +18,31 @@
 //!    `ephemeral_durable` with a 300 s TTL.
 //! 7. Return 202 on the fresh path, 200 on the cache-hit path.
 //!
+//! # In-process kinds
+//!
+//! A kind in `hort_domain::events::IN_PROCESS_TASK_KINDS` is not queued:
+//! after step 4 it runs here, in the server process that received the
+//! request, through `TaskUseCase::run_in_process` — because what it
+//! works on is local to this replica, and a worker would work on its own
+//! copy instead. The response carries the run's outcome rather than a
+//! promise of one:
+//!
+//! - completed → `200` with `{task_job_id, result_summary}`, and the
+//!   idempotency mapping is stored as in step 6;
+//! - failed → `500` with `{error, task_job_id}`, and **no** idempotency
+//!   mapping is stored, so a retry runs again instead of being answered
+//!   with the failed run's id and a `200`.
+//!
+//! Either way the run's terminal row is `GET /api/v1/admin/tasks/{id}`.
+//!
 //! # Metrics
 //!
 //! `hort_admin_tasks_enqueued_total{kind, result}` is incremented at every
 //! terminal path:
 //!
-//! - `result="ok"` — 202 fresh enqueue **or** 200 idempotency cache-hit.
+//! - `result="ok"` — 202 fresh enqueue **or** 200 idempotency cache-hit,
+//!   **or** an in-process run that executed, whatever its outcome (the
+//!   outcome is the response status and the task row, not this label).
 //!   Both map to `"ok"` because the operator's intent (enqueue the task)
 //!   was semantically satisfied; the cache-hit just de-duplicates a
 //!   previously-accepted request. Operators who need to distinguish the
@@ -48,6 +67,7 @@ use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use metrics::counter;
@@ -55,7 +75,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use hort_app::error::AppError;
+use hort_app::use_cases::task_use_case::InProcessRun;
+use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::error::DomainError;
+use hort_domain::ports::jobs_repository::InProcessRunOutcome;
 use hort_domain::types::IdempotencyKey;
 
 use hort_http_core::authz::extractors::AuthenticatedCaller;
@@ -95,6 +118,29 @@ const RESULT_VALIDATION_ERROR: &str = "validation_error";
 pub struct InvokeResponse {
     /// The `jobs.id` of the enqueued or previously-cached task.
     pub task_job_id: Uuid,
+    /// What an in-process run reported, present only on the response of
+    /// the request that ran it. A queued kind has not run yet when the
+    /// response is written, and an idempotency hit did not run anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<serde_json::Value>,
+}
+
+impl InvokeResponse {
+    fn queued(task_job_id: Uuid) -> Self {
+        Self {
+            task_job_id,
+            result_summary: None,
+        }
+    }
+}
+
+/// Wire response for an in-process run that executed and failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InProcessFailureResponse {
+    /// Why the run failed, as the run reported it.
+    pub error: String,
+    /// The `jobs.id` of the run's terminal row.
+    pub task_job_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +170,7 @@ pub async fn invoke<P: TaskParams>(
     headers: HeaderMap,
     AuthenticatedCaller(principal): AuthenticatedCaller,
     Json(params): Json<P>,
-) -> Result<(StatusCode, Json<InvokeResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let params_value = serde_json::to_value(&params).map_err(|e| {
         ApiError(AppError::Domain(DomainError::Invariant(format!(
             "params serialization failed: {e}"
@@ -199,10 +245,20 @@ pub async fn invoke<P: TaskParams>(
                     let task_job_id = record.task_job_id;
                     counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_OK)
                         .increment(1);
-                    return Ok((StatusCode::OK, Json(InvokeResponse { task_job_id })));
+                    return Ok(
+                        (StatusCode::OK, Json(InvokeResponse::queued(task_job_id))).into_response()
+                    );
                 }
             }
         }
+    }
+
+    // Step 4a — an in-process kind runs here and now. It is never
+    // destructive (`IN_PROCESS_TASK_KINDS` is disjoint from the
+    // destructive set by a domain test), so Step 4b's DB key is never
+    // derived for it.
+    if hort_domain::events::task_kind_runs_in_process(P::KIND) {
+        return run_in_process::<P>(&ctx, &principal, params_value, idem_key).await;
     }
 
     // Step 4b — derive the DB-layer idempotency key for destructive
@@ -324,51 +380,108 @@ pub async fn invoke<P: TaskParams>(
             counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_OK).increment(1);
             return Ok((
                 StatusCode::OK,
-                Json(InvokeResponse {
-                    task_job_id: existing_job_id,
-                }),
-            ));
+                Json(InvokeResponse::queued(existing_job_id)),
+            )
+                .into_response());
         }
-        Err(AppError::Domain(DomainError::Forbidden(msg))) => {
-            counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_RBAC_DENIED)
-                .increment(1);
-            return Err(ApiError(AppError::Domain(DomainError::Forbidden(msg))));
-        }
-        Err(AppError::Domain(DomainError::Validation(msg))) => {
-            counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_VALIDATION_ERROR)
-                .increment(1);
-            return Err(ApiError(AppError::Domain(DomainError::Validation(msg))));
-        }
-        Err(other) => return Err(ApiError(other)),
+        Err(err) => return Err(count_refusal::<P>(err)),
     };
 
     // Step 6 — store the idempotency mapping in ephemeral_durable.
-    if let Some(key) = idem_key {
-        let store_key = format!("{IDEM_TASK_PREFIX}{key}");
-        let record = CachedInvocation {
-            task_job_id,
-            kind: P::KIND.to_owned(),
-            params: params_value,
-        };
-        let record_bytes = serde_json::to_vec(&record).map_err(|e| {
-            ApiError(AppError::Domain(DomainError::Invariant(format!(
-                "idempotency record serialization failed: {e}"
-            ))))
-        })?;
-        let id_bytes = Bytes::from(record_bytes);
-        // Best-effort — a cache write failure does NOT abort the response.
-        // The task was already enqueued successfully; the idempotency
-        // window is a convenience, not a correctness invariant.
-        if let Err(e) = ctx
-            .ephemeral_durable
-            .put(&store_key, id_bytes, IDEM_TTL)
-            .await
-        {
-            tracing::warn!(error = %e, "ephemeral_durable.put failed for idempotency key — idem window will not be cached");
-        }
-    }
+    cache_invocation::<P>(&ctx, idem_key, task_job_id, params_value).await?;
 
     // Step 7 — return 202 Accepted.
     counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_OK).increment(1);
-    Ok((StatusCode::ACCEPTED, Json(InvokeResponse { task_job_id })))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(InvokeResponse::queued(task_job_id)),
+    )
+        .into_response())
+}
+
+/// Count a use-case refusal under its `result` label and hand it back.
+fn count_refusal<P: TaskParams>(err: AppError) -> ApiError {
+    match &err {
+        AppError::Domain(DomainError::Forbidden(_)) => {
+            counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_RBAC_DENIED)
+                .increment(1);
+        }
+        AppError::Domain(DomainError::Validation(_)) => {
+            counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_VALIDATION_ERROR)
+                .increment(1);
+        }
+        _ => {}
+    }
+    ApiError(err)
+}
+
+/// Run an in-process kind on this replica and answer with its outcome.
+async fn run_in_process<P: TaskParams>(
+    ctx: &AppContext,
+    principal: &CallerPrincipal,
+    params_value: serde_json::Value,
+    idem_key: Option<String>,
+) -> Result<Response, ApiError> {
+    let InProcessRun { job_id, outcome } = ctx
+        .task_use_case
+        .run_in_process(principal, P::KIND, &params_value)
+        .await
+        .map_err(count_refusal::<P>)?;
+    counter!(METRIC_ENQUEUED, "kind" => P::KIND, "result" => RESULT_OK).increment(1);
+    match outcome {
+        InProcessRunOutcome::Completed { result_summary } => {
+            cache_invocation::<P>(ctx, idem_key, job_id, params_value).await?;
+            Ok((
+                StatusCode::OK,
+                Json(InvokeResponse {
+                    task_job_id: job_id,
+                    result_summary: Some(result_summary),
+                }),
+            )
+                .into_response())
+        }
+        InProcessRunOutcome::Failed { reason } => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(InProcessFailureResponse {
+                error: reason,
+                task_job_id: job_id,
+            }),
+        )
+            .into_response()),
+    }
+}
+
+/// Store the idempotency mapping for an invocation that was satisfied.
+///
+/// Best-effort — a cache write failure does NOT abort the response. The
+/// task was already enqueued (or ran) successfully; the idempotency
+/// window is a convenience, not a correctness invariant.
+async fn cache_invocation<P: TaskParams>(
+    ctx: &AppContext,
+    idem_key: Option<String>,
+    task_job_id: Uuid,
+    params_value: serde_json::Value,
+) -> Result<(), ApiError> {
+    let Some(key) = idem_key else {
+        return Ok(());
+    };
+    let store_key = format!("{IDEM_TASK_PREFIX}{key}");
+    let record = CachedInvocation {
+        task_job_id,
+        kind: P::KIND.to_owned(),
+        params: params_value,
+    };
+    let record_bytes = serde_json::to_vec(&record).map_err(|e| {
+        ApiError(AppError::Domain(DomainError::Invariant(format!(
+            "idempotency record serialization failed: {e}"
+        ))))
+    })?;
+    if let Err(e) = ctx
+        .ephemeral_durable
+        .put(&store_key, Bytes::from(record_bytes), IDEM_TTL)
+        .await
+    {
+        tracing::warn!(error = %e, "ephemeral_durable.put failed for idempotency key — idem window will not be cached");
+    }
+    Ok(())
 }

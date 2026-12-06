@@ -106,7 +106,7 @@ whole rule:
 | | what the parity test compares | verdict |
 |---|---|---|
 | `jobs.kind` CHECK vs `EVENT_TASK_KINDS` | parses the **migration SQL** and compares it to the Rust constant, with explicit guards against a vacuous pass (`hort-adapters-postgres/tests/task_kind_check_lockstep_guard.rs`) | **a derivation check — permitted** |
-| the staging sweep's OCI session token | asserts its **own literal** (`hort-app/src/task_handlers/staging_sweep.rs:757-761`) | **the copy agreeing with itself — forbidden** |
+| the staging sweep's OCI session token | asserted its **own literal** (`hort-app/src/task_handlers/staging_sweep.rs:757-761`, since deleted: the sweep now asks the owner, `hort-http-oci/src/staging_owner.rs`) | **the copy agreeing with itself — forbidden** |
 
 The second is not a weaker check, it is **no check**: the owner's token moved
 from `oci_v2` to `oci_v3` on 2026-11-22 and the test stayed green for thirteen

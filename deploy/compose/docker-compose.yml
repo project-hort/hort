@@ -365,8 +365,8 @@ services:
   hort-worker:
     # Multi-kind worker companion to hort-server. Polls `jobs` and
     # dispatches each row to the registered `TaskHandler` for its
-    # `kind` (scan, cron-rescan-tick, advisory-watch-tick,
-    # staging-sweep, noop). Lives behind a docker-compose profile so
+    # `kind` (scan, cron-rescan-tick, advisory-watch-tick, noop, and
+    # more; `staging-sweep` runs in hort-server). Lives behind a docker-compose profile so
     # the rest of the smoke set keeps booting without it; the
     # vulnerability-scan smoke turns the profile on explicitly via
     # `--profile worker`.

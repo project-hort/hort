@@ -100,8 +100,10 @@ impl TaskParams for NoopParams {
 
 /// Parameters for the `staging-sweep` task kind.
 ///
-/// The sweep handler scans the stateful-upload staging directory for
-/// orphaned sessions and removes them. No parameters are required;
+/// An in-process kind: the invocation runs the sweep on the server
+/// replica that receives it, over that replica's own staging directory,
+/// and reclaims the staged bytes of sessions their owner reports ended
+/// (`hort_app::use_cases::staging_sweep`). No parameters are required;
 /// the empty body is accepted for forward-compatibility with future
 /// filter knobs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

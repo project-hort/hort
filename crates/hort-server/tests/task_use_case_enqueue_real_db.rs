@@ -112,8 +112,9 @@ fn rbac_with_task_invoke() -> Arc<ArcSwap<RbacEvaluator>> {
     ])))
 }
 
-/// Walk every value in `ADMIN_INVOKABLE_TASK_KINDS` through
-/// `TaskUseCase::enqueue` against a real DB and confirm:
+/// Walk every queued value in `ADMIN_INVOKABLE_TASK_KINDS` through
+/// `TaskUseCase::enqueue` against a real DB and confirm (an in-process
+/// kind is asserted refused instead):
 /// 1. each enqueue succeeds (no SQL CHECK / FK violation);
 /// 2. the persisted row carries `trigger_source = 'manual'`;
 /// 3. `actor_id` resolves the FK against the seeded test user.
@@ -176,6 +177,24 @@ async fn enqueue_accepts_every_valid_kind() {
 
     for &kind in ADMIN_INVOKABLE_TASK_KINDS {
         let params = serde_json::json!({});
+        // An in-process kind is never queued: it runs on the server
+        // replica that receives the invocation, and its terminal row is
+        // written by `record_in_process_run` (pinned against the real
+        // CHECKs in the Postgres adapter's own tests). `enqueue` refuses
+        // it before reaching SQL.
+        if hort_domain::events::task_kind_runs_in_process(kind) {
+            let refused = use_case.enqueue(&actor, kind, &params, None).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(hort_app::error::AppError::Domain(
+                        hort_domain::error::DomainError::Validation(_)
+                    ))
+                ),
+                "in-process kind {kind:?} must be refused by enqueue, got {refused:?}"
+            );
+            continue;
+        }
         let outcome = use_case
             .enqueue(&actor, kind, &params, None)
             .await

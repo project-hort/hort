@@ -1115,3 +1115,235 @@ async fn identical_header_does_not_fold_retention_dry_run_into_execute() {
     );
     assert!(keys[1].as_ref().unwrap().as_str().contains(":execute:"));
 }
+
+// ---------------------------------------------------------------------------
+// In-process kinds — `staging-sweep` runs on the replica that receives it
+// ---------------------------------------------------------------------------
+
+/// An in-process `staging-sweep` executor with a scripted outcome that
+/// counts its runs.
+struct ScriptedSweep {
+    outcome: hort_domain::ports::jobs_repository::InProcessRunOutcome,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedSweep {
+    fn new(outcome: hort_domain::ports::jobs_repository::InProcessRunOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl hort_app::use_cases::task_use_case::InProcessTask for ScriptedSweep {
+    fn kind(&self) -> &'static str {
+        "staging-sweep"
+    }
+
+    fn run<'a>(
+        &'a self,
+        _params: &'a serde_json::Value,
+    ) -> hort_domain::ports::BoxFuture<'a, hort_domain::ports::jobs_repository::InProcessRunOutcome>
+    {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let outcome = self.outcome.clone();
+        Box::pin(async move { outcome })
+    }
+}
+
+fn sweep_completed() -> hort_domain::ports::jobs_repository::InProcessRunOutcome {
+    hort_domain::ports::jobs_repository::InProcessRunOutcome::Completed {
+        result_summary: json!({"orphan_count": 2, "live_count": 1}),
+    }
+}
+
+/// A router whose task use case permits `task-admin` and runs `sweep`
+/// in-process.
+fn router_with_sweep(sweep: Arc<ScriptedSweep>) -> (axum::Router, MockPorts) {
+    let (ctx, mocks) = new_ctx();
+    let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
+    let uc = Arc::into_inner(task_use_case_with_permit(&mocks, events))
+        .expect("the permit use case is not shared yet")
+        .with_in_process_task(sweep)
+        .expect("staging-sweep runs in-process");
+    let ctx = with_task_use_case(&ctx, Arc::new(uc));
+    (build_test_router(ctx), mocks)
+}
+
+fn sweep_request(idem_key: Option<&str>, principal: CallerPrincipal) -> Request<Body> {
+    let mut builder = Request::post("/api/v1/admin/tasks/staging-sweep")
+        .header("content-type", "application/json");
+    if let Some(key) = idem_key {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    let mut req = builder.body(Body::from("{}")).unwrap();
+    auth_test::inject_principal(&mut req, principal);
+    req
+}
+
+/// The sweep runs in the request, on this replica: nothing is queued,
+/// the response carries what the run reported, and its terminal row is
+/// written under the id the response names.
+#[tokio::test]
+async fn staging_sweep_runs_in_process_and_answers_with_its_result() {
+    let sweep = ScriptedSweep::new(sweep_completed());
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+
+    let resp = router
+        .oneshot(sweep_request(None, task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+
+    assert_eq!(sweep.runs(), 1);
+    assert!(
+        mocks.jobs.enqueue_calls().is_empty(),
+        "an in-process kind is never queued"
+    );
+    assert_eq!(
+        body["result_summary"],
+        json!({"orphan_count": 2, "live_count": 1})
+    );
+    let rows = mocks.jobs.in_process_runs();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        body["task_job_id"].as_str().unwrap(),
+        rows[0].job_id.to_string()
+    );
+    assert_eq!(rows[0].kind, "staging-sweep");
+    assert_eq!(rows[0].outcome, sweep_completed());
+}
+
+/// A completed run is cached under its `Idempotency-Key`; the retry is
+/// answered from the cache and does not sweep again.
+#[tokio::test]
+async fn staging_sweep_completed_run_is_idempotent_by_key() {
+    let sweep = ScriptedSweep::new(sweep_completed());
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+    let key = "2026-12-06T10:15:staging-sweep";
+
+    let first = router
+        .clone()
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = body_json(first).await;
+
+    let second = router
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = body_json(second).await;
+
+    assert_eq!(sweep.runs(), 1, "the retry must not sweep again");
+    assert_eq!(first["task_job_id"], second["task_job_id"]);
+    assert!(
+        second.get("result_summary").is_none(),
+        "a cache hit ran nothing and reports nothing: {second}"
+    );
+    assert_eq!(mocks.jobs.in_process_runs().len(), 1);
+}
+
+/// A failed run answers 500 with its row's id, and is NOT cached: the
+/// retry runs again rather than being told `200` with the failed id.
+#[tokio::test]
+async fn staging_sweep_failed_run_is_500_and_is_not_cached() {
+    let reason = "staging sweep is blind: the staging directory does not exist";
+    let sweep = ScriptedSweep::new(
+        hort_domain::ports::jobs_repository::InProcessRunOutcome::Failed {
+            reason: reason.into(),
+        },
+    );
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+    let key = "2026-12-06T10:15:staging-sweep";
+
+    let first = router
+        .clone()
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(first).await;
+    assert_eq!(body["error"], reason);
+    assert_eq!(
+        body["task_job_id"].as_str().unwrap(),
+        mocks.jobs.in_process_runs()[0].job_id.to_string()
+    );
+
+    let second = router
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        sweep.runs(),
+        2,
+        "a failed run must not be answered from the cache"
+    );
+}
+
+/// A caller without the invoke permission is refused before anything
+/// runs or is recorded.
+#[test]
+fn staging_sweep_refused_caller_runs_nothing_and_counts_rbac_denied() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let sweep = ScriptedSweep::new(sweep_completed());
+
+    let (status, rows) = metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+                let mut principal = task_admin_principal();
+                principal.claims = vec!["some-unprivileged-role".into()];
+                let resp = router
+                    .oneshot(sweep_request(None, principal))
+                    .await
+                    .unwrap();
+                (resp.status(), mocks.jobs.in_process_runs().len())
+            })
+    });
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(sweep.runs(), 0);
+    assert_eq!(rows, 0);
+    let entries = snapshotter.snapshot().into_vec();
+    let denied = find_counter(&entries, "hort_admin_tasks_enqueued_total", |labels| {
+        labels
+            .iter()
+            .any(|l| l.key() == "kind" && l.value() == "staging-sweep")
+            && labels
+                .iter()
+                .any(|l| l.key() == "result" && l.value() == "rbac_denied")
+    });
+    assert_eq!(denied, Some(1), "{entries:?}");
+}
+
+/// A server whose composition registered no executor for the kind
+/// answers 500 rather than queueing a row no worker would claim.
+#[tokio::test]
+async fn staging_sweep_without_an_executor_is_500_and_queues_nothing() {
+    let (ctx, mocks) = new_ctx();
+    let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
+    let ctx = with_task_use_case(&ctx, task_use_case_with_permit(&mocks, events));
+    let router = build_test_router(ctx);
+
+    let resp = router
+        .oneshot(sweep_request(None, task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(mocks.jobs.enqueue_calls().is_empty());
+    assert!(mocks.jobs.in_process_runs().is_empty());
+}

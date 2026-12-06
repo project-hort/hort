@@ -1196,7 +1196,7 @@ config). See
 The `hort-worker` Deployment — a
 separate pod from the server that claims `jobs` rows and dispatches each
 to its registered `TaskHandler` (scan, cron-rescan-tick,
-advisory-watch-tick, staging-sweep, etc.).
+advisory-watch-tick, etc.; `staging-sweep` runs in the server).
 
 | sub-key | type | default | required |
 |---|---|---|---|

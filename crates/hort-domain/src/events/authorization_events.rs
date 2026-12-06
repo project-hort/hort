@@ -625,6 +625,33 @@ pub const ADMIN_INVOKABLE_TASK_KINDS: &[&str] = &[
     "oci-membership-edge-backfill",
 ];
 
+/// The [`ADMIN_INVOKABLE_TASK_KINDS`] members an invocation **executes on
+/// the receiving server replica**, inside the request, instead of
+/// queueing a `jobs` row for a worker to claim.
+///
+/// A kind belongs here when the state it acts on is local to the server
+/// process that serves the protocol, so a worker process — a different
+/// pod with a different filesystem — cannot see it at all:
+///
+/// - `staging-sweep` reclaims stateful-upload staging bytes. Those live
+///   on the writing replica's own staging directory (a per-pod volume),
+///   so a sweep anywhere else lists a directory nobody writes and
+///   reports, punctually, that there is nothing to do.
+///
+/// Both directions are enforced from this one set: the admin invoke
+/// handler runs a member in-process (`TaskUseCase::run_in_process`) and
+/// `TaskUseCase::enqueue` refuses one, because a queued row of such a
+/// kind is a row no worker will ever claim.
+pub const IN_PROCESS_TASK_KINDS: &[&str] = &["staging-sweep"];
+
+/// Whether an invocation of task `kind` executes in the receiving server
+/// process rather than as a queued worker job. See
+/// [`IN_PROCESS_TASK_KINDS`]. Pure, zero-I/O, total.
+#[must_use]
+pub fn task_kind_runs_in_process(kind: &str) -> bool {
+    IN_PROCESS_TASK_KINDS.contains(&kind)
+}
+
 /// The full `jobs.kind` vocabulary — an exact mirror, in the same order,
 /// of the `kind IN (…)` SQL CHECK list **in force**: the one defined by
 /// the newest migration that defines it (a database applies the whole
@@ -2128,6 +2155,23 @@ mod tests {
         // classifier must not over-claim them as destructive.
         assert!(!task_kind_is_destructive("bogus-kind"));
         assert!(!task_kind_is_destructive(""));
+    }
+
+    /// Every in-process kind is admin-invokable (the invoke route is the
+    /// only way one runs) and none is destructive (the destructive tier's
+    /// durable single-flight key is a `jobs` row an in-process run never
+    /// queues).
+    #[test]
+    fn in_process_kinds_are_invokable_and_not_destructive() {
+        assert!(!IN_PROCESS_TASK_KINDS.is_empty());
+        for kind in IN_PROCESS_TASK_KINDS {
+            assert!(ADMIN_INVOKABLE_TASK_KINDS.contains(kind), "{kind}");
+            assert!(!task_kind_is_destructive(kind), "{kind}");
+            assert!(task_kind_runs_in_process(kind), "{kind}");
+        }
+        assert!(task_kind_runs_in_process("staging-sweep"));
+        assert!(!task_kind_runs_in_process("noop"));
+        assert!(!task_kind_runs_in_process(""));
     }
 
     /// The union const is exactly the two authority groups, so a kind

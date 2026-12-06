@@ -22,6 +22,11 @@
 //! GET    /{id}                       → get_task
 //! ```
 //!
+//! Every route above queues its kind for a worker and answers `202` —
+//! except an in-process kind (`hort_domain::events::IN_PROCESS_TASK_KINDS`,
+//! today `staging-sweep`), which runs on the replica that receives the
+//! request and answers with the run's outcome (see `handlers::invoke`).
+//!
 //! # The invoke routes are a strict subset of `ADMIN_INVOKABLE_TASK_KINDS`
 //!
 //! Those eleven `POST` routes are the whole invoke surface. Every other

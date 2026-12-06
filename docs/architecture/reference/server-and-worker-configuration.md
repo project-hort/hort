@@ -547,10 +547,11 @@ it is referenced, not scheduled here.
 | `HORT_UPSTREAM_RESOLVER_REFRESH_SECS` | u32 | `60` | No | Upstream-resolver snapshot refresh cadence. Minimum `5` (lower → error). |
 | `HORT_UPSTREAM_ALLOWLIST_HOSTS` | tri-state CSV | _unset → disabled_ | No | Apply-time upstream-host allowlist. `__deny_all__` → strict deny; `h1,h2` → host list; empty/unset → no enforcement. |
 | `HORT_UPSTREAM_TIMEOUT_SECS` | u64 | `30` | No | **Total** deadline on every upstream pull-through fetch (blob / manifest / metadata / referrers). Read by **both** `hort-server` and `hort-worker` through one adapter helper, so a value applies to the whole deployment. Not an idle deadline: a transfer making uninterrupted progress is still cut at the limit, and the retry restarts at byte 0 — so an upstream blob that cannot finish inside it is unfetchable rather than slow, and this knob is how an operator raises that ceiling. Minimum `1`; unparseable or `0` aborts boot naming the variable and the value (interlock 15 below), never a silent revert to `30`. **Above `600` it stops being the binding limit on the read path**: a coalesced blob pull-through runs inside `HORT_PULL_DEDUP_LEADER_TIMEOUT_SECS` (default `600`), which cancels the leader's fetch outright, so the effective ceiling there is the lower of the two. Chart value: `upstream.timeoutSeconds`. |
-| `HORT_STATEFUL_UPLOAD_STAGING_DIR` | path | _derived_ | No | Stateful-upload chunk staging root. Default: `<HORT_STORAGE_FILESYSTEM_PATH>/stateful-upload-staging` (filesystem) or `/var/lib/hort/stateful-upload-staging` (S3, + boot WARN). |
+| `HORT_STATEFUL_UPLOAD_STAGING_DIR` | path | _derived_ | No | Stateful-upload chunk staging root. Default: `<HORT_STORAGE_FILESYSTEM_PATH>/stateful-upload-staging` (filesystem) or `/var/lib/hort/stateful-upload-staging` (S3, + boot WARN). Local to each replica: the `staging-sweep` invocation runs in the replica that receives it, over this directory. |
+| `HORT_STAGING_MAX_AGE_SECS` | u64 | _unset → `HORT_OCI_SESSION_MAX_AGE_SECS`_ | No | Staging window: the staging sweep never reclaims staged bytes last written more recently than this, whatever their owner says. May exceed the upload-session lifetime, never undercut it — a value below `HORT_OCI_SESSION_MAX_AGE_SECS` **refuses boot**, naming both variables, because it would make a live upload's bytes old enough to reclaim. `0` or above 30 days (`2592000`) is rejected at parse. |
 | `HORT_OCI_LEGACY_CATALOG_ENABLED` | bool | `false` | No | Mount the Docker-legacy global `/v2/_catalog`. |
 | `HORT_OCI_MAX_SESSIONS_PER_PRINCIPAL` | u32 | `32` | No | Per-(repo, principal) OCI upload-session cap. |
-| `HORT_OCI_SESSION_MAX_AGE_SECS` | u64 | `3600` | No | OCI upload-session TTL. Hard-rejected above 7 days (`604800`) — a boot-time interlock. |
+| `HORT_OCI_SESSION_MAX_AGE_SECS` | u64 | `3600` | No | OCI upload-session TTL. Hard-rejected above 7 days (`604800`) — a boot-time interlock. Also the floor and default of `HORT_STAGING_MAX_AGE_SECS`. |
 | `HORT_OCI_PULLTHROUGH_RELEASE_WAIT_SECS` | u64 | `10` | No | Bounded-await ceiling for the cold-pull-through blob-GET release race (issue #65): when a `Quarantined` artifact's window has already elapsed (release-pending on its own scan, not a genuine time-hold), the handler polls for up to this long before falling back to the pre-existing `503 + Retry-After`. `0` disables the wait entirely (pre-#65 behavior). Never delays a genuine, not-yet-elapsed time-quarantine — see `hort-http-oci::blobs::maybe_bounded_await_release`. |
 | `HORT_QUARANTINE_RETRY_AFTER_FLOOR_SECS` | u32 | `20` | No | Floor on the `Retry-After` a quarantined artifact advertises, applied by **every** content route (the four hosted/proxy formats and the OCI pull paths share one seconds computation). Only bites when the computed seconds-until-deadline falls below it, so a genuine long observation window is advertised unchanged; what it corrects is a deadline already in the past, where the remaining-window arithmetic goes negative and the real wait is the artifact's scan turnaround. Set it to match the deployment's scan interval. Minimum `1`; `0` aborts boot naming the variable — a zero floor re-advertises a near-immediate retry and turns one client poll into one per second. Does **not** apply to the indefinite provenance hold (which advertises no `Retry-After` at all, [ADR 0039](../../adr/0039-keyed-provenance-verification.md) D5) or to the 1-hour deadline-unknown fallback. |
 | `HORT_EVENT_CHAIN_CHECKPOINT_CADENCE_SECS` | u64 | `3600` | No | Signed-checkpoint cadence for the tamper-evident event chain (ADR 0002). Read by the always-on `eventstore-checkpoint` `dsn-direct` task. |
@@ -647,6 +648,13 @@ rather than run misconfigured.
     fetches are failing at the current limit, and a discarded value would
     leave them watching the identical failures while believing they raised
     it.
+16. **Staging window never undercuts the upload-session lifetime.**
+    `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
+    aborts `serve`, naming both variables and their values. A shorter
+    window would make the staged bytes of an upload the server still
+    considers live old enough for the staging sweep to reclaim. Enforced
+    in composition, where the sweep is built (unset is never an error: the
+    window then equals the session lifetime).
 
 ---
 
@@ -654,8 +662,10 @@ rather than run misconfigured.
 
 `hort-worker` claims jobs from the shared `jobs` table and dispatches
 each row to the `TaskHandler` registered for its `kind` (scan,
-cron-rescan-tick, advisory-watch-tick, staging-sweep,
-service-account-rotation, noop).
+cron-rescan-tick, advisory-watch-tick, service-account-rotation, noop,
+and more). `staging-sweep` is not a worker kind: `hort-server` runs it
+in-process on the replica that receives the invocation, because the
+staged bytes live on that replica's own volume.
 
 | Subcommand | Purpose |
 |---|---|
@@ -729,7 +739,7 @@ neither set the error surfaces the name `"DATABASE_URL"`.
 | `HORT_ADVISORY_WATCH_ECOSYSTEMS` | CSV | _unset → built-in 8: `npm, PyPI, crates.io, Maven, Go, RubyGems, NuGet, Packagist`_ | No | Per-tick ecosystem labels for the advisory watch. |
 | `HORT_REDIS_URL_EVICTABLE` | string | _unset → in-memory cache (warn; single-process)_ | No | Evictable Redis URL for the OSV advisory cache. |
 
-### Storage (for `staging-sweep` + scanner content reads)
+### Storage (for scanner content reads)
 
 Same names and semantics as the `hort-server`
 [Storage](#storage) table — `HORT_STORAGE_BACKEND` (default
@@ -737,9 +747,9 @@ Same names and semantics as the `hort-server`
 `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_S3` /
 `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 `HORT_STORAGE_S3_FORCE_PATH_STYLE`, `HORT_STORAGE_S3_ALLOW_HTTP`. The
-filesystem CAS root must match the server's. `HORT_STATEFUL_UPLOAD_STAGING_DIR`
-is read by the `staging-sweep` task with the same derivation rule as
-the server.
+filesystem CAS root must match the server's. The worker reads no
+staging directory: `HORT_STATEFUL_UPLOAD_STAGING_DIR` is a server
+setting.
 
 ### Service-account rotation
 

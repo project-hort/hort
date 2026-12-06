@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pushing a cosign signature manifest to a repository whose declared format is
   not `oci` now returns a validation error, as every other push already did;
   declare the repository with the format whose protocol serves it (#472).
+- `staging-sweep` runs in whichever `hort-server` replica the invocation
+  reaches, not on the worker — where, on Helm, it deleted nothing — and fails
+  when it cannot see that replica's staging directory. Uploads staged before
+  the upgrade cannot be resumed; delete their files by hand (#470).
 
 ### Security
 
@@ -55,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`hort-cli admin rescan <artifact-id>`, or a `rescanIntervalHours` sweep) so
   their scan policy judges the vulnerabilities now reachable, and `hort-cli
   curation block artifact` any whose rescan still finds nothing to analyse (#471).
+- The staging sweep no longer deletes uploads in progress. Wherever the worker
+  shared the server's storage volume — the Ansible role's default, which sweeps
+  every 15 minutes — each run deleted every staged upload and failed pushes in
+  flight. `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
+  now refuses boot (#470).
 
 ## [0.19.0] - 2026-12-04
 

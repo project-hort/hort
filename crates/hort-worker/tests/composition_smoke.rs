@@ -232,7 +232,6 @@ async fn build_app_context_registers_seed_import_handler() {
         advisory_osv_bulk_url: String::new(),
         advisory_osv_vulns_url: String::new(),
         advisory_watch_ecosystems: None,
-        stateful_upload_staging_dir: PathBuf::from("/tmp/hort-worker-smoke-staging"),
         poll_interval: std::time::Duration::from_secs(5),
         batch_size: 4,
         // Deliberately NOT `HORT_SCANNER_MAX_ATTEMPTS`'s default of 6:
@@ -347,7 +346,6 @@ async fn build_app_context_registers_seed_import_handler() {
         "scan",
         "cron-rescan-tick",
         "advisory-watch-tick",
-        "staging-sweep",
         "quarantine-release-sweep",
         "prefetch-tick",
         // Cascade triad (driver, leaf, retention).
@@ -360,6 +358,17 @@ async fn build_app_context_registers_seed_import_handler() {
         assert!(
             kinds.contains(expected),
             "expected always-on dispatcher kind {expected:?} missing; \
+             got kinds = {kinds:?}"
+        );
+    }
+    // And the converse for in-process kinds: the server runs them on the
+    // replica whose local state they work on, so a worker registering one
+    // would claim nothing (they are never queued) and, worse, read as if
+    // it did the work.
+    for in_process in hort_domain::events::IN_PROCESS_TASK_KINDS {
+        assert!(
+            !kinds.contains(in_process),
+            "in-process kind {in_process:?} must not be registered on the worker; \
              got kinds = {kinds:?}"
         );
     }
@@ -397,7 +406,6 @@ fn build_app_context_signature_compiles() {
             advisory_osv_bulk_url: String::new(),
             advisory_osv_vulns_url: String::new(),
             advisory_watch_ecosystems: None,
-            stateful_upload_staging_dir: PathBuf::from("/tmp/staging"),
             poll_interval: std::time::Duration::from_secs(5),
             batch_size: 4,
             max_attempts: 5,

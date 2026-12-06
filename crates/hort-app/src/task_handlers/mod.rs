@@ -103,7 +103,6 @@ pub mod api_token_retention_sweep;
 // not grow the worker-coordination table without bound. Helm CronJob
 // ships default-enabled.
 pub mod scanner_registry_prune;
-pub mod staging_sweep;
 // OCI membership-edge backfill (kind
 // `oci-membership-edge-backfill`). One-shot retrofit: walks OCI
 // single-image manifest rows without an `oci_config` ContentReference
@@ -152,5 +151,4 @@ pub use scan_row_retention_sweep::ScanRowRetentionSweepHandler;
 pub use scanner_registry_prune::ScannerRegistryPruneHandler;
 pub use seed_import::SeedImportHandler;
 pub use service_account_rotation::ServiceAccountRotationHandler;
-pub use staging_sweep::StagingSweepHandler;
 pub use wheel_metadata_backfill::WheelMetadataBackfillHandler;
