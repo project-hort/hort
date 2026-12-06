@@ -42,7 +42,8 @@
 //!   `find_by_member` returned `Some(_)`; no-op.
 //! - `handler_declined` — no handler is wired for the event's format
 //!   OR `classify_group_member` returned `None`. Single-file formats
-//!   (PyPI sdist, Cargo `.crate`) land here.
+//!   (PyPI sdist, Cargo `.crate`) land here, and so does OCI, whose
+//!   groups are attached when a manifest is pushed.
 //! - `event_read_error` — the event-store `read_category` call for a
 //!   page returned `Err`, OR an `add_member` call for a single
 //!   artifact failed.
@@ -101,7 +102,9 @@ pub struct ReconcileReport {
     pub already_linked: u64,
     /// Events the sweep could not act on because no handler was
     /// wired, OR because the wired handler returned `None` from
-    /// `classify_group_member` (single-file formats).
+    /// `classify_group_member` (a format with no grouping concept: the
+    /// single-file formats, and OCI, whose groups are attached when a
+    /// manifest is pushed rather than per ingested file).
     pub handler_declined: u64,
     /// Sum of (1) event-store read failures at the page boundary and
     /// (2) `add_member` failures for a single artifact. See the
@@ -114,11 +117,15 @@ pub struct ReconcileReport {
 /// membership, and heal via the same `add_member` entry point ingest
 /// uses.
 ///
-/// **Handler registry.** `handlers` is keyed by
-/// [`FormatHandler::format_key`] (e.g. `"pypi"`, `"cargo"`, `"npm"`).
-/// Matches the composition root's existing handler layout; when
-/// multi-format ingest lands in future we consume the
-/// same map.
+/// **Handler registry.** `handlers` is the composition root's
+/// format-handler registry, keyed as every lookup keys it — by the
+/// repository's declared `RepositoryFormat::to_string()`, so each handler
+/// sits under its own [`FormatHandler::format_key`] and under every alias
+/// it lists. The sweep has no opinion of its own on which formats form
+/// groups: a handler without a grouping concept answers `None` from
+/// `classify_group_member` and the event lands on `handler_declined`. So
+/// the registry handed in is the whole one; a narrower map can only hide
+/// a format that groups.
 pub struct GroupReconcileUseCase {
     event_store: Arc<EventStorePublisher>,
     groups: Arc<dyn ArtifactGroupRepository>,
@@ -149,6 +156,15 @@ impl GroupReconcileUseCase {
             handlers,
             include_repository_label,
         }
+    }
+
+    /// The handler registry this sweep routes a repository's format
+    /// through, so a test can hold a composition to the registry it was
+    /// meant to be handed.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn handlers(&self) -> &HashMap<String, Arc<dyn FormatHandler>> {
+        &self.handlers
     }
 
     /// Resolve the `repository` metric label, honouring the
@@ -312,6 +328,17 @@ impl GroupReconcileUseCase {
         let Some(membership) = handler.classify_group_member(&coords, &coords.path) else {
             report.handler_declined += 1;
             emit_group_reconcile(&repo_label, GroupReconcileResult::HandlerDeclined);
+            // The counter cannot separate this from the three other
+            // declines, and this is the common one: every format whose
+            // handler has no grouping concept arrives here on every
+            // ingest. Without a line the metrics catalog's instruction to
+            // read tracing to disambiguate the shapes is unachievable for
+            // the shape an operator meets most.
+            tracing::debug!(
+                artifact_id = %ingested.artifact_id,
+                format = %format_key,
+                "handler declines grouping for this artifact; skipping"
+            );
             return;
         };
 
@@ -932,6 +959,18 @@ mod tests {
     // -------------------------------------------------------------------
     // Test 7 — no handler wired for format → handler_declined.
     // -------------------------------------------------------------------
+
+    /// `handlers()` is the map `process_one` routes by — the handler the
+    /// sweep was handed, under the key it was handed under — so a
+    /// composition read through it is read as the sweep sees it.
+    #[test]
+    fn handlers_is_the_registry_the_sweep_was_handed() {
+        let ports = build_ports();
+        let handler: Arc<dyn FormatHandler> = Arc::new(StubFormatHandler::new("pypi"));
+        let uc = build_uc(&ports, handler.clone());
+        assert_eq!(uc.handlers().len(), 1);
+        assert!(Arc::ptr_eq(&uc.handlers()["pypi"], &handler));
+    }
 
     #[tokio::test]
     async fn missing_handler_counts_handler_declined() {
