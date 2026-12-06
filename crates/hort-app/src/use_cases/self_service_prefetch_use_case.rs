@@ -47,9 +47,14 @@
 //!    an explicit `prefetch` grant) from an unauthorized one — the same
 //!    `RbacEvaluator` path every other permission check uses, no bespoke
 //!    SA-only logic.
-//! 3. **OCI rejection** — if the repo's format is `"oci"`, emits
-//!    `result="oci_unsupported"` ONCE per call and returns an error
-//!    wrapped in [`DomainError::Validation`].
+//! 3. **Format refusal** — if the handler the registry resolves for the
+//!    repo's format declares no [`VersionDiscovery`], or there is no
+//!    handler ([`version_discovery_of`], the derivation the discovery
+//!    endpoint and the upstream port share), emits
+//!    `result="format_unsupported"` ONCE per call and returns
+//!    [`no_version_discovery_message`] wrapped in
+//!    [`DomainError::Validation`]. A format that lists no versions has
+//!    none to resolve and none a prefetch job could warm.
 //!
 //! All three gates short-circuit per CALL (not per item). After all
 //! three pass, the use case iterates `items` and emits per-item ticks
@@ -136,6 +141,9 @@
 //! - One `hort_prefetch_self_service_total{format, repository, result}`
 //!   tick per call for the three short-circuit gates; per-item ticks
 //!   for everything else.
+//!
+//! [`VersionDiscovery`]: hort_domain::ports::format_handler::VersionDiscovery
+//! [`VersionDiscovery::version_ordering`]: hort_domain::ports::format_handler::VersionDiscovery::version_ordering
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -151,10 +159,10 @@ use hort_domain::entities::discovery::{
     RejectedItem, RejectionReason,
 };
 use hort_domain::entities::rbac::Permission;
-use hort_domain::entities::repository::{Repository, RepositoryFormat, RepositoryType};
+use hort_domain::entities::repository::{Repository, RepositoryType};
 use hort_domain::error::DomainError;
 use hort_domain::ports::artifact_repository::ArtifactRepository;
-use hort_domain::ports::format_handler::{FormatHandler, VersionDiscovery, VersionOrdering};
+use hort_domain::ports::format_handler::{FormatHandler, VersionOrdering};
 use hort_domain::ports::jobs_repository::{JobsRepository, TriggerSource};
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::{
@@ -168,19 +176,13 @@ use crate::metrics::{
     emit_prefetch_self_service, prefetch_self_service_result_from_item_error, values,
     PrefetchSelfServiceResult, UpstreamFetchError,
 };
-use crate::ports::upstream_metadata::UpstreamMetadataPort;
+use crate::ports::upstream_metadata::{
+    no_version_discovery_message, version_discovery_of, UpstreamMetadataPort,
+};
 use crate::rbac::RbacEvaluator;
 use crate::use_cases::virtual_resolution::{
     name_owned_by_members, MemberNamePresence, VirtualResolutionUseCase,
 };
-
-// Exact wording propagated verbatim to the client via
-// `AppError::Domain(DomainError::Validation(_))`. Mirrors the constant
-// in `discovery_use_case` byte-for-byte (the OCI rejection is shared
-// across both endpoints).
-const OCI_UNSUPPORTED_MESSAGE: &str =
-    "discovery + prefetch are not supported for OCI; use registry-protocol-native \
-     catalog/tags endpoints, or warm via crane pull";
 
 // issue #80: the prefetch caller's design (docs/ci/hort-quarantine-integration.md
 // §"The hort side") is a read+prefetch-only, non-admin ServiceAccount bearer for
@@ -247,11 +249,15 @@ pub struct SelfServicePrefetchUseCase {
     virtual_resolution: Arc<VirtualResolutionUseCase>,
     /// Format-handler registry keyed by `RepositoryFormat`'s `Display`
     /// output, alias keys included — the composition root's
-    /// `compiled_in_format_handlers()`. The "pick latest" path orders
-    /// upstream versions with the resolved handler's
+    /// `compiled_in_format_handlers()`. Gate 3 refuses a format whose
+    /// handler declares no [`VersionDiscovery`], and the "pick latest"
+    /// path orders upstream versions with the admitted handler's
     /// [`VersionDiscovery::version_ordering`], the same comparator the
     /// scheduled prefetch tick plans with. Required rather than defaulted:
-    /// an empty registry would answer "no ordering" for every format.
+    /// an empty registry would refuse every format.
+    ///
+    /// [`VersionDiscovery`]: hort_domain::ports::format_handler::VersionDiscovery
+    /// [`VersionDiscovery::version_ordering`]: hort_domain::ports::format_handler::VersionDiscovery::version_ordering
     format_handlers: HashMap<String, Arc<dyn FormatHandler>>,
 }
 
@@ -371,27 +377,48 @@ impl SelfServicePrefetchUseCase {
             ))));
         }
 
-        // -------- Gate 3: OCI rejection ------------------
+        // -------- Gate 3: the format lists versions at all -----------
         //
-        // The check is on the resolved repo's format — no need to
-        // round-trip the upstream port to learn the format is OCI; the
-        // dispatch table would just bounce `UnsupportedFormat` back.
-        // One tick per call.
-        if repository.format == RepositoryFormat::Oci {
+        // Derived from what the format's handler declares, the same
+        // derivation the upstream port dispatches through — so a format
+        // admitted here is never one the port turns away a call later,
+        // and an unregistered format is refused rather than enqueued for
+        // a leaf-ingest that has no handler to pull it with. One tick
+        // per call.
+        //
+        // The admitted handler's group carries the comparator the "pick
+        // latest" path orders upstream versions with — the one the
+        // scheduled prefetch tick plans with, so the two prefetch
+        // surfaces cannot disagree about how a format sorts its
+        // versions. An alias key resolves its protocol's handler, and
+        // with it its protocol's ordering. The `+ Sync` bound is
+        // load-bearing — the per-item async loop holds the ref across
+        // `.await` points, which requires the resulting future to be
+        // `Send` (and for that, every borrow held across an await must
+        // be `Sync`).
+        let Some((_, discovery)) = version_discovery_of(&self.format_handlers, &format_label)
+        else {
             tracing::info!(
                 caller_user_id = %caller.user_id,
                 repository = %repository.key,
-                "self-service prefetch rejected: OCI format is not supported for self-service prefetch",
+                format = %format_label,
+                "self-service prefetch rejected: the format lists no versions",
             );
             emit_prefetch_self_service(
                 &format_label,
                 &repository_label,
-                PrefetchSelfServiceResult::OciUnsupported,
+                PrefetchSelfServiceResult::FormatUnsupported,
             );
             return Err(AppError::Domain(DomainError::Validation(
-                OCI_UNSUPPORTED_MESSAGE.into(),
+                no_version_discovery_message(
+                    &self.format_handlers,
+                    &repository.key,
+                    &format_label,
+                    None,
+                ),
             )));
-        }
+        };
+        let ordering: &(dyn VersionOrdering + Send + Sync) = discovery.version_ordering();
 
         // -------- Resolve virtual members (ADR 0031 priority order) --
         //
@@ -465,26 +492,6 @@ impl SelfServicePrefetchUseCase {
                 .map(|m| (repository.id, m))
         };
 
-        // Per-format ordering for the "pick latest" path (version = None
-        // resolves to the newest upstream-advertised version), read off
-        // the handler the registry resolves for the repository's format —
-        // the handler, and so the comparator, the scheduled prefetch tick
-        // plans with, so the two prefetch surfaces cannot disagree about
-        // how a format sorts its versions. An alias key resolves its
-        // protocol's handler, and with it its protocol's ordering. `None`
-        // for a format with no registered handler or one that does not
-        // participate in `VersionDiscovery`.
-        //
-        // The `+ Sync` bound is load-bearing — the per-item async loop
-        // holds the ref across `.await` points, which requires the
-        // resulting future to be `Send` (and for that, every borrow
-        // held across an await must be `Sync`).
-        let ordering: Option<&(dyn VersionOrdering + Send + Sync)> = self
-            .format_handlers
-            .get(&format_label)
-            .and_then(|handler| handler.version_discovery())
-            .map(VersionDiscovery::version_ordering);
-
         // -------- Per-item iteration ----------------------------------
         let item_count = items.len();
         let mut outcome = PrefetchOutcome {
@@ -540,7 +547,7 @@ impl SelfServicePrefetchUseCase {
         members: &[Repository],
         ownership_members: &[Repository],
         resolved_target: &Option<(Uuid, RepositoryUpstreamMapping)>,
-        ordering: Option<&(dyn VersionOrdering + Send + Sync)>,
+        ordering: &(dyn VersionOrdering + Send + Sync),
         item: PrefetchRequestItem,
         outcome: &mut PrefetchOutcome,
     ) {
@@ -623,36 +630,6 @@ impl SelfServicePrefetchUseCase {
                     .await
                 {
                     Ok(versions) => {
-                        // `ordering` is `None` only for a format with no
-                        // participating handler in the registry. The
-                        // upstream dispatch lists versions for npm,
-                        // pypi, cargo and maven alone, and the
-                        // composition root's registry carries a
-                        // participating handler for each, so a
-                        // successful `Ok(versions)` here is paired with
-                        // `Some(ordering)` in production. Fail closed
-                        // rather than mis-order or panic if a future
-                        // format, or a registry missing one, ever breaks
-                        // that pairing.
-                        let Some(ordering) = ordering else {
-                            tracing::warn!(
-                                repository = %repository.key,
-                                package = %item.package,
-                                format = %format_label,
-                                "self-service prefetch: list_versions succeeded for a format \
-                                 with no VersionOrdering; treating as internal error",
-                            );
-                            outcome.failed.push(FailedItem {
-                                coords: coords_request,
-                                error: PrefetchItemError::Internal,
-                            });
-                            emit_prefetch_self_service(
-                                format_label,
-                                repository_label,
-                                PrefetchSelfServiceResult::Internal,
-                            );
-                            return;
-                        };
                         let latest = versions
                             .iter()
                             .max_by(|a, b| ordering.compare(a, b))
@@ -1148,7 +1125,8 @@ impl SelfServicePrefetchUseCase {
 /// Map an [`UpstreamFetchError`] to the matching [`PrefetchItemError`]
 /// for the per-item `failed` bucket. One-line conversion — the eight
 /// fetch variants map 1:1; the `UnsupportedFormat` arm never reaches
-/// here because gate 3 short-circuits OCI before any per-item call.
+/// here because gate 3 refuses, before any per-item call, every format
+/// the port would answer it for.
 fn upstream_fetch_to_item_error(err: &UpstreamFetchError) -> PrefetchItemError {
     match err {
         UpstreamFetchError::NotFound => PrefetchItemError::UpstreamNotFound,
@@ -1159,10 +1137,12 @@ fn upstream_fetch_to_item_error(err: &UpstreamFetchError) -> PrefetchItemError {
         UpstreamFetchError::NetworkError(_) => PrefetchItemError::NetworkError,
         UpstreamFetchError::Timeout => PrefetchItemError::Timeout,
         UpstreamFetchError::ParseError(_) => PrefetchItemError::ParseError,
-        // Defensive — `UnsupportedFormat` is filtered out by the OCI
-        // gate before any per-item port call. If a future refactor
-        // changes the dispatch order, surfacing as `NetworkError`
-        // keeps the metric closed and the batch progressing.
+        // Defensive — gate 3 and the port derive participation from the
+        // same registry (`version_discovery_of`), so the port answers
+        // this only for a format gate 3 already refused. If a composition
+        // ever built the two over different registries, surfacing as
+        // `NetworkError` keeps the metric closed and the batch
+        // progressing.
         UpstreamFetchError::UnsupportedFormat => PrefetchItemError::NetworkError,
     }
 }
@@ -1185,7 +1165,7 @@ mod tests {
     use hort_domain::entities::caller::CallerPrincipal;
     use hort_domain::entities::managed_by::ManagedBy;
     use hort_domain::entities::rbac::{GrantSubject, Permission, PermissionGrant};
-    use hort_domain::entities::repository::{PrefetchTrigger, Repository};
+    use hort_domain::entities::repository::{PrefetchTrigger, Repository, RepositoryFormat};
     use hort_domain::ports::repository_upstream_mapping_repository::{
         RepositoryUpstreamMapping, UpstreamAuth,
     };
@@ -1196,7 +1176,7 @@ mod tests {
     use crate::use_cases::test_support::{
         participating_stub_registry, sample_repository, MockArtifactRepository, MockJobsRepository,
         MockRepositoryRepository, MockRepositoryUpstreamMappingRepository,
-        MockUpstreamMetadataPort,
+        MockUpstreamMetadataPort, StubFormatHandler,
     };
 
     // --- fixtures --------------------------------------------------------
@@ -1412,7 +1392,7 @@ mod tests {
             jobs.clone(),
             rbac,
             virtual_resolution,
-            participating_stub_registry(),
+            registry(),
         );
         Harness {
             uc,
@@ -1426,6 +1406,22 @@ mod tests {
 
     fn wire(repo: Repository, evaluator: RbacEvaluator) -> Harness {
         wire_with_repos(vec![repo], evaluator)
+    }
+
+    /// The registry the use case is built over: a participating handler
+    /// under each of npm, pypi, cargo and maven, and under `oci` one that
+    /// declares no version discovery and names its own protocol's listing.
+    fn registry() -> HashMap<String, Arc<dyn FormatHandler>> {
+        let mut handlers = participating_stub_registry();
+        handlers.insert(
+            "oci".into(),
+            Arc::new(
+                StubFormatHandler::new("oci")
+                    .without_version_discovery()
+                    .with_native_version_listing("/v2"),
+            ),
+        );
+        handlers
     }
 
     /// Like [`wire`], but inserts every repo in `repos` up front — for
@@ -1453,7 +1449,7 @@ mod tests {
             jobs.clone(),
             rbac,
             virtual_resolution,
-            participating_stub_registry(),
+            registry(),
         );
         Harness {
             uc,
@@ -1888,36 +1884,89 @@ mod tests {
     }
 
     // ============================================================
-    // Gate 3: OCI rejection
+    // Gate 3: a format that lists no versions
     // ============================================================
 
+    /// Refused once per call, with the one wording: the repository, its
+    /// format, and the request its own protocol answers — under a `<name>`
+    /// placeholder, since the refusal answers a batch. Nothing is enqueued
+    /// and the port is never asked.
     #[test]
-    fn oci_format_returns_validation_with_exact_message_and_ticks_once() {
+    fn a_format_without_version_discovery_is_refused_once_per_call() {
         let snap = capture(|| {
             Box::pin(async {
                 let repo = oci_repo();
                 let repo_id = repo.id;
                 let repo_key = repo.key.clone();
                 let h = wire(repo, evaluator_with_read_and_prefetch("dev", repo_id));
+                h.mappings.upsert(mapping(repo_id)).await.unwrap();
                 let actor = caller_cli_session(&["dev"]);
                 let err =
                     h.uc.enqueue_self_service(
                         &repo_key,
-                        vec![item("library/alpine", Some("3.18"))],
+                        vec![item("library/alpine", Some("3.18")), item("busybox", None)],
                         &actor,
                     )
                     .await
-                    .expect_err("OCI must be rejected");
-                match err {
-                    AppError::Domain(DomainError::Validation(msg)) => {
-                        assert_eq!(msg, OCI_UNSUPPORTED_MESSAGE);
-                    }
-                    other => panic!("expected Validation, got {other:?}"),
-                }
+                    .expect_err("a format that lists no versions is refused");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation: repository {repo_key} is format oci, which does not list \
+                         versions through discovery or self-service prefetch; ask its own \
+                         protocol instead: GET /v2/{repo_key}/<name>"
+                    )
+                );
+                assert!(h.jobs.enqueue_calls().is_empty(), "nothing is enqueued");
+                assert!(h.upstream.calls().is_empty(), "the port is never asked");
             })
         });
         assert_eq!(
-            counter_value(&snap, "hort_prefetch_self_service_total", "oci_unsupported"),
+            counter_value(
+                &snap,
+                "hort_prefetch_self_service_total",
+                "format_unsupported"
+            ),
+            Some(1)
+        );
+    }
+
+    /// A format the registry has no handler for is refused too, rather
+    /// than having an explicit version enqueued for a leaf-ingest with no
+    /// handler to pull it with.
+    #[test]
+    fn a_format_with_no_handler_is_refused_rather_than_enqueued() {
+        let snap = capture(|| {
+            Box::pin(async {
+                let mut repo = sample_repository();
+                repo.format = RepositoryFormat::Rubygems;
+                repo.is_public = false;
+                let repo_id = repo.id;
+                let repo_key = repo.key.clone();
+                let h = wire(repo, evaluator_with_read_and_prefetch("dev", repo_id));
+                h.mappings.upsert(mapping(repo_id)).await.unwrap();
+                let actor = caller_cli_session(&["dev"]);
+                let err = h
+                    .uc
+                    .enqueue_self_service(&repo_key, vec![item("rails", Some("7.1.0"))], &actor)
+                    .await
+                    .expect_err("a format with no handler is refused");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation: repository {repo_key} is format rubygems, which does not \
+                         list versions through discovery or self-service prefetch"
+                    )
+                );
+                assert!(h.jobs.enqueue_calls().is_empty(), "nothing is enqueued");
+            })
+        });
+        assert_eq!(
+            counter_value(
+                &snap,
+                "hort_prefetch_self_service_total",
+                "format_unsupported"
+            ),
             Some(1)
         );
     }
@@ -3050,70 +3099,6 @@ mod tests {
         );
     }
 
-    /// The fail-closed path for a format that resolves no
-    /// `VersionOrdering`. Production never actually reaches this branch
-    /// — the upstream dispatch lists versions only for formats the
-    /// composition root's registry carries a participating handler for,
-    /// so `Ok(versions)` and `None` ordering do not co-occur — so this
-    /// test deliberately seeds the `MockUpstreamMetadataPort` to return
-    /// `Ok(_)` for a RubyGems package (a shape the real port would never
-    /// produce, and a format `participating_stub_registry` has no handler
-    /// for)
-    /// purely to drive `process_item`'s
-    /// `let Some(ordering) = ordering else { ... }` arm and prove it
-    /// surfaces `Internal` — not a silent mis-order under some other
-    /// format's comparator, and not a panic.
-    #[test]
-    fn list_versions_success_with_no_ordering_surfaces_internal_not_panic() {
-        let snap = capture(|| {
-            Box::pin(async {
-                let mut repo = sample_repository();
-                repo.format = RepositoryFormat::Rubygems;
-                repo.is_public = false;
-                let repo_id = repo.id;
-                let key = repo.key.clone();
-                let repos = Arc::new(MockRepositoryRepository::new());
-                repos.insert(repo);
-                let artifacts = Arc::new(MockArtifactRepository::new());
-                let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
-                mappings.upsert(mapping(repo_id)).await.unwrap();
-                let upstream = Arc::new(MockUpstreamMetadataPort::new());
-                // Deliberately unrealistic: real RubyGems `list_versions`
-                // never succeeds (UnsupportedFormat) — seeded here only
-                // to reach the defensive fail-closed arm under test.
-                upstream.insert_versions("rubygems", "p", Ok(vec!["1.0".to_string()]));
-                let jobs = Arc::new(MockJobsRepository::new());
-                let rbac = Arc::new(ArcSwap::from_pointee(evaluator_with_read_and_prefetch(
-                    "dev", repo_id,
-                )));
-                let virtual_resolution = virtual_resolution_for(repos.clone());
-                let uc = SelfServicePrefetchUseCase::new(
-                    repos,
-                    artifacts as Arc<dyn ArtifactRepository>,
-                    mappings,
-                    upstream,
-                    jobs,
-                    rbac,
-                    virtual_resolution,
-                    participating_stub_registry(),
-                );
-                let actor = caller_cli_session(&["dev"]);
-                // `version: None` forces the "pick latest" path that
-                // consults `ordering`.
-                let outcome = uc
-                    .enqueue_self_service(&key, vec![item("p", None)], &actor)
-                    .await
-                    .expect("ok");
-                assert_eq!(outcome.failed.len(), 1);
-                assert_eq!(outcome.failed[0].error, PrefetchItemError::Internal);
-            })
-        });
-        assert_eq!(
-            counter_value(&snap, "hort_prefetch_self_service_total", "internal"),
-            Some(1)
-        );
-    }
-
     // Each format's ordering is pinned beside its comparator in
     // `hort-formats`, and the registry's half — every participating
     // handler answers an ordering, alias keys resolve their protocol's —
@@ -3194,7 +3179,10 @@ mod tests {
                 PrefetchSelfServiceResult::TokenKindDenied,
                 "token_kind_denied",
             ),
-            (PrefetchSelfServiceResult::OciUnsupported, "oci_unsupported"),
+            (
+                PrefetchSelfServiceResult::FormatUnsupported,
+                "format_unsupported",
+            ),
             (
                 PrefetchSelfServiceResult::RejectedVersion,
                 "rejected_version",

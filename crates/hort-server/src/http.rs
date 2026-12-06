@@ -1737,6 +1737,7 @@ mod tests {
             ctx.ephemeral_evictable.clone(),
             ctx.upstream_proxy.clone(),
             ctx.pull_dedup.clone(),
+            hort_formats::compiled_in_format_handlers(),
         );
 
         for missing in WIRED_READ_PATH_PROXY_FORMATS {

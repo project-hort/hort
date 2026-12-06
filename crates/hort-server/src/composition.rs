@@ -3360,6 +3360,14 @@ pub async fn build_app_context(
     // the `Arc` mirrors the rest of the use-case surface.
     let prefetch_use_case = Arc::new(PrefetchUseCase::new());
 
+    // The one handler registry the upstream-metadata adapter, discovery
+    // and self-service prefetch are built over. Which formats list
+    // versions is derived from what these handlers declare, and the three
+    // must derive it from the same registry: a format the use cases admit
+    // and the adapter turns away would answer a misleading upstream error
+    // instead of the refusal.
+    let version_listing_handlers = hort_formats::compiled_in_format_handlers();
+
     // `UpstreamMetadataAdapter`
     // implementing `UpstreamMetadataPort`. The four `Arc`s passed here
     // are the SAME shared instances threaded into `AppContextParts`
@@ -3373,6 +3381,7 @@ pub async fn build_app_context(
             ephemeral_evictable.clone(),
             upstream_proxy.clone(),
             pull_dedup.clone(),
+            version_listing_handlers.clone(),
         ));
 
     // `DiscoveryUseCase` backing
@@ -3388,6 +3397,7 @@ pub async fn build_app_context(
         upstream_metadata.clone(),
         discovery_rbac.clone(),
         policy_projections.clone(),
+        version_listing_handlers.clone(),
     ));
 
     // `SelfServicePrefetchUseCase`
@@ -3406,9 +3416,9 @@ pub async fn build_app_context(
         virtual_resolution_use_case.clone(),
         // "Pick latest" orders upstream versions with the comparator the
         // repository format's handler answers — the same compiled-in
-        // registry the worker hands the scheduled prefetch tick, so the
+        // handlers the worker hands the scheduled prefetch tick, so the
         // two prefetch surfaces order a format's versions alike.
-        hort_formats::compiled_in_format_handlers(),
+        version_listing_handlers,
     ));
 
     // `EffectivePermissionsUseCase` backing

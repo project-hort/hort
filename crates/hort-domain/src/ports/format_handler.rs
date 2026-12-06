@@ -1540,6 +1540,30 @@ pub trait FormatHandler: Send + Sync {
         None
     }
 
+    /// The request this format's own protocol answers with a package's
+    /// published versions — or with what stands for them, as OCI's tags
+    /// do — for a format whose handler declares no
+    /// [`version_discovery`](Self::version_discovery).
+    ///
+    /// Read by one consumer: the refusal discovery and self-service
+    /// prefetch give a format that lists no versions through them. Both
+    /// derive that refusal from `version_discovery()` being `None`, and
+    /// name this request so the refusal says what to ask instead. An empty
+    /// listing in its place reads exactly like "this package has no
+    /// versions", which is the answer the refusal exists not to give.
+    ///
+    /// `repository_key` and `package` are the caller's, as the refusal
+    /// received them; `package` is a placeholder when the refusal answers a
+    /// batch rather than one package.
+    ///
+    /// Default `None`: the format names no such request, and the refusal
+    /// names the format alone. A format that declares
+    /// [`VersionDiscovery`] is never asked.
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        let _ = (repository_key, package);
+        None
+    }
+
     /// What **shape** this artifact's stored row has — the key this
     /// format's capabilities answer by.
     ///
@@ -2234,6 +2258,18 @@ mod tests {
     fn default_upstream_index_projection_key_is_none() {
         assert_eq!(
             DefaultsOnlyHandler.upstream_index_projection_key(uuid::Uuid::nil(), "any"),
+            None
+        );
+    }
+
+    /// A handler that names no request of its own protocol for a
+    /// package's versions leaves the refusal naming the format alone. Any
+    /// other default would point every such refusal at a request some
+    /// other format's protocol answers.
+    #[test]
+    fn default_native_version_listing_is_none() {
+        assert_eq!(
+            DefaultsOnlyHandler.native_version_listing("repo", "pkg"),
             None
         );
     }

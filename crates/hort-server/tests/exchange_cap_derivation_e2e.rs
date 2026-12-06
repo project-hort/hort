@@ -386,6 +386,7 @@ async fn drive_chain(
             as Arc<
                 dyn hort_domain::ports::policy_projection_repository::PolicyProjectionRepository,
             >,
+        hort_formats::compiled_in_format_handlers(),
     );
     let listing = discovery_uc
         .list_versions("npm-proxy", "left-pad", Some(&validated))

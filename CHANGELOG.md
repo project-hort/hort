@@ -16,10 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#468).
 
 - Repositories declared `gradle`, `yarn`, `pnpm` or `poetry` are handled as
-  Maven, npm and PyPI: prefetch triggers on them now run, their artifacts are
-  scanned by `trivy` and `osv` instead of being released unscanned, and a
-  `ScanPolicy` naming those backends for them now applies — remove any
-  `scanBackends: []` waiver added only because that policy was rejected (#469).
+  Maven, npm and PyPI: prefetch triggers on them now run, `hort-cli
+  list-versions` and a self-service prefetch without a version now answer for
+  them, their artifacts are scanned by `trivy` and `osv` instead of being
+  released unscanned, and a `ScanPolicy` naming those backends for them now
+  applies — remove any `scanBackends: []` waiver added only because that policy
+  was rejected (#469).
+
+- `hort-cli list-versions` on an OCI repository now answers an error instead of
+  an empty list; ask the registry for the image's tags instead
+  (`GET /v2/<repository>/<image>/tags/list`). The `oci_unsupported` result of
+  `hort_discovery_list_versions_total` and `hort_prefetch_self_service_total` is
+  renamed `format_unsupported` (#469).
 
 - `format: conda` now names the native conda format, which hort does not serve
   yet: re-declare such a repository as `format: pypi` if it held PyPI packages

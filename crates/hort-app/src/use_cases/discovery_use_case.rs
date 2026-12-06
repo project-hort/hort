@@ -39,10 +39,21 @@
 //! 2. **RBAC gate** — `Permission::Read` on the resolved repo. Denial
 //!    returns the same `NotFound` as a missing repo and emits
 //!    `result="permission_denied"`.
-//! 3. **OCI rejection** — if the upstream call returns
-//!    [`UpstreamFetchError::UnsupportedFormat`], the use case maps to
-//!    `result="oci_unsupported"` and returns the exact wording wrapped
-//!    in [`DomainError::Validation`].
+//! 3. **Format refusal** — if the handler the registry resolves for the
+//!    repo's format declares no [`VersionDiscovery`], or there is no
+//!    handler ([`version_discovery_of`], the derivation self-service
+//!    prefetch and the upstream port share), the use case emits
+//!    `result="format_unsupported"` and returns
+//!    [`no_version_discovery_message`] wrapped in
+//!    [`DomainError::Validation`] — **before either half of the listing
+//!    is read.** Such a format's listing is empty for two independent
+//!    reasons: the upstream half has no document to read versions from,
+//!    and the held half has no version to read, because the format's
+//!    rows need not carry one (an OCI row carries a digest and a tag,
+//!    and `version: None`). Refusing on the upstream call alone left a
+//!    repository without a catch-all mapping to answer `200` with an
+//!    empty listing — indistinguishable from "this package has no
+//!    versions", which is the answer the refusal exists not to give.
 //!
 //! All ticks emit from this layer (per the architect-doc *"Emission by
 //! layer"* rule). The inbound `hort-http-discovery` handler is a thin
@@ -94,7 +105,10 @@
 //!   would inflate index cardinality on busy deployments.
 //! - One `hort_discovery_list_versions_total{format, repository, result}`
 //!   tick per call (single-package shape — no per-item ticks).
+//!
+//! [`VersionDiscovery`]: hort_domain::ports::format_handler::VersionDiscovery
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -107,25 +121,22 @@ use hort_domain::entities::discovery::{
     DiscoveryListing, DiscoveryVersionEntry, DiscoveryVersionStatus,
 };
 use hort_domain::entities::rbac::Permission;
+use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::policy::{effective_quarantine_deadline, DefaultPolicy};
 use hort_domain::ports::artifact_repository::ArtifactRepository;
+use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMappingRepository;
 
 use crate::error::{AppError, AppResult};
 use crate::metrics::{emit_discovery_list_versions, values, DiscoveryResult, UpstreamFetchError};
-use crate::ports::upstream_metadata::UpstreamMetadataPort;
+use crate::ports::upstream_metadata::{
+    no_version_discovery_message, version_discovery_of, UpstreamMetadataPort,
+};
 use crate::rbac::RbacEvaluator;
 use crate::use_cases::policy_resolution::resolve_active_policy_for_repo;
-
-// Exact wording propagated verbatim to the client through
-// `AppError::Domain(DomainError::Validation(_))`. The inbound layer maps
-// to 400 Bad Request via the existing `ApiError` envelope.
-const OCI_UNSUPPORTED_MESSAGE: &str =
-    "discovery + prefetch are not supported for OCI; use registry-protocol-native \
-     catalog/tags endpoints, or warm via crane pull";
 
 // The triage caller this endpoint was specified for
 // (docs/ci/hort-quarantine-integration.md §"The hort side") is a
@@ -156,10 +167,19 @@ pub struct DiscoveryUseCase {
     upstream_metadata: Arc<dyn UpstreamMetadataPort>,
     rbac: Arc<ArcSwap<RbacEvaluator>>,
     policies: Arc<dyn PolicyProjectionRepository>,
+    /// Format-handler registry keyed by `RepositoryFormat`'s `Display`
+    /// output, alias keys included — the composition root's
+    /// `compiled_in_format_handlers()`, the registry self-service
+    /// prefetch and the upstream port are built over. Gate 3 refuses a
+    /// format whose handler declares no version discovery. Required
+    /// rather than defaulted: an empty registry would refuse every
+    /// format.
+    format_handlers: HashMap<String, Arc<dyn FormatHandler>>,
 }
 
 impl DiscoveryUseCase {
-    /// Construct a new `DiscoveryUseCase` from its five outbound ports.
+    /// Construct a new `DiscoveryUseCase` from its outbound ports and the
+    /// format-handler registry.
     pub fn new(
         repositories: Arc<dyn RepositoryRepository>,
         artifacts: Arc<dyn ArtifactRepository>,
@@ -167,6 +187,7 @@ impl DiscoveryUseCase {
         upstream_metadata: Arc<dyn UpstreamMetadataPort>,
         rbac: Arc<ArcSwap<RbacEvaluator>>,
         policies: Arc<dyn PolicyProjectionRepository>,
+        format_handlers: HashMap<String, Arc<dyn FormatHandler>>,
     ) -> Self {
         Self {
             repositories,
@@ -175,6 +196,7 @@ impl DiscoveryUseCase {
             upstream_metadata,
             rbac,
             policies,
+            format_handlers,
         }
     }
 
@@ -283,6 +305,14 @@ impl DiscoveryUseCase {
             }));
         }
 
+        // -------- Gate 3: the format lists versions at all -----------
+        //
+        // Before either half is read — see the module doc for why
+        // refusing on the upstream call alone answered an empty listing.
+        if version_discovery_of(&self.format_handlers, &format_label).is_none() {
+            return Err(self.refuse_format(&repository, package_name));
+        }
+
         // -------- Fetch AK-held versions + quarantine anchors ---------
         //
         // Discovery reads the immutable `quarantine_window_start`
@@ -343,21 +373,11 @@ impl DiscoveryUseCase {
             {
                 Ok(v) => v,
                 Err(UpstreamFetchError::UnsupportedFormat) => {
-                    // OCI / unknown format. Emit
-                    // `oci_unsupported` and return Validation.
-                    tracing::info!(
-                        repository = %repository.key,
-                        format = %format_label,
-                        "discovery list_versions rejected: format does not support discovery",
-                    );
-                    emit_discovery_list_versions(
-                        &format_label,
-                        &repository_label,
-                        DiscoveryResult::OciUnsupported,
-                    );
-                    return Err(AppError::Domain(DomainError::Validation(
-                        OCI_UNSUPPORTED_MESSAGE.into(),
-                    )));
+                    // Gate 3 and the port derive participation from the
+                    // same registry, so the port answers this only if it
+                    // was built over a different one. Its answer is the
+                    // same fact, and gets the same refusal.
+                    return Err(self.refuse_format(&repository, package_name));
                 }
                 Err(other) => {
                     // Map the typed fetch error to its discovery result
@@ -415,6 +435,26 @@ impl DiscoveryUseCase {
         );
         emit_discovery_list_versions(&format_label, &repository_label, DiscoveryResult::Success);
         Ok(listing)
+    }
+
+    /// Refuse `repository`'s format as one that lists no versions: tick
+    /// `format_unsupported` and answer the one refusal wording, naming
+    /// what to ask instead where the format's handler names it.
+    fn refuse_format(&self, repository: &Repository, package_name: &str) -> AppError {
+        let format_label = repository.format.to_string();
+        let key = &repository.key;
+        tracing::info!(repository = %key, format = %format_label, "refused: lists no versions");
+        emit_discovery_list_versions(
+            &format_label,
+            &repository.key,
+            DiscoveryResult::FormatUnsupported,
+        );
+        AppError::Domain(DomainError::Validation(no_version_discovery_message(
+            &self.format_handlers,
+            &repository.key,
+            &format_label,
+            Some(package_name),
+        )))
     }
 }
 
@@ -513,9 +553,9 @@ mod tests {
 
     use crate::use_cases::test_support::tracing_capture::capture_audit_events;
     use crate::use_cases::test_support::{
-        sample_repository, MockArtifactRepository, MockPolicyProjectionRepository,
-        MockRepositoryRepository, MockRepositoryUpstreamMappingRepository,
-        MockUpstreamMetadataPort,
+        participating_stub_registry, sample_repository, MockArtifactRepository,
+        MockPolicyProjectionRepository, MockRepositoryRepository,
+        MockRepositoryUpstreamMappingRepository, MockUpstreamMetadataPort, StubFormatHandler,
     };
 
     // --- fixtures --------------------------------------------------------
@@ -650,6 +690,22 @@ mod tests {
         }
     }
 
+    /// The registry the use case is built over: a participating handler
+    /// under each of npm, pypi, cargo and maven, and under `oci` one that
+    /// declares no version discovery and names its own protocol's listing.
+    fn registry() -> HashMap<String, Arc<dyn FormatHandler>> {
+        let mut handlers = participating_stub_registry();
+        handlers.insert(
+            "oci".into(),
+            Arc::new(
+                StubFormatHandler::new("oci")
+                    .without_version_discovery()
+                    .with_native_version_listing("/v2"),
+            ),
+        );
+        handlers
+    }
+
     struct Harness {
         uc: DiscoveryUseCase,
         repos: Arc<MockRepositoryRepository>,
@@ -674,6 +730,7 @@ mod tests {
             upstream.clone(),
             rbac,
             policies.clone(),
+            registry(),
         );
         Harness {
             uc,
@@ -1637,40 +1694,137 @@ mod tests {
         ));
     }
 
-    // --- OCI rejection ----------------------------------------------------
+    // --- a format that lists no versions ---------------------------------
 
+    /// The refusal a format without version discovery gets, for
+    /// `repository_key` and `package`: the repository, its format, and the
+    /// request the `oci` stub names as its own protocol's listing.
+    fn oci_refusal(repository_key: &str, package: &str) -> String {
+        format!(
+            "repository {repository_key} is format oci, which does not list versions through \
+             discovery or self-service prefetch; ask its own protocol instead: \
+             GET /v2/{repository_key}/{package}"
+        )
+    }
+
+    /// Refused whether or not the repository has a catch-all mapping, and
+    /// before either half is read: neither the upstream port nor the held
+    /// set answers, so a held row cannot turn the refusal into a listing
+    /// and a hosted repository cannot answer an empty one.
     #[test]
-    fn oci_format_returns_validation_with_exact_message_and_ticks_oci_unsupported() {
-        let snap = capture(|| {
+    fn a_format_without_version_discovery_is_refused_before_either_half_is_read() {
+        for with_mapping in [true, false] {
+            let snap = capture(move || {
+                Box::pin(async move {
+                    let repo = oci_repo();
+                    let repo_id = repo.id;
+                    let repo_key = repo.key.clone();
+                    let h = wire(repo, evaluator_with_read_grant("dev", repo_id));
+                    if with_mapping {
+                        h.mappings
+                            .upsert(mapping(repo_id))
+                            .await
+                            .expect("seed mapping");
+                    }
+                    h.artifacts.seed_package_version_status(
+                        repo_id,
+                        "library/alpine",
+                        vec![("3.19".into(), QuarantineStatus::Released)],
+                    );
+                    let actor = caller_cli_session(&["dev"]);
+                    let err =
+                        h.uc.list_versions(&repo_key, "library/alpine", Some(&actor))
+                            .await
+                            .expect_err("a format that lists no versions is refused");
+                    assert_eq!(
+                        err.to_string(),
+                        format!("validation: {}", oci_refusal(&repo_key, "library/alpine"))
+                    );
+                    assert!(h.upstream.calls().is_empty(), "the port is never asked");
+                })
+            });
+            assert_eq!(
+                counter_value(
+                    &snap,
+                    "hort_discovery_list_versions_total",
+                    "format_unsupported"
+                ),
+                Some(1),
+                "with_mapping={with_mapping}"
+            );
+            assert_eq!(
+                counter_value(&snap, "hort_discovery_list_versions_total", "success"),
+                None,
+                "with_mapping={with_mapping}"
+            );
+        }
+    }
+
+    /// A format with no registered handler at all is refused the same
+    /// way, naming only the repository and the format: there is no handler
+    /// to name a listing of its own.
+    #[test]
+    fn a_format_with_no_handler_is_refused_naming_the_format_alone() {
+        let _snap = capture(|| {
             Box::pin(async {
-                let repo = oci_repo();
+                let mut repo = sample_repository();
+                repo.format = hort_domain::entities::repository::RepositoryFormat::Helm;
+                repo.is_public = false;
                 let repo_id = repo.id;
                 let repo_key = repo.key.clone();
                 let h = wire(repo, evaluator_with_read_grant("dev", repo_id));
-                // Seed a catch-all mapping (so the port IS called) — the
-                // OCI port returns `UnsupportedFormat` by default policy.
+                let actor = caller_cli_session(&["dev"]);
+                let err =
+                    h.uc.list_versions(&repo_key, "chart", Some(&actor))
+                        .await
+                        .expect_err("a format with no handler is refused");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation: repository {repo_key} is format helm, which does not list \
+                         versions through discovery or self-service prefetch"
+                    )
+                );
+            })
+        });
+    }
+
+    /// A port built over a different registry than the use case's is the
+    /// only way a participating format meets `UnsupportedFormat` there. It
+    /// is the same fact, and it gets the same refusal rather than a listing.
+    #[test]
+    fn the_port_answering_unsupported_format_gets_the_same_refusal() {
+        let snap = capture(|| {
+            Box::pin(async {
+                let repo = npm_repo();
+                let repo_id = repo.id;
+                let repo_key = repo.key.clone();
+                let h = wire(repo, evaluator_with_read_grant("dev", repo_id));
                 h.mappings
                     .upsert(mapping(repo_id))
                     .await
                     .expect("seed mapping");
+                h.upstream
+                    .insert_versions("npm", "p", Err(UpstreamFetchError::UnsupportedFormat));
                 let actor = caller_cli_session(&["dev"]);
                 let err =
-                    h.uc.list_versions(&repo_key, "library/alpine", Some(&actor))
+                    h.uc.list_versions(&repo_key, "p", Some(&actor))
                         .await
-                        .expect_err("OCI must be rejected");
-                match err {
-                    AppError::Domain(DomainError::Validation(msg)) => {
-                        assert_eq!(msg, OCI_UNSUPPORTED_MESSAGE);
-                    }
-                    other => panic!("expected Validation, got {other:?}"),
-                }
+                        .expect_err("refused");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation: repository {repo_key} is format npm, which does not list \
+                         versions through discovery or self-service prefetch"
+                    )
+                );
             })
         });
         assert_eq!(
             counter_value(
                 &snap,
                 "hort_discovery_list_versions_total",
-                "oci_unsupported"
+                "format_unsupported"
             ),
             Some(1)
         );
@@ -1833,7 +1987,7 @@ mod tests {
             (DiscoveryResult::ParseError, "parse_error"),
             (DiscoveryResult::PermissionDenied, "permission_denied"),
             (DiscoveryResult::TokenKindDenied, "token_kind_denied"),
-            (DiscoveryResult::OciUnsupported, "oci_unsupported"),
+            (DiscoveryResult::FormatUnsupported, "format_unsupported"),
         ];
         for (variant, expected) in pairs {
             assert_eq!(variant.as_str(), expected);
@@ -2084,7 +2238,15 @@ mod tests {
             "dev", repo_id,
         )));
         let policies = Arc::new(MockPolicyProjectionRepository::new());
-        let uc = DiscoveryUseCase::new(repos, artifacts, mappings, upstream, rbac, policies);
+        let uc = DiscoveryUseCase::new(
+            repos,
+            artifacts,
+            mappings,
+            upstream,
+            rbac,
+            policies,
+            registry(),
+        );
         let actor = caller_cli_session(&["dev"]);
         let err = uc
             .list_versions(&repo_key, "p", Some(&actor))
@@ -2310,7 +2472,15 @@ mod tests {
             "dev", repo_id,
         )));
         let policies = Arc::new(MockPolicyProjectionRepository::new());
-        let uc = DiscoveryUseCase::new(repos, artifacts, mappings, upstream, rbac, policies);
+        let uc = DiscoveryUseCase::new(
+            repos,
+            artifacts,
+            mappings,
+            upstream,
+            rbac,
+            policies,
+            registry(),
+        );
         let actor = caller_cli_session(&["dev"]);
         let err = uc
             .list_versions(&repo_key, "p", Some(&actor))

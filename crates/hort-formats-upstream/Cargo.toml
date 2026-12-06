@@ -3,7 +3,7 @@ name = "hort-formats-upstream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "`UpstreamMetadataPort` composition crate. Dispatches per-format `fetch_raw_with_cache` helpers + `FormatHandler::extract_upstream_versions` parsers."
+description = "`UpstreamMetadataPort` composition crate. Lists upstream versions for every format whose handler declares version discovery, through the serve path's cache where one exists."
 # Not published: the release set is every member whose `publish` names a registry.
 publish = false
 
@@ -11,9 +11,8 @@ publish = false
 workspace = true
 
 # This is the ONLY production crate other than `hort-server` that imports
-# multiple `hort-http-<format>` inbound crates as a normal dep. The
-# dispatch table on `format` ("npm" / "pypi" / "cargo") is the
-# composition seam; the helpers it calls (`fetch_raw_with_cache` in each
+# multiple `hort-http-<format>` inbound crates as a normal dep. Its
+# dispatch is the composition seam; the npm / pypi / cargo helpers it calls (`fetch_raw_with_cache` in each
 # per-format crate) are `pub` solely for this dep edge plus the in-crate
 # inbound HTTP handlers (see the per-helper rustdoc warning). A fourth
 # caller breaks the dep-graph rationale documented in the crate-level

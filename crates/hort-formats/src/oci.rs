@@ -99,6 +99,15 @@ impl FormatHandler for OciFormatHandler {
         Some(self)
     }
 
+    /// The tag listing: an OCI repository names its images by tag, not by
+    /// a version a registry could order, so its protocol answers "what is
+    /// published" with the distribution spec's `GET /v2/<name>/tags/list`.
+    /// Hort serves an OCI repository's images under `<repository>/<name>`,
+    /// so that is the `<name>` the request carries.
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        Some(format!("GET /v2/{repository_key}/{package}/tags/list"))
+    }
+
     /// OCI image names are canonical as uploaded — the spec's name grammar
     /// (`[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*`)
     /// is the normalisation. Returning the input verbatim is the correct
@@ -298,6 +307,22 @@ mod tests {
     #[test]
     fn format_returns_oci() {
         assert_eq!(handler().format_key(), "oci");
+    }
+
+    /// OCI lists no versions a registry could order, so its refusal
+    /// points at the tag listing — under the repository the image is
+    /// served from, with a nested image name kept whole.
+    #[test]
+    fn native_version_listing_is_the_tag_listing_under_the_repository() {
+        assert!(handler().version_discovery().is_none());
+        assert_eq!(
+            handler().native_version_listing("mikrobi", "rails"),
+            Some("GET /v2/mikrobi/rails/tags/list".to_string())
+        );
+        assert_eq!(
+            handler().native_version_listing("docker-proxy", "library/alpine"),
+            Some("GET /v2/docker-proxy/library/alpine/tags/list".to_string())
+        );
     }
 
     #[test]

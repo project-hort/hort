@@ -282,9 +282,13 @@ old text relied on: `version_ordering` has no default, so a handler cannot
 declare the `VersionDiscovery` capability group without a comparator, and
 the DB-free guard `hort-formats/tests/version_discovery_participation.rs`
 asserts that each handler's comparator is its own protocol's.
-`hort-formats-upstream`'s dispatch table now
-routes `"maven"` to that same capability group instead of rejecting with
-`UnsupportedFormat`.
+`hort-formats-upstream` now reads Maven's
+version list through that same capability group instead of rejecting it
+with `UnsupportedFormat`. Its dispatch has since become a derivation from
+the handler registry, and Maven is read through the branch every
+participant takes whose serve path caches no projection of its version
+document, so the second fact describes the tree again: there is no Maven
+branch in `hort-formats-upstream` dispatch.
 
 **Not superseded.** The shared ingest core still carries no Maven branch —
 that fact stands unchanged. And the hard-block itself **stands**: nothing
@@ -299,8 +303,10 @@ hard-block working as designed, not the hard-block relaxing.
 satisfying it cleanly. `hort-formats-upstream`'s npm, pypi and cargo
 dispatch arms each route through a per-format `fetch_raw_with_cache`
 helper that owns ephemeral caching and pull-dedup and hands back a typed
-per-format projection to read a version list from. The Maven arm does not:
-it calls `UpstreamProxy::fetch_metadata` directly, because nothing caches
+per-format projection to read a version list from. Maven has no arm of its
+own: it is read through the format-parametric branch every other
+participant takes, which calls `UpstreamProxy::fetch_metadata` through the
+capability group the handler declares, because nothing caches
 `maven-metadata.xml` and there is no typed projection over it to read
 versions off. That asymmetry — one format's dispatch arm shaped
 differently from its three siblings — is exactly what the hard-block

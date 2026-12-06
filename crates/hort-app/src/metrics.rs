@@ -1064,10 +1064,9 @@ pub fn emit_upstream_parse_error(format: &str, repository: &str) {
 /// `PinMismatch` and `CaUnknown` (transport-layer concerns surfaced on the
 /// dedicated `hort_upstream_tls_handshake_total` metric, not the fetch metric).
 /// `UnsupportedFormat` is the one variant that is NOT a metric label — it is
-/// the OCI / unknown-format short-circuit (discovery deliberately does not
-/// cover OCI) and the use case
-/// converts it to `AppError::Domain(DomainError::Validation(_))`,
-/// mapped to `result = "oci_unsupported"` on the metric
+/// the answer for a format that lists no versions (its handler declares no
+/// version discovery, or it has none), and a consuming use case reports
+/// that as `result = "format_unsupported"` on its own counter
 /// (NOT one of the [`UpstreamErrorKind`] variants).
 ///
 /// **Sanitisation contract.** The two `String`-carrying variants
@@ -1109,11 +1108,13 @@ pub enum UpstreamFetchError {
     /// [`UpstreamErrorKind::ParseError`]. The carried string is
     /// **sanitised** — see the type-level sanitisation contract.
     ParseError(String),
-    /// The requested format is OCI or otherwise unsupported
-    /// by the discovery / self-service-prefetch use cases. NOT a metric
-    /// label of `hort_upstream_fetch_total`; the consuming use cases
-    /// convert this variant to `AppError::Domain(DomainError::Validation(_))`
-    /// and emit `result = "oci_unsupported"` on their own counters.
+    /// The requested format lists no versions: the handler the registry
+    /// resolves for it declares no version discovery, or there is no
+    /// handler (`ports::upstream_metadata::version_discovery_of`). NOT a
+    /// metric label of `hort_upstream_fetch_total`; the consuming use
+    /// cases refuse such a format before calling, as
+    /// `AppError::Domain(DomainError::Validation(_))` with
+    /// `result = "format_unsupported"` on their own counters.
     UnsupportedFormat,
 }
 
@@ -1121,7 +1122,7 @@ impl UpstreamFetchError {
     /// Map a fetch-error variant to the matching [`UpstreamErrorKind`]
     /// metric-label variant. The eight fetch variants map 1:1; the
     /// out-of-band [`Self::UnsupportedFormat`] returns `None` — the use
-    /// case emits `result = "oci_unsupported"` for that path, NOT one of
+    /// case emits `result = "format_unsupported"` for that path, NOT one of
     /// the [`UpstreamErrorKind`] label values.
     ///
     /// This helper exists so the discovery + prefetch use cases
@@ -1153,7 +1154,7 @@ impl UpstreamFetchError {
 /// `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`,
 /// `upstream_5xx`, `network_error`, `timeout`, `parse_error`) plus three
 /// endpoint-local additions for gates that fire **before** the port is
-/// called: `permission_denied`, `token_kind_denied`, `oci_unsupported`.
+/// called: `permission_denied`, `token_kind_denied`, `format_unsupported`.
 ///
 /// **`UpstreamErrorKind` alignment is load-bearing.** This endpoint-level
 /// metric consumes `UpstreamErrorKind` verbatim
@@ -1197,10 +1198,10 @@ pub enum DiscoveryResult {
     /// Caller's token kind is not `TokenKind::CliSession` — the
     /// amplification-surface gate. Fires before RBAC.
     TokenKindDenied,
-    /// Caller asked for OCI discovery — a deliberate non-goal. The port
-    /// returns `UpstreamFetchError::UnsupportedFormat`; the use case maps
-    /// to this label.
-    OciUnsupported,
+    /// The repository's format lists no versions — its handler declares
+    /// no version discovery, or it has none. Refused before either the
+    /// held or the upstream half is read.
+    FormatUnsupported,
 }
 
 impl DiscoveryResult {
@@ -1219,14 +1220,14 @@ impl DiscoveryResult {
             Self::ParseError => "parse_error",
             Self::PermissionDenied => "permission_denied",
             Self::TokenKindDenied => "token_kind_denied",
-            Self::OciUnsupported => "oci_unsupported",
+            Self::FormatUnsupported => "format_unsupported",
         }
     }
 
     /// Promote an [`UpstreamErrorKind`] from the upstream-fetch port boundary
     /// to a `DiscoveryResult`. The eight upstream-fetch variants map 1:1; the
     /// three endpoint-local additions ([`Self::PermissionDenied`],
-    /// [`Self::TokenKindDenied`], [`Self::OciUnsupported`]) are emitted
+    /// [`Self::TokenKindDenied`], [`Self::FormatUnsupported`]) are emitted
     /// directly by the use-case gate block and never flow through this helper.
     /// `UpstreamErrorKind` variants that are not in the discovery taxonomy
     /// (`ChecksumMismatch`, `BodyTooLarge`, `PinMismatch`, `CaUnknown`) fold
@@ -1299,7 +1300,7 @@ pub fn emit_discovery_list_versions(format: &str, repository: &str, result: Disc
 /// [`UpstreamErrorKind`] (`success`, `not_found`, `unauthorized`,
 /// `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`,
 /// `timeout`, `parse_error`) plus four endpoint-local additions:
-/// `permission_denied`, `token_kind_denied`, `oci_unsupported`, and
+/// `permission_denied`, `token_kind_denied`, `format_unsupported`, and
 /// `rejected_version`. The `rejected_version` value covers BOTH
 /// `RejectionReason::ScanRejected` and `RejectionReason::ScanIndeterminate`
 /// — the operator-facing distinction lives in
@@ -1341,11 +1342,10 @@ pub enum PrefetchSelfServiceResult {
     /// Caller's token kind is not `TokenKind::CliSession` (per-call tick
     /// — short-circuit gate, fires first).
     TokenKindDenied,
-    /// Caller asked for OCI self-service prefetch — a deliberate non-goal
-    /// (per-call tick — short-circuit gate). The port returns
-    /// `UpstreamFetchError::UnsupportedFormat`; the use case maps to
-    /// this label.
-    OciUnsupported,
+    /// The repository's format lists no versions — its handler declares
+    /// no version discovery, or it has none — so there is no version to
+    /// resolve or to warm (per-call tick — short-circuit gate).
+    FormatUnsupported,
     /// The registry already holds the requested version in a terminal-non-
     /// installable state (`Rejected` or `ScanIndeterminate`); re-prefetch
     /// is refused (per-item tick). Operator-facing distinction
@@ -1381,7 +1381,7 @@ impl PrefetchSelfServiceResult {
             Self::ParseError => "parse_error",
             Self::PermissionDenied => "permission_denied",
             Self::TokenKindDenied => "token_kind_denied",
-            Self::OciUnsupported => "oci_unsupported",
+            Self::FormatUnsupported => "format_unsupported",
             Self::RejectedVersion => "rejected_version",
             Self::Internal => "internal",
             Self::NoUpstreamMapping => "no_upstream_mapping",
@@ -1391,7 +1391,7 @@ impl PrefetchSelfServiceResult {
     /// Promote an [`UpstreamErrorKind`] from the upstream-fetch port boundary
     /// to a `PrefetchSelfServiceResult`. The eight upstream-fetch variants map
     /// 1:1; the four endpoint-local additions ([`Self::PermissionDenied`],
-    /// [`Self::TokenKindDenied`], [`Self::OciUnsupported`],
+    /// [`Self::TokenKindDenied`], [`Self::FormatUnsupported`],
     /// [`Self::RejectedVersion`]) are emitted directly by the use-case gate /
     /// pre-flight block and never flow through this helper. `UpstreamErrorKind`
     /// variants that are not in the prefetch taxonomy (`ChecksumMismatch`,
@@ -1462,7 +1462,7 @@ pub fn prefetch_self_service_result_from_item_error(
 /// Tick semantics:
 ///
 /// - Per-call ticks for short-circuit gates (`permission_denied`,
-///   `token_kind_denied`, `oci_unsupported`) — emitted ONCE per call
+///   `token_kind_denied`, `format_unsupported`) — emitted ONCE per call
 ///   from the use-case gate block, then `Err` returned before any
 ///   item iteration.
 /// - Per-item ticks for everything else — a 100-item batch with 80
@@ -8469,7 +8469,7 @@ mod tests {
     // maps the eight upstream-fetch variants 1:1 onto the matching
     // `UpstreamErrorKind` label values. The out-of-band
     // `UnsupportedFormat` variant returns `None` — the use case emits
-    // `result = "oci_unsupported"`, NOT one of the
+    // `result = "format_unsupported"`, NOT one of the
     // `UpstreamErrorKind` label values.
 
     #[test]
@@ -8567,9 +8567,9 @@ mod tests {
 
     #[test]
     fn upstream_fetch_error_unsupported_format_does_not_map_to_kind() {
-        // OCI / unknown-format short-circuit — NOT one of the
+        // A format that lists no versions — NOT one of the
         // `UpstreamErrorKind` label values. The use case emits
-        // `result = "oci_unsupported"` and returns
+        // `result = "format_unsupported"` and returns
         // `DomainError::Validation(_)` to the inbound layer.
         let err = UpstreamFetchError::UnsupportedFormat;
         assert_eq!(err.as_upstream_error_kind(), None);
