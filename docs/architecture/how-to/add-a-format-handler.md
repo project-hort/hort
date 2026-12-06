@@ -245,21 +245,29 @@ let bytes = ctx
 a `UpstreamProxyByFormat` registry, not a single instance: the adapter
 takes its `format` metric label at construction, so the composition root
 builds one instance per served format. A new format crate with a
-pull-through read path therefore needs three things:
+pull-through read path therefore needs four things:
 
 1. a crate-level `pub(crate) const UPSTREAM_PROXY_FORMAT:
    RepositoryFormat` naming the format it serves, used at every
    `for_format` call site;
-2. an entry in
-   `hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS`;
-3. the matching `format` label value documented in
+2. a router constructor that takes the registry
+   (`upstream_proxy: &UpstreamProxyByFormat`) and calls
+   `upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT)` before building
+   any route — every other public route builder of the crate delegates
+   to that one;
+3. an entry in `WIRED_READ_PATH_PROXY_FORMATS` in
+   `crates/hort-server/src/composition.rs`, which builds the instance;
+4. the matching `format` label value documented in
    `docs/metrics-catalog.md`.
 
-`UpstreamProxyByFormat::new` asserts at composition that every
-`READ_PATH_PROXY_FORMATS` entry is wired, so a missed step 2 fails at
-boot; a missed step 1 (looking up a format with no entry) panics rather
-than silently falling back to another format's instance — the fallback
-is the mis-attribution the registry exists to remove.
+The registry holds no list of served formats: the crate that looks its
+format up is the one that states it must be present. A missed step 3
+therefore fails at boot when step 2's assertion runs, naming the format,
+and `http.rs`'s
+`the_composition_roots_wired_set_is_exactly_what_the_production_mount_asserts`
+catches it without a database. A lookup with no entry still panics
+rather than silently falling back to another format's instance — the
+fallback is the mis-attribution the registry exists to remove.
 
 Build `dedup_key` via `DedupKey::metadata(format, repo_id, url)` or
 `DedupKey::blob_by_url(format, repo_id, url)` (see
@@ -585,14 +593,16 @@ hort-http-myfmt = { path = "../hort-http-myfmt" }
 Edit `crates/hort-server/src/http.rs` inside `build_router_with_oci_config`:
 
 ```rust
-let inner: Router<Arc<AppContext>> = Router::new()
-    .nest("/api/v1/admin", admin::admin_routes())
-    .nest("/cargo", hort_http_cargo::cargo_routes())
-    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(publish_limit))
-    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(publish_limit))
-    .nest("/myfmt", hort_http_myfmt::myfmt_routes())  // <-- new
-    .merge(hort_http_oci::oci_routes_with_config(oci_http_config));
+let non_oci: Router<Arc<AppContext>> = Router::new()
+    .nest("/cargo", hort_http_cargo::cargo_routes_with_publish_limit(&ctx.upstream_proxy, cargo_publish_limit))
+    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .nest("/myfmt", hort_http_myfmt::myfmt_routes(&ctx.upstream_proxy))  // <-- new
+    .merge(hort_http_oci::oci_routes_with_publish_limit(oci_http_config, ctx.clone(), publish_limit));
 ```
+
+A crate with no pull-through read path takes no registry; one with a read
+path passes `&ctx.upstream_proxy` exactly as the others do.
 
 The router integration tests in `crates/hort-server/src/http.rs::tests`
 pick up the new mount automatically — the middleware stack is applied

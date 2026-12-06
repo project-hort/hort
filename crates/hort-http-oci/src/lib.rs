@@ -35,6 +35,11 @@ use hort_domain::entities::repository::RepositoryFormat;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`oci_routes_with_publish_limit`] — which the other two route
+/// builders delegate to — asserts this key is wired in the context's
+/// registry while the routes are built: this crate is the party that
+/// looks it up, so it is the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Oci;
 
 pub mod blobs;
@@ -413,11 +418,23 @@ pub fn oci_routes_with_config(
 /// default — capping the request body here would break that, and
 /// `OciError::SizeInvalid` already owns the size answer for this
 /// surface.
+///
+/// Before building anything it asserts that `ctx.upstream_proxy` holds
+/// an instance for OCI, so a composition that mounts these routes
+/// without wiring OCI's proxy fails at boot, naming the format, instead
+/// of panicking on the first pull-through request. [`oci_routes`] and
+/// [`oci_routes_with_config`] both delegate here, so no OCI route tree
+/// is built without the check.
+///
+/// # Panics
+///
+/// When `ctx.upstream_proxy` has no instance for OCI.
 pub fn oci_routes_with_publish_limit(
     config: &OciHttpConfig,
     ctx: Arc<AppContext>,
     publish_limit: usize,
 ) -> Router<Arc<AppContext>> {
+    ctx.upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     // Split the OCI route tree into two sub-routers so the upload-write
     // surface can opt out of the global 5-minute request deadline.
     //
@@ -700,7 +717,7 @@ mod tests {
     /// per-format upstream-proxy instance every on-miss fetch from this
     /// crate goes through, and therefore the `format` label on
     /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The
-    /// mock context maps every served format to one proxy, so a wrong
+    /// mock context maps every format it serves to one proxy, so a wrong
     /// constant here is invisible to the handler tests — this assertion
     /// is what catches it.
     #[test]
@@ -710,11 +727,21 @@ mod tests {
             hort_domain::entities::repository::RepositoryFormat::Oci
         );
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "oci");
-        assert!(
-            hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-                .contains(&UPSTREAM_PROXY_FORMAT),
-            "composition only builds instances for READ_PATH_PROXY_FORMATS"
+    }
+
+    /// The route tree refuses to be built over a context whose registry
+    /// has no instance for OCI, and says which format is missing.
+    /// Through the outermost builder, so every public constructor is
+    /// shown to reach the assertion.
+    #[tokio::test]
+    #[should_panic(expected = "read path for format oci built with no upstream proxy wired")]
+    async fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+        let (ctx, _mocks) = build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
+        let ctx = hort_http_core::test_support::with_upstream_proxy(
+            &ctx,
+            hort_domain::ports::upstream_proxy::UpstreamProxyByFormat::new(std::iter::empty()),
         );
+        let _ = oci_routes(ctx);
     }
 
     use super::*;

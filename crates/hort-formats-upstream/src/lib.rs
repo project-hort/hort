@@ -135,6 +135,21 @@ const FORMAT_MAVEN: &str = "maven";
 /// Wire format key for OCI (upstream metadata not supported).
 const FORMAT_OCI: &str = "oci";
 
+/// Every format a `dispatch_*` branch looks up in the upstream-proxy
+/// registry. [`UpstreamMetadataAdapter::new`] asserts each is wired: this
+/// adapter is a party that calls `UpstreamProxyByFormat::for_format`, so it
+/// states which keys it will ask for, and a composition that hands it a
+/// registry missing one fails when the adapter is built rather than on the
+/// first discovery request for that format. The tests build the adapter
+/// over a registry holding exactly this set, so a branch that looks up a
+/// format missing here fails its own test.
+const UPSTREAM_PROXY_FORMATS: [RepositoryFormat; 4] = [
+    RepositoryFormat::Npm,
+    RepositoryFormat::Pypi,
+    RepositoryFormat::Cargo,
+    RepositoryFormat::Maven,
+];
+
 /// Default per-version-object projector cap
 /// (`HORT_UPSTREAM_PROJECTOR_VERSION_OBJECT_MAX_SIZE` default 2 MiB). The
 /// discovery seam (version-listing only) is not on the configurable
@@ -168,12 +183,20 @@ impl UpstreamMetadataAdapter {
     /// to BOTH this constructor AND `AppContext::builder()`, so the adapter
     /// does not reach into a constructed `AppContext` (no construction
     /// cycle). See the crate-level docs for the rationale.
+    ///
+    /// # Panics
+    ///
+    /// When `upstream_proxy` has no instance for one of the formats this
+    /// adapter dispatches to, naming the format.
     pub fn new(
         resolver: Arc<dyn UpstreamResolver>,
         cache: Arc<dyn EphemeralStore>,
         upstream_proxy: UpstreamProxyByFormat,
         pull_dedup: Arc<PullDedup>,
     ) -> Self {
+        for format in &UPSTREAM_PROXY_FORMATS {
+            upstream_proxy.assert_wired(format);
+        }
         Self {
             resolver,
             cache,
@@ -660,6 +683,7 @@ mod tests {
     // crate-level production `use`s were removed to avoid unused imports.
     use hort_domain::ports::format_handler::FormatHandler;
     use hort_domain::ports::repository_upstream_mapping_repository::UpstreamAuth;
+    use hort_domain::ports::upstream_proxy::UpstreamProxy;
     use hort_formats::maven::MavenFormatHandler;
     use hort_formats::npm::NpmFormatHandler;
     use hort_formats::pypi::PyPiFormatHandler;
@@ -721,7 +745,12 @@ mod tests {
         // reading from the test ctx.
         let resolver: Arc<dyn UpstreamResolver> = ctx.upstream_resolver.clone();
         let cache: Arc<dyn EphemeralStore> = ctx.ephemeral_evictable.clone();
-        let upstream_proxy: UpstreamProxyByFormat = ctx.upstream_proxy.clone();
+        // Exactly the set the adapter declares, not the harness's wider
+        // one: a dispatch branch that looks up a format the adapter did not
+        // declare then panics in its own test instead of passing on the
+        // harness's coverage.
+        let proxy: Arc<dyn UpstreamProxy> = mocks.upstream_proxy.clone();
+        let upstream_proxy = UpstreamProxyByFormat::uniform(UPSTREAM_PROXY_FORMATS, &proxy);
         let pull_dedup: Arc<PullDedup> = ctx.pull_dedup.clone();
 
         let adapter = UpstreamMetadataAdapter::new(resolver, cache, upstream_proxy, pull_dedup);
@@ -1336,6 +1365,30 @@ mod tests {
         // `Clone` is part of the public surface — the composition root
         // hands out `Arc<dyn UpstreamMetadataPort>` clones.
         let _cloned = adapter.clone();
+    }
+
+    /// The adapter refuses to be built over a registry missing a format it
+    /// dispatches to, naming the format — the build-time half of the
+    /// lookup its Maven branch would otherwise make on the first discovery
+    /// request for a Maven repository.
+    #[tokio::test]
+    #[should_panic(expected = "read path for format maven built with no upstream proxy wired")]
+    async fn adapter_new_refuses_a_registry_missing_a_dispatched_format() {
+        let metrics = PrometheusBuilder::new().build_recorder().handle();
+        let (ctx, mocks) = build_mock_ctx(metrics);
+        let proxy: Arc<dyn UpstreamProxy> = mocks.upstream_proxy.clone();
+        let without_maven = UpstreamProxyByFormat::uniform(
+            UPSTREAM_PROXY_FORMATS
+                .into_iter()
+                .filter(|format| *format != RepositoryFormat::Maven),
+            &proxy,
+        );
+        let _ = UpstreamMetadataAdapter::new(
+            ctx.upstream_resolver.clone(),
+            ctx.ephemeral_evictable.clone(),
+            without_maven,
+            ctx.pull_dedup.clone(),
+        );
     }
 
     // -----------------------------------------------------------------

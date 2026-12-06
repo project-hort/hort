@@ -281,7 +281,7 @@ fn assert_artifact_rejected(mocks: &MockPorts, artifact_id: Uuid) {
 fn npm_router(ctx: Arc<AppContext>) -> Router {
     let trust_cfg = ctx.trust_config.clone();
     Router::new()
-        .nest("/npm", hort_http_npm::npm_routes())
+        .nest("/npm", hort_http_npm::npm_routes(&ctx.upstream_proxy))
         .layer(hort_http_core::middleware::trust::request_trust_layer(
             trust_cfg,
         ))
@@ -396,7 +396,7 @@ async fn npm_rescan_rejection_closes_packument_visibility() {
 fn pypi_router(ctx: Arc<AppContext>) -> Router {
     let trust_cfg = ctx.trust_config.clone();
     Router::new()
-        .nest("/pypi", hort_http_pypi::pypi_routes())
+        .nest("/pypi", hort_http_pypi::pypi_routes(&ctx.upstream_proxy))
         .layer(hort_http_core::middleware::trust::request_trust_layer(
             trust_cfg,
         ))
@@ -570,7 +570,7 @@ async fn pypi_json_rescan_rejection_closes_simple_index_visibility() {
 fn cargo_router(ctx: Arc<AppContext>) -> Router {
     let trust_cfg = ctx.trust_config.clone();
     Router::new()
-        .nest("/cargo", hort_http_cargo::cargo_routes())
+        .nest("/cargo", hort_http_cargo::cargo_routes(&ctx.upstream_proxy))
         .layer(hort_http_core::middleware::trust::request_trust_layer(
             trust_cfg,
         ))

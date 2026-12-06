@@ -51,6 +51,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{Repository, RepositoryFormat, RepositoryType};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::maven::coords::{self, MAVEN_KIND_METADATA_A, MAVEN_KIND_METADATA_V};
 use hort_formats::maven::MavenFormatHandler;
@@ -85,6 +86,10 @@ use serve::MetadataLevel;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`maven_routes_with_publish_limit`] asserts this key is wired while the
+/// routes are built: this crate is the party that looks it up, so it is
+/// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Maven;
 
 /// Build the Maven route tree with the default publish body limit
@@ -97,8 +102,11 @@ pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Mav
 /// `AppContext` and reaches this builder as
 /// [`maven_routes_with_publish_limit`] in `http.rs::build_router`. The
 /// server mounts this tree under `/maven`.
-pub fn maven_routes() -> Router<Arc<AppContext>> {
-    maven_routes_with_publish_limit(DEFAULT_PUBLISH_BODY_LIMIT)
+///
+/// Delegates to [`maven_routes_with_publish_limit`], so the router it
+/// returns has passed the same upstream-proxy assertion.
+pub fn maven_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
+    maven_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the Maven route tree with a custom publish body limit (in bytes).
@@ -122,7 +130,22 @@ pub fn maven_routes() -> Router<Arc<AppContext>> {
 /// it to `DefaultBodyLimit::max(0)` admitted a zero-byte `.jar`,
 /// because this PUT has no envelope that could fail on empty input:
 /// the switch was on and an empty artifact was ingested.
-pub fn maven_routes_with_publish_limit(limit: usize) -> Router<Arc<AppContext>> {
+///
+/// `upstream_proxy` is the registry the mounted routes read through
+/// `AppContext.upstream_proxy` — the composition root passes the
+/// context's own. The builder asserts it holds an instance for Maven
+/// before building anything, so a composition that mounts these routes
+/// without wiring Maven's proxy fails at boot, naming the format, instead
+/// of panicking on the first proxied request.
+///
+/// # Panics
+///
+/// When `upstream_proxy` has no instance for Maven.
+pub fn maven_routes_with_publish_limit(
+    upstream_proxy: &UpstreamProxyByFormat,
+    limit: usize,
+) -> Router<Arc<AppContext>> {
+    upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new().route(
         "/{repo_key}/{*artifact_path}",
         get(download)
