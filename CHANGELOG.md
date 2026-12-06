@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inspecting TLS at a middlebox should confirm those exchanges are permitted
   (#468).
 
+- Repositories declared `gradle`, `yarn`, `pnpm` or `poetry` are handled as
+  Maven, npm and PyPI: prefetch triggers on them now run, and an artifact whose
+  dependencies carry an advisory is held instead of released (#469).
+
+- `format: conda` now names the native conda format, which hort does not serve
+  yet: re-declare such a repository as `format: pypi` if it held PyPI packages
+  (#469).
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed

@@ -37,6 +37,7 @@ pub(crate) mod xml;
 
 use std::io::{Cursor, Read, Seek};
 
+use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     DependencySpec, FormatHandler, GroupMembership, PayloadSbom, PayloadSbomExtraction,
@@ -452,6 +453,13 @@ impl MavenFormatHandler {
 impl FormatHandler for MavenFormatHandler {
     fn format_key(&self) -> &str {
         "maven"
+    }
+
+    /// Gradle publishes to and resolves from Maven-layout repositories over
+    /// the Maven wire protocol; its one addition, the `.module` GMM member,
+    /// is classified here ([`classify_role`]).
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Gradle]
     }
 
     /// Parse a repo-relative Maven path (the `:repo_key` prefix already

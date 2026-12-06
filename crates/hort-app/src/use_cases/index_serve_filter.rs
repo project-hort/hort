@@ -59,6 +59,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::{IndexMode, RepositoryFormat};
+use hort_domain::ports::format_handler::{protocol_format, FormatHandler};
 
 /// Per-format version ordering primitive.
 ///
@@ -1391,9 +1392,11 @@ fn maven_normalize(items: &mut Vec<MavenItem>) {
 /// you cannot order is a policy accepted at apply and inert at runtime.
 /// The pairing is enforced structurally by the DB-free participation
 /// guard in `hort-formats/tests/version_discovery_participation.rs`,
-/// which asserts the iff across every `RepositoryFormat` variant — so
+/// which asserts the iff for every `RepositoryFormat` variant through the
+/// handler the registry resolves for it ([`ordering_for_handler`]) — so
 /// adding a format to one side alone fails a sub-second test rather than
-/// silently dropping an operator's policy in production.
+/// silently dropping an operator's policy in production. An alias is
+/// ordered as its protocol: it needs no arm here.
 ///
 /// **Not exhaustive on purpose.** `RepositoryFormat` has 50+ variants,
 /// nearly all of which genuinely have no ordering; spelling them out
@@ -1427,6 +1430,22 @@ pub fn ordering_for_format(
         // `VersionDiscovery`.
         _ => None,
     }
+}
+
+/// The ordering a repository's versions are planned with, given the
+/// handler its declared format resolved: the ordering of the protocol that
+/// handler speaks ([`protocol_format`]).
+///
+/// A repository declared with an alias resolves its protocol's handler
+/// (`FormatHandler::alias_formats`) — a `gradle` repository gets the Maven
+/// handler — and its versions are that protocol's versions, so they order
+/// as the protocol orders them. Keying by the declared format instead
+/// would leave every alias that declares `VersionDiscovery` through its
+/// handler with no comparator: accepted at apply, inert at the tick.
+pub fn ordering_for_handler(
+    handler: &dyn FormatHandler,
+) -> Option<&'static (dyn VersionOrdering + Send + Sync)> {
+    ordering_for_format(&protocol_format(handler))
 }
 
 // ---------------------------------------------------------------------------
@@ -2224,6 +2243,19 @@ mod tests {
         assert!(ordering_for_format(&RepositoryFormat::Generic).is_none());
         assert!(ordering_for_format(&RepositoryFormat::Gradle).is_none());
         assert!(ordering_for_format(&RepositoryFormat::Other("wasm-plugin".into())).is_none());
+    }
+
+    /// A handler resolved for a repository is ordered as its own protocol,
+    /// whatever key it was resolved under: the Maven handler a `gradle`
+    /// repository resolves plans Maven versions, though `gradle` itself
+    /// has no arm above.
+    #[test]
+    fn ordering_for_handler_follows_the_handler_s_protocol() {
+        use crate::use_cases::test_support::StubFormatHandler;
+        assert!(ordering_for_handler(&StubFormatHandler::new("maven")).is_some());
+        assert!(ordering_for_handler(&StubFormatHandler::new("npm")).is_some());
+        assert!(ordering_for_handler(&StubFormatHandler::new("oci")).is_none());
+        assert!(ordering_for_handler(&StubFormatHandler::new("gradle")).is_none());
     }
 
     #[test]

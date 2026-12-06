@@ -7049,12 +7049,13 @@ async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into(), "osv".into()],
         scanners,
-        // No handler is registered under `gradle`, so its artifacts are
-        // kind `Other` — the map's own answer for the format.
+        // No handler is registered under `conda` — the native conda
+        // format ships none — so its artifacts are kind `Other`, the
+        // map's own answer for the format.
         handler_map("maven", ArtifactKind::MavenJar),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = scan_job_for_format(artifact_id, "gradle");
+    let job = scan_job_for_format(artifact_id, "conda");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {

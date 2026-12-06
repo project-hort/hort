@@ -25,6 +25,7 @@
 
 #![allow(clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hort_adapters_scanner_osv::{OsvScannerAdapter, OsvScannerConfig};
@@ -108,6 +109,23 @@ fn handler_is_sbom_capable(handler: &dyn FormatHandler, coords: &ArtifactCoords)
     )
 }
 
+/// Each registered handler once, under its own key.
+///
+/// The registry also holds a handler under every alias it lists
+/// (`FormatHandler::alias_formats`); those entries are the same handler
+/// under a declared format the capability map does not key, and
+/// [`an_alias_resolves_its_protocol_s_handler_but_no_backend_reaches_it`]
+/// states what they get.
+fn own_keys(
+    handlers: &HashMap<String, Arc<dyn FormatHandler>>,
+) -> Vec<(&str, &Arc<dyn FormatHandler>)> {
+    handlers
+        .iter()
+        .filter(|(key, handler)| key.as_str() == handler.format_key())
+        .map(|(key, handler)| (key.as_str(), handler))
+        .collect()
+}
+
 fn sample_coords() -> ArtifactCoords {
     ArtifactCoords {
         name: "evidence".to_string(),
@@ -159,7 +177,7 @@ fn the_static_record_matches_every_adapters_own_answer() {
 /// The `osv` row is not a list someone maintains — it *is* the set of
 /// formats whose handler exposes an SBOM, because that is the only
 /// input this backend has. A handler gaining or losing an SBOM source
-/// must move the row with it.
+/// must move the row with it. Asked of each handler under its own key.
 #[test]
 fn the_osv_row_is_exactly_the_sbom_capable_handlers() {
     let handlers = compiled_in_format_handlers();
@@ -167,7 +185,7 @@ fn the_osv_row_is_exactly_the_sbom_capable_handlers() {
     let coords = sample_coords();
 
     let mut sbom_capable: Vec<&str> = Vec::new();
-    for (key, handler) in &handlers {
+    for (key, handler) in own_keys(&handlers) {
         let capable = handler_is_sbom_capable(handler.as_ref(), &coords);
         assert_eq!(
             osv.applies_to(key),
@@ -213,7 +231,7 @@ fn oci_is_covered_by_trivy_alone_and_the_handler_confirms_it_has_no_sbom() {
 #[test]
 fn no_backend_claims_a_format_outside_the_handler_registry() {
     let handlers = compiled_in_format_handlers();
-    for format in ["gradle", "generic", "nuget", "debian", ""] {
+    for format in ["conda", "bower", "generic", "nuget", "debian", ""] {
         assert!(
             !handlers.contains_key(format),
             "{format} unexpectedly has a handler; this guard's premise is stale"
@@ -229,7 +247,8 @@ fn no_backend_claims_a_format_outside_the_handler_registry() {
     }
 }
 
-/// Every registered handler key is covered by at least one backend.
+/// Every registered handler's own format is covered by at least one
+/// backend.
 ///
 /// Not a tautology: a format whose handler ships without an SBOM source
 /// and whose kinds Trivy cannot materialise would be a format Hort
@@ -238,10 +257,50 @@ fn no_backend_claims_a_format_outside_the_handler_registry() {
 /// scanning waiver, not silence.
 #[test]
 fn every_registered_handler_format_has_at_least_one_backend() {
-    for key in compiled_in_format_handlers().keys() {
+    let handlers = compiled_in_format_handlers();
+    for (key, _) in own_keys(&handlers) {
         assert!(
             any_scan_backend_applies_to(key),
             "{key} is served by a handler but by no scanner backend"
         );
     }
+}
+
+/// An alias resolves its protocol's handler, and that handler's own
+/// format is covered — but the capability map, the static record and
+/// each adapter's `applies_to` alike, is keyed by the repository's
+/// declared format and names no alias. So on a `gradle`, `yarn`, `pnpm`
+/// or `poetry` repository every backend abstains as not applicable, and
+/// the apply-time linter names the format as one no backend covers,
+/// with the scanning waiver as its remedy, rather than leaving it
+/// silent.
+///
+/// This is the state as it stands, pinned so that widening a backend's
+/// reach to an alias is a change this test has to move with, in both
+/// halves of the map at once.
+#[test]
+fn an_alias_resolves_its_protocol_s_handler_but_no_backend_reaches_it() {
+    let handlers = compiled_in_format_handlers();
+    let mut aliases: Vec<&str> = Vec::new();
+    for (key, handler) in &handlers {
+        if key.as_str() == handler.format_key() {
+            continue;
+        }
+        aliases.push(key);
+        assert!(
+            any_scan_backend_applies_to(handler.format_key()),
+            "{key}'s handler `{}` is itself covered",
+            handler.format_key()
+        );
+        assert!(!any_scan_backend_applies_to(key), "{key}");
+        for adapter in &adapters() {
+            assert!(
+                !adapter.applies_to(key),
+                "{} reaches the alias {key}",
+                adapter.name()
+            );
+        }
+    }
+    aliases.sort_unstable();
+    assert_eq!(aliases, ["gradle", "pnpm", "poetry", "yarn"]);
 }

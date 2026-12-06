@@ -1,5 +1,6 @@
 use bytes::Bytes;
 
+use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
 use crate::types::checksum::UpstreamPublishedChecksum;
 use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, Sbom};
@@ -772,6 +773,22 @@ pub trait CompositeFormat: Send + Sync {
     fn is_constituent_kind(&self, kind: ArtifactKind) -> bool;
 }
 
+/// The repository format whose protocol `handler` speaks: its own
+/// [`FormatHandler::format_key`], as a [`RepositoryFormat`].
+///
+/// A handler looked up by a repository's declared format may have been
+/// registered under that format as an alias
+/// ([`FormatHandler::alias_formats`]): a `gradle` repository resolves the
+/// Maven handler. A decision the protocol owns — how its versions order,
+/// how one version is fetched — is therefore keyed by this, while the
+/// repository's declared format stays what is stamped on what the
+/// repository stores.
+#[must_use]
+pub fn protocol_format(handler: &dyn FormatHandler) -> RepositoryFormat {
+    let Ok(format) = handler.format_key().parse();
+    format
+}
+
 /// Outbound port for format-specific artifact parsing.
 ///
 /// Synchronous and stateless — a pure strategy pattern, not an I/O port.
@@ -783,6 +800,28 @@ pub trait CompositeFormat: Send + Sync {
 pub trait FormatHandler: Send + Sync {
     /// Format key (e.g., `"pypi"`, `"npm"`, `"maven"`).
     fn format_key(&self) -> &str;
+
+    /// The repository formats, other than [`Self::format_key`]'s own,
+    /// whose clients speak this handler's protocol — so a repository
+    /// declared with one of them is served by this handler. Default: none.
+    ///
+    /// The handler registry registers the handler under each of these
+    /// keys as well as under its own, as the same `Arc`. A lookup by a
+    /// repository's declared format therefore resolves an alias exactly
+    /// as it resolves the format itself, with no canonicalisation step a
+    /// caller could forget, and every set derived from the registry names
+    /// the alias wherever it names the handler's own key. The relation
+    /// lives here and nowhere else.
+    ///
+    /// **A protocol fact, not a grouping.** List a format only when its
+    /// clients use this handler's wire protocol unchanged. Two formats
+    /// that share a family name but not a protocol are not aliases: the
+    /// handler would then parse, classify and scan another protocol's
+    /// bytes as its own. Two handlers listing one key is a registry
+    /// collision, refused where the registry is built.
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[]
+    }
 
     /// Parse a download request path into artifact coordinates.
     fn parse_download_path(&self, path: &str) -> DomainResult<ArtifactCoords>;
@@ -1431,7 +1470,6 @@ pub struct GroupMembership {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::repository::RepositoryFormat;
     use crate::events::MAX_EVENT_JSON_BYTES;
     use crate::types::ArtifactCoords;
 
@@ -1681,6 +1719,26 @@ mod tests {
     #[test]
     fn default_metadata_expected_max_bytes_is_64_kb() {
         assert_eq!(DefaultsOnlyHandler.metadata_expected_max_bytes(), 64 * 1024);
+    }
+
+    /// A handler's protocol is its own key, whatever repository format it
+    /// was looked up under; a key no variant names stays an `Other`. The
+    /// shipped handlers' keys are asserted against their variants in
+    /// `hort-formats`, beside the handlers.
+    #[test]
+    fn protocol_format_is_the_handler_s_own_key() {
+        assert_eq!(
+            protocol_format(&DefaultsOnlyHandler),
+            RepositoryFormat::Other("defaults".into())
+        );
+    }
+
+    /// A handler that names no alias is registered under its own key and
+    /// nothing else. A non-empty default would hand every format a second
+    /// repository format it never claimed to speak.
+    #[test]
+    fn default_alias_formats_is_empty() {
+        assert!(DefaultsOnlyHandler.alias_formats().is_empty());
     }
 
     /// A handler that has not thought about containment inherits "my

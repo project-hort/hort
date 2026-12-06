@@ -44,6 +44,9 @@
 //! without restarting the process: the host re-reads manifests and
 //! re-registers routes for any changed modules. (Not implemented in v1.)
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use hort_domain::ports::format_handler::FormatHandler;
 
 pub mod archive_bounds;
@@ -78,6 +81,15 @@ pub(crate) mod stream_helpers;
 /// `RepositoryFormat::to_string()`, which is also what the ingest-time
 /// scan enqueue writes onto `jobs.format`.
 ///
+/// Each handler is registered under its own `format_key()` and under every
+/// format it lists in `FormatHandler::alias_formats`, as the same `Arc`
+/// ([`registry_of`]). So `gradle` resolves the Maven handler, `yarn` and
+/// `pnpm` the npm handler and `poetry` the PyPI handler, by the lookup
+/// every caller already makes; no caller canonicalises, and a set derived
+/// from this map names an alias wherever it names the handler's own key.
+/// `conda` resolves nothing: it is the native conda format, which no
+/// shipped handler speaks.
+///
 /// Until the WASM module loader lands (ADR 0005) this is the canonical
 /// list, and it lives here — in the crate that owns the handlers —
 /// because every binary that needs it needs *the same* one. The scan
@@ -92,17 +104,51 @@ pub(crate) mod stream_helpers;
 ///
 /// Constructing it opens nothing: every handler is a unit struct.
 #[must_use]
-pub fn compiled_in_format_handlers(
-) -> std::collections::HashMap<String, std::sync::Arc<dyn FormatHandler>> {
-    use std::sync::Arc;
-    let mut handlers: std::collections::HashMap<String, Arc<dyn FormatHandler>> =
-        std::collections::HashMap::new();
-    handlers.insert("pypi".into(), Arc::new(pypi::PyPiFormatHandler));
-    handlers.insert("cargo".into(), Arc::new(cargo::CargoFormatHandler));
-    handlers.insert("npm".into(), Arc::new(npm::NpmFormatHandler));
-    handlers.insert("oci".into(), Arc::new(oci::OciFormatHandler));
-    handlers.insert("maven".into(), Arc::new(maven::MavenFormatHandler));
-    handlers
+pub fn compiled_in_format_handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
+    registry_of([
+        Arc::new(pypi::PyPiFormatHandler) as Arc<dyn FormatHandler>,
+        Arc::new(cargo::CargoFormatHandler),
+        Arc::new(npm::NpmFormatHandler),
+        Arc::new(oci::OciFormatHandler),
+        Arc::new(maven::MavenFormatHandler),
+    ])
+}
+
+/// Build a handler registry: each handler under its own `format_key()` and
+/// under every format it lists in `FormatHandler::alias_formats`, all
+/// pointing at the one `Arc`.
+///
+/// This is the only place a registry key is derived from a handler, so
+/// what a handler declares is exactly what a lookup by a repository's
+/// declared format finds. An alias key is the format's
+/// `RepositoryFormat::to_string()`, the same rendering every lookup keys
+/// on.
+///
+/// # Panics
+///
+/// When two handlers claim one key. A map insert would let the second
+/// silently replace the first, and every format that key serves would
+/// then be parsed, scanned and released by a handler its operator never
+/// chose. Refusing to build is the only answer that cannot be wrong.
+#[must_use]
+pub fn registry_of(
+    handlers: impl IntoIterator<Item = Arc<dyn FormatHandler>>,
+) -> HashMap<String, Arc<dyn FormatHandler>> {
+    let mut registry: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
+    for handler in handlers {
+        let aliases = handler.alias_formats().iter().map(ToString::to_string);
+        for key in std::iter::once(handler.format_key().to_string()).chain(aliases) {
+            if let Some(earlier) = registry.insert(key.clone(), Arc::clone(&handler)) {
+                panic!(
+                    "format handler registry: `{key}` is claimed by both the `{}` and the `{}` \
+                     handler",
+                    earlier.format_key(),
+                    handler.format_key(),
+                );
+            }
+        }
+    }
+    registry
 }
 
 // Cross-crate test fixtures for archive construction. Gated by the
@@ -113,6 +159,119 @@ pub fn compiled_in_format_handlers(
 // dep-tree level.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+
+#[cfg(test)]
+mod registry_tests {
+    //! The registry is what a repository's declared format resolves
+    //! through, so these pin what each declared key reaches.
+
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use hort_domain::entities::repository::RepositoryFormat;
+    use hort_domain::ports::format_handler::{protocol_format, FormatHandler};
+
+    use crate::{compiled_in_format_handlers, maven::MavenFormatHandler, registry_of};
+
+    /// The handler a repository declared `format` resolves, by the exact
+    /// lookup every composition root makes.
+    fn resolve(format: &RepositoryFormat) -> Option<Arc<dyn FormatHandler>> {
+        compiled_in_format_handlers()
+            .get(&format.to_string())
+            .cloned()
+    }
+
+    fn same_handler(alias: &RepositoryFormat, protocol: &RepositoryFormat) -> bool {
+        let registry = compiled_in_format_handlers();
+        Arc::ptr_eq(
+            &registry[&alias.to_string()],
+            &registry[&protocol.to_string()],
+        )
+    }
+
+    #[test]
+    fn a_gradle_repository_resolves_the_maven_handler() {
+        let handler = resolve(&RepositoryFormat::Gradle).expect("gradle resolves a handler");
+        assert_eq!(handler.format_key(), "maven");
+        assert!(same_handler(
+            &RepositoryFormat::Gradle,
+            &RepositoryFormat::Maven
+        ));
+    }
+
+    #[test]
+    fn yarn_and_pnpm_resolve_npm_and_poetry_resolves_pypi() {
+        assert!(same_handler(
+            &RepositoryFormat::Yarn,
+            &RepositoryFormat::Npm
+        ));
+        assert!(same_handler(
+            &RepositoryFormat::Pnpm,
+            &RepositoryFormat::Npm
+        ));
+        assert!(same_handler(
+            &RepositoryFormat::Poetry,
+            &RepositoryFormat::Pypi
+        ));
+    }
+
+    /// `conda` is the native conda format (`repodata.json`, `.conda` /
+    /// `.tar.bz2`), not an alias of PyPI, and no native conda handler
+    /// ships — so it resolves nothing, and neither does its deprecated
+    /// spelling. Resolving the PyPI handler here would make every set
+    /// derived from the registry claim PyPI's capabilities for conda.
+    #[test]
+    fn conda_resolves_no_handler_because_it_is_not_pypi_and_no_conda_handler_ships() {
+        assert!(resolve(&RepositoryFormat::Conda).is_none());
+        let deprecated: RepositoryFormat = "conda_native".parse().unwrap();
+        assert!(resolve(&deprecated).is_none());
+    }
+
+    /// Bower's registry resolves a package name to a Git endpoint; it
+    /// serves no npm packument and no npm tarball, so the npm handler does
+    /// not claim it.
+    #[test]
+    fn bower_resolves_no_handler_because_its_registry_protocol_is_not_npm_s() {
+        assert!(resolve(&RepositoryFormat::Bower).is_none());
+    }
+
+    #[test]
+    fn the_registry_holds_each_handler_s_own_key_and_its_aliases_and_nothing_else() {
+        let keys: BTreeSet<String> = compiled_in_format_handlers().into_keys().collect();
+        let expected: BTreeSet<String> = [
+            "cargo", "gradle", "maven", "npm", "oci", "pnpm", "poetry", "pypi", "yarn",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(keys, expected);
+    }
+
+    /// Every key is reachable by `RepositoryFormat::to_string()`, the one
+    /// rendering every lookup keys on, and every handler's protocol is the
+    /// variant its own key names — so neither a key nor a protocol decision
+    /// keyed by `protocol_format` falls through to `Other`.
+    #[test]
+    fn every_key_is_a_named_format_s_rendering_and_every_protocol_its_own_variant() {
+        for (key, handler) in compiled_in_format_handlers() {
+            let format: RepositoryFormat = key.parse().unwrap();
+            assert!(!matches!(format, RepositoryFormat::Other(_)), "{key}");
+            assert_eq!(format.to_string(), key);
+            let protocol = protocol_format(handler.as_ref());
+            assert!(!matches!(protocol, RepositoryFormat::Other(_)), "{key}");
+            assert_eq!(protocol.to_string(), handler.format_key());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "`maven` is claimed by both the `maven` and the `maven` handler")]
+    fn two_handlers_claiming_one_key_refuse_to_build() {
+        let _ = registry_of([
+            Arc::new(MavenFormatHandler) as Arc<dyn FormatHandler>,
+            Arc::new(MavenFormatHandler),
+        ]);
+    }
+}
 
 #[cfg(test)]
 mod scan_kind_classification_tests {
