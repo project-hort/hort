@@ -22,6 +22,14 @@ members = [
     # `extra_ca::apply_to_reqwest_builder` (ADR 0010).
     "crates/hort-adapters-provenance-sigstore",
     "crates/hort-adapters-provenance-cosign-key",
+    # Each provenance verifier's own claim about which repository formats it
+    # verifies, as pure domain-typed data. A leaf beside its adapter for the
+    # scanner claims' reason: the server must state which formats a
+    # `Required` provenance policy can be satisfied on without linking a
+    # verifier, and each adapter consumes its own claim, so the two cannot
+    # drift apart.
+    "crates/hort-provenance-claim-cosign",
+    "crates/hort-provenance-claim-cosign-key",
     "crates/hort-adapters-scanner-osv",
     "crates/hort-adapters-scanner-trivy",
     # Each scanner backend's own claim about which rows it produces a
@@ -233,6 +241,8 @@ hort-adapters-oidc = { path = "crates/hort-adapters-oidc", version = "=0.20.0-de
 hort-adapters-postgres = { path = "crates/hort-adapters-postgres", version = "=0.20.0-dev", registry = "hort-crates" }
 hort-adapters-provenance-cosign-key = { path = "crates/hort-adapters-provenance-cosign-key", version = "=0.20.0-dev", registry = "hort-crates" }
 hort-adapters-provenance-sigstore = { path = "crates/hort-adapters-provenance-sigstore", version = "=0.20.0-dev", registry = "hort-crates" }
+hort-provenance-claim-cosign = { path = "crates/hort-provenance-claim-cosign", version = "=0.20.0-dev", registry = "hort-crates" }
+hort-provenance-claim-cosign-key = { path = "crates/hort-provenance-claim-cosign-key", version = "=0.20.0-dev", registry = "hort-crates" }
 hort-adapters-scanner-osv = { path = "crates/hort-adapters-scanner-osv", version = "=0.20.0-dev", registry = "hort-crates" }
 hort-adapters-scanner-trivy = { path = "crates/hort-adapters-scanner-trivy", version = "=0.20.0-dev", registry = "hort-crates" }
 hort-scanner-claim-osv = { path = "crates/hort-scanner-claim-osv", version = "=0.20.0-dev", registry = "hort-crates" }

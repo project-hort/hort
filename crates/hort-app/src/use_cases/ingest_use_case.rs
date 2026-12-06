@@ -716,14 +716,20 @@ pub struct IngestUseCase {
     /// nothing; the next pull re-triggers), so warn-and-continue is the
     /// correct posture for them.
     jobs: Arc<dyn JobsRepository>,
-    /// The Tier-1 provenance capability map
-    /// ([`crate::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS`]): the set of
-    /// repository-format strings some registered `ProvenancePort`
-    /// `applies_to`. [`Self::new`] is the one authority every composition
-    /// (server and worker alike) gets it from — no caller narrows or widens
-    /// it, so the ingest-time `provenance-verify` enqueue gate and the
-    /// late-joiner self-clear (ADR 0039 §11) run identically wherever an
-    /// ingest commits a quarantine.
+    /// The provenance capability set: the repository formats some verifier
+    /// compiled into the build `applies_to`, joined from the verifiers'
+    /// claims over the format registry
+    /// ([`crate::provenance::provenance_capable_formats`]).
+    ///
+    /// A **required** [`Self::new`] parameter, for the reason the apply
+    /// path's copy is one: an empty set is safe — nothing is enqueued and
+    /// a `Required` artifact simply stays held — but it is wrong, and a
+    /// composition root that could leave it out would boot happily into
+    /// artifacts that never clear. The server and the worker each pass the
+    /// set their composition derives from the same leaf claims, so the
+    /// ingest-time `provenance-verify` enqueue gate and the late-joiner
+    /// self-clear (ADR 0039 §11) run identically wherever an ingest commits
+    /// a quarantine.
     ///
     /// Drives the `provenance-verify` enqueue gate: a job is enqueued
     /// **only when** the resolved `ScanPolicy.provenance_mode != Off` AND
@@ -773,6 +779,7 @@ impl IngestUseCase {
         content_references: Arc<dyn ContentReferenceIndex>,
         policy_projections: Arc<dyn PolicyProjectionRepository>,
         jobs: Arc<dyn JobsRepository>,
+        provenance_capable_formats: Arc<HashSet<String>>,
     ) -> Self {
         let provenance_cascade = ProvenanceCascade::new(
             Arc::clone(&artifacts),
@@ -795,12 +802,7 @@ impl IngestUseCase {
             content_references,
             policy_projections,
             jobs,
-            provenance_capable_formats: Arc::new(
-                crate::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            ),
+            provenance_capable_formats,
             provenance_cascade,
         }
     }
@@ -6560,6 +6562,7 @@ mod tests {
             content_references,
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -6624,6 +6627,7 @@ mod tests {
             content_references,
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -6689,6 +6693,7 @@ mod tests {
             content_references.clone(),
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -8223,6 +8228,7 @@ mod tests {
                     content_references,
                     policy_projections,
                     jobs,
+                    provenance_capable_formats(),
                 );
                 repos.insert(repo);
 
@@ -10163,6 +10169,7 @@ mod tests {
                     content_references,
                     policy_projections,
                     jobs,
+                    provenance_capable_formats(),
                 );
                 repos.insert(repo);
 
@@ -11825,6 +11832,7 @@ mod tests {
             content_references,
             policies.clone(),
             Arc::new(MockJobsRepository::default()),
+            provenance_capable_formats(),
         );
         policies.insert(global_scan_policy());
 
@@ -17272,6 +17280,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
         (
             uc,
@@ -18154,10 +18163,25 @@ mod tests {
     // =====================================================================
 
     /// `make_scan_gated_use_case` variant that hands back `policy_projections`
-    /// and `jobs` for enqueue assertions. `IngestUseCase::new` already
-    /// carries the Tier-1 provenance-capable format set (`{"oci"}`).
+    /// and `jobs` for enqueue assertions, constructed with the provenance
+    /// capability set the build's verifier claims derive (`{"oci"}`).
     #[allow(clippy::type_complexity)]
     fn provenance_make_use_case() -> (
+        IngestUseCase,
+        Arc<MockRepositoryRepository>,
+        Arc<MockPolicyProjectionRepository>,
+        Arc<MockJobsRepository>,
+        Arc<MockArtifactLifecycle>,
+    ) {
+        provenance_make_use_case_with(provenance_capable_formats())
+    }
+
+    /// [`provenance_make_use_case`] over a caller-chosen capability set —
+    /// for a test showing the gate reads the set it was constructed with.
+    #[allow(clippy::type_complexity)]
+    fn provenance_make_use_case_with(
+        capable: Arc<HashSet<String>>,
+    ) -> (
         IngestUseCase,
         Arc<MockRepositoryRepository>,
         Arc<MockPolicyProjectionRepository>,
@@ -18191,6 +18215,7 @@ mod tests {
             content_references,
             policy_projections.clone(),
             jobs.clone(),
+            capable,
         );
 
         (uc, repos, policy_projections, jobs, lifecycle)
@@ -18237,6 +18262,7 @@ mod tests {
             content_references,
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
 
         (uc, repos, policy_projections, jobs, lifecycle, storage)
@@ -19208,6 +19234,58 @@ mod tests {
         });
     }
 
+    /// The gate reads the set the use case was constructed with and
+    /// nothing else: under a composition whose verifier claims cover
+    /// `pypi` and not `oci`, a `VerifyIfPresent` pypi ingest enqueues the
+    /// job and an OCI ingest does not — the opposite of the shipped set.
+    #[test]
+    fn the_gate_reads_the_capability_set_it_was_constructed_with() {
+        let content: &[u8] = b"pypi sdist bytes";
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let pypi_only: Arc<HashSet<String>> =
+                Arc::new(std::iter::once("pypi".to_owned()).collect());
+            let (uc, repos, projections, _jobs, lifecycle) =
+                provenance_make_use_case_with(pypi_only);
+            let pypi = pypi_repository();
+            let pypi_id = pypi.id;
+            repos.insert(pypi);
+            let oci = oci_repo();
+            let oci_id = oci.id;
+            repos.insert(oci);
+            projections.insert(provenance_policy(ProvenanceMode::VerifyIfPresent));
+
+            let req = VerifiedIngestRequest::ProtocolNative {
+                repository_id: pypi_id,
+                coords: sample_coords(),
+                content_type: "application/gzip".into(),
+                actor: sample_actor(),
+                payload_metadata: serde_json::Value::Null,
+                upstream_digest: sha256_of(content).parse().unwrap(),
+                upstream_published_at: None,
+                trust_upstream_publish_time: false,
+            };
+            uc.ingest_verified(req, &[], content_stream(content), &test_handler())
+                .await
+                .expect("pypi ingest must succeed");
+            assert_eq!(provenance_verify_enqueues(&lifecycle), 1, "pypi is covered");
+
+            let manifest: &[u8] = b"oci manifest bytes";
+            uc.ingest_verified(
+                oci_verified_req(oci_id, manifest),
+                &[],
+                content_stream(manifest),
+                &StubFormatHandler::new("oci").with_max_bytes(10 * 1024 * 1024),
+            )
+            .await
+            .expect("oci ingest must succeed");
+            assert_eq!(
+                provenance_verify_enqueues(&lifecycle),
+                1,
+                "oci is not in this composition's set, so it enqueues nothing"
+            );
+        });
+    }
+
     /// (d3a) `VerifyIfPresent` on OCI (cosign applies) → a
     /// `provenance-verify` job IS enqueued, carrying `params.artifact_id`.
     #[test]
@@ -19319,6 +19397,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -20254,6 +20333,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
 
         (

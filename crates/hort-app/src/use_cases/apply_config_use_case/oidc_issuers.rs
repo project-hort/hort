@@ -421,6 +421,9 @@ mod tests {
             h.oidc_issuers.clone(),
             h.service_accounts.clone(),
             h.users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive (same harness posture).
+            crate::use_cases::test_support::provenance_capable_formats(),
             // See `build_harness_with_lint_config` — same default posture.
             Arc::new(["npm".to_string()].into_iter().collect()),
             // The composing set the shipped registry derives (see

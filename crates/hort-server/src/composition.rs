@@ -3076,6 +3076,11 @@ pub async fn build_app_context(
         // match; `jobs_repo` performs the actual `kind='scan'` insert.
         policy_projections.clone(),
         jobs_repo.clone(),
+        // The formats some verifier compiled into this build verifies, joined
+        // from the verifiers' leaf claims over the format registry — the set
+        // apply's row 7 reads, so the push path never enqueues a
+        // `provenance-verify` the linter would have refused a policy for.
+        Arc::new(crate::format_capabilities::provenance_capable_formats()),
     ));
     let ref_use_case = Arc::new(RefUseCase::new(
         ref_registry.clone(),

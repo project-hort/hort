@@ -46,10 +46,10 @@
 //!   runtime applies (`hort_adapters_upstream_http::validate_user_agent_override`),
 //!   so a CI gate catches a silently-inert custom UA before deploy.
 //!
-//! The version-static facts (`provenance_capable_formats = {"oci"}`, the
-//! grant `LintConfig::default()`) are baked into the binary
-//! (version-correct by construction) — a different hort-server version
-//! ships a different validator.
+//! The version-static facts (the provenance capable formats the compiled-in
+//! verifiers claim, the grant `LintConfig::default()`) are baked into the
+//! binary (version-correct by construction) — a different hort-server
+//! version ships a different validator.
 //!
 //! The only flag is `--strict` (a CI **behaviour** toggle, not deployment
 //! config): it promotes any warning — including the zero-files warning
@@ -432,16 +432,16 @@ fn validate_tree(
 /// parity test's negative half meaningless the first time the two
 /// constructions drifted.
 ///
-/// Version-static facts baked into the binary: the provenance-capable
-/// format set is THE shared
-/// `hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS` const the server
-/// composition (`gitops_boot.rs` / `composition.rs`) also derives from — so
-/// the offline gate's row-7 verdict cannot drift from the live server's.
-/// The row-6b VersionDiscovery-capable format set, the row-18 composing
-/// format set and the row-7c scanner capability map are derived from the
-/// same compiled-in handler registry — and, for row 7c, the same
-/// compiled-in scanner claims — `gitops_boot.rs` uses, and the row-19
-/// virtual-serve set from the same serving crates' declarations (see
+/// Version-static facts baked into the binary: the row-7
+/// provenance-capable format set is joined from the same compiled-in
+/// verifier claims over the same handler registry the server composition
+/// (`gitops_boot.rs` / `composition.rs`) joins — so the offline gate's
+/// row-7 verdict cannot drift from the live server's. The row-6b
+/// VersionDiscovery-capable format set, the row-18 composing format set
+/// and the row-7c scanner capability map are derived from the same
+/// compiled-in handler registry — and, for row 7c, the same compiled-in
+/// scanner claims — `gitops_boot.rs` uses, and the row-19 virtual-serve
+/// set from the same serving crates' declarations (see
 /// `crate::format_capabilities`), so none of the four rows can drift
 /// either.
 /// The grant-lint base is the secure `LintConfig::default()` (the offline
@@ -449,13 +449,7 @@ fn validate_tree(
 /// `PermissionGrantLintConfig` override still applies inside `validate`).
 fn static_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
     StaticConfigValidator::new(
-        Arc::new(
-            hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-                .iter()
-                .copied()
-                .map(String::from)
-                .collect(),
-        ),
+        Arc::new(crate::format_capabilities::provenance_capable_formats()),
         Arc::new(crate::format_capabilities::version_discovery_capable_formats()),
         Arc::new(crate::format_capabilities::composite_capable_formats()),
         Arc::new(crate::format_capabilities::scan_coverage()),

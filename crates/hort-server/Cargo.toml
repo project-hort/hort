@@ -142,6 +142,12 @@ hort-formats           = { workspace = true }
 # links no scanner adapter.
 hort-scanner-claim-trivy = { workspace = true }
 hort-scanner-claim-osv   = { workspace = true }
+# The provenance verifiers' own claims — which repository formats each
+# verifies — so apply's row 7 and the push path's `provenance-verify`
+# enqueue gate read the set the verifiers declare. Leaf crates over
+# `hort-domain` alone: the server still links no verifier.
+hort-provenance-claim-cosign     = { workspace = true }
+hort-provenance-claim-cosign-key = { workspace = true }
 
 anyhow                       = { workspace = true }
 axum                         = { workspace = true }

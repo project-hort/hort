@@ -517,19 +517,6 @@ use Disposition::{Exclusion, NotAGate, Remedy, Unresolved};
 /// remedy takes yet, the exclusion, and what is not a gate.
 const INVENTORY: &[Decision] = &[
     Decision {
-        id: "provenance-capable",
-        fact: "Which formats carry provenance a verifier can check.",
-        owner: "The provenance verifier adapters, which each already answer it for themselves.",
-        disposition: Remedy(
-            "Provenance capability gets one definition, declared by the verifier \
-                             and wired as a required parameter.",
-        ),
-        sites: r#"
-        hort-app/src/provenance.rs
-            TIER1_PROVENANCE_CAPABLE_FORMATS: lit:oci
-        "#,
-    },
-    Decision {
         id: "field-effectivity",
         fact: "Which repository and upstream-mapping fields only one format's protocol consumes.",
         owner: "The protocol adapter that reads the field.",
@@ -2057,8 +2044,8 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
     let known: &[(Axis, &str, &str, &str)] = &[
         (
             Axis::StringKeyed,
-            "hort-app/src/provenance.rs",
-            "TIER1_PROVENANCE_CAPABLE_FORMATS",
+            "hort-domain/src/entities/repository.rs",
+            "KNOWN_FORMATS",
             "lit:oci",
         ),
         (

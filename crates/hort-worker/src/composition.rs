@@ -20,7 +20,7 @@
 //!   `upsert_self` happens on the heartbeat loop's first tick, NOT here,
 //!   so the row's existence and the loop's liveness are inseparable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -127,7 +127,7 @@ use hort_domain::ports::kubernetes_secret_writer::KubernetesSecretWriter;
 use hort_domain::ports::permission_grant_repository::PermissionGrantRepository;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 // The cosign/Sigstore provenance verifier port.
-use hort_domain::ports::provenance::ProvenancePort;
+use hort_domain::ports::provenance::{ProvenanceBackendClaim, ProvenancePort};
 // Release-sweep ports.
 use hort_domain::ports::quarantine_release::QuarantineReleasePort;
 use hort_domain::ports::quarantine_release_candidates::QuarantineReleaseCandidatesRepository;
@@ -235,6 +235,35 @@ pub fn scan_backend_claims() -> [ScanBackendClaim; 2] {
 #[must_use]
 pub fn scan_coverage(handlers: &HashMap<String, Arc<dyn FormatHandler>>) -> ScanCoverage {
     ScanCoverage::join(&scan_backend_claims(), handlers)
+}
+
+/// Every provenance verifier compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes.
+///
+/// The ingest gate's set is joined over **these**, not over the verifiers
+/// this worker constructs: an operator enables them per worker, and which
+/// formats are verifiable is a property of the build — the server, which
+/// constructs none, joins the same claims for apply and the push path.
+/// The composition tests hold each claim to its verifier's answer over
+/// every registry key, and pin the names the server pins.
+#[must_use]
+pub fn provenance_backend_claims() -> [ProvenanceBackendClaim; 2] {
+    [
+        hort_provenance_claim_cosign::CLAIM,
+        hort_provenance_claim_cosign_key::CLAIM,
+    ]
+}
+
+/// The registry keys some compiled-in verifier verifies:
+/// [`provenance_backend_claims`] asked over `handlers`' keys, alias or not
+/// ([`hort_app::provenance::provenance_capable_formats`]) — the question
+/// the provenance orchestrator asks a verifier at runtime, so the set is
+/// exactly the formats a `provenance-verify` job can reach one for.
+#[must_use]
+pub fn provenance_capable_formats(
+    handlers: &HashMap<String, Arc<dyn FormatHandler>>,
+) -> HashSet<String> {
+    hort_app::provenance::provenance_capable_formats(&provenance_backend_claims(), handlers)
 }
 
 /// Build the full worker context. Steps mirror `hort-server`'s
@@ -1221,6 +1250,11 @@ pub async fn build_app_context(
         content_references.clone(),
         policy_projections.clone(),
         jobs.clone(),
+        // The formats some verifier compiled into this build verifies, joined
+        // from every verifier's leaf claim over this registry — whatever subset
+        // an operator enabled here — so the worker's enqueue gate and late-joiner
+        // clearance read the set the server's do.
+        Arc::new(provenance_capable_formats(&handlers)),
     ));
     // Register the leaf `PrefetchIngestHandler` here (AFTER
     // `ingest_use_case` is constructed; it needs the use case for
@@ -3042,6 +3076,48 @@ BBBB
                 expected
             );
         }
+    }
+
+    /// Each verifier this worker can register answers with the claim the
+    /// ingest gate's set is joined from — by name, and by `applies_to` over
+    /// every registry key, aliases included — so the set holds exactly the
+    /// keys a `provenance-verify` job dispatches some verifier for.
+    #[test]
+    fn each_verifier_answers_every_registry_key_with_its_claim() {
+        let trust_root =
+            hort_adapters_provenance_sigstore::CachedTrustRoot::from_trusted_root_json(
+                br#"{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+                "tlogs":[],"certificateAuthorities":[],"ctlogs":[],"timestampAuthorities":[]}"#,
+            )
+            .expect("an empty trusted root parses");
+        let keyless = hort_adapters_provenance_sigstore::SigstoreProvenanceAdapter::new(trust_root);
+        let keyed = hort_adapters_provenance_cosign_key::CosignKeyVerifier::from_pem_keys(&[])
+            .expect("an empty key set constructs");
+        let verifiers: [&dyn ProvenancePort; 2] = [&keyless, &keyed];
+
+        let claims = provenance_backend_claims();
+        let names: Vec<&str> = claims.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["cosign", "cosign-key"]);
+
+        let handlers = compiled_in_format_handlers();
+        for (verifier, claim) in verifiers.iter().zip(claims) {
+            assert_eq!(verifier.name(), claim.name);
+            for key in handlers.keys() {
+                assert_eq!(
+                    verifier.applies_to(key),
+                    (claim.applies_to)(key),
+                    "{} on {key}",
+                    claim.name
+                );
+            }
+        }
+
+        let set = provenance_capable_formats(&handlers);
+        for key in handlers.keys() {
+            let dispatched = verifiers.iter().any(|v| v.applies_to(key));
+            assert_eq!(set.contains(key), dispatched, "{key}");
+        }
+        assert_eq!(set, std::iter::once("oci".to_owned()).collect());
     }
 
     /// The claims the scan run's map is joined over are every compiled-in

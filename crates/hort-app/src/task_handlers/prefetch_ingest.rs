@@ -1950,6 +1950,7 @@ mod tests {
             content_refs,
             policies,
             jobs,
+            crate::use_cases::test_support::provenance_capable_formats(),
         ));
 
         let mut handlers: StdHashMap<String, Arc<dyn FormatHandler>> = StdHashMap::new();

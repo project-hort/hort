@@ -1,7 +1,7 @@
 //! Scanning-subsystem shared facts.
 //!
 //! Two compiled-in properties of this build — the scanning-subsystem
-//! analogue of [`crate::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS`]:
+//! analogue of [`crate::provenance::provenance_capable_formats`]:
 //!
 //! 1. [`KNOWN_SCAN_BACKENDS`] — which vulnerability-scanner backends
 //!    exist at all.

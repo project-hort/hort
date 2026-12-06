@@ -539,34 +539,34 @@ pub struct ApplyConfigUseCase {
     /// exactly like `with_effective_storage_backend` /
     /// `with_lint_config` so the 16-arg constructor is unchanged.
     upstream_index_cache_invalidator: Option<Arc<dyn UpstreamIndexCacheInvalidator>>,
-    /// The set of repository-format strings (ADR 0027)
-    /// some registered `ProvenancePort` `applies_to` (the **static**
-    /// backend→format capability map; Tier-1 = `{"oci"}` for cosign).
-    /// Drives the apply-time fail-closed reject of a
-    /// `provenance_mode: Required` policy whose resolved scope maps to a
-    /// format **absent** from this set — there is no verifier to satisfy
-    /// the `Required` gate, so the artifact would stay `Pending` forever
-    /// (fail-closed). The check is necessarily static: apply runs on
-    /// hort-server while a verifier's *live* enablement is a hort-worker
-    /// deploy concern.
+    /// Row 7 — the repository formats (ADR 0027) some verifier compiled
+    /// into the build `applies_to`, joined from the verifiers' leaf claims
+    /// over the format registry
+    /// ([`crate::provenance::provenance_capable_formats`]). Drives the
+    /// apply-time fail-closed reject of a `provenance_mode: Required`
+    /// policy whose resolved scope maps to a format **absent** from this
+    /// set — there is no verifier to satisfy the `Required` gate, so the
+    /// artifact would stay `Pending` forever. The check is necessarily
+    /// static: apply runs on hort-server while a verifier's *live*
+    /// enablement is a hort-worker deploy concern.
     ///
-    /// **Default empty** (set by [`Self::new`]) so the composition root
-    /// compiles unchanged until the root wires the real capability set via
-    /// [`Self::with_provenance_capable_formats`]. Default-empty is
-    /// fail-closed: a `Required` policy on *any* format is rejected until
-    /// the operator's deployment proves a verifier applies to that
-    /// format. Mirrors `IngestUseCase::with_provenance_capable_formats`
-    /// exactly. The `mode != Off` / empty-backends /
-    /// empty-identities / warn rules do NOT consult this set — they come
-    /// from the format-/registry-agnostic domain hook
+    /// A **required** [`Self::new`] parameter, beside
+    /// [`Self::version_discovery_capable_formats`], though for a narrower
+    /// reason: an empty set is fail-closed here — it rejects `Required` on
+    /// every format — so leaving it out is never unsafe. It is wrong, and
+    /// quietly so: a composition root that forgot it would boot, refuse
+    /// every `Required` policy with a message blaming the format, and
+    /// leave the omission for someone who already knows the set exists to
+    /// find. Required, the omission does not build. The `mode != Off` /
+    /// empty-backends / empty-identities / warn rules do NOT consult this
+    /// set — they come from the format-/registry-agnostic domain hook
     /// [`hort_domain::entities::scan_policy::ScanPolicyProjection::validate_provenance_config`].
     provenance_capable_formats: Arc<HashSet<String>>,
     /// Row 6b — the set of repository-format strings whose compiled-in
     /// `FormatHandler` declares the `VersionDiscovery` capability group
     /// (ADR 0005). A **required** [`Self::new`] parameter, not an
-    /// optional builder: unlike [`Self::provenance_capable_formats`],
-    /// there is no runtime default that answers row 6b's rejection
-    /// question correctly in both directions (empty would reject
+    /// optional builder: there is no runtime default that answers row 6b's
+    /// rejection question correctly in both directions (empty would reject
     /// `transitive_deps`/`scheduled` on every capable format; skip-when-
     /// absent is exactly the fail-open hole ADR 0015's structural close
     /// exists to prevent). So a composition point that forgets to supply
@@ -844,6 +844,7 @@ impl ApplyConfigUseCase {
         oidc_issuers: Arc<dyn OidcIssuerRepository>,
         service_accounts: Arc<dyn ServiceAccountRepository>,
         users: Arc<dyn UserRepository>,
+        provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
         scan_coverage: Arc<crate::scanning::ScanCoverage>,
@@ -892,12 +893,7 @@ impl ApplyConfigUseCase {
             // test harness; production wires it from `hort-server`. The
             // retroactive-block post-commit hook is a no-op when None.
             upstream_index_cache_invalidator: None,
-            // Default empty; the composition root wires the real set
-            // via `with_provenance_capable_formats`. Default-empty is
-            // fail-closed: a `Required` provenance policy on any format
-            // is apply-rejected until the operator's deployment proves a
-            // verifier applies (mirrors the IngestUseCase default).
-            provenance_capable_formats: Arc::new(HashSet::new()),
+            provenance_capable_formats,
             version_discovery_capable_formats,
             composite_capable_formats,
             scan_coverage,
@@ -925,29 +921,6 @@ impl ApplyConfigUseCase {
         formats: impl IntoIterator<Item = String>,
     ) -> Self {
         self.version_discovery_capable_formats = Arc::new(formats.into_iter().collect());
-        self
-    }
-
-    /// Install the set of repository-format
-    /// strings some registered `ProvenancePort` `applies_to` (the static
-    /// backend→format capability map; Tier-1 = `{"oci"}` for cosign;
-    /// ADR 0027).
-    /// Builder-style so the composition root wires it without
-    /// changing the [`Self::new`] arg list — every existing call site
-    /// keeps compiling with the default empty set. Mirrors
-    /// `IngestUseCase::with_provenance_capable_formats` exactly.
-    ///
-    /// The apply-time linter consults this set together with each
-    /// `provenance_mode: Required` policy's resolved format(s): a
-    /// `Required` scope mapping to a format **absent** from the set is
-    /// rejected (no verifier exists to satisfy the gate ⇒ artifacts would
-    /// stay `Pending` forever — fail-closed).
-    #[must_use]
-    pub fn with_provenance_capable_formats(
-        mut self,
-        formats: impl IntoIterator<Item = String>,
-    ) -> Self {
-        self.provenance_capable_formats = Arc::new(formats.into_iter().collect());
         self
     }
 
@@ -3290,6 +3263,7 @@ mod tests {
     ) -> Harness {
         build_harness_with(
             lint,
+            crate::use_cases::test_support::provenance_capable_formats(),
             crate::lint::static_validate::doubles::served_virtually(),
         )
     }
@@ -3303,12 +3277,26 @@ mod tests {
     ) -> Harness {
         build_harness_with(
             crate::lint::LintConfig::permissive_for_tests(),
+            crate::use_cases::test_support::provenance_capable_formats(),
             Arc::new(formats),
+        )
+    }
+
+    /// Harness whose row-7 provenance capability set is `formats` rather
+    /// than the build-shaped one — for a test that shows what a different
+    /// set of verifier claims would have decided. Permissive linter, like
+    /// [`build_harness`].
+    fn build_harness_with_provenance_capable(formats: HashSet<String>) -> Harness {
+        build_harness_with(
+            crate::lint::LintConfig::permissive_for_tests(),
+            Arc::new(formats),
+            crate::lint::static_validate::doubles::served_virtually(),
         )
     }
 
     fn build_harness_with(
         lint: crate::lint::LintConfig,
+        provenance_capable_formats: Arc<HashSet<String>>,
         virtual_serve_capable_formats: Arc<HashSet<String>>,
     ) -> Harness {
         let repos = Arc::new(MockRepositoryRepository::new());
@@ -3376,6 +3364,9 @@ mod tests {
             oidc_issuers.clone(),
             service_accounts.clone(),
             users.clone(),
+            // The caller's row-7 set — the build-shaped one unless a test
+            // is showing what another set of verifier claims decides.
+            provenance_capable_formats,
             // Default test posture: "npm" is VersionDiscovery-capable so
             // the pre-existing (pre-row-6b) prefetch-trigger tests that
             // don't care about this rule keep passing unmodified. Tests
@@ -3486,6 +3477,9 @@ mod tests {
             oidc_issuers.clone(),
             service_accounts.clone(),
             users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive, so row 7 judges a harness config as a deployment's.
+            crate::use_cases::test_support::provenance_capable_formats(),
             // See `build_harness_with_lint_config` — same default posture.
             Arc::new(["npm".to_string()].into_iter().collect()),
             // The composing set the shipped registry derives, so row 18
@@ -6645,6 +6639,9 @@ mod tests {
             h.oidc_issuers.clone(),
             h.service_accounts.clone(),
             h.users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive, so row 7 judges a harness config as a deployment's.
+            crate::use_cases::test_support::provenance_capable_formats(),
             Arc::new(["npm".to_string()].into_iter().collect()),
             // The composing set the shipped registry derives, so row 18
             // judges a harness config as it judges a deployment's.
@@ -8282,8 +8279,7 @@ mod tests {
             let uc = match case.effective_backend {
                 Some(b) => h.uc.with_effective_storage_backend(b),
                 None => h.uc,
-            }
-            .with_provenance_capable_formats(["oci".to_string()]);
+            };
             let err = uc
                 .preflight_validate(&case.desired, &env_oidc())
                 .await
@@ -10038,8 +10034,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            // Tier-1 capability set: cosign applies to OCI only.
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            // The harness's build-shaped capability set: cosign applies to
+            // OCI only.
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("npm-proxy", "proxy", "npm")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10088,7 +10085,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             // One OCI repo (covered) and one cargo repo (not covered) —
             // the Global Required policy applies to both, so cargo is the
             // offender.
@@ -10131,7 +10128,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10176,7 +10173,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10222,7 +10219,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10307,7 +10304,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10336,7 +10333,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10355,8 +10352,9 @@ mod tests {
     }
 
     /// ACCEPT: an empty `provenance_capable_formats` set fail-closes a
-    /// `Required` policy on *every* format, including OCI. Proves the
-    /// default-empty posture.
+    /// `Required` policy on *every* format, including OCI — an empty set
+    /// is never the unsafe direction, which is why the parameter being
+    /// required is about wiring the right set rather than a safe one.
     #[test]
     fn apply_rejects_required_provenance_when_capable_set_empty() {
         let mut captured_err: Option<AppError> = None;
@@ -10365,9 +10363,9 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // No `with_provenance_capable_formats` call — the default
-            // empty set means no format has a verifier yet.
-            let h = build_harness();
+            // A composition whose claims cover nothing: no format has a
+            // verifier.
+            let h = build_harness_with_provenance_capable(HashSet::new());
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(

@@ -1,0 +1,18 @@
+[package]
+name = "hort-provenance-claim-cosign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hort — which repository formats the keyless cosign provenance backend verifies (pure data, no I/O)"
+# Not published: the release set is every member whose `publish` names a registry.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The claim is stated in the domain's vocabulary and nothing else, so a
+# consumer that must read it without verifying anything — the server's
+# apply and push paths — takes no Sigstore, TLS or trust-root dependency
+# by doing so.
+hort-domain = { workspace = true }

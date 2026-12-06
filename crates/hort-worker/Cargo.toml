@@ -42,12 +42,17 @@ hort-adapters-scanner-osv      = { workspace = true }
 # the subset this worker's operator enabled.
 hort-scanner-claim-trivy       = { workspace = true }
 hort-scanner-claim-osv         = { workspace = true }
+# Every compiled-in provenance verifier's claim, as the adapter returns it,
+# so the ingest gate's provenance capability set is joined over the build's
+# verifiers rather than over the subset this worker's operator enabled.
+hort-provenance-claim-cosign     = { workspace = true }
+hort-provenance-claim-cosign-key = { workspace = true }
 hort-adapters-advisory-osv     = { workspace = true }
 # The cosign/Sigstore ProvenancePort adapter is wired into hort-worker
-# ONLY (NOT hort-server). hort-server activates the `{"oci"}`
-# capable-format set as plain data and never depends on this crate
-# (verified via `cargo tree`). Since batch 7 (#102) unified the workspace
-# `reqwest` pin onto 0.13 (matching what `sigstore` already pulled
+# ONLY (NOT hort-server). hort-server reads which formats it verifies from
+# its leaf claim crate (`hort-provenance-claim-cosign`) and never depends
+# on this crate (verified via `cargo tree`). Since the workspace
+# `reqwest` pin was unified onto 0.13 (matching what `sigstore` already pulled
 # transitively), this is no longer a dual-reqwest-avoidance boundary —
 # reqwest 0.13 is the single version everywhere now — just a plain
 # crate-graph isolation (the sigstore/cosign verification stack has no

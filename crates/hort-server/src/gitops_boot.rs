@@ -411,6 +411,22 @@ async fn apply_inner(
         oidc_issuers,
         service_accounts,
         users,
+        // Row 7 — the apply-time fail-closed provenance linter (ADR 0027):
+        // a `provenance_mode: Required` policy on a scope whose format no
+        // compiled-in verifier claims is apply-rejected, because no
+        // verifier could ever satisfy the gate and its artifacts would
+        // stay held. Joined from each verifier's leaf claim crate over the
+        // format registry (`crate::format_capabilities`), so this server
+        // states which formats are verifiable without linking a verifier.
+        // The check is necessarily static: apply runs server-side while a
+        // verifier's live enablement (`worker.provenance.cosign.enabled`)
+        // is a worker deploy concern apply cannot see — the how-to warns
+        // operators that `Required` also needs the matching verifier
+        // enabled on the worker. A required argument rather than an opt-in
+        // builder: an omitted set is never unsafe — it refuses `Required`
+        // on every format — but a composition point that forgot it would
+        // boot and blame every format for its own omission.
+        Arc::new(crate::format_capabilities::provenance_capable_formats()),
         // The apply-time fail-closed `PrefetchPolicy.triggers` linter
         // (row 6b, ADR 0015): a repository declaring `transitive_deps` or
         // `scheduled` on a format whose handler does not declare
@@ -471,24 +487,6 @@ async fn apply_inner(
     // `with_federated_jwt_validator` builder shape; the constructor
     // signature is byte-unchanged.
     let apply_uc = apply_uc.with_effective_storage_backend(effective_storage_backend);
-    // Activate the apply-time fail-closed
-    // provenance linter (ADR 0027). The set is the **static** backend→format
-    // capability map (Tier-1: cosign → OCI), passed as plain data so
-    // hort-server never depends on hort-adapters-provenance-sigstore (it
-    // mirrors the worker's registered cosign port, Tier-1: cosign → oci).
-    // A `provenance_mode: Required` policy on a scope whose format is
-    // absent from this set is apply-rejected (no verifier could ever
-    // satisfy the gate → artifacts stuck Pending forever). The check is
-    // necessarily static: apply runs server-side while a verifier's live
-    // enablement (`worker.provenance.cosign.enabled`) is a worker deploy
-    // concern apply cannot see — the how-to warns operators that
-    // `Required` also needs the matching verifier enabled on the worker.
-    let apply_uc = apply_uc.with_provenance_capable_formats(
-        hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-            .iter()
-            .copied()
-            .map(String::from),
-    );
     // ---- 4. apply ----
     let env_snapshot = EnvSnapshot {
         auth_provider: match auth {
