@@ -50,7 +50,7 @@ use hort_domain::ports::jobs_repository::{JobsRepository, ScanJob};
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::scanner::{
-    EvidenceBasis, NoAnalyzerCause, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
+    EvidenceBasis, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
     SCAN_REPORT_TOO_LARGE_MARKER,
 };
 use hort_domain::ports::storage::StoragePort;
@@ -76,7 +76,7 @@ use crate::metrics::{
 // those waits are spent against has its default in the same module, for
 // the same reason.
 use crate::retry_backoff::{compute_backoff, DEFAULT_MAX_ATTEMPTS};
-use crate::scanning::any_scan_backend_applies_to;
+use crate::scanning::{scan_pairing, ScanPairing};
 use crate::use_cases::artifact_use_case::load_full_metadata;
 use crate::use_cases::composite_scan::{
     CompositeDisposition, CompositeScan, CompositeVerdict, ShadowObservationSink,
@@ -842,6 +842,17 @@ impl ScanOrchestrationUseCase {
             // surface", losing the one fact an operator needs: the
             // *pairing* is wrong.
             //
+            // Both questions are asked per **format**, of the record the
+            // apply path validates a policy against (`scan_pairing`); the
+            // row's own shape is the backend's to answer, in `scan`, and
+            // its row claim (`ScannerPort::produces_verdict_for`) is not
+            // asked here. A supplied-BOM backend covers "the formats whose
+            // handler exposes a BOM", a fact no row shape carries. Asked
+            // per shape, a covered format's unlaid-out rows (a checksum
+            // sidecar, a module descriptor) would read as "this backend
+            // cannot, another can" and hold, while they are released as
+            // not applicable.
+            //
             // The abstention arm follows the same two-flavour split the
             // apply-time linter rejects on. Another backend covers this
             // format ⇒ the policy simply names the wrong one, an
@@ -849,8 +860,9 @@ impl ScanOrchestrationUseCase {
             // fail-closed (ADR 0007). Nobody covers it ⇒ there is no
             // surface any scanner could assess, so a hold would have
             // nothing to wait on.
-            if !scanner.applies_to(&job.format) {
-                if any_scan_backend_applies_to(&job.format) {
+            let pairing = scan_pairing(backend, &job.format);
+            if let Some(abstention) = pairing.abstention() {
+                if pairing == ScanPairing::Inert {
                     tracing::warn!(
                         artifact_id = %artifact.id,
                         scanner = backend,
@@ -860,10 +872,6 @@ impl ScanOrchestrationUseCase {
                          apply-time validation; the surface remains unassessed",
                     );
                     emit_scan_failure(ScanFailureResult::InertPairing, backend);
-                    abstentions.push((
-                        backend.clone(),
-                        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
-                    ));
                 } else {
                     tracing::debug!(
                         artifact_id = %artifact.id,
@@ -873,8 +881,8 @@ impl ScanOrchestrationUseCase {
                         "capability map: no compiled-in backend analyses this format — nothing \
                          to assess, so no scanner is invoked",
                     );
-                    abstentions.push((backend.clone(), NotAnalysable::NotApplicable));
                 }
+                abstentions.push((backend.clone(), abstention));
                 continue;
             }
             let started = Instant::now();

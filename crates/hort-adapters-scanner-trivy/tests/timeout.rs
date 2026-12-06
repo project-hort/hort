@@ -104,11 +104,7 @@ async fn trivy_scan_timeout_kills_hung_child_within_configured_window() {
         ..TrivyConfig::default()
     };
     let handlers = hort_formats::compiled_in_format_handlers();
-    let adapter = TrivyAdapter::new(
-        cfg,
-        Arc::new(TinyStorage),
-        handlers.values().map(AsRef::as_ref),
-    );
+    let adapter = TrivyAdapter::new(cfg, Arc::new(TinyStorage));
     let hash = placeholder_hash();
     let coords = jar_coords();
     // The layout the Maven handler declares for this row, as the scan run

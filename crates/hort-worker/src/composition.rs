@@ -1788,23 +1788,17 @@ pub async fn build_app_context(
 // Helpers
 // -----------------------------------------------------------------
 
-/// The Trivy adapter over `config` and `storage`, handed the compiled-in
-/// format handlers — the same set the scan path dispatches to (step 7) —
-/// because it reads which formats it covers off each handler's own
-/// materialisation declaration.
+/// The Trivy adapter over `config` and `storage`, as the scan path's
+/// registry holds it.
 ///
 /// Pulled out of [`build_app_context`] so the wiring is unit-testable
-/// without Postgres: an adapter handed no handlers applies to no format,
-/// and every scan would then skip Trivy as an inert pairing.
+/// without Postgres. Which rows the adapter produces a verdict for is its
+/// own leaf crate's claim, so nothing about the formats is wired here.
 pub(crate) fn trivy_adapter(
     config: TrivyConfig,
     storage: Arc<dyn StoragePort>,
 ) -> Arc<dyn ScannerPort> {
-    Arc::new(TrivyAdapter::new(
-        config,
-        storage,
-        compiled_in_format_handlers().values().map(AsRef::as_ref),
-    ))
+    Arc::new(TrivyAdapter::new(config, storage))
 }
 
 /// Apply the load-bearing scanner `enabled` flags BEFORE the `--version`
@@ -2844,6 +2838,7 @@ mod tests {
     use hort_domain::error::{DomainError, DomainResult};
     use hort_domain::ports::scanner::{EvidenceBasis, ScanAnalysis, ScanTarget};
     use hort_domain::ports::BoxFuture;
+    use hort_domain::types::RowShape;
     use hort_domain::types::Sbom;
     use tracing_test::traced_test;
 
@@ -3003,21 +2998,29 @@ BBBB
         let _: Arc<dyn StoragePort> = storage;
     }
 
-    /// The worker's Trivy adapter covers exactly the formats whose
-    /// compiled-in handler declares a payload layout — and an adapter
-    /// wired without the handlers would cover none, which is what this
-    /// pins.
+    /// The worker's Trivy adapter is the one the scan path asks, and it
+    /// answers with its leaf's claim: the composition by role, a row
+    /// without a layout not at all.
     #[test]
-    fn the_trivy_adapter_covers_the_formats_the_handlers_declare_a_layout_for() {
+    fn the_trivy_adapter_answers_with_its_leaf_claim() {
+        use hort_domain::types::{CompositionRole, RowShape};
+
         let storage = build_storage(&StorageConfig::Filesystem {
             root: PathBuf::from("/tmp/hort-test"),
         })
         .expect("filesystem storage builds");
         let trivy = trivy_adapter(TrivyConfig::default(), storage);
-        for format in ["cargo", "maven", "npm", "oci", "pypi"] {
-            assert!(trivy.applies_to(format), "{format}");
+        assert_eq!(trivy.name(), "trivy");
+        for (shape, expected) in [
+            (RowShape::new(CompositionRole::Composition, None), true),
+            (RowShape::new(CompositionRole::Neither, None), false),
+        ] {
+            assert_eq!(trivy.produces_verdict_for(&shape), expected, "{shape:?}");
+            assert_eq!(
+                hort_scanner_claim_trivy::produces_verdict_for(&shape),
+                expected
+            );
         }
-        assert!(!trivy.applies_to("generic"));
     }
 
     /// `MockScanner` — minimal `ScannerPort` carrying a name + a
@@ -3032,10 +3035,10 @@ BBBB
         fn name(&self) -> &str {
             &self.name
         }
-        fn applies_to(&self, _format: &str) -> bool {
+        fn produces_verdict_for(&self, _shape: &RowShape) -> bool {
             // The health-check tests below never dispatch, so the
-            // capability answer is irrelevant to them. The parity guard
-            // uses the real adapters, not this mock.
+            // claim is irrelevant to them. The parity guard uses the
+            // real adapters, not this mock.
             true
         }
         fn evidence_basis(&self) -> EvidenceBasis {

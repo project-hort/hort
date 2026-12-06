@@ -200,11 +200,7 @@ async fn scan_fixture(
         ..TrivyConfig::default()
     };
     let handlers = hort_formats::compiled_in_format_handlers();
-    let adapter = TrivyAdapter::new(
-        config,
-        Arc::new(FixtureStorage { bytes }),
-        handlers.values().map(AsRef::as_ref),
-    );
+    let adapter = TrivyAdapter::new(config, Arc::new(FixtureStorage { bytes }));
     let format = match coords.format {
         RepositoryFormat::Maven => "maven",
         RepositoryFormat::Npm => "npm",

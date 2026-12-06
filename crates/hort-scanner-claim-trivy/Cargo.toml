@@ -1,0 +1,18 @@
+[package]
+name = "hort-scanner-claim-trivy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hort — which rows the Trivy scanner backend produces a verdict for (pure data, no I/O)"
+# Not published: the release set is every member whose `publish` names a registry.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The claim is stated in the domain's vocabulary and nothing else, so a
+# consumer that must read it without running the scanner — the composition
+# root, the apply path — takes no archive, process or storage dependency
+# by doing so.
+hort-domain = { workspace = true }

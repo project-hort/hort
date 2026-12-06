@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 hort-domain = { workspace = true }
+# What this adapter reads its evidence from, declared once in the leaf it
+# consumes.
+hort-scanner-claim-osv = { workspace = true }
 
 tokio      = { workspace = true, features = ["process", "io-util", "fs", "macros", "rt-multi-thread"] }
 futures    = { workspace = true }

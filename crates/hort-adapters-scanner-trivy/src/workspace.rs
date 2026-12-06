@@ -201,9 +201,11 @@ use hort_domain::oci::ImageBudget;
 use hort_domain::ports::scanner::{ComposedImage, LayerRole, NotAnalysable, ScanTarget, ScanUnit};
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::types::{
-    ArchiveContainer, ContentHash, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout,
-    PayloadShape, Placement,
+    ArchiveContainer, ContentHash, EvidenceClasses, PathSegment, PayloadLayout, PayloadShape,
+    Placement,
 };
+pub(crate) use hort_scanner_claim_trivy::ScanMode;
+use hort_scanner_claim_trivy::{targets_of, COMPOSITION_TARGET};
 use tempfile::{Builder, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -241,39 +243,6 @@ const MAX_LISTED_FILES: usize = 20;
 /// diagnostic must not cost more than the scan it explains, and a
 /// refused-but-extracted tree can hold hundreds of thousands of entries.
 const MAX_WALKED_ENTRIES: usize = 4096;
-
-/// Which Trivy subcommand the materialised workspace is meant for.
-///
-/// Ordered only so a set of targets has one spelling ([`targets_of`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ScanMode {
-    /// `trivy fs <dir>` — language-manifest and single-file analyzers.
-    Fs,
-    /// `trivy rootfs <dir>` — the extracted tree is a root filesystem, so
-    /// the OS-package analyzers apply on top of the language ones.
-    Rootfs,
-    /// `trivy image --input <dir>` — the directory is an OCI image
-    /// layout, and the scanner composes the layers itself: it applies
-    /// them in manifest order, resolves whiteouts and opaque whiteouts,
-    /// and derives the OS identity from the composed tree (ADR 0064 D1).
-    ///
-    /// The distinction from [`Self::Rootfs`] is not the analyzer set but
-    /// *what the analyzers see*: `rootfs` reads one layer as if it were a
-    /// whole filesystem, which is how a package database in a layer with
-    /// no OS marker of its own goes unassessed.
-    Image,
-}
-
-impl ScanMode {
-    /// The Trivy subcommand literal.
-    pub(crate) fn subcommand(self) -> &'static str {
-        match self {
-            Self::Fs => "fs",
-            Self::Rootfs => "rootfs",
-            Self::Image => "image",
-        }
-    }
-}
 
 /// A materialised scan workspace. Holds the `TempDir` so the caller keeps
 /// the tree alive across the Trivy invocation; drop removes it.
@@ -513,34 +482,6 @@ fn contained_plan_path<'s>(
         });
     }
     Ok(ContainedPath(path))
-}
-
-/// Trivy's map from what bytes are read for to the target that reads it —
-/// the one fact about a layout that is Trivy's rather than the format's.
-///
-/// Exhaustive with no wildcard arm: a new class has to state which target
-/// reads it before this compiles, rather than inheriting one. And total,
-/// which is what lets [`TrivyAdapter::applies_to`](crate::TrivyAdapter)
-/// treat every declared layout as one this adapter has a target for.
-fn target_of(class: EvidenceClass) -> ScanMode {
-    match class {
-        // `pom.xml`, `Cargo.lock`, `package-lock.json`, `requirements.txt`
-        // and their kin: the Filesystem and Repository targets.
-        EvidenceClass::Declaration => ScanMode::Fs,
-        // `*.dist-info/METADATA`, an egg's `PKG-INFO`, a `package.json`
-        // under `node_modules`, a Java archive, an OS package database:
-        // the Image and Rootfs targets.
-        EvidenceClass::Installed => ScanMode::Rootfs,
-    }
-}
-
-/// The targets a layout's evidence classes need — the union of each
-/// class's [`target_of`], as a set: in target order, without repeats.
-fn targets_of(evidence: EvidenceClasses) -> Vec<ScanMode> {
-    let mut targets: Vec<ScanMode> = evidence.iter().map(target_of).collect();
-    targets.sort_unstable();
-    targets.dedup();
-    targets
 }
 
 /// The one target a layout's evidence classes need, or the refusal for a
@@ -792,7 +733,7 @@ async fn materialise_image(
                     // archive entry to have skipped.
                     skipped_links: 0,
                 },
-                mode: ScanMode::Image,
+                mode: COMPOSITION_TARGET,
             })
         }
         Err(refusal) if refusal.is_transient() => {
@@ -1344,7 +1285,10 @@ mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
     use hort_domain::ports::storage::{PutResult, StoragePort};
     use hort_domain::ports::BoxFuture;
-    use hort_domain::types::{ArtifactCoords, ArtifactKind, ByteRange, CompositionRole};
+    use hort_domain::types::{
+        ArtifactCoords, ArtifactKind, ByteRange, CompositionRole, EvidenceClass, RelativePath,
+        RowShape,
+    };
     use tokio::io::AsyncRead;
 
     /// What the one test storage stub does when the materialiser calls
@@ -1939,21 +1883,6 @@ mod tests {
         }
     }
 
-    /// Trivy's class map, cell by cell: a declaration is read where
-    /// declarations are read, installed metadata where it is.
-    #[test]
-    fn each_evidence_class_maps_to_the_target_the_coverage_matrix_runs_it_under() {
-        assert_eq!(target_of(EvidenceClass::Declaration), ScanMode::Fs);
-        assert_eq!(target_of(EvidenceClass::Installed), ScanMode::Rootfs);
-        assert_eq!(
-            targets_of(
-                EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration)
-            ),
-            [ScanMode::Fs, ScanMode::Rootfs],
-            "the union, in target order"
-        );
-    }
-
     /// **Criterion 9, at the plan** — the role is read on an opaque layout
     /// and on nothing else.
     ///
@@ -2042,6 +1971,68 @@ mod tests {
                 plan_for(Some(&layout), role),
                 Err(PlanRefusal::SeveralTargets)
             );
+        }
+    }
+
+    /// **The claim and the plan are one answer.** Every layout a row can
+    /// carry — every shape, under every evidence set — is claimed by this
+    /// adapter's leaf exactly when this module has a plan for it that
+    /// spawns a scanner. So the orchestrator, which asks the claim before
+    /// spending an invocation, neither skips a row this adapter would have
+    /// verdicted nor invokes it on one whose plan it refuses.
+    ///
+    /// Taken under the layer role that asks nothing of the registry: a
+    /// declared non-layer is a fact about one blob that no shape carries,
+    /// and it ends in an abstention from a real run.
+    #[test]
+    fn a_shape_is_claimed_exactly_when_it_has_a_plan_that_scans() {
+        let dest =
+            RelativePath::new(vec![PathSegment::literal("node_modules")]).expect("one segment");
+        let mut shapes = vec![
+            PayloadShape::SingleFile {
+                leaf: PathSegment::literal("a-1.0.jar"),
+            },
+            PayloadShape::Opaque,
+        ];
+        for container in [ArchiveContainer::GzipTar, ArchiveContainer::Zip] {
+            for placement in [Placement::AtRoot, Placement::Under(dest.clone())] {
+                shapes.push(PayloadShape::Tree {
+                    container,
+                    placement,
+                });
+            }
+        }
+        let declaration = EvidenceClasses::only(EvidenceClass::Declaration);
+        let installed = EvidenceClasses::only(EvidenceClass::Installed);
+        for shape in shapes {
+            for evidence in [
+                declaration,
+                installed,
+                installed.with(EvidenceClass::Declaration),
+            ] {
+                let layout = PayloadLayout::new(shape.clone(), evidence);
+                let scans = plan_for(Some(&layout), LayerRole::Unknown)
+                    .is_ok_and(|plan| !plan.spawns_nothing());
+                for role in [CompositionRole::Constituent, CompositionRole::Neither] {
+                    assert_eq!(
+                        hort_scanner_claim_trivy::produces_verdict_for(&RowShape::new(
+                            role,
+                            Some(&layout)
+                        )),
+                        scans,
+                        "{role:?} {layout:?}"
+                    );
+                }
+            }
+        }
+        // And a row with no layout: no plan scans it, nothing claims it.
+        assert!(plan_for(None, LayerRole::Unknown)
+            .expect("no layout is a plan")
+            .spawns_nothing());
+        for role in [CompositionRole::Constituent, CompositionRole::Neither] {
+            assert!(!hort_scanner_claim_trivy::produces_verdict_for(
+                &RowShape::new(role, None)
+            ));
         }
     }
 

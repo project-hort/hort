@@ -14,6 +14,7 @@ pub mod composition_role;
 pub mod finding;
 pub mod idempotency_key;
 pub mod payload_layout;
+pub mod row_shape;
 pub mod sbom;
 pub mod task_tier;
 
@@ -32,6 +33,7 @@ pub use payload_layout::{
     ArchiveContainer, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout, PayloadShape,
     Placement, RelativePath,
 };
+pub use row_shape::{LayoutKey, PlacementKey, RowShape, ShapeKey};
 pub use sbom::{Ecosystem, PayloadAccess, Sbom, SbomComponent, SeekableRead};
 pub use task_tier::{queue_priority, scan_queue_priority, TaskTier};
 
