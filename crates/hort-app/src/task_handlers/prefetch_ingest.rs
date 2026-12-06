@@ -1622,7 +1622,7 @@ mod tests {
     use chrono::Utc;
 
     use hort_domain::events::system_actor;
-    use hort_domain::ports::format_handler::{DependencySpec, VersionDiscovery};
+    use hort_domain::ports::format_handler::{DependencySpec, VersionDiscovery, VersionOrdering};
     use hort_domain::ports::jobs_repository::{JobRow, JobStatus, KindFields};
 
     fn make_context() -> TaskContext {
@@ -1891,9 +1891,9 @@ mod tests {
 
     use crate::use_cases::artifact_group_use_case::ArtifactGroupUseCase;
     use crate::use_cases::test_support::{
-        sample_repository, MockArtifactGroupLifecyclePort, MockArtifactGroupRepository,
-        MockArtifactLifecycle, MockArtifactRepository, MockContentReferenceIndex,
-        MockCurationRuleRepository, MockEventStore, MockJobsRepository,
+        sample_repository, DottedNumericOrdering, MockArtifactGroupLifecyclePort,
+        MockArtifactGroupRepository, MockArtifactLifecycle, MockArtifactRepository,
+        MockContentReferenceIndex, MockCurationRuleRepository, MockEventStore, MockJobsRepository,
         MockPolicyProjectionRepository, MockRepositoryRepository,
         MockRepositoryUpstreamMappingRepository, MockStoragePort, MockUpstreamProxy,
     };
@@ -1957,7 +1957,9 @@ mod tests {
     /// where it is declared — see the stance on `CargoDispatchStub`
     /// below. A leaf-ingest fetches and stores one artifact; it never
     /// asks whether that artifact declares dependencies (the root
-    /// enqueue, which does ask, is upstream of it).
+    /// enqueue, which does ask, is upstream of it). Nor does it order
+    /// versions; both stubs answer the application-layer
+    /// `DottedNumericOrdering`, pinned here too.
     #[test]
     fn dispatch_stubs_admit_every_path() {
         let cargo = CargoDispatchStub {
@@ -1974,6 +1976,10 @@ mod tests {
                 .version_discovery()
                 .expect("both dispatch stubs declare the group");
             assert!(vd.path_carries_dependency_specs("whatever/it/is-1.0.0.bin"));
+            assert_eq!(
+                vd.version_ordering().compare("1.10.0", "1.9.0"),
+                std::cmp::Ordering::Greater,
+            );
         }
     }
 
@@ -2047,6 +2053,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -2163,6 +2172,9 @@ mod tests {
                 return Err(DomainError::Validation("missing dist.tarball".into()));
             }
             Ok(self.tarball.clone())
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 

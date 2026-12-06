@@ -2250,34 +2250,6 @@ cascade's `tracing::debug!`/`warn!` lines on the same code path.
 **Forbidden labels.** No `path`, `package` or `artifact_id` — unbounded
 cardinality per the global rule.
 
-### Prefetch tick — missing version ordering
-
-| Metric | Type | Labels | Unit | Label values |
-|--------|------|--------|------|--------------|
-| `hort_prefetch_ordering_missing_total` | counter | `repository`, `format` | — | `format` is the format key (`maven`, `npm`, …) |
-
-Emitted by
-`hort_app::task_handlers::prefetch_tick::PrefetchTickHandler::run`, once
-per `(repository, package)` the scheduled tick had to abandon because
-the repository's format declares the `VersionDiscovery` capability group
-but resolves no comparator through
-`hort_app::use_cases::index_serve_filter::ordering_for_format`.
-
-**This counter should never move.** The two halves are paired by a
-DB-free structural guard
-(`crates/hort-formats/tests/version_discovery_participation.rs`), so a
-non-zero value means they were changed apart in a release. Because
-declaring the capability group is exactly what makes gitops apply
-*accept* `prefetchPolicy.triggers: [scheduled]` on that format, the
-observable consequence is an operator policy that Hort accepted and then
-silently ignores — the ADR 0015 hard block. **Alert on any increase.**
-The accompanying `tracing::error!` names the repository, format and
-package; the fix is the missing arm in the canonical format-to-ordering
-mapping, never a change to the operator's config.
-
-`format` is the low-cardinality format key, not a per-package value; the
-package appears in the log event only.
-
 ### Prefetch amplification
 
 | Metric | Type | Labels | Unit | Label values |

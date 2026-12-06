@@ -76,7 +76,8 @@
 //!   the probe does and does not disclose.
 //! - **Resolve version.** If `item.version` is `None`, call
 //!   [`UpstreamMetadataPort::list_versions`] and pick the newest per the
-//!   format's [`VersionOrdering`]. An empty upstream list or an
+//!   [`VersionOrdering`] the repository format's handler answers
+//!   ([`VersionDiscovery::version_ordering`]). An empty upstream list or an
 //!   upstream-fetch failure surfaces in the `failed` bucket (or
 //!   `not_found` for the 404 case).
 //! - **Pre-flight against Hort's held set.** Read
@@ -136,6 +137,7 @@
 //!   tick per call for the three short-circuit gates; per-item ticks
 //!   for everything else.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -152,6 +154,7 @@ use hort_domain::entities::rbac::Permission;
 use hort_domain::entities::repository::{Repository, RepositoryFormat, RepositoryType};
 use hort_domain::error::DomainError;
 use hort_domain::ports::artifact_repository::ArtifactRepository;
+use hort_domain::ports::format_handler::{FormatHandler, VersionDiscovery, VersionOrdering};
 use hort_domain::ports::jobs_repository::{JobsRepository, TriggerSource};
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::{
@@ -167,7 +170,6 @@ use crate::metrics::{
 };
 use crate::ports::upstream_metadata::UpstreamMetadataPort;
 use crate::rbac::RbacEvaluator;
-use crate::use_cases::index_serve_filter::{ordering_for_format, VersionOrdering};
 use crate::use_cases::virtual_resolution::{
     name_owned_by_members, MemberNamePresence, VirtualResolutionUseCase,
 };
@@ -243,11 +245,20 @@ pub struct SelfServicePrefetchUseCase {
     /// querying the virtual's own id (a virtual repo owns no artifacts or
     /// upstream mapping of its own).
     virtual_resolution: Arc<VirtualResolutionUseCase>,
+    /// Format-handler registry keyed by `RepositoryFormat`'s `Display`
+    /// output, alias keys included — the composition root's
+    /// `compiled_in_format_handlers()`. The "pick latest" path orders
+    /// upstream versions with the resolved handler's
+    /// [`VersionDiscovery::version_ordering`], the same comparator the
+    /// scheduled prefetch tick plans with. Required rather than defaulted:
+    /// an empty registry would answer "no ordering" for every format.
+    format_handlers: HashMap<String, Arc<dyn FormatHandler>>,
 }
 
 impl SelfServicePrefetchUseCase {
     /// Construct a new `SelfServicePrefetchUseCase` from its outbound
-    /// ports.
+    /// ports and the format-handler registry.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repositories: Arc<dyn RepositoryRepository>,
         artifacts: Arc<dyn ArtifactRepository>,
@@ -256,6 +267,7 @@ impl SelfServicePrefetchUseCase {
         jobs: Arc<dyn JobsRepository>,
         rbac: Arc<ArcSwap<RbacEvaluator>>,
         virtual_resolution: Arc<VirtualResolutionUseCase>,
+        format_handlers: HashMap<String, Arc<dyn FormatHandler>>,
     ) -> Self {
         Self {
             repositories,
@@ -265,6 +277,7 @@ impl SelfServicePrefetchUseCase {
             jobs,
             rbac,
             virtual_resolution,
+            format_handlers,
         }
     }
 
@@ -453,18 +466,24 @@ impl SelfServicePrefetchUseCase {
         };
 
         // Per-format ordering for the "pick latest" path (version = None
-        // resolves to the newest upstream-advertised version), resolved
-        // through the workspace's one canonical format-to-ordering
-        // mapping — the same one the scheduled prefetch tick uses, so
-        // the two prefetch surfaces cannot disagree about how a format
-        // sorts its versions.
+        // resolves to the newest upstream-advertised version), read off
+        // the handler the registry resolves for the repository's format —
+        // the handler, and so the comparator, the scheduled prefetch tick
+        // plans with, so the two prefetch surfaces cannot disagree about
+        // how a format sorts its versions. An alias key resolves its
+        // protocol's handler, and with it its protocol's ordering. `None`
+        // for a format with no registered handler or one that does not
+        // participate in `VersionDiscovery`.
         //
         // The `+ Sync` bound is load-bearing — the per-item async loop
         // holds the ref across `.await` points, which requires the
         // resulting future to be `Send` (and for that, every borrow
         // held across an await must be `Sync`).
-        let ordering: Option<&(dyn VersionOrdering + Send + Sync)> =
-            ordering_for_format(&repository.format);
+        let ordering: Option<&(dyn VersionOrdering + Send + Sync)> = self
+            .format_handlers
+            .get(&format_label)
+            .and_then(|handler| handler.version_discovery())
+            .map(VersionDiscovery::version_ordering);
 
         // -------- Per-item iteration ----------------------------------
         let item_count = items.len();
@@ -604,16 +623,17 @@ impl SelfServicePrefetchUseCase {
                     .await
                 {
                     Ok(versions) => {
-                        // `ordering` is `None` only for a format the
-                        // canonical mapping does not recognise —
-                        // structurally, that is exactly the set of
-                        // formats whose `list_versions` call above
-                        // already fails with `UnsupportedFormat`, so a
-                        // successful `Ok(versions)` here is provably
-                        // paired with `Some(ordering)`. Fail closed
-                        // rather than mis-order or panic if that
-                        // invariant is ever violated by a future
-                        // format.
+                        // `ordering` is `None` only for a format with no
+                        // participating handler in the registry. The
+                        // upstream dispatch lists versions for npm,
+                        // pypi, cargo and maven alone, and the
+                        // composition root's registry carries a
+                        // participating handler for each, so a
+                        // successful `Ok(versions)` here is paired with
+                        // `Some(ordering)` in production. Fail closed
+                        // rather than mis-order or panic if a future
+                        // format, or a registry missing one, ever breaks
+                        // that pairing.
                         let Some(ordering) = ordering else {
                             tracing::warn!(
                                 repository = %repository.key,
@@ -1174,8 +1194,9 @@ mod tests {
     use crate::task_handlers::prefetch_ingest::PrefetchParams;
     use crate::use_cases::repository_access::{RbacAccess, RepositoryAccessUseCase};
     use crate::use_cases::test_support::{
-        sample_repository, MockArtifactRepository, MockJobsRepository, MockRepositoryRepository,
-        MockRepositoryUpstreamMappingRepository, MockUpstreamMetadataPort,
+        participating_stub_registry, sample_repository, MockArtifactRepository, MockJobsRepository,
+        MockRepositoryRepository, MockRepositoryUpstreamMappingRepository,
+        MockUpstreamMetadataPort,
     };
 
     // --- fixtures --------------------------------------------------------
@@ -1391,6 +1412,7 @@ mod tests {
             jobs.clone(),
             rbac,
             virtual_resolution,
+            participating_stub_registry(),
         );
         Harness {
             uc,
@@ -1431,6 +1453,7 @@ mod tests {
             jobs.clone(),
             rbac,
             virtual_resolution,
+            participating_stub_registry(),
         );
         Harness {
             uc,
@@ -3008,6 +3031,7 @@ mod tests {
                     jobs,
                     rbac,
                     virtual_resolution,
+                    participating_stub_registry(),
                 );
                 let actor = caller_cli_session(&["dev"]);
                 let outcome = uc
@@ -3028,11 +3052,13 @@ mod tests {
 
     /// The fail-closed path for a format that resolves no
     /// `VersionOrdering`. Production never actually reaches this branch
-    /// — a format with no ordering is a format the upstream dispatch
-    /// already rejects with `UnsupportedFormat`, so `Ok(versions)` and
-    /// `None` ordering cannot co-occur — so this test deliberately
-    /// seeds the `MockUpstreamMetadataPort` to return `Ok(_)` for a
-    /// RubyGems package (a shape the real port would never produce)
+    /// — the upstream dispatch lists versions only for formats the
+    /// composition root's registry carries a participating handler for,
+    /// so `Ok(versions)` and `None` ordering do not co-occur — so this
+    /// test deliberately seeds the `MockUpstreamMetadataPort` to return
+    /// `Ok(_)` for a RubyGems package (a shape the real port would never
+    /// produce, and a format `participating_stub_registry` has no handler
+    /// for)
     /// purely to drive `process_item`'s
     /// `let Some(ordering) = ordering else { ... }` arm and prove it
     /// surfaces `Internal` — not a silent mis-order under some other
@@ -3069,6 +3095,7 @@ mod tests {
                     jobs,
                     rbac,
                     virtual_resolution,
+                    participating_stub_registry(),
                 );
                 let actor = caller_cli_session(&["dev"]);
                 // `version: None` forces the "pick latest" path that
@@ -3087,10 +3114,11 @@ mod tests {
         );
     }
 
-    // The format-to-ordering mapping is pinned where it lives
-    // (`index_serve_filter`), including the fact that a format outside
-    // the `VersionDiscovery` set resolves `None` rather than a fallback
-    // comparator. This use case only consumes it; a second copy of
+    // Each format's ordering is pinned beside its comparator in
+    // `hort-formats`, and the registry's half — every participating
+    // handler answers an ordering, alias keys resolve their protocol's —
+    // by `hort-formats/tests/version_discovery_participation.rs`. This
+    // use case only consumes the handler's member; a second copy of
     // those assertions here is the duplication that let the two
     // prefetch surfaces drift apart in the first place.
 
@@ -3289,11 +3317,16 @@ mod tests {
     }
 
     // ============================================================
-    // Pypi-format ordering exercise via "latest" path
+    // "Latest" resolution orders through the handler's comparator
     // ============================================================
 
+    /// The "pick latest" path orders upstream versions with the ordering
+    /// the repository format's handler answers. `1.10.0` outranks `1.9.0`
+    /// under it, where a byte-lexical maximum would have picked `1.9.0`.
+    /// PEP 440's own ordering is pinned beside `Pep440Ordering` in
+    /// `hort-formats`.
     #[test]
-    fn pypi_format_uses_pep440_ordering_for_latest_resolution() {
+    fn latest_resolution_orders_through_the_handler_s_ordering() {
         let snap = capture(|| {
             Box::pin(async {
                 let repo = pypi_repo();
@@ -3301,11 +3334,10 @@ mod tests {
                 let key = repo.key.clone();
                 let h = wire(repo, evaluator_with_read_and_prefetch("dev", repo_id));
                 h.mappings.upsert(mapping(repo_id)).await.unwrap();
-                // PEP 440 ordering: 2.0.0 > 2.0.0a1 > 1.99.99
                 h.upstream.insert_versions(
                     "pypi",
                     "requests",
-                    Ok(vec!["1.99.99".into(), "2.0.0a1".into(), "2.0.0".into()]),
+                    Ok(vec!["1.9.0".into(), "1.10.0".into(), "1.2.0".into()]),
                 );
                 let actor = caller_cli_session(&["dev"]);
                 let outcome =
@@ -3316,8 +3348,9 @@ mod tests {
                 let calls = h.jobs.enqueue_calls();
                 assert_eq!(
                     calls[0].1["version"].as_str(),
-                    Some("2.0.0"),
-                    "PEP 440: 2.0.0 outranks 2.0.0a1",
+                    Some("1.10.0"),
+                    "the handler's ordering: 1.10.0 outranks 1.9.0, which a byte-lexical \
+                     maximum would have picked",
                 );
             })
         });

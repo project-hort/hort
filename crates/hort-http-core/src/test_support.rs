@@ -1975,6 +1975,7 @@ pub fn build_mock_ctx_with_label_flag(
         jobs.clone(),
         discovery_rbac.clone(),
         virtual_resolution_use_case.clone(),
+        hort_app::use_cases::test_support::participating_stub_registry(),
     ));
 
     let mut ctx_inner = AppContext {

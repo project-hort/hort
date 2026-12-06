@@ -17,7 +17,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     DependencySpec, FormatHandler, PayloadSbom, PayloadSbomExtraction, SbomResolution,
-    VersionDiscovery,
+    VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
@@ -25,9 +25,26 @@ use hort_domain::types::{
     ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
 };
 
+use crate::npm::NpmSemverOrdering;
 use crate::publish_identity::IdentityCheck;
 use crate::range_resolvers::resolve_semver_range_max;
 use crate::sbom_helpers::{build_subject_component, strip_version_constraint, subject_only};
+
+/// Cargo sparse-index version ordering. Cargo's version grammar is
+/// SemVer 2.0 ([Cargo Book §SemVer compatibility][cargo-semver]) — the
+/// same `MAJOR.MINOR.PATCH(-prerelease)?(+build)?` shape and the same
+/// §11 precedence rules npm follows. The [`NpmSemverOrdering`]
+/// implementation is therefore correct for Cargo too; this alias spells
+/// the format at the call site without duplicating logic.
+///
+/// The implementation is general (semver §11, no
+/// npm-specific quirks except the tolerated `v` / `V` prefix, which
+/// Cargo upstream NDJSON `vers` keys never carry — degrades to a no-op
+/// when absent); the name is npm-flavoured, so the alias makes the
+/// per-format intent explicit at the call site.
+///
+/// [cargo-semver]: https://doc.rust-lang.org/cargo/reference/semver.html
+pub type CargoSemverOrdering = NpmSemverOrdering;
 
 /// Cargo format handler (RFC 2789 sparse registry).
 ///
@@ -799,6 +816,12 @@ impl PayloadSbom for CargoFormatHandler {
 /// trait-level defaults used to supply before the VersionDiscovery
 /// extraction (issue #58). Preserved exactly, not filled in.
 impl VersionDiscovery for CargoFormatHandler {
+    /// [`CargoSemverOrdering`] — semver §11, the same rules npm orders by.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        const ORDERING: CargoSemverOrdering = NpmSemverOrdering;
+        &ORDERING
+    }
+
     /// Extract the upstream-published version-string set from a cargo
     /// sparse-index NDJSON body.
     ///
@@ -1429,6 +1452,21 @@ mod tests {
 
     fn handler() -> CargoFormatHandler {
         CargoFormatHandler
+    }
+
+    /// Cargo orders its versions with npm's semver comparator.
+    #[test]
+    fn version_discovery_orders_versions_by_npm_s_semver() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("cargo participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert!(ordering.is_prerelease("1.0.0-rc.1"));
     }
 
     // -- the identity the `.crate` declares --------------------------------

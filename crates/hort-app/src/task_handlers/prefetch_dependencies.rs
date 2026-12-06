@@ -1235,12 +1235,13 @@ mod tests {
         RepositoryType,
     };
     use hort_domain::events::system_actor;
-    use hort_domain::ports::format_handler::VersionDiscovery;
+    use hort_domain::ports::format_handler::{VersionDiscovery, VersionOrdering};
     use hort_domain::ports::jobs_repository::{JobRow, JobStatus, KindFields};
 
     use crate::use_cases::test_support::{
-        MockArtifactRepository, MockJobsRepository, MockRepositoryRepository,
-        MockRepositoryUpstreamMappingRepository, MockStoragePort, MockUpstreamProxy,
+        DottedNumericOrdering, MockArtifactRepository, MockJobsRepository,
+        MockRepositoryRepository, MockRepositoryUpstreamMappingRepository, MockStoragePort,
+        MockUpstreamProxy,
     };
 
     // ---------- shared fixtures -----------------------------------------
@@ -1464,7 +1465,9 @@ mod tests {
     /// where it is declared. Nothing in these tests consults it — the
     /// gate that does lives at the ingest/registration enqueue, not on
     /// the walk — so this pins the stance stated on `NpmInTest` below
-    /// rather than inferring it from a test that never asks.
+    /// rather than inferring it from a test that never asks. The walk
+    /// never orders versions either; every double answers the
+    /// application-layer `DottedNumericOrdering`, pinned here too.
     #[test]
     fn walk_doubles_admit_every_path() {
         let doubles: Vec<Box<dyn FormatHandler>> = vec![
@@ -1479,6 +1482,10 @@ mod tests {
                 .version_discovery()
                 .expect("every walk double declares the group");
             assert!(vd.path_carries_dependency_specs("whatever/it/is-1.0.0.bin"));
+            assert_eq!(
+                vd.version_ordering().compare("1.10.0", "1.9.0"),
+                std::cmp::Ordering::Greater,
+            );
         }
     }
 
@@ -1555,6 +1562,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1645,6 +1655,9 @@ mod tests {
                 "not supported by test double".into(),
             ))
         }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
+        }
     }
 
     /// `FormatHandler`+`VersionDiscovery` test double for PyPI.
@@ -1730,6 +1743,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1818,6 +1834,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 
@@ -1949,6 +1968,9 @@ mod tests {
             Err(DomainError::Validation(
                 "not supported by test double".into(),
             ))
+        }
+        fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+            &DottedNumericOrdering
         }
     }
 

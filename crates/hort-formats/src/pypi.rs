@@ -6,7 +6,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     require_https_metadata_url, DependencySpec, FormatHandler, MetadataUrlSubject, PayloadSbom,
-    PayloadSbomExtraction, SbomResolution, VersionDiscovery,
+    PayloadSbomExtraction, SbomResolution, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
@@ -64,6 +64,10 @@ pub mod index;
 // Projects the PEP 691 simple-index `files[]` array; the production
 // consumer uses `files[]`, not the `releases{}` map shape.
 pub mod projection;
+// PyPI's version ordering (PEP 440).
+mod version_ordering;
+
+pub use version_ordering::Pep440Ordering;
 
 /// PyPI format handler (PEP 503 compliant).
 ///
@@ -1989,6 +1993,11 @@ fn parse_metadata_version(raw: &str) -> Option<(u32, u32)> {
 /// supply before the VersionDiscovery extraction (issue #58). Preserved
 /// exactly, not filled in.
 impl VersionDiscovery for PyPiFormatHandler {
+    /// [`Pep440Ordering`] — PEP 440 precedence.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &Pep440Ordering
+    }
+
     /// Extract the upstream-published version-string set from a PyPI
     /// simple-index body (PEP 503 HTML *or* PEP 691 JSON; the format is
     /// sniffed from the leading bytes).
@@ -2871,6 +2880,25 @@ mod tests {
 
     fn handler() -> PyPiFormatHandler {
         PyPiFormatHandler
+    }
+
+    /// The ordering the handler answers is PEP 440's: a post-release
+    /// sorts above the release it post-dates.
+    #[test]
+    fn version_discovery_orders_versions_by_pep_440() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("pypi participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.0.post1", "1.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
     }
 
     // -- the version the distribution filename carries ---------------------

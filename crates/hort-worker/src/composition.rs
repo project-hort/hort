@@ -489,8 +489,8 @@ pub async fn build_app_context(
     //    cascade reads a stored POM's own compile- and runtime-scope
     //    `<dependencies>` and warms them, and the scheduled
     //    `prefetch-tick` walks a Maven repo like any other participant —
-    //    it resolves `MavenVersionOrdering` through the canonical
-    //    `index_serve_filter::ordering_for_format` mapping.
+    //    it plans with `MavenVersionOrdering`, the comparator the Maven
+    //    handler answers through `VersionDiscovery::version_ordering`.
     //    The leaf-ingest `PrefetchIngestHandler` below is
     //    the consumer that needs the registration unconditionally: without
     //    it, the self-service prefetch endpoint's `prefetch` leaf-ingest

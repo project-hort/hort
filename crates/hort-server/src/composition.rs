@@ -3401,6 +3401,11 @@ pub async fn build_app_context(
         jobs_repo.clone(),
         discovery_rbac.clone(),
         virtual_resolution_use_case.clone(),
+        // "Pick latest" orders upstream versions with the comparator the
+        // repository format's handler answers — the same compiled-in
+        // registry the worker hands the scheduled prefetch tick, so the
+        // two prefetch surfaces order a format's versions alike.
+        hort_formats::compiled_in_format_handlers(),
     ));
 
     // `EffectivePermissionsUseCase` backing

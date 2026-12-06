@@ -33,6 +33,8 @@ pub mod coords;
 pub mod metadata;
 pub mod pom;
 pub mod snapshot;
+// Maven's version ordering (`ComparableVersion`).
+mod version_ordering;
 pub(crate) mod xml;
 
 use std::io::{Cursor, Read, Seek};
@@ -41,7 +43,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     DependencySpec, FormatHandler, GroupMembership, PayloadSbom, PayloadSbomExtraction,
-    SbomResolution, VersionDiscovery,
+    SbomResolution, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
@@ -56,6 +58,7 @@ pub use coords::{
     validate_maven_coordinate, MAVEN_KIND_FILE, MAVEN_KIND_METADATA_A, MAVEN_KIND_METADATA_V,
     MAVEN_PATH_KIND_KEY,
 };
+pub use version_ordering::MavenVersionOrdering;
 
 /// Maven (and Gradle) format handler.
 ///
@@ -666,6 +669,12 @@ impl FormatHandler for MavenFormatHandler {
 }
 
 impl VersionDiscovery for MavenFormatHandler {
+    /// [`MavenVersionOrdering`] — Maven's `ComparableVersion` order. A
+    /// Gradle repository resolves this handler, so it orders by this too.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &MavenVersionOrdering
+    }
+
     /// Extract the upstream-published version set from an A-level
     /// `maven-metadata.xml` body.
     ///
@@ -1153,6 +1162,25 @@ mod tests {
 
     fn handler() -> MavenFormatHandler {
         MavenFormatHandler
+    }
+
+    /// The ordering the handler answers is Maven's `ComparableVersion`:
+    /// a service pack sorts above the release.
+    #[test]
+    fn version_discovery_orders_versions_by_comparable_version() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("maven participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.0-sp", "1.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
     }
 
     // -- the identity a Java archive declares about itself -----------------

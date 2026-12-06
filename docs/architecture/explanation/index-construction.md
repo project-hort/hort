@@ -347,8 +347,11 @@ the post-filter entries, and return wire bytes:
   hort's, to erase.
 
 The orderings (`NpmSemverOrdering`, `Pep440Ordering`,
-`CargoSemverOrdering` in
-`crates/hort-app/src/use_cases/index_serve_filter.rs`) compare
+`CargoSemverOrdering`, `MavenVersionOrdering`) implement the domain's
+`VersionOrdering` trait and sit beside their handlers in `hort-formats`
+(`crates/hort-formats/src/{npm,pypi,maven}/version_ordering.rs`; Cargo's
+is npm's, under an alias); each handler answers its own through
+`VersionDiscovery::version_ordering`. They compare
 version strings the way the format's own resolver would, and degrade
 to a lexicographic fallback on malformed input rather than panicking
 — one weird upstream version string must never take down the serve

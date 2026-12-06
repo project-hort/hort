@@ -94,13 +94,13 @@ use hort_app::use_cases::index_filters::{
     HeldVisibility, IndexModeFilter, NonServableStatusFilter,
 };
 use hort_app::use_cases::index_serve::{BuildContext, IndexFilter, VersionEntry};
-use hort_app::use_cases::index_serve_filter::NpmSemverOrdering;
 use hort_app::use_cases::repository_access::AccessLevel;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{Repository, RepositoryType};
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_formats::cargo::index::CargoIndexBuilder;
 use hort_formats::index_serve::IndexBuilder;
+use hort_formats::npm::NpmSemverOrdering;
 use hort_http_core::context::AppContext;
 use hort_http_core::error::ApiError;
 
