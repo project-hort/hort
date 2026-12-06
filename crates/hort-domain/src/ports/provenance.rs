@@ -458,6 +458,34 @@ impl ProvenanceVerdict {
     }
 }
 
+/// A provenance verifier's statement of its own reach, made without its
+/// adapter: the backend's name and which repository formats it verifies —
+/// the two answers its [`ProvenancePort`] gives about itself, as values.
+///
+/// It exists because "which formats can a `Required` provenance policy be
+/// satisfied on?" is asked where no verifier is constructed — the apply
+/// path and the push path run in the server, which links no verifier
+/// adapter — and where one is constructed only if an operator enabled it,
+/// while the answer is a property of the build. So each backend states its
+/// claim in a leaf crate that depends on this one alone, and its adapter
+/// **returns that same claim** from [`ProvenancePort::name`] and
+/// [`ProvenancePort::applies_to`]: one statement with two readers, which
+/// therefore cannot disagree about what the backend verifies.
+///
+/// [`Self::applies_to`] is a predicate, not a list, so the set of formats a
+/// build can verify is the claims asked over a candidate list — the format
+/// registry's keys, which are what a repository declares and what the
+/// orchestrator asks a port about.
+#[derive(Debug, Clone, Copy)]
+pub struct ProvenanceBackendClaim {
+    /// The backend's name — a `ScanPolicy.provenanceBackends` entry, and
+    /// its adapter's [`ProvenancePort::name`].
+    pub name: &'static str,
+    /// Whether the backend verifies a repository of the given declared
+    /// format — its adapter's [`ProvenancePort::applies_to`].
+    pub applies_to: fn(&str) -> bool,
+}
+
 /// Outbound port for a supply-chain provenance verifier (cosign, and
 /// Tier-2 PGP / PEP-740 / cargo verifiers).
 ///
@@ -471,11 +499,16 @@ pub trait ProvenancePort: Send + Sync {
     /// (`"cosign"`). Must match the registry name registered at startup.
     fn name(&self) -> &str;
 
-    /// Whether this verifier can verify the given repository format
-    /// (`cosign` → `"oci"`; a Tier-2 PGP verifier → `"maven"`). The
-    /// orchestrator enqueues a `provenance-verify` job only when some
-    /// registered port `applies_to(format)`, so a non-OCI ingest under
-    /// the Tier-1 cosign-only set is zero-overhead.
+    /// Whether this verifier can verify a repository of the given declared
+    /// format (`cosign` → `"oci"`; a Tier-2 PGP verifier → `"maven"`).
+    ///
+    /// `format` is the repository's declared format — the format
+    /// registry's key, alias or not — so a verifier that should apply to
+    /// an alias answers for the alias's own key. A production adapter
+    /// answers with its [`ProvenanceBackendClaim`], whose answers over the
+    /// registry's keys are the set the ingest gate enqueues a
+    /// `provenance-verify` job for: a format no verifier claims is
+    /// zero-overhead at ingest.
     fn applies_to(&self, format: &str) -> bool;
 
     /// Verify the artifact's attestation bundles against the policy's
@@ -611,6 +644,22 @@ mod tests {
             verdict,
             ProvenanceVerdict::verified(sample_identity(), None)
         );
+    }
+
+    /// A claim is a plain compile-time value: its name and its predicate
+    /// read back as stated, and it is `Copy` so a composition root can list
+    /// the build's claims in an array.
+    #[test]
+    fn a_backend_claim_carries_its_name_and_its_predicate() {
+        const CLAIM: ProvenanceBackendClaim = ProvenanceBackendClaim {
+            name: "stub",
+            applies_to: |format| format == "stub-format",
+        };
+        let copied = CLAIM;
+        assert_eq!(copied.name, "stub");
+        assert!((copied.applies_to)("stub-format"));
+        assert!(!(CLAIM.applies_to)("other"));
+        assert!(format!("{CLAIM:?}").contains("stub"));
     }
 
     /// `ProvenanceSubject` is a cheap `Copy` view (no allocation), and

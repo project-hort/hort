@@ -1581,6 +1581,7 @@ pub fn build_mock_ctx_with_label_flag(
         content_references.clone(),
         policy_projections.clone(),
         jobs.clone(),
+        hort_app::use_cases::test_support::provenance_capable_formats(),
     ));
     let user_use_case = Arc::new(UserUseCase::new(users.clone()));
     // `ApiTokenUseCase` for the native
@@ -2992,6 +2993,7 @@ pub fn with_storage(
             // assertion) keeps pointing at the live mocks.
             ctx.policy_projections.clone(),
             ctx.jobs.clone(),
+            hort_app::use_cases::test_support::provenance_capable_formats(),
         ));
     })
 }

@@ -10,7 +10,7 @@
 //!
 //! Runs the **same** `StaticConfigValidator` the `hort-server
 //! validate-config` CLI runs, built from the same compiled-in facts
-//! (`TIER1_PROVENANCE_CAPABLE_FORMATS`, the handler registry's
+//! (the verifiers' provenance claims, the handler registry's
 //! `VersionDiscovery` declarations, the tree's own storage backend, the
 //! secure-default grant `LintConfig`). Nothing is injected or stubbed,
 //! so a new row reaches these trees by construction — the scanner
@@ -182,14 +182,8 @@ fn render_findings(desired: &DesiredState, findings: &[LintFinding]) -> String {
 /// The validator the offline CLI builds — same constructor, same
 /// compiled-in facts, row 8 enabled at the secure default.
 fn cli_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
-    let provenance_capable: HashSet<String> =
-        hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-            .iter()
-            .copied()
-            .map(String::from)
-            .collect();
     StaticConfigValidator::new(
-        Arc::new(provenance_capable),
+        Arc::new(hort_server::format_capabilities::provenance_capable_formats()),
         Arc::new(hort_server::format_capabilities::version_discovery_capable_formats()),
         Arc::new(hort_server::format_capabilities::composite_capable_formats()),
         Arc::new(hort_server::format_capabilities::scan_coverage()),

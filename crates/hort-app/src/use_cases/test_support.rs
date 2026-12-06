@@ -5344,6 +5344,15 @@ pub fn sample_repository() -> Repository {
     }
 }
 
+/// The provenance capability set the shipped build derives — keyless and
+/// keyed cosign both verify `oci`, nothing else — for the tests of its
+/// consumers, which link neither the leaf claim crates nor the format
+/// registry. The real derivation is held to the real verifiers in
+/// `hort-worker`'s composition tests.
+pub fn provenance_capable_formats() -> Arc<std::collections::HashSet<String>> {
+    Arc::new(std::iter::once("oci".to_owned()).collect())
+}
+
 pub fn api_actor() -> ApiActor {
     ApiActor {
         user_id: Uuid::new_v4(),

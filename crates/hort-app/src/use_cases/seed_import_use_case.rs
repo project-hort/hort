@@ -532,6 +532,7 @@ mod tests {
             content_references,
             policies.clone(),
             jobs,
+            crate::use_cases::test_support::provenance_capable_formats(),
         ));
 
         let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
@@ -560,9 +561,9 @@ mod tests {
         repo
     }
 
-    /// The Tier-1 provenance-capable format
-    /// (`hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS`), used by
-    /// the positive-path provenance-enqueue-gate tests below.
+    /// The provenance-capable format the build's verifier claims derive
+    /// (`test_support::provenance_capable_formats`), used by the
+    /// positive-path provenance-enqueue-gate tests below.
     fn oci_repository() -> Repository {
         let mut repo = sample_repository();
         repo.format = RepositoryFormat::Oci;

@@ -20,15 +20,22 @@
 //! compiled-in scanner backend's own claim ([`scan_backend_claims`])
 //! joined with the shapes each registered format can store.
 //!
-//! [`virtual_serve_capable_formats`] is the one fact here that is not the
-//! format handler's: which formats a `type: virtual` repository can be
-//! served for, row 19's answer. A virtual is served by the inbound HTTP
-//! crate that serves its format, so each serving crate declares it and
-//! this module only takes the union.
+//! [`virtual_serve_capable_formats`] is a fact that is not the format
+//! handler's: which formats a `type: virtual` repository can be served
+//! for, row 19's answer. A virtual is served by the inbound HTTP crate
+//! that serves its format, so each serving crate declares it and this
+//! module only takes the union.
+//!
+//! [`provenance_capable_formats`] is the other: which formats some
+//! compiled-in provenance verifier verifies — row 7's answer, and the set
+//! the push path's `provenance-verify` enqueue gate reads. Each verifier
+//! declares it in its leaf claim crate ([`provenance_backend_claims`]),
+//! and this module asks those claims over the handler registry's keys.
 
 use std::collections::HashSet;
 
 use hort_app::scanning::ScanCoverage;
+use hort_domain::ports::provenance::ProvenanceBackendClaim;
 use hort_domain::ports::scanner::ScanBackendClaim;
 
 /// The registry key of every compiled-in `FormatHandler` whose
@@ -106,6 +113,37 @@ pub fn virtual_serve_capable_formats() -> HashSet<String> {
     .collect()
 }
 
+/// Every provenance verifier compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes, so
+/// the server states which formats are verifiable without linking a
+/// verifier.
+///
+/// The same list `hort-worker`'s composition states, which constructs the
+/// verifiers; both are pinned to the same names, and the worker holds
+/// each claim to its verifier's answer over every registry key.
+pub fn provenance_backend_claims() -> [ProvenanceBackendClaim; 2] {
+    [
+        hort_provenance_claim_cosign::CLAIM,
+        hort_provenance_claim_cosign_key::CLAIM,
+    ]
+}
+
+/// The registry key of every format some compiled-in verifier verifies —
+/// today `oci` alone, which keyless and keyed cosign both claim.
+///
+/// [`provenance_backend_claims`] asked over the keys of
+/// [`hort_formats::compiled_in_format_handlers`]
+/// ([`hort_app::provenance::provenance_capable_formats`]): each claim is
+/// asked about the key itself, alias or not, because that is the format
+/// the orchestrator asks a verifier about at runtime — so the set is
+/// exactly the formats a `provenance-verify` job can reach a verifier for.
+pub fn provenance_capable_formats() -> HashSet<String> {
+    hort_app::provenance::provenance_capable_formats(
+        &provenance_backend_claims(),
+        &hort_formats::compiled_in_format_handlers(),
+    )
+}
+
 /// Every scanner backend compiled into this build, as the claim its
 /// adapter returns — read from the leaf crate each adapter consumes, so
 /// the server states a backend's reach without linking the adapter.
@@ -156,6 +194,7 @@ mod tests {
             version_discovery_capable_formats(),
             composite_capable_formats(),
             virtual_serve_capable_formats(),
+            provenance_capable_formats(),
         ] {
             assert!(!set.is_empty());
             assert!(
@@ -272,6 +311,32 @@ mod tests {
             .map(|key| registry[key].format_key().to_string())
             .collect();
         assert!(!protocol_names.contains("gradle"), "{protocol_names:?}");
+    }
+
+    /// Keyless and keyed cosign, in that order, by the names the policy's
+    /// `provenanceBackends` selects them with — the same list the worker
+    /// composition states.
+    #[test]
+    fn the_provenance_claims_are_the_two_cosign_backends() {
+        let names: Vec<&str> = provenance_backend_claims().iter().map(|c| c.name).collect();
+        assert_eq!(names, ["cosign", "cosign-key"]);
+    }
+
+    /// The derived set is today's: `oci`, which both cosign backends
+    /// claim, and nothing else — every other registered key, aliases
+    /// included, is asked and refused.
+    #[test]
+    fn oci_is_the_one_provenance_capable_format() {
+        let set = provenance_capable_formats();
+        let expected: HashSet<String> = std::iter::once("oci".to_owned()).collect();
+        assert_eq!(set, expected);
+        for claim in provenance_backend_claims() {
+            assert!((claim.applies_to)("oci"), "{}", claim.name);
+        }
+        let registered: HashSet<String> = hort_formats::compiled_in_format_handlers()
+            .into_keys()
+            .collect();
+        assert!(registered.len() > set.len(), "{registered:?}");
     }
 
     #[test]

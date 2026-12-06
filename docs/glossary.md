@@ -402,8 +402,10 @@ list, and a policy predating the rule); a backend that does not apply is
 never invoked, and the abstention recorded in its place gates or not
 according to whether any other backend covers the format.
 
-The scan-axis counterpart of the provenance capability set
-(`TIER1_PROVENANCE_CAPABLE_FORMATS`, `ProvenancePort::applies_to`). The
+The scan-axis counterpart of the provenance capability set (each
+verifier's `ProvenanceBackendClaim`, declared in its
+`hort-provenance-claim-<backend>` leaf crate and returned by its
+`ProvenancePort::applies_to`, asked over the format registry's keys). The
 per-cell table with evidence is in
 [the scanning-pipeline page](architecture/explanation/scanning-pipeline.md#the-scanner-capability-map).
 See [ADR 0015](adr/0015-apply-time-linter-inert-fields-and-naming.md) (a field
