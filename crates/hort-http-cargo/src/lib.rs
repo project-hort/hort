@@ -56,6 +56,19 @@ use crate::publish_metadata::PublishMetadata;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Cargo;
 
+/// The repository formats this crate declares it serves as a
+/// `type: virtual` repository — the fact gitops apply checks a virtual's
+/// `format` against, through the union the composition root assembles
+/// from every mounted serving crate.
+///
+/// `cargo`, the format whose upstream-proxy instance this crate reads
+/// (`UPSTREAM_PROXY_FORMAT`): its crate download and sparse-index
+/// handlers branch on `RepositoryType::Virtual` into member resolution
+/// (`serve_virtual_cargo_crate`, and `VirtualCargoSource` for the index;
+/// ADR 0031). This crate states no other format as its own, so it
+/// declares no other.
+pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
+
 // Upstream pull-through orchestrator. Wired to the route layer in the
 // download handler; declared here so the module + its tests are
 // reachable under `cargo test -p hort-http-cargo`.
@@ -2538,6 +2551,37 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
             assert_eq!(&body[..], b"from-a");
+        }
+
+        /// Every format this crate declares it serves virtually is served
+        /// through a virtual: the declaration is what gitops apply admits a
+        /// `type: virtual` repository against, so a format in it that this
+        /// crate did not serve would be accepted and never served.
+        #[tokio::test]
+        async fn every_declared_virtual_format_is_served_through_a_virtual() {
+            assert_eq!(VIRTUAL_SERVE_FORMATS, [RepositoryFormat::Cargo]);
+            for format in VIRTUAL_SERVE_FORMATS {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let mut a = hosted_member_with_crate(
+                    &mocks,
+                    "member",
+                    "mycrate",
+                    "1.0.0",
+                    b"from-a",
+                    QuarantineStatus::Released,
+                );
+                a.format = format.clone();
+                mocks.repositories.insert(a.clone());
+                let mut virt = virtual_member_repo(&mocks, "virt", &[&a]);
+                virt.format = format.clone();
+                mocks.repositories.insert(virt);
+
+                let res =
+                    get_download(ctx, "/cargo/virt/api/v1/crates/mycrate/1.0.0/download").await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(&body[..], b"from-a", "{format}");
+            }
         }
 
         #[tokio::test]

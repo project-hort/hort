@@ -1285,9 +1285,10 @@ pub fn validate_exclusion_scope_not_implemented(state: &DesiredState) -> Vec<Val
 /// differs from the virtual repository's own.
 ///
 /// Nothing compares the two. Cross-spec validation requires each member
-/// to be declared and non-virtual; the per-spec virtual-shape validator
-/// checks only the virtual's *own* format against
-/// `VIRTUAL_SERVE_SUPPORTED_FORMATS`; and at serve time
+/// to be declared and non-virtual;
+/// [`validate_virtual_repository_requires_virtual_serve`] checks only the
+/// virtual's *own* format against the set the serving crates declare; and
+/// at serve time
 /// `VirtualResolutionUseCase::resolve_members` re-checks Read
 /// visibility and repository type, not format. So a `pypi` hosted
 /// repository can be a member of an `npm` virtual, and — because a
@@ -1370,6 +1371,87 @@ pub fn validate_virtual_member_formats_not_enforced(state: &DesiredState) -> Vec
         }
     }
     errors
+}
+
+/// Apply-time linter rejecting a `type: virtual` repository on a format
+/// no inbound crate of this build serves virtually.
+///
+/// A virtual repository is served by the inbound HTTP crate that serves
+/// its format: that crate's read handlers branch on
+/// `RepositoryType::Virtual` into member resolution (ADR 0031). On a
+/// format no such crate serves, `virtualMembers` is accepted, persisted as
+/// membership edges and served by nothing — the ADR 0015 inert-field
+/// block, of which `virtualMembers` was the canonical instance.
+///
+/// `virtual_serve_capable_formats` holds the format names some mounted
+/// inbound crate declares it serves virtually, unioned by the composition
+/// root. This function reads only that set and holds no format list of
+/// its own, so a crate that starts (or stops) serving a format virtually
+/// changes this rejection with no edit here. The set is keyed by the
+/// canonical `RepositoryFormat` rendering, which is the name an alias such
+/// as `gradle` is declared under as well — a set of protocol names would
+/// refuse a `gradle` virtual the Maven crate serves.
+///
+/// The declared `format` is compared after
+/// [`RepositoryFormat::from_str`](hort_domain::entities::repository::RepositoryFormat)
+/// normalisation, the way every runtime format lookup reads it, so `NPM`
+/// is `npm`. An unknown format is not special-cased: row 0's format rule
+/// rejects it, and both the apply and `validate-config` stop at row 0
+/// before this row runs.
+///
+/// The rejection renders the set, so an operator reads what this build
+/// serves rather than a sentence kept in step with it by hand.
+///
+/// **Fail-closed.** No escape hatch. Pure function of `DesiredState` plus
+/// the capability set; one error per offending repository.
+pub fn validate_virtual_repository_requires_virtual_serve(
+    state: &DesiredState,
+    virtual_serve_capable_formats: &std::collections::HashSet<String>,
+) -> Vec<ValidationError> {
+    use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
+
+    let mut errors = Vec::new();
+    for env in &state.repositories {
+        if !matches!(
+            RepositoryType::from_str(&env.spec.repo_type),
+            Ok(RepositoryType::Virtual)
+        ) {
+            continue;
+        }
+        let Ok(format) = RepositoryFormat::from_str(&env.spec.format);
+        if virtual_serve_capable_formats.contains(&format.to_string()) {
+            continue;
+        }
+        errors.push(ValidationError::Invalid {
+            kind: Kind::ArtifactRepository,
+            name: env.metadata.name.clone(),
+            detail: format!(
+                "type=virtual is not serve-supported for format `{format}` — no inbound \
+                 crate this build mounts serves a `{format}` virtual repository, so \
+                 `virtualMembers` would be accepted but never served (ADR 0015 \
+                 inert-field). {supported} See ADR 0031 and \
+                 docs/architecture/how-to/declare-gitops-config.md",
+                format = env.spec.format,
+                supported = render_virtual_serve_formats(virtual_serve_capable_formats),
+            ),
+        });
+    }
+    errors
+}
+
+/// The sentence naming every format this build serves virtually, sorted
+/// so the message is the same on every apply.
+fn render_virtual_serve_formats(formats: &std::collections::HashSet<String>) -> String {
+    let mut sorted: Vec<&str> = formats.iter().map(String::as_str).collect();
+    if sorted.is_empty() {
+        return "This build serves no format virtually.".to_string();
+    }
+    sorted.sort_unstable();
+    let listed: Vec<String> = sorted.iter().map(|f| format!("`{f}`")).collect();
+    format!(
+        "Formats this build serves virtually: {}.",
+        listed.join(", ")
+    )
 }
 
 /// Apply-time linter rejecting a `ScanPolicy.maxArtifactAge` that
@@ -4575,6 +4657,158 @@ spec:
             !rendered.iter().any(|e| e.contains("npm-ok")),
             "the matching member is untouched: {rendered:?}"
         );
+    }
+
+    // -- type: virtual × the formats served virtually ----------------------
+
+    /// The set a build mounting the cargo, Maven, npm and PyPI crates
+    /// derives — the shape every test below judges against unless it is
+    /// testing the set itself.
+    fn served_virtually() -> std::collections::HashSet<String> {
+        capable(&["cargo", "gradle", "maven", "npm", "pypi"])
+    }
+
+    #[test]
+    fn a_virtual_on_a_format_no_crate_serves_virtually_is_rejected() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-oci", "oci", &["oci-a"]),
+        )])
+        .unwrap();
+        let errors =
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                    if name == "all-oci"
+            ),
+            "got: {errors:?}"
+        );
+        let detail = errors[0].to_string();
+        assert!(
+            detail.contains("not serve-supported for format `oci`"),
+            "{detail}"
+        );
+        assert!(detail.contains("ADR 0015 inert-field"), "{detail}");
+        assert!(
+            detail.contains(
+                "Formats this build serves virtually: `cargo`, `gradle`, `maven`, `npm`, \
+                 `pypi`."
+            ),
+            "the message renders the set it was judged against, sorted: {detail}"
+        );
+    }
+
+    /// `gradle` resolves the Maven handler, and the Maven crate serves a
+    /// `gradle` repository — so a set holding the names each crate serves
+    /// carries the alias, and a `gradle` virtual is accepted. A set of
+    /// protocol names alone (`maven`, not `gradle`) refuses it, which is the
+    /// half of this test that says what it guards.
+    #[test]
+    fn a_gradle_virtual_is_accepted_when_its_name_is_served_and_refused_when_only_the_protocol_is()
+    {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-gradle", "gradle", &["gradle-a"]),
+        )])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually())
+                .is_empty()
+        );
+        let protocols_only = capable(&["cargo", "maven", "npm", "pypi"]);
+        let errors = validate_virtual_repository_requires_virtual_serve(&state, &protocols_only);
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            errors[0].to_string().contains("`gradle`"),
+            "{:?}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn a_virtual_on_every_served_format_is_accepted() {
+        for format in ["cargo", "gradle", "maven", "npm", "pypi"] {
+            let state = DesiredState::parse_files(vec![(
+                p("v.yaml"),
+                virtual_repo_yaml("agg", format, &["member"]),
+            )])
+            .unwrap();
+            let errors =
+                validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
+    }
+
+    /// Compared after the same normalisation every runtime format lookup
+    /// applies, so `NPM` is the served `npm` rather than an unknown name.
+    #[test]
+    fn the_virtual_format_is_compared_after_normalisation() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("shouty", "NPM", &["member"]),
+        )])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually())
+                .is_empty()
+        );
+    }
+
+    /// Only a `type: virtual` repository resolves members; a hosted or
+    /// proxy repository on a format nothing serves virtually is not this
+    /// row's concern.
+    #[test]
+    fn a_non_virtual_repository_is_not_judged_on_virtual_serve() {
+        let state = DesiredState::parse_files(vec![
+            (p("h.yaml"), repo_yaml_with_format("oci-h", "oci", "hosted")),
+            (p("x.yaml"), repo_yaml_with_format("oci-p", "oci", "proxy")),
+        ])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &capable(&[])).is_empty()
+        );
+    }
+
+    /// A build that mounts no virtual-serving crate refuses every virtual,
+    /// and says so rather than rendering an empty list.
+    #[test]
+    fn an_empty_set_refuses_every_virtual_and_says_so() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-npm", "npm", &["member"]),
+        )])
+        .unwrap();
+        let errors = validate_virtual_repository_requires_virtual_serve(&state, &capable(&[]));
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("This build serves no format virtually."),
+            "{:?}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn each_offending_virtual_gets_its_own_error_in_declaration_order() {
+        let state = DesiredState::parse_files(vec![
+            (p("a.yaml"), virtual_repo_yaml("oci-agg", "oci", &["m"])),
+            (p("b.yaml"), virtual_repo_yaml("npm-agg", "npm", &["m"])),
+            (p("c.yaml"), virtual_repo_yaml("helm-agg", "helm", &["m"])),
+        ])
+        .unwrap();
+        let errors =
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+        assert_eq!(errors.len(), 2, "got: {errors:?}");
+        for (error, expected) in errors.iter().zip(["oci-agg", "helm-agg"]) {
+            assert!(
+                matches!(error, ValidationError::Invalid { name, .. } if name == expected),
+                "expected `{expected}` in this position, got: {errors:?}"
+            );
+        }
     }
 
     // -- ScanPolicy.maxArtifactAge ----------------------------------------

@@ -92,6 +92,27 @@ use serve::MetadataLevel;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Maven;
 
+/// The repository formats this crate serves: a `maven` or `gradle`
+/// repository's key resolves under this mount, and any other format's
+/// answers 404 ([`resolve_maven_repo`]). `gradle` is here because Gradle
+/// resolves and publishes over the Maven repository layout, so the same
+/// handlers serve it.
+const SERVED_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT, RepositoryFormat::Gradle];
+
+/// The repository formats this crate declares it serves as a
+/// `type: virtual` repository — the fact gitops apply checks a virtual's
+/// `format` against, through the union the composition root assembles
+/// from every mounted serving crate.
+///
+/// Exactly `SERVED_FORMATS`, by construction rather than by agreement:
+/// every repository this crate resolves is served by `serve_file`, whose
+/// `RepositoryType::Virtual` branch resolves the authoritative member for
+/// the whole request (A-level metadata merge, V-level snapshot walk and
+/// file download, ADR 0031) whatever the format. A second list here could
+/// only say less than the gate admits — refusing at apply a virtual this
+/// crate serves — or more, accepting one it answers 404 for.
+pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = SERVED_FORMATS;
+
 /// Build the Maven route tree with the default publish body limit
 /// (GET / HEAD / PUT on a wildcard tail).
 ///
@@ -155,11 +176,10 @@ pub fn maven_routes_with_publish_limit(
     refuse_publishes_when_disabled(routes, limit, publish_disabled_response)
 }
 
-/// Resolve the repo for a Maven request and confirm it is a Maven- or
-/// Gradle-format repo. Returns the same `NotFound` 404 envelope for a
+/// Resolve the repo for a Maven request and confirm its format is one of
+/// [`SERVED_FORMATS`]. Returns the same `NotFound` 404 envelope for a
 /// wrong-format repo as for a missing/invisible one — a Maven client
-/// hitting a non-Maven repo key sees "not here", never a format oracle
-/// (mirrors how the other format mounts treat a wrong-format repo).
+/// hitting a non-Maven repo key sees "not here", never a format oracle.
 ///
 /// `actor` is threaded so a Read denial on a private repo collapses to the
 /// same 404 (anti-enumeration).
@@ -172,10 +192,7 @@ async fn resolve_maven_repo(
         .repository_access_use_case
         .resolve(repo_key, actor, AccessLevel::Read)
         .await?;
-    if !matches!(
-        repo.format,
-        RepositoryFormat::Maven | RepositoryFormat::Gradle
-    ) {
+    if !SERVED_FORMATS.contains(&repo.format) {
         return Err(ApiError::from(hort_app::error::AppError::Domain(
             hort_domain::error::DomainError::NotFound {
                 entity: "Repository",

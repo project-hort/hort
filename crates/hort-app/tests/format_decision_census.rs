@@ -587,20 +587,6 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "virtual-serve",
-        fact: "Which formats a virtual repository can serve.",
-        owner: "The inbound crate that serves the format's virtual members.",
-        disposition: Remedy(
-            "The serving crates declare the virtual-capable set and it reaches \
-                             the validator as a required parameter.",
-        ),
-        sites: r#"
-        hort-config/src/repository.rs
-            VIRTUAL_SERVE_SUPPORTED_FORMATS: RepositoryFormat::{Cargo Gradle Maven Npm Pypi}
-            validate_virtual_type_shape: RepositoryFormat::Other
-        "#,
-    },
-    Decision {
         id: "decoder-reach",
         fact: "Which layer containers the scanner can open.",
         owner: "The Trivy adapter, whose own documentation calls this the scanner's measured \
@@ -2132,8 +2118,8 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         (
             Axis::Variant,
             "hort-config/src/repository.rs",
-            "VIRTUAL_SERVE_SUPPORTED_FORMATS",
-            "RepositoryFormat::Maven",
+            "validate_format_field",
+            "RepositoryFormat::Other",
         ),
         (
             Axis::Variant,
