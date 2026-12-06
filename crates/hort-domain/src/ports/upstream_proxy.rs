@@ -553,27 +553,6 @@ impl<R: std::io::Read> std::io::Read for CountingReader<R> {
 // Per-format selector
 // ---------------------------------------------------------------------------
 
-/// The formats whose inbound read path (on-miss pull-through) fetches
-/// through an [`UpstreamProxy`], one entry per inbound-HTTP format crate
-/// that owns such a path.
-///
-/// This is the exhaustive key set of [`UpstreamProxyByFormat`]: the
-/// composition root must supply an instance for every entry, and only
-/// these keys are ever looked up (each inbound crate passes its own
-/// compile-time constant). The OCI-family aliases (`Docker`, `Podman`,
-/// `Oras`, `WasmOci`, `HelmOci`, …) are all served by the one OCI
-/// handler, so they share the [`RepositoryFormat::Oci`] instance rather
-/// than getting keys of their own — the emitted `format` metric label is
-/// the *served protocol*, whose value set `docs/metrics-catalog.md` pins
-/// closed at `{oci, npm, pypi, maven, cargo}` for the server read path.
-pub const READ_PATH_PROXY_FORMATS: [RepositoryFormat; 5] = [
-    RepositoryFormat::Oci,
-    RepositoryFormat::Npm,
-    RepositoryFormat::Pypi,
-    RepositoryFormat::Maven,
-    RepositoryFormat::Cargo,
-];
-
 /// One [`UpstreamProxy`] instance per served read-path format.
 ///
 /// # Why per-format instances
@@ -584,15 +563,28 @@ pub const READ_PATH_PROXY_FORMATS: [RepositoryFormat; 5] = [
 /// is a security signal, and an operator triaging "which upstream is
 /// plaintext?" needs the emitting format to be the real one. This
 /// registry is what lets each inbound crate reach the instance carrying
-/// its own label.
+/// its own label. The OCI-family aliases (`Docker`, `Podman`, `Oras`,
+/// `WasmOci`, `HelmOci`, …) are all served by the one OCI handler, so they
+/// share the [`RepositoryFormat::Oci`] instance rather than getting keys
+/// of their own: the key, and so the emitted `format` label, is the
+/// *served protocol*.
+///
+/// # Who states which formats must be present
+///
+/// The registry holds whatever its builder supplies and carries no list of
+/// formats of its own. Which formats need an instance is a fact about which
+/// read paths are mounted over it, so the party that will look a format up
+/// states it: every consumer of [`Self::for_format`] calls
+/// [`Self::assert_wired`] with the same key while it is being built — an
+/// inbound crate from its router constructor, a composition adapter from
+/// its own constructor. A composition that mounts a read path without
+/// wiring its instance therefore fails at boot, naming the format, rather
+/// than on the first request through that path.
 ///
 /// # No fallback, by construction
 ///
-/// [`Self::new`] rejects a map that is missing any
-/// [`READ_PATH_PROXY_FORMATS`] entry, so an incomplete composition fails
-/// at boot rather than at the first request. [`Self::for_format`]
-/// deliberately has **no** default arm — a fallback instance is exactly
-/// the mis-attribution this type exists to remove.
+/// [`Self::for_format`] deliberately has **no** default arm — a fallback
+/// instance is exactly the mis-attribution this type exists to remove.
 #[derive(Clone)]
 pub struct UpstreamProxyByFormat(
     std::collections::HashMap<RepositoryFormat, Arc<dyn UpstreamProxy>>,
@@ -601,48 +593,67 @@ pub struct UpstreamProxyByFormat(
 impl UpstreamProxyByFormat {
     /// Build the registry from `(format, proxy)` pairs.
     ///
-    /// # Panics
-    ///
-    /// Panics when any [`READ_PATH_PROXY_FORMATS`] entry is absent. A
-    /// missing served format is a composition bug — the registry is
-    /// assembled once at boot from a compile-time list, so failing loudly
-    /// there is strictly better than a per-request surprise.
+    /// Accepts any set, the empty one included: the registry cannot know
+    /// which read paths will be mounted over it, so completeness is
+    /// asserted by each of them through [`Self::assert_wired`], not here.
     pub fn new(
         entries: impl IntoIterator<Item = (RepositoryFormat, Arc<dyn UpstreamProxy>)>,
     ) -> Self {
-        let map: std::collections::HashMap<_, _> = entries.into_iter().collect();
-        for format in READ_PATH_PROXY_FORMATS {
-            assert!(
-                map.contains_key(&format),
-                "upstream-proxy registry is missing the served read-path format {format}; \
-                 every format in READ_PATH_PROXY_FORMATS must be wired at composition"
-            );
-        }
-        Self(map)
+        Self(entries.into_iter().collect())
     }
 
-    /// Build a registry that maps every served format to the SAME
-    /// instance. Test-harness shape only (`build_mock_ctx` seeds one mock
-    /// proxy and every format's handler tests read it back) — production
-    /// composition uses [`Self::new`] with one per-format instance each
-    /// carrying its own `format` metric label.
-    pub fn uniform(proxy: &Arc<dyn UpstreamProxy>) -> Self {
-        Self::new(READ_PATH_PROXY_FORMATS.map(|format| (format, Arc::clone(proxy))))
+    /// Build a registry that maps each of `formats` to the SAME instance.
+    ///
+    /// Test-harness shape only (`build_mock_ctx` seeds one mock proxy and
+    /// every format's handler tests read it back) — production composition
+    /// uses [`Self::new`] with one per-format instance each carrying its
+    /// own `format` metric label. The caller names the formats, exactly as
+    /// production composition does.
+    pub fn uniform(
+        formats: impl IntoIterator<Item = RepositoryFormat>,
+        proxy: &Arc<dyn UpstreamProxy>,
+    ) -> Self {
+        Self::new(
+            formats
+                .into_iter()
+                .map(|format| (format, Arc::clone(proxy))),
+        )
+    }
+
+    /// Assert that `format` has an instance — the build-time half of
+    /// [`Self::for_format`].
+    ///
+    /// A consumer calls this with the key it will later pass to
+    /// [`Self::for_format`], while it is being built and before it can
+    /// serve a request, so an incomplete composition fails at boot.
+    ///
+    /// # Panics
+    ///
+    /// When `format` has no instance, with a message naming the format.
+    pub fn assert_wired(&self, format: &RepositoryFormat) {
+        assert!(
+            self.0.contains_key(format),
+            "read path for format {format} built with no upstream proxy wired for it; \
+             the composition root must wire an instance for every format whose read \
+             path it mounts"
+        );
     }
 
     /// The proxy instance for `format`.
     ///
     /// # Panics
     ///
-    /// Panics for a format outside [`READ_PATH_PROXY_FORMATS`]. Every
-    /// call site passes its own crate-level constant drawn from that
-    /// list, so this is unreachable short of a new inbound read path
-    /// landing without a matching registry entry.
+    /// Panics for a format that has no instance. Every consumer asserts
+    /// its own key through [`Self::assert_wired`] while it is built, so
+    /// this is unreachable short of a lookup from a read path that did
+    /// not.
     pub fn for_format(&self, format: &RepositoryFormat) -> &Arc<dyn UpstreamProxy> {
         self.0.get(format).unwrap_or_else(|| {
             panic!(
-                "no upstream proxy wired for format {format}; it is not a served \
-                 read-path format (see READ_PATH_PROXY_FORMATS)"
+                "no upstream proxy wired for format {format}; a read path that looks \
+                 a format up asserts its instance while it is built \
+                 (UpstreamProxyByFormat::assert_wired), so this lookup comes from one \
+                 that did not"
             )
         })
     }
@@ -1025,13 +1036,26 @@ mod tests {
         }
     }
 
+    /// The formats the registry tests wire. Deliberately not the five
+    /// production serves — `Helm` is in it and `Pypi` is not — because the
+    /// type holds no notion of which formats are served: it accepts any
+    /// set, and each consumer asserts its own key.
+    const WIRED: [RepositoryFormat; 3] = [
+        RepositoryFormat::Npm,
+        RepositoryFormat::Cargo,
+        RepositoryFormat::Helm,
+    ];
+
+    /// A format [`WIRED`] does not contain.
+    const UNWIRED: RepositoryFormat = RepositoryFormat::Pypi;
+
     /// The registry plus the typed handles it was built from, so a test
     /// can assert identity (`Arc::ptr_eq`) rather than "some instance".
     fn tagged_registry() -> (
         UpstreamProxyByFormat,
         Vec<(RepositoryFormat, Arc<TaggedProxy>)>,
     ) {
-        let handles: Vec<(RepositoryFormat, Arc<TaggedProxy>)> = READ_PATH_PROXY_FORMATS
+        let handles: Vec<(RepositoryFormat, Arc<TaggedProxy>)> = WIRED
             .into_iter()
             .map(|format| {
                 let tag = Arc::new(TaggedProxy(format.to_string()));
@@ -1045,9 +1069,8 @@ mod tests {
         (registry, handles)
     }
 
-    /// Every served read-path format resolves to ITS OWN instance —
-    /// the defect this type closes was one instance answering for all
-    /// five.
+    /// Every wired format resolves to ITS OWN instance — the defect this
+    /// type closes was one instance answering for all of them.
     #[test]
     fn for_format_returns_the_instance_registered_for_that_format() {
         let (registry, handles) = tagged_registry();
@@ -1062,12 +1085,13 @@ mod tests {
     }
 
     /// `uniform` is the test-harness shape: one instance answering for
-    /// every served format, and the full key set still present.
+    /// every format the caller names.
     #[test]
-    fn uniform_maps_every_served_format_to_the_same_instance() {
+    fn uniform_maps_every_named_format_to_the_same_instance() {
         let shared: Arc<dyn UpstreamProxy> = Arc::new(TaggedProxy("shared".to_string()));
-        let registry = UpstreamProxyByFormat::uniform(&shared);
-        for format in READ_PATH_PROXY_FORMATS {
+        let registry = UpstreamProxyByFormat::uniform(WIRED, &shared);
+        for format in WIRED {
+            registry.assert_wired(&format);
             assert!(
                 Arc::ptr_eq(registry.for_format(&format), &shared),
                 "uniform() must hand the same instance back for {format}"
@@ -1075,29 +1099,53 @@ mod tests {
         }
     }
 
-    /// A composition that forgets a served format fails at construction,
-    /// not on the first request through the missing format.
+    /// …and only those: `uniform` carries no list of its own to widen the
+    /// set behind the caller's back.
     #[test]
-    #[should_panic(expected = "missing the served read-path format cargo")]
-    fn new_rejects_a_registry_missing_a_served_format() {
-        let entries: Vec<(RepositoryFormat, Arc<dyn UpstreamProxy>)> = READ_PATH_PROXY_FORMATS
-            .into_iter()
-            .filter(|f| *f != RepositoryFormat::Cargo)
-            .map(|f| {
-                let proxy: Arc<dyn UpstreamProxy> = Arc::new(TaggedProxy(f.to_string()));
-                (f, proxy)
-            })
-            .collect();
-        let _ = UpstreamProxyByFormat::new(entries);
+    #[should_panic(expected = "no upstream proxy wired for format pypi")]
+    fn uniform_wires_only_the_formats_it_is_given() {
+        let shared: Arc<dyn UpstreamProxy> = Arc::new(TaggedProxy("shared".to_string()));
+        let registry = UpstreamProxyByFormat::uniform(WIRED, &shared);
+        let _ = registry.for_format(&UNWIRED);
     }
 
-    /// A format outside the served set has no entry and no fallback —
-    /// the silent "everything is oci" attribution is gone for good.
+    /// `new` accepts any set, the empty one included. Completeness is not
+    /// its statement to make: it cannot know which read paths a
+    /// composition will mount over it.
     #[test]
-    #[should_panic(expected = "no upstream proxy wired for format helm")]
-    fn for_format_has_no_fallback_for_an_unserved_format() {
+    fn new_accepts_any_set_including_the_empty_one() {
+        let empty = UpstreamProxyByFormat::new(std::iter::empty());
+        assert!(empty.0.is_empty());
         let (registry, _handles) = tagged_registry();
-        let _ = registry.for_format(&RepositoryFormat::Helm);
+        assert_eq!(registry.0.len(), WIRED.len());
+    }
+
+    /// The build-time assertion passes for every wired format.
+    #[test]
+    fn assert_wired_accepts_every_wired_format() {
+        let (registry, _handles) = tagged_registry();
+        for format in WIRED {
+            registry.assert_wired(&format);
+        }
+    }
+
+    /// A read path built over a registry that lacks its format fails while
+    /// it is built, and the message names the format — the composition
+    /// error an operator has to fix, reported before any request arrives.
+    #[test]
+    #[should_panic(expected = "read path for format pypi built with no upstream proxy wired")]
+    fn assert_wired_refuses_an_unwired_format_and_names_it() {
+        let (registry, _handles) = tagged_registry();
+        registry.assert_wired(&UNWIRED);
+    }
+
+    /// A format with no instance has no fallback — the silent "everything
+    /// is oci" attribution is gone for good.
+    #[test]
+    #[should_panic(expected = "no upstream proxy wired for format pypi")]
+    fn for_format_has_no_fallback_for_an_unwired_format() {
+        let (registry, _handles) = tagged_registry();
+        let _ = registry.for_format(&UNWIRED);
     }
 
     /// The registry is `Clone` (composition hands it to `AppContext` and
@@ -1107,7 +1155,7 @@ mod tests {
     fn clone_shares_the_same_per_format_instances() {
         let (registry, _handles) = tagged_registry();
         let cloned = registry.clone();
-        for format in READ_PATH_PROXY_FORMATS {
+        for format in WIRED {
             assert!(Arc::ptr_eq(
                 registry.for_format(&format),
                 cloned.for_format(&format),

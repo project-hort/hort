@@ -20,6 +20,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::pypi::PyPiFormatHandler;
 
@@ -75,6 +76,10 @@ use hort_http_core::middleware::auth::AuthenticatedPrincipal;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`pypi_routes_with_publish_limit`] asserts this key is wired while the
+/// routes are built: this crate is the party that looks it up, so it is
+/// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Pypi;
 
 /// Build the PyPI route tree with the default publish body limit.
@@ -85,8 +90,11 @@ pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Pyp
 /// it via `HORT_PUBLISH_BODY_MAX_SIZE`; the override is threaded
 /// through `AppContext` and reaches this builder via
 /// [`pypi_routes_with_publish_limit`] in `router.rs::build_router`.
-pub fn pypi_routes() -> Router<Arc<AppContext>> {
-    pypi_routes_with_publish_limit(DEFAULT_PUBLISH_BODY_LIMIT)
+///
+/// Delegates to [`pypi_routes_with_publish_limit`], so the router it
+/// returns has passed the same upstream-proxy assertion.
+pub fn pypi_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
+    pypi_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the PyPI route tree with a custom publish body limit (in bytes).
@@ -108,7 +116,22 @@ pub fn pypi_routes() -> Router<Arc<AppContext>> {
 /// multipart parse failed on empty input, which is a property of the
 /// payload grammar and not a promise the limit made. That guard is
 /// method-scoped, so the `simple/` read routes are untouched by it.
-pub fn pypi_routes_with_publish_limit(limit: usize) -> Router<Arc<AppContext>> {
+///
+/// `upstream_proxy` is the registry the mounted routes read through
+/// `AppContext.upstream_proxy` — the composition root passes the
+/// context's own. The builder asserts it holds an instance for PyPI
+/// before building anything, so a composition that mounts these routes
+/// without wiring PyPI's proxy fails at boot, naming the format, instead
+/// of panicking on the first proxied request.
+///
+/// # Panics
+///
+/// When `upstream_proxy` has no instance for PyPI.
+pub fn pypi_routes_with_publish_limit(
+    upstream_proxy: &UpstreamProxyByFormat,
+    limit: usize,
+) -> Router<Arc<AppContext>> {
+    upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new()
         .route(
             "/{repo_key}/",
@@ -1035,18 +1058,23 @@ mod tests {
     /// per-format upstream-proxy instance every on-miss fetch from this
     /// crate goes through, and therefore the `format` label on
     /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The
-    /// mock context maps every served format to one proxy, so a wrong
+    /// mock context maps every format it serves to one proxy, so a wrong
     /// constant here is invisible to the handler tests — this assertion
     /// is what catches it.
     #[test]
     fn upstream_proxy_format_is_this_crates_served_format() {
         assert_eq!(UPSTREAM_PROXY_FORMAT, RepositoryFormat::Pypi);
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "pypi");
-        assert!(
-            hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-                .contains(&UPSTREAM_PROXY_FORMAT),
-            "composition only builds instances for READ_PATH_PROXY_FORMATS"
-        );
+    }
+
+    /// The route tree refuses to be built over a registry that has no
+    /// instance for pypi, and says which format is missing. Through the
+    /// default-limit builder, so both public constructors are shown to
+    /// reach the assertion.
+    #[test]
+    #[should_panic(expected = "read path for format pypi built with no upstream proxy wired")]
+    fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+        let _ = pypi_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
     }
 
     use std::sync::Arc;
@@ -1140,7 +1168,9 @@ mod tests {
     }
 
     fn router(ctx: Arc<AppContext>) -> Router {
-        Router::new().nest("/pypi", pypi_routes()).with_state(ctx)
+        Router::new()
+            .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+            .with_state(ctx)
     }
 
     /// Router with a caller-specified publish body-size ceiling. Lets
@@ -1148,7 +1178,10 @@ mod tests {
     /// without shipping hundreds of megabytes.
     fn router_with_publish_limit(ctx: Arc<AppContext>, limit: usize) -> Router {
         Router::new()
-            .nest("/pypi", pypi_routes_with_publish_limit(limit))
+            .nest(
+                "/pypi",
+                pypi_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+            )
             .with_state(ctx)
     }
 
@@ -1844,7 +1877,9 @@ mod tests {
         }
 
         fn router_for(ctx: Arc<AppContext>) -> Router {
-            Router::new().nest("/pypi", pypi_routes()).with_state(ctx)
+            Router::new()
+                .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+                .with_state(ctx)
         }
 
         /// Cache miss + Proxy + happy upstream → 200 with verified bytes.
@@ -5831,7 +5866,10 @@ mod tests {
                     // cross-crate dep on hort-server.
                     let inner: Router<Arc<AppContext>> = Router::new().nest(
                         "/pypi",
-                        pypi_routes_with_publish_limit(DEFAULT_PUBLISH_BODY_LIMIT),
+                        pypi_routes_with_publish_limit(
+                            &ctx.upstream_proxy,
+                            DEFAULT_PUBLISH_BODY_LIMIT,
+                        ),
                     );
                     let router = wrap_with_middleware(ctx.clone(), inner);
 
@@ -6355,7 +6393,9 @@ mod tests {
             true,
         ));
         let ctx = with_repository_access(&h.ctx, access);
-        let router = Router::new().nest("/pypi", pypi_routes()).with_state(ctx);
+        let router = Router::new()
+            .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+            .with_state(ctx);
         let res = router
             .oneshot(
                 Request::get(

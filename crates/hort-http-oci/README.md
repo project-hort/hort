@@ -22,7 +22,10 @@ manifests, tag listing, catalog, chunked upload, and referrers.
 
 ## Key types
 
-- `oci_routes(ctx)` / `oci_routes_with_config(...)` — route table builders.
+- `oci_routes(ctx)` / `oci_routes_with_config(...)` /
+  `oci_routes_with_publish_limit(...)` — route table builders. All three
+  assert OCI's upstream-proxy instance is in `ctx.upstream_proxy`, so a
+  composition that mounts OCI without it fails at boot.
 - `config::OciHttpConfig`, `error::OciError` — re-exported public types.
 - Public submodules: `blobs`, `catalog`, `config`, `coords`, `error`,
   `manifests`, `manifests_write`, `middleware`, `referrers`, `tags`,

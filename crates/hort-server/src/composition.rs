@@ -122,9 +122,7 @@ use hort_domain::ports::secret_port::SecretPort;
 use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_index_cache_invalidator::UpstreamIndexCacheInvalidator;
-use hort_domain::ports::upstream_proxy::{
-    UpstreamProxy, UpstreamProxyByFormat, READ_PATH_PROXY_FORMATS,
-};
+use hort_domain::ports::upstream_proxy::{UpstreamProxy, UpstreamProxyByFormat};
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::ports::user_repository::UserRepository;
 
@@ -2448,6 +2446,25 @@ fn log_ephemeral_store_wired(backend_label: &str, url_hashes: Option<&(String, S
     }
 }
 
+/// The formats this composition root builds a read-path upstream-proxy
+/// instance for: one per inbound crate [`crate::http`] mounts whose read
+/// path looks its instance up, each carrying its own `format` metric label.
+///
+/// This is the composition root's own statement about what it wires. The
+/// statement that a format *must* be present belongs to the party that
+/// looks it up: each mounted crate asserts its entry while its routes are
+/// built, and the upstream-metadata adapter while it is constructed
+/// (`UpstreamProxyByFormat::assert_wired`). A format mounted without an
+/// entry here therefore fails boot, naming the format, rather than its
+/// first proxied request.
+pub(crate) const WIRED_READ_PATH_PROXY_FORMATS: [RepositoryFormat; 5] = [
+    RepositoryFormat::Oci,
+    RepositoryFormat::Npm,
+    RepositoryFormat::Pypi,
+    RepositoryFormat::Maven,
+    RepositoryFormat::Cargo,
+];
+
 /// Wire all adapters and use cases together.
 ///
 /// Async and fallible because `PgEventStore::new()` verifies the
@@ -2841,7 +2858,7 @@ pub async fn build_app_context(
     let shared_upstream_client = hort_adapters_upstream_http::HttpUpstreamProxy::build_client(
         &upstream_proxy_config(&RepositoryFormat::Oci.to_string()),
     )?;
-    let upstream_proxy = UpstreamProxyByFormat::new(READ_PATH_PROXY_FORMATS.map(|format| {
+    let upstream_proxy = UpstreamProxyByFormat::new(WIRED_READ_PATH_PROXY_FORMATS.map(|format| {
         let proxy: Arc<dyn UpstreamProxy> =
             Arc::new(hort_adapters_upstream_http::HttpUpstreamProxy::with_client(
                 shared_upstream_client.clone(),

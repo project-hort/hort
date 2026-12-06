@@ -39,6 +39,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::npm::NpmFormatHandler;
 
@@ -62,6 +63,10 @@ use hort_http_core::middleware::trust::RequestTrust;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`npm_routes_with_publish_limit`] asserts this key is wired while the
+/// routes are built: this crate is the party that looks it up, so it is
+/// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Npm;
 
 // Packument pull-through cache for Proxy repos (see ADR 0006). The
@@ -104,8 +109,11 @@ pub(crate) mod serve;
 /// ~4/3 base64 expansion over a ~200 MiB tarball. Without an explicit
 /// override axum's default 2 MiB limit rejects essentially every npm
 /// publish.
-pub fn npm_routes() -> Router<Arc<AppContext>> {
-    npm_routes_with_publish_limit(DEFAULT_PUBLISH_BODY_LIMIT)
+///
+/// Delegates to [`npm_routes_with_publish_limit`], so the router it
+/// returns has passed the same upstream-proxy assertion.
+pub fn npm_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
+    npm_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the npm route tree with a custom publish body limit (in bytes).
@@ -137,7 +145,22 @@ pub fn npm_routes() -> Router<Arc<AppContext>> {
 /// resolves to, and its own small per-route body limit would otherwise
 /// let it through — while leaving every GET and the dist-tag `DELETE`
 /// untouched.
-pub fn npm_routes_with_publish_limit(limit: usize) -> Router<Arc<AppContext>> {
+///
+/// `upstream_proxy` is the registry the mounted routes read through
+/// `AppContext.upstream_proxy` — the composition root passes the
+/// context's own. The builder asserts it holds an instance for npm
+/// before building anything, so a composition that mounts these routes
+/// without wiring npm's proxy fails at boot, naming the format, instead
+/// of panicking on the first proxied request.
+///
+/// # Panics
+///
+/// When `upstream_proxy` has no instance for npm.
+pub fn npm_routes_with_publish_limit(
+    upstream_proxy: &UpstreamProxyByFormat,
+    limit: usize,
+) -> Router<Arc<AppContext>> {
+    upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     // Scoped (more-specific) routes are registered first. axum's matchit
     // disambiguates by segment count, but ordering first preserves intent
     // and guards against a future matcher rule change.
@@ -1352,18 +1375,23 @@ mod tests {
     /// per-format upstream-proxy instance every on-miss fetch from this
     /// crate goes through, and therefore the `format` label on
     /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The
-    /// mock context maps every served format to one proxy, so a wrong
+    /// mock context maps every format it serves to one proxy, so a wrong
     /// constant here is invisible to the handler tests — this assertion
     /// is what catches it.
     #[test]
     fn upstream_proxy_format_is_this_crates_served_format() {
         assert_eq!(UPSTREAM_PROXY_FORMAT, RepositoryFormat::Npm);
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "npm");
-        assert!(
-            hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-                .contains(&UPSTREAM_PROXY_FORMAT),
-            "composition only builds instances for READ_PATH_PROXY_FORMATS"
-        );
+    }
+
+    /// The route tree refuses to be built over a registry that has no
+    /// instance for npm, and says which format is missing. Through the
+    /// default-limit builder, so both public constructors are shown to
+    /// reach the assertion.
+    #[test]
+    #[should_panic(expected = "read path for format npm built with no upstream proxy wired")]
+    fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+        let _ = npm_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
     }
 
     use std::sync::Arc;
@@ -1459,7 +1487,7 @@ mod tests {
     fn router(ctx: Arc<AppContext>) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/npm", npm_routes())
+            .nest("/npm", npm_routes(&ctx.upstream_proxy))
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -1469,7 +1497,10 @@ mod tests {
     fn router_with_publish_limit(ctx: Arc<AppContext>, limit: usize) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/npm", npm_routes_with_publish_limit(limit))
+            .nest(
+                "/npm",
+                npm_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+            )
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -4979,7 +5010,9 @@ mod tests {
         }
 
         fn router_for(ctx: Arc<AppContext>) -> Router {
-            Router::new().nest("/npm", npm_routes()).with_state(ctx)
+            Router::new()
+                .nest("/npm", npm_routes(&ctx.upstream_proxy))
+                .with_state(ctx)
         }
 
         /// Cache hit on a Proxy repo → 200 served directly from the

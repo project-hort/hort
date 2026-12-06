@@ -24,6 +24,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::cargo::CargoFormatHandler;
 
@@ -49,6 +50,10 @@ use crate::publish_metadata::PublishMetadata;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`cargo_routes_with_publish_limit`] asserts this key is wired while the
+/// routes are built: this crate is the party that looks it up, so it is
+/// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Cargo;
 
 // Upstream pull-through orchestrator. Wired to the route layer in the
@@ -90,8 +95,11 @@ pub(crate) mod serve;
 /// `hort_http_core::limits::cargo_publish_body_limit`, which the
 /// composition root applies before calling
 /// [`cargo_routes_with_publish_limit`].
-pub fn cargo_routes() -> Router<Arc<AppContext>> {
-    cargo_routes_with_publish_limit(CARGO_PUBLISH_BODY_LIMIT)
+///
+/// Delegates to [`cargo_routes_with_publish_limit`], so the router it
+/// returns has passed the same upstream-proxy assertion.
+pub fn cargo_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
+    cargo_routes_with_publish_limit(upstream_proxy, CARGO_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the Cargo route tree with a custom publish body limit (in bytes).
@@ -116,7 +124,22 @@ pub fn cargo_routes() -> Router<Arc<AppContext>> {
 /// the body limit a zero-byte publish was refused only because the
 /// publish envelope failed to parse, which is a property of cargo's
 /// payload grammar and not a promise the limit made.
-pub fn cargo_routes_with_publish_limit(limit: usize) -> Router<Arc<AppContext>> {
+///
+/// `upstream_proxy` is the registry the mounted routes read through
+/// `AppContext.upstream_proxy` — the composition root passes the
+/// context's own. The builder asserts it holds an instance for cargo
+/// before building anything, so a composition that mounts these routes
+/// without wiring cargo's proxy fails at boot, naming the format, instead
+/// of panicking on the first proxied request.
+///
+/// # Panics
+///
+/// When `upstream_proxy` has no instance for cargo.
+pub fn cargo_routes_with_publish_limit(
+    upstream_proxy: &UpstreamProxyByFormat,
+    limit: usize,
+) -> Router<Arc<AppContext>> {
+    upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new()
         .route("/{repo_key}/config.json", get(config_json))
         .route(
@@ -933,18 +956,23 @@ mod tests {
     /// per-format upstream-proxy instance every on-miss fetch from this
     /// crate goes through, and therefore the `format` label on
     /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The
-    /// mock context maps every served format to one proxy, so a wrong
+    /// mock context maps every format it serves to one proxy, so a wrong
     /// constant here is invisible to the handler tests — this assertion
     /// is what catches it.
     #[test]
     fn upstream_proxy_format_is_this_crates_served_format() {
         assert_eq!(UPSTREAM_PROXY_FORMAT, RepositoryFormat::Cargo);
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "cargo");
-        assert!(
-            hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-                .contains(&UPSTREAM_PROXY_FORMAT),
-            "composition only builds instances for READ_PATH_PROXY_FORMATS"
-        );
+    }
+
+    /// The route tree refuses to be built over a registry that has no
+    /// instance for cargo, and says which format is missing. Through the
+    /// default-limit builder, so both public constructors are shown to
+    /// reach the assertion.
+    #[test]
+    #[should_panic(expected = "read path for format cargo built with no upstream proxy wired")]
+    fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+        let _ = cargo_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
     }
 
     use std::sync::Arc;
@@ -1024,7 +1052,7 @@ mod tests {
     fn router(ctx: Arc<AppContext>) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/cargo", cargo_routes())
+            .nest("/cargo", cargo_routes(&ctx.upstream_proxy))
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -1034,7 +1062,10 @@ mod tests {
     fn router_with_publish_limit(ctx: Arc<AppContext>, limit: usize) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/cargo", cargo_routes_with_publish_limit(limit))
+            .nest(
+                "/cargo",
+                cargo_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+            )
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -1849,7 +1880,7 @@ mod tests {
         fn router_for(ctx: Arc<AppContext>) -> Router {
             let trust_cfg = ctx.trust_config.clone();
             Router::new()
-                .nest("/cargo", cargo_routes())
+                .nest("/cargo", cargo_routes(&ctx.upstream_proxy))
                 .layer(hort_http_core::middleware::trust::request_trust_layer(
                     trust_cfg,
                 ))

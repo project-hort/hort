@@ -2642,25 +2642,29 @@ alias became the canonical name.)
 
 `format` is taken at adapter construction time
 (`HttpUpstreamProxyConfig::format_label`), so the **server read path
-builds one instance per served format** — `oci`, `npm`, `pypi`,
+builds one instance per served format** — today `oci`, `npm`, `pypi`,
 `maven`, `cargo` — and each inbound format crate selects its own via
 `AppContext.upstream_proxy` (`UpstreamProxyByFormat::for_format`,
-keyed by the crate-level `UPSTREAM_PROXY_FORMAT` constant). The five
+keyed by the crate-level `UPSTREAM_PROXY_FORMAT` constant). The
 instances share a single `reqwest::Client` (one connection pool);
 only the `format_label` differs. `format` on `hort_upstream_fetch_*`
 and `hort_upstream_insecure_total` is therefore the format that
-actually fetched. No new label *values*: the closed set below is
-unchanged — what changed is that the server read path now emits the
-correct member of it rather than always `oci`. There is deliberately
+actually fetched — one value per served format, never `oci` on
+another format's behalf. A format whose read path is newly mounted
+adds its value, and documents it here in the same change. There is deliberately
 no `HttpUpstreamProxyConfig::default()`: `format_label` has no
 defensible default, and the one it used to carry (`"oci"`) is exactly
 how every non-OCI server-side fetch came to be mis-attributed.
 
-A lookup for a format outside the served set panics rather than
-falling back — `UpstreamProxyByFormat::new` asserts at composition
-that every `READ_PATH_PROXY_FORMATS` entry is wired, so an
-incomplete composition fails at boot. A silent fallback instance is
-the defect, not the remedy.
+There is exactly one instance per served format and no default: a
+lookup for a format with no instance panics rather than falling back.
+Which formats need one is stated by the code that looks them up — each
+inbound format crate asserts its own instance is wired while its routes
+are built (`UpstreamProxyByFormat::assert_wired`), as does the
+upstream-metadata adapter for the formats it dispatches to — so a
+composition that mounts a read path without its instance fails at boot,
+naming the format. A silent fallback instance is the defect, not the
+remedy.
 
 The worker builds four **subsystem-labelled** instances that fetch
 through the same adapter but are not a single artifact format:

@@ -38,7 +38,9 @@ fn handle() -> metrics_exporter_prometheus::PrometheusHandle {
 }
 
 fn router(ctx: Arc<AppContext>) -> Router {
-    Router::new().nest("/maven", maven_routes()).with_state(ctx)
+    Router::new()
+        .nest("/maven", maven_routes(&ctx.upstream_proxy))
+        .with_state(ctx)
 }
 
 fn insert_repo(mocks: &MockPorts, key: &str, format: RepositoryFormat) -> Repository {
@@ -3103,16 +3105,21 @@ mod virtual_repo {
 /// per-format upstream-proxy instance every on-miss fetch from this
 /// crate goes through, and therefore the `format` label on
 /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The mock
-/// context maps every served format to one proxy, so a wrong constant
+/// context maps every format it serves to one proxy, so a wrong constant
 /// here is invisible to the handler tests — this assertion is what
 /// catches it.
 #[test]
 fn upstream_proxy_format_is_this_crates_served_format() {
     assert_eq!(UPSTREAM_PROXY_FORMAT, RepositoryFormat::Maven);
     assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "maven");
-    assert!(
-        hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-            .contains(&UPSTREAM_PROXY_FORMAT),
-        "composition only builds instances for READ_PATH_PROXY_FORMATS"
-    );
+}
+
+/// The route tree refuses to be built over a registry that has no
+/// instance for maven, and says which format is missing. Through the
+/// default-limit builder, so both public constructors are shown to reach
+/// the assertion.
+#[test]
+#[should_panic(expected = "read path for format maven built with no upstream proxy wired")]
+fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+    let _ = maven_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
 }

@@ -86,8 +86,9 @@
 //! - **A per-format numeric constant** — a byte cap or a timeout that is
 //!   one format's — carries no string and no variant.
 //! - **SQL text in the adapters, and every crate outside the three.** The
-//!   gates already known out there are listed in [`KNOWN_OUT_OF_SCOPE`] so
-//!   they stay in view; the list is not a census of those crates.
+//!   gates already known out there, and the per-format statements moved out
+//!   there to their owners, are listed in [`KNOWN_OUT_OF_SCOPE`] so they
+//!   stay in view; the list is not a census of those crates.
 //! - **A structural decision with no format-named function, module or
 //!   type** and no literal or variant: a port member shaped for one
 //!   protocol under a neutral name.
@@ -416,10 +417,18 @@ const CORRELATED: &[Correlated] = &[
     },
 ];
 
-/// Gates known to live outside the three crates, kept in view because the
-/// census cannot see them: `(file, a token that still spells the gate, the
-/// fact)`. [`the_known_out_of_scope_gates_are_still_where_they_were`] fails
-/// when one moves, so the list cannot silently describe code that is gone.
+/// Statements outside the three crates, kept in view because the census
+/// cannot see them: `(file, a token that still spells it, the fact)`.
+///
+/// Two kinds. A **gate** known to live out there — a decision held below
+/// the format, which the census would classify if it could read the file.
+/// And a **relocated statement** — a per-format fact the census used to find
+/// in the core, now held by its owner outside the scope. A relocated
+/// statement is not a gate any more, but no scan reaches it either, and it
+/// is the only thing holding its invariant: its entry is what turns deleting
+/// it red. [`the_known_out_of_scope_gates_are_still_where_they_were`] fails
+/// when either kind moves, so the list cannot silently describe code that is
+/// gone.
 const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
     (
         "crates/hort-adapters-scanner-osv/src/cyclonedx.rs",
@@ -443,6 +452,47 @@ const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
         "crates/hort-http-core/src/router.rs",
         "path.starts_with(\"/v2/\")",
         "OCI's inbound auth carve-out: the `/v2/` prefix the router exempts.",
+    ),
+    // Which formats have a read-path upstream proxy. Relocated: no list in
+    // the core states it any more. Each party that looks its format up in
+    // `UpstreamProxyByFormat` asserts its own entry while it is built, and
+    // that assertion is all that stands between it and a panic in
+    // `for_format` on its first proxied request.
+    (
+        "crates/hort-http-cargo/src/lib.rs",
+        "upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);",
+        "Relocated: cargo's read path needs an upstream-proxy instance, asserted by the cargo \
+         router constructor at mount.",
+    ),
+    (
+        "crates/hort-http-maven/src/lib.rs",
+        "upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);",
+        "Relocated: Maven's read path needs an upstream-proxy instance, asserted by the Maven \
+         router constructor at mount.",
+    ),
+    (
+        "crates/hort-http-npm/src/lib.rs",
+        "upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);",
+        "Relocated: npm's read path needs an upstream-proxy instance, asserted by the npm \
+         router constructor at mount.",
+    ),
+    (
+        "crates/hort-http-oci/src/lib.rs",
+        "ctx.upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);",
+        "Relocated: OCI's read path needs an upstream-proxy instance, asserted by the OCI \
+         router constructor every OCI route builder delegates to, at mount.",
+    ),
+    (
+        "crates/hort-http-pypi/src/lib.rs",
+        "upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);",
+        "Relocated: PyPI's read path needs an upstream-proxy instance, asserted by the PyPI \
+         router constructor at mount.",
+    ),
+    (
+        "crates/hort-formats-upstream/src/lib.rs",
+        "upstream_proxy.assert_wired(format);",
+        "Relocated: the upstream-metadata adapter's four dispatch branches each need an \
+         upstream-proxy instance, asserted by its constructor.",
     ),
 ];
 
@@ -687,19 +737,6 @@ const INVENTORY: &[Decision] = &[
             cargo_index_path_for: fn
             derive_cache_keys: RepositoryFormat::{Bower Cargo Conda Npm Pnpm Poetry Pypi Yarn}
             url_encode_npm_name: fn
-        "#,
-    },
-    Decision {
-        id: "read-path-proxy",
-        fact: "Which formats have a read-path upstream proxy.",
-        owner: "The inbound crate that mounts the format's routes.",
-        disposition: Remedy(
-            "Each inbound router asserts its own proxy at mount and this list is \
-                             deleted.",
-        ),
-        sites: r#"
-        hort-domain/src/ports/upstream_proxy.rs
-            READ_PATH_PROXY_FORMATS: RepositoryFormat::{Cargo Maven Npm Oci Pypi}
         "#,
     },
     Decision {
@@ -2272,12 +2309,6 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         ),
         (
             Axis::Variant,
-            "hort-domain/src/ports/upstream_proxy.rs",
-            "READ_PATH_PROXY_FORMATS",
-            "RepositoryFormat::Oci",
-        ),
-        (
-            Axis::Variant,
             "hort-config/src/repository.rs",
             "VIRTUAL_SERVE_SUPPORTED_FORMATS",
             "RepositoryFormat::Maven",
@@ -2448,8 +2479,8 @@ fn the_known_out_of_scope_gates_are_still_where_they_were() {
             .unwrap_or_else(|e| panic!("{file} must be readable: {e}"));
         assert!(
             text.contains(needle),
-            "{file} no longer contains `{needle}`. The out-of-scope gate it spelled — {fact} — \
-             moved or went away; update KNOWN_OUT_OF_SCOPE so it describes the code that exists"
+            "{file} no longer contains `{needle}`. What it spelled — {fact} — moved or went \
+             away; update KNOWN_OUT_OF_SCOPE so it describes the code that exists"
         );
     }
 }

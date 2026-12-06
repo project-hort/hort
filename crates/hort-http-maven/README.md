@@ -24,7 +24,10 @@ currently Hosted repositories only.
 
 ## Key types
 
-- `maven_routes()` — the crate's single route-table builder.
+- `maven_routes(upstream_proxy)` / `maven_routes_with_publish_limit(upstream_proxy,
+  limit)` — route table builders. Both assert Maven's upstream-proxy
+  instance is in the registry they are handed, so a composition that
+  mounts Maven without it fails at boot.
 - `serve`, `sidecar`, `upstream_pull` (crate-private) — GAV resolution,
   checksum sidecar generation, and upstream pull-through.
 

@@ -268,7 +268,7 @@ fn tarball_filename(version: &str) -> String {
 fn router(ctx: Arc<AppContext>) -> Router {
     let trust_cfg = ctx.trust_config.clone();
     Router::new()
-        .nest("/npm", hort_http_npm::npm_routes())
+        .nest("/npm", hort_http_npm::npm_routes(&ctx.upstream_proxy))
         .layer(hort_http_core::middleware::trust::request_trust_layer(
             trust_cfg,
         ))

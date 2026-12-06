@@ -263,21 +263,30 @@ pub fn build_router_with_oci_config(
         // routes stay mounted but the dispatcher is not spawned
         // ("flag-off short-circuits").
         .merge(hort_http_events::router())
+        // Each format builder is handed the registry its routes will read
+        // through `ctx.upstream_proxy` and asserts its own format's
+        // instance is wired before it builds anything (the OCI builder
+        // below reads the same registry off `ctx`). A format mounted here
+        // without its instance in `build_app_context` therefore fails
+        // boot, naming the format, rather than its first proxied request.
         .nest(
             "/cargo",
-            hort_http_cargo::cargo_routes_with_publish_limit(cargo_publish_limit),
+            hort_http_cargo::cargo_routes_with_publish_limit(
+                &ctx.upstream_proxy,
+                cargo_publish_limit,
+            ),
         )
         .nest(
             "/npm",
-            hort_http_npm::npm_routes_with_publish_limit(publish_limit),
+            hort_http_npm::npm_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
         )
         .nest(
             "/pypi",
-            hort_http_pypi::pypi_routes_with_publish_limit(publish_limit),
+            hort_http_pypi::pypi_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
         )
         .nest(
             "/maven",
-            hort_http_maven::maven_routes_with_publish_limit(publish_limit),
+            hort_http_maven::maven_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
         );
     // Control-plane placement.
     //
@@ -1697,5 +1706,60 @@ mod tests {
             StatusCode::OK,
             "/readyz must return 200 anonymously when the mock event store is healthy"
         );
+    }
+
+    /// The composition root's wired set against the production mount, in
+    /// both directions. `build_app_context` builds one proxy instance per
+    /// entry of `WIRED_READ_PATH_PROXY_FORMATS`, and each crate this router
+    /// mounts asserts its own entry while its routes are built — so the
+    /// set must cover every read path mounted here (and every format the
+    /// upstream-metadata adapter dispatches to), and every entry must be
+    /// one a mounted read path actually asserts, or the composition root
+    /// is wiring an instance no route reads. A real boot proves the first
+    /// half only against a database; this proves both without one.
+    #[tokio::test]
+    async fn the_composition_roots_wired_set_is_exactly_what_the_production_mount_asserts() {
+        use hort_domain::ports::upstream_proxy::{UpstreamProxy, UpstreamProxyByFormat};
+        use hort_http_core::test_support::with_upstream_proxy;
+
+        use crate::composition::WIRED_READ_PATH_PROXY_FORMATS;
+
+        let (base, mocks) = build_base_ctx(PrometheusBuilder::new().build_recorder().handle());
+        let proxy: Arc<dyn UpstreamProxy> = mocks.upstream_proxy.clone();
+        let wired = |formats: Vec<_>| {
+            with_upstream_proxy(&base, UpstreamProxyByFormat::uniform(formats, &proxy))
+        };
+
+        let ctx = wired(WIRED_READ_PATH_PROXY_FORMATS.to_vec());
+        let _ = build_router(ctx.clone());
+        let _ = hort_formats_upstream::UpstreamMetadataAdapter::new(
+            ctx.upstream_resolver.clone(),
+            ctx.ephemeral_evictable.clone(),
+            ctx.upstream_proxy.clone(),
+            ctx.pull_dedup.clone(),
+        );
+
+        for missing in WIRED_READ_PATH_PROXY_FORMATS {
+            let rest: Vec<_> = WIRED_READ_PATH_PROXY_FORMATS
+                .into_iter()
+                .filter(|format| *format != missing)
+                .collect();
+            let ctx = wired(rest);
+            let refused =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_router(ctx)))
+                    .expect_err(&format!(
+                        "the production router mounted without an instance for {missing}: no \
+                         mounted read path asserts it, so the composition root wires it for \
+                         nothing"
+                    ));
+            let message = refused
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                message.contains(&format!("read path for format {missing} built")),
+                "the refusal must name the missing format {missing}: {message}"
+            );
+        }
     }
 }
