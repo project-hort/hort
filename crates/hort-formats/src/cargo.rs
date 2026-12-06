@@ -405,6 +405,28 @@ impl FormatHandler for CargoFormatHandler {
         Some(format!("/{}", index_path_for(&coords.name)))
     }
 
+    /// `cargo_index_proj:{mapping_id}:{index_path}` where the path is the
+    /// RFC 2789 sparse-index path (lowercased, sharded); `hort-http-cargo`
+    /// writes the row. The per-mapping `cargo_index_config:` row is not
+    /// this key.
+    ///
+    /// `None` for an empty name: [`index_path_for`] panics on one, and an
+    /// evictor called from a post-commit hook must not. No crate has an
+    /// empty name, so there is no row to address.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        if package_raw_name.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "cargo_index_proj:{mapping_id}:{}",
+            index_path_for(package_raw_name)
+        ))
+    }
+
     /// Parse the NDJSON body returned from the sparse index, find the line
     /// whose `vers` matches `coords.version`, and return the `cksum` value
     /// as an [`UpstreamPublishedChecksum`] with SHA-256.
@@ -2115,6 +2137,51 @@ mod tests {
     }
 
     // -- upstream_checksum_metadata_path -------------------------------------
+
+    /// The index projection key, byte for byte, across every shard shape
+    /// of RFC 2789, and case-folded so `Serde` and `serde` share one row.
+    #[test]
+    fn upstream_index_projection_key_is_the_sharded_lowercase_path() {
+        let id = uuid::Uuid::parse_str("0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69").unwrap();
+        let h = handler();
+        for (raw, path) in [
+            ("a", "1/a"),
+            ("ab", "2/ab"),
+            ("abc", "3/a/abc"),
+            ("serde", "se/rd/serde"),
+            ("Serde", "se/rd/serde"),
+        ] {
+            assert_eq!(
+                h.upstream_index_projection_key(id, raw),
+                Some(format!(
+                    "cargo_index_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:{path}"
+                )),
+                "{raw}"
+            );
+        }
+    }
+
+    /// The per-mapping config row is not a per-crate key and is never
+    /// returned: evicting it on every rejection would re-read the whole
+    /// upstream config.
+    #[test]
+    fn upstream_index_projection_key_is_never_the_config_row() {
+        let key = handler()
+            .upstream_index_projection_key(uuid::Uuid::nil(), "serde")
+            .expect("cargo keeps an index cache");
+        assert!(key.starts_with("cargo_index_proj:"));
+        assert!(!key.starts_with("cargo_index_config:"));
+    }
+
+    /// An empty name addresses no row, and must not reach the panic in
+    /// `index_path_for` from a post-commit hook.
+    #[test]
+    fn upstream_index_projection_key_is_none_for_an_empty_name() {
+        assert_eq!(
+            handler().upstream_index_projection_key(uuid::Uuid::nil(), ""),
+            None
+        );
+    }
 
     #[test]
     fn upstream_checksum_metadata_path_returns_sparse_index_path_for_serde() {

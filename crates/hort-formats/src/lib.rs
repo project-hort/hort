@@ -263,6 +263,37 @@ mod registry_tests {
         }
     }
 
+    /// Which repository formats own an upstream-index projection key,
+    /// through the exact lookup the invalidator makes. The three formats
+    /// that write a projection row answer, and their aliases answer with
+    /// the same key shape by sharing the handler; every other registered
+    /// format owns none, so evicting for it is a no-op. Bower and Conda
+    /// resolve no handler at all, and so own no key.
+    #[test]
+    fn exactly_the_formats_that_write_a_projection_row_own_a_key() {
+        let mapping = uuid::Uuid::nil();
+        let registry = compiled_in_format_handlers();
+        let prefix_of = |format: &str| -> Option<String> {
+            registry
+                .get(format)
+                .and_then(|h| h.upstream_index_projection_key(mapping, "name"))
+                .map(|k| k.split(':').next().unwrap().to_owned())
+        };
+        for (format, prefix) in [
+            ("npm", "npm_packument_proj"),
+            ("yarn", "npm_packument_proj"),
+            ("pnpm", "npm_packument_proj"),
+            ("pypi", "pypi_simple_proj"),
+            ("poetry", "pypi_simple_proj"),
+            ("cargo", "cargo_index_proj"),
+        ] {
+            assert_eq!(prefix_of(format).as_deref(), Some(prefix), "{format}");
+        }
+        for format in ["maven", "gradle", "oci", "bower", "conda"] {
+            assert_eq!(prefix_of(format), None, "{format}");
+        }
+    }
+
     #[test]
     #[should_panic(expected = "`maven` is claimed by both the `maven` and the `maven` handler")]
     fn two_handlers_claiming_one_key_refuse_to_build() {

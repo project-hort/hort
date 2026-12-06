@@ -700,6 +700,12 @@ handler gets; "Override when" is the trigger.
 | `upstream_checksum_metadata_path(&self, coords) -> Option<String>` | `None` | Case B / B-floor: the path of the metadata body carrying the published checksum (npm packument, PyPI per-version JSON, cargo NDJSON, Maven `.sha1` sidecar = the floor). Returning `Some` mandates overriding `parse_upstream_checksum` too. |
 | `parse_upstream_checksum(&self, body: &mut dyn Read, coords) -> DomainResult<UpstreamPublishedChecksum>` | `Err(Invariant)` | Case B / B-floor: parse the body → checksum. **Streaming** (`&mut dyn Read`, ADR 0026). No soft-fail — a malformed body or a well-formed body without a checksum is `Err(Validation)` → 502. |
 
+### Upstream-index cache
+
+| Method | Default | Override when |
+|---|---|---|
+| `upstream_index_projection_key(&self, mapping_id, package_raw_name) -> Option<String>` | `None` | the format caches a projection of its upstream index in the evictable store. Build the cache row's key **only** through this member, from the writer in your `hort-http-<format>` crate: the cache invalidator in `hort-app` evicts through the same call after an `ArtifactRejected`, and a key spelled any other way leaves the rejected artifact advertised until the cache TTL. Return the per-package row, not a per-mapping one; if the format serves several representations that project to the same value, return the one shared key. The key prefix must be registered in `KEYSPACE_REGISTRY`. |
+
 ### Dependency extraction / prefetch (transitive cascade) — the `VersionDiscovery` trait
 
 These ten members back the scheduled/transitive prefetch cascade, but

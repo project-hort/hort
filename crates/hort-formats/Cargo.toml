@@ -27,6 +27,9 @@ serde_json    = { workspace = true }
 # `DateTime<Utc>` for the trust-publish-time hint. Already in the workspace
 # transitively; explicit edge here keeps the dep graph honest.
 chrono        = { workspace = true }
+# `FormatHandler::upstream_index_projection_key` takes the upstream
+# mapping's id.
+uuid          = { workspace = true }
 urlencoding   = "2"
 # npm `dist.integrity` is a base64-encoded SRI (`sha512-<base64>`); the
 # parser decodes it to raw bytes before hex-encoding for

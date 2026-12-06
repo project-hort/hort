@@ -874,6 +874,23 @@ impl FormatHandler for PyPiFormatHandler {
         Some(format!("/pypi/{normalized}/{version}/json"))
     }
 
+    /// `pypi_simple_proj:{mapping_id}:{pep_503_name}`; `hort-http-pypi`
+    /// writes the row. Both Simple API serve arms project to the same
+    /// `PypiSimpleIndexProjection`, so there is one key, not one per arm.
+    ///
+    /// Poetry resolves to this handler through `alias_formats`, so its
+    /// repositories share the key. Conda has no handler and so no key.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "pypi_simple_proj:{mapping_id}:{}",
+            pep_503_normalize(package_raw_name)
+        ))
+    }
+
     /// `Some(self)` — pypi implements [`VersionDiscovery`]. See that impl
     /// block below for which members it participates in.
     fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
@@ -4011,6 +4028,47 @@ mod tests {
             path: format!("simple/{name}/{filename}"),
             format: RepositoryFormat::Pypi,
             metadata: serde_json::Value::Null,
+        }
+    }
+
+    /// The simple-index projection key, byte for byte: one row per
+    /// package, named by the PEP 503 normalised form, whatever spelling the
+    /// request or the rejected artifact used.
+    #[test]
+    fn upstream_index_projection_key_is_one_pep_503_row_per_package() {
+        let id = uuid::Uuid::parse_str("0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69").unwrap();
+        let h = PyPiFormatHandler;
+        for raw in [
+            "Some.Package",
+            "some_package",
+            "SOME-PACKAGE",
+            "some--package",
+        ] {
+            assert_eq!(
+                h.upstream_index_projection_key(id, raw).as_deref(),
+                Some("pypi_simple_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:some-package"),
+                "{raw}"
+            );
+        }
+        // A trailing separator run is dropped, not kept as a dangling `-`.
+        assert_eq!(
+            h.upstream_index_projection_key(id, "foo-_.").as_deref(),
+            Some("pypi_simple_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:foo")
+        );
+    }
+
+    /// The key is built from the very function the handler's
+    /// `normalize_name` exposes, so a change to PEP 503 handling moves the
+    /// writer, the evictor and the artifact name together.
+    #[test]
+    fn upstream_index_projection_key_follows_normalize_name() {
+        let id = uuid::Uuid::nil();
+        let h = PyPiFormatHandler;
+        for raw in ["Foo", "a.b_c-d", "x___y", "Z"] {
+            assert_eq!(
+                h.upstream_index_projection_key(id, raw),
+                Some(format!("pypi_simple_proj:{id}:{}", h.normalize_name(raw)))
+            );
         }
     }
 

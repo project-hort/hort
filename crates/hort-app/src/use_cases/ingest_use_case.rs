@@ -7295,6 +7295,66 @@ mod tests {
         assert_metric_absent(&entries, "hort_ingest_size_bytes");
     }
 
+    /// A repository whose format no handler serves cannot hold an
+    /// artifact: the serving routes that answer for it stamp their own
+    /// protocol's format on the coords (`bower` is answered by the npm
+    /// route, `conda` by the PyPI route), and ingest refuses coords whose
+    /// format differs from the repository's before any byte is stored or
+    /// event written, on both the upload path and the mount path.
+    ///
+    /// The upstream-index cache invalidator relies on exactly this: it is
+    /// entered only after an `ArtifactRejected` on an existing artifact,
+    /// so it never has to evict for a format no handler resolves. If this
+    /// check were weakened, such a repository could gain an artifact whose
+    /// rejection leaves its cached index live until TTL, with nothing
+    /// naming the row.
+    #[test]
+    fn a_repository_no_handler_serves_cannot_hold_an_artifact() {
+        for (repo_format, route_format) in [
+            (RepositoryFormat::Bower, RepositoryFormat::Npm),
+            (RepositoryFormat::Conda, RepositoryFormat::Pypi),
+        ] {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, _artifacts, _events, lifecycle, storage, repos) = make_use_case();
+                let mut repo = sample_repository();
+                repo.format = repo_format.clone();
+                let repo_id = repo.id;
+                repos.insert(repo);
+
+                let mut direct = req(repo_id);
+                direct.coords.format = route_format.clone();
+                let err = uc
+                    .ingest_direct(direct, content_stream(b"never stored"), &test_handler())
+                    .await
+                    .expect_err("the upload path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
+                let mut mount = req_legacy(repo_id);
+                mount.coords.format = route_format.clone();
+                let hash: ContentHash = EMPTY_HASH.parse().unwrap();
+                let err = uc
+                    .register_by_hash(mount, hash, None, &test_handler())
+                    .await
+                    .expect_err("the mount path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
+                assert_eq!(storage.put_call_count(), 0, "{repo_format:?}");
+                assert!(
+                    lifecycle.committed_transitions().is_empty(),
+                    "{repo_format:?}: no artifact row may be minted"
+                );
+            });
+        }
+    }
+
     /// coords.format must match repo.format, and the check must fire BEFORE
     /// `storage.put` so a mis-routed request cannot
     /// create a CAS orphan. The `put_call_count` assertion is the
