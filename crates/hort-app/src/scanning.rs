@@ -51,10 +51,11 @@ pub const KNOWN_SCAN_BACKENDS: &[&str] = &["trivy", "osv"];
 
 /// The formats `trivy` can produce a verdict for.
 ///
-/// Mirrors `TrivyAdapter::applies_to`, which derives it from the
-/// adapter's own materialisation table. Trivy reads the payload, so its
-/// coverage is the set of formats whose artifact kinds it can put on
-/// disk in a shape its analyzers claim.
+/// Mirrors `TrivyAdapter::applies_to`, which reads it off the handlers'
+/// own materialisation declarations. Trivy reads the payload, so its
+/// coverage is the set of formats that declare how their rows' bytes are
+/// put on disk for a scanner, each declaration backed by a
+/// known-vulnerable fixture its analyzers claim.
 const TRIVY_FORMATS: &[&str] = &["oci", "maven", "pypi", "npm", "cargo"];
 
 /// The formats `osv` can produce a verdict for.

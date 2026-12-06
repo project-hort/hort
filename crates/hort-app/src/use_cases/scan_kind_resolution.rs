@@ -4,8 +4,11 @@
 //!
 //! Two questions, both answered by the handler and only asked here:
 //!
-//! - [`scan_kind_of`] — what the bytes **are**, the shape a scanner
-//!   adapter materialises them as.
+//! - [`scan_shape_of`] — the shape the handler gives the row and the
+//!   **payload layout** its format declares for that shape: how the bytes
+//!   are put on disk for a scanner that reads them, and what they are read
+//!   for. The shape travels beside the layout for attribution; the layout
+//!   is what a scanner adapter executes.
 //! - [`composition_role_of`] — the part the row plays in a composition,
 //!   which is ADR 0064 D2's role half: it decides whether a finding's
 //!   filesystem claim is about the filesystem the artifact *is* or about
@@ -21,10 +24,12 @@
 //! different question from the one the fresh scan answered.
 //!
 //! **The handler decides; these functions only ask it.** Re-deriving the
-//! kind from a path prefix would be a second copy of
-//! [`FormatHandler::scan_kind`], and re-deriving the role from a kind or a
-//! format key would be a second copy of the format's composite
-//! capability ([`FormatHandler::composite_format`]). The role is the one
+//! shape from a path prefix would be a second copy of
+//! [`FormatHandler::scan_kind`], re-deriving the layout from a shape would
+//! be a second copy of the format's materialisation capability
+//! ([`FormatHandler::payload_materialisation`]), and re-deriving the role
+//! from a shape or a format key would be a second copy of the format's
+//! composite capability ([`FormatHandler::composite_format`]). The role is the one
 //! input ADR 0064 D2's loosening is scoped by — a second copy that drifted
 //! would hand a format a decision nobody took, silently, with the findings
 //! still recorded and simply no longer gating. This is the shape
@@ -40,26 +45,33 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hort_domain::entities::artifact::Artifact;
-use hort_domain::ports::format_handler::FormatHandler;
-use hort_domain::types::{ArtifactKind, CompositionRole};
+use hort_domain::ports::format_handler::{payload_layout_of, FormatHandler};
+use hort_domain::types::{ArtifactKind, CompositionRole, PayloadLayout};
 
-/// What `format`'s registered [`FormatHandler`] says `artifact`'s bytes
-/// are.
+/// The shape `format`'s registered [`FormatHandler`] gives `artifact`, and
+/// the payload layout the format declares for that shape.
 ///
-/// [`ArtifactKind::Other`] when no handler claims `format`. That is not a
-/// fallback standing in for an answer nobody could give — it is the
-/// handler registry's honest answer ("no materialisation applies to
-/// these bytes"). It decides the materialisation only: the role such a
-/// row plays is [`composition_role_of`]'s answer, which for an
-/// unregistered format is *neither*.
-pub(crate) fn scan_kind_of(
+/// Both halves come from one classification, so the layout a scanner is
+/// handed is always the one declared for the shape the target names.
+///
+/// `(ArtifactKind::Other, None)` when no handler claims `format`. That is
+/// not a fallback standing in for an answer nobody could give — it is the
+/// handler registry's honest answer: no format declares how these bytes
+/// are laid out, so no scanner materialises them, and a scanner handed the
+/// row reports it had nothing to analyse. It decides the materialisation
+/// only: the role such a row plays is [`composition_role_of`]'s answer,
+/// which for an unregistered format is *neither*.
+pub(crate) fn scan_shape_of(
     handlers: &HashMap<String, Arc<dyn FormatHandler>>,
     format: &str,
     artifact: &Artifact,
-) -> ArtifactKind {
+) -> (ArtifactKind, Option<PayloadLayout>) {
     handlers
         .get(format)
-        .map_or(ArtifactKind::Other, |h| h.scan_kind(artifact))
+        .map_or((ArtifactKind::Other, None), |h| {
+            let kind = h.scan_kind(artifact);
+            (kind, payload_layout_of(h.as_ref(), kind, artifact))
+        })
 }
 
 /// The part `artifact` plays in a composition, as `format`'s registered

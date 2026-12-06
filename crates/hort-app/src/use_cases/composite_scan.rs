@@ -1055,6 +1055,11 @@ impl CompositeScan<'_> {
             format: self.format,
             coords: self.coords,
             kind: self.kind,
+            // The composition is materialised from its own constituents'
+            // descriptors through `ScanUnit::Image`, never from a layout a
+            // format declares for one stored row — and no format declares
+            // one for a manifest.
+            layout: None,
             // A manifest is the composition, not a constituent of one
             // (ADR 0064 D4 — it is the row that carries the composite
             // verdict), so hort's manifests say nothing about a layer

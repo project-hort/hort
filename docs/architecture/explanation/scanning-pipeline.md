@@ -35,17 +35,19 @@ The port is **format-aware**, and both halves of its signature are
 load-bearing:
 
 - `ScanTarget` carries the content hash *plus* the artifact's format key,
-  its coordinates, and an `ArtifactKind` — what the bytes are
-  (`MavenJar`, `MavenPom`, `NpmTarball`, `CargoCrate`, `PyWheel`,
-  `PySdist`, `OciBlob`, `OciManifest`, `Other`). A content scanner
-  selects its analyzers by file name and directory layout, so an adapter
-  handed only a hash has no way to write the bytes down under a name any
-  analyzer will look at. The kind comes from the artifact's own format
-  handler (`FormatHandler::scan_kind`), classified from what that handler
-  already knows about its layout — a Maven path's extension, an OCI row's
-  path prefix, the single payload shape npm and cargo publish. A format
-  with no registered handler gets `Other`, which is a refusal rather than
-  a guess.
+  its coordinates, an `ArtifactKind` — the shape the row's handler gives
+  it (`MavenJar`, `MavenPom`, `NpmTarball`, `CargoCrate`, `PyWheel`,
+  `PySdist`, `OciBlob`, `OciManifest`, `Other`) — and the **payload
+  layout** the format declares for that shape. A content scanner selects
+  its analyzers by file name and directory layout, so an adapter handed
+  only a hash has no way to write the bytes down under a name any
+  analyzer will look at. Both come from the artifact's own format handler:
+  the shape from `FormatHandler::scan_kind`, classified from what that
+  handler already knows about its rows — a Maven path's extension, an OCI
+  row's path prefix, the single payload shape npm and cargo publish — and
+  the layout from its `PayloadMaterialisation` declaration for that shape.
+  A format with no registered handler gets `Other` and no layout, which is
+  a refusal rather than a guess.
 - `ScanAnalysis` separates **a verdict** (`Analysed(findings)`, empty or
   not) from **no verdict** (`NothingAnalysable(reason)`). See
   *["Nothing analysable" is not "clean"](#nothing-analysable-is-not-clean)*
@@ -55,7 +57,8 @@ load-bearing:
 Two families ship:
 
 - **Trivy** (`crates/hort-adapters-scanner-trivy/`) pulls the artifact
-  bytes from `StoragePort::get`, **materialises them by kind** into a
+  bytes from `StoragePort::get`, **materialises them as their format
+  declares** into a
   `tempfile::TempDir` (removed on drop, including panic and error paths),
   shells out to `trivy fs`, `trivy rootfs` or `trivy image --input` with
   `--format json`, and parses the report. It ignores the supplied SBOM and rediscovers
@@ -405,9 +408,14 @@ Trivy selects analyzers by **file name, extension and directory layout**,
 and in filesystem mode it does not open archives. A directory holding one
 opaque blob is therefore handing it nothing: no analyzer claims the file,
 the report comes back with no analysed target, and — read as a finding
-list — that is an empty one. So the Trivy adapter materialises each
-artifact according to its `ArtifactKind`
-(`crates/hort-adapters-scanner-trivy/src/workspace.rs`):
+list — that is an empty one. So each format declares, beside its own
+handler, how a row of each shape is laid out on disk and what it is read
+for — a `Declaration` (pre-build manifests and lockfiles) or `Installed`
+(post-build package metadata and archives) — and the Trivy adapter
+executes that declaration
+(`crates/hort-adapters-scanner-trivy/src/workspace.rs`), choosing the
+target from the evidence class: `Declaration` → `fs`, `Installed` →
+`rootfs`. Per shape, as the compiled-in formats declare it:
 
 | kind | on disk | Trivy target | why that target |
 |---|---|---|---|

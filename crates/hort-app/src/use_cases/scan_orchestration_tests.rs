@@ -41,7 +41,8 @@ use hort_domain::ports::advisory::AdvisoryPort;
 use hort_domain::ports::composite_scan_observation::{CompositeAssessment, GateDecision};
 use hort_domain::ports::event_store::EventStore;
 use hort_domain::ports::format_handler::{
-    CompositeFormat, FormatHandler, PayloadSbom, PayloadSbomExtraction, SbomResolution,
+    CompositeFormat, FormatHandler, PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction,
+    SbomResolution,
 };
 use hort_domain::ports::jobs_repository::{
     JobStatus, JobsRepository, ResultWriteOutcome, ScanJob, TriggerSource,
@@ -55,8 +56,10 @@ use hort_domain::ports::scanner::{
 };
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, ComponentRelation, CompositionRole, ContentHash, Ecosystem,
-    Finding, FindingStatement, PayloadAccess, Sbom, SbomComponent, SeverityBasis,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, ComponentRelation, CompositionRole,
+    ContentHash, Ecosystem, EvidenceClass, EvidenceClasses, Finding, FindingStatement, PathSegment,
+    PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, Sbom, SbomComponent,
+    SeverityBasis,
 };
 
 use super::*;
@@ -258,6 +261,10 @@ struct MockScanner {
     /// a test can assert the registry's statement reached the backend
     /// rather than only that a scan happened.
     seen_layer_role: Mutex<Option<LayerRole>>,
+    /// The payload layout the last `scan` call was handed — `Some(None)`
+    /// for a target that carried none — so a test can assert the layout is
+    /// the format's declaration for the row's shape rather than a default.
+    seen_layout: Mutex<Option<Option<PayloadLayout>>>,
     /// The formats this backend claims to analyse — the mock's
     /// programmable [`ScannerPort::applies_to`]. `None` (the default)
     /// means "every format", which is what the tests that drive
@@ -287,6 +294,7 @@ impl MockScanner {
             calls: Mutex::new(0),
             seen_kind: Mutex::new(None),
             seen_layer_role: Mutex::new(None),
+            seen_layout: Mutex::new(None),
             seen_format: Mutex::new(None),
             seen_path: Mutex::new(None),
             seen_units: Mutex::new(Vec::new()),
@@ -333,6 +341,10 @@ impl MockScanner {
 
     fn seen_layer_role(&self) -> Option<LayerRole> {
         *self.seen_layer_role.lock().unwrap()
+    }
+
+    fn seen_layout(&self) -> Option<Option<PayloadLayout>> {
+        self.seen_layout.lock().unwrap().clone()
     }
 
     fn seen_format(&self) -> Option<String> {
@@ -386,6 +398,7 @@ impl ScannerPort for MockScanner {
         *self.calls.lock().unwrap() += 1;
         *self.seen_kind.lock().unwrap() = Some(target.kind);
         *self.seen_layer_role.lock().unwrap() = Some(target.layer_role);
+        *self.seen_layout.lock().unwrap() = Some(target.layout.cloned());
         *self.seen_format.lock().unwrap() = Some(target.format.to_string());
         *self.seen_path.lock().unwrap() = Some(target.coords.path.clone());
         let shape = match target.unit {
@@ -5984,6 +5997,7 @@ struct FixedKindHandler {
     key: &'static str,
     kind: ArtifactKind,
     composite: Option<&'static dyn CompositeFormat>,
+    materialisation: Option<&'static dyn PayloadMaterialisation>,
 }
 
 impl FormatHandler for FixedKindHandler {
@@ -6002,6 +6016,53 @@ impl FormatHandler for FixedKindHandler {
     fn composite_format(&self) -> Option<&dyn CompositeFormat> {
         self.composite
     }
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        self.materialisation
+    }
+}
+
+/// A materialisation that lays an npm-shaped row out under the row's own
+/// name and gives every other shape nothing — so a test can tell the
+/// layout was asked for the shape the handler gave *and* for the row the
+/// scan is about.
+struct InstalledUnderOwnName;
+
+impl PayloadMaterialisation for InstalledUnderOwnName {
+    fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout> {
+        (kind == ArtifactKind::NpmTarball).then(|| installed_under(&artifact.name))
+    }
+}
+
+fn installed_under(name: &str) -> PayloadLayout {
+    PayloadLayout::new(
+        PayloadShape::Tree {
+            container: ArchiveContainer::GzipTar,
+            placement: Placement::Under(
+                RelativePath::new(vec![PathSegment::new(name).expect("a contained name")])
+                    .expect("one segment"),
+            ),
+        },
+        EvidenceClasses::only(EvidenceClass::Installed),
+    )
+}
+
+/// A registry whose one handler answers `kind` and declares
+/// [`InstalledUnderOwnName`] as its materialisation.
+fn materialising_handler_map(
+    key: &'static str,
+    kind: ArtifactKind,
+) -> HashMap<String, Arc<dyn FormatHandler>> {
+    let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
+    handlers.insert(
+        key.to_string(),
+        Arc::new(FixedKindHandler {
+            key,
+            kind,
+            composite: None,
+            materialisation: Some(&InstalledUnderOwnName),
+        }),
+    );
+    handlers
 }
 
 /// A registry whose one handler answers `kind` and composes nothing, so
@@ -6032,6 +6093,7 @@ fn fixed_kind_registry(
             key,
             kind,
             composite,
+            materialisation: None,
         }),
     );
     handlers
@@ -6092,6 +6154,49 @@ async fn run_scan_hands_the_backend_the_kind_from_the_artifacts_format_handler()
         Some("my-pkg/1.0.0/my-pkg-1.0.0.tar.gz"),
         "the target must carry the artifact's real coordinates, not a digest"
     );
+    assert_eq!(
+        scanner.seen_layout(),
+        Some(None),
+        "a format without the materialisation capability declares no layout"
+    );
+}
+
+/// The scan target carries the payload layout the artifact's own format
+/// declares, asked for the shape that same handler gave the row and for
+/// the row itself — the declaration a scanner adapter executes.
+#[tokio::test]
+async fn run_scan_hands_the_backend_the_layout_the_format_declares_for_the_rows_shape() {
+    let scanner = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(scanner.clone()),
+        materialising_handler_map("npm", ArtifactKind::NpmTarball),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = sample_scan_job(artifact_id, 1);
+
+    uc.run_scan(&job).await.expect("run_scan");
+    assert_eq!(scanner.seen_kind(), Some(ArtifactKind::NpmTarball));
+    assert_eq!(scanner.seen_layout(), Some(Some(installed_under("my-pkg"))));
+}
+
+/// The same format, giving the row a shape it declares no layout for: the
+/// layout follows the handler's classification, so the backend is handed
+/// none — never the layout of a shape the row was not given.
+#[tokio::test]
+async fn run_scan_hands_the_backend_no_layout_for_a_shape_its_format_does_not_lay_out() {
+    let scanner = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(scanner.clone()),
+        materialising_handler_map("npm", ArtifactKind::Other),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = sample_scan_job(artifact_id, 1);
+
+    uc.run_scan(&job).await.expect("run_scan");
+    assert_eq!(scanner.seen_kind(), Some(ArtifactKind::Other));
+    assert_eq!(scanner.seen_layout(), Some(None));
 }
 
 /// With no handler registered for the repository's format there is no one
@@ -6111,6 +6216,11 @@ async fn run_scan_passes_other_when_no_handler_is_registered_for_the_format() {
 
     uc.run_scan(&job).await.expect("run_scan");
     assert_eq!(scanner.seen_kind(), Some(ArtifactKind::Other));
+    assert_eq!(
+        scanner.seen_layout(),
+        Some(None),
+        "no handler, no declaration: the backend is handed no layout"
+    );
 }
 
 /// The core regression. A backend that could not assess an *expected*

@@ -361,8 +361,9 @@ D1, D5 and D6.
 
 Which vulnerability-scanner backend can produce a verdict for which
 repository format. Each backend owns its own row
-(`ScannerPort::applies_to` — `trivy` answers from the artifact kinds it
-can materialise, `osv` from the formats whose handler exposes an SBOM);
+(`ScannerPort::applies_to` — `trivy` answers from the formats whose
+handler declares a payload layout, `osv` from the formats whose handler
+exposes an SBOM);
 `hort_app::scanning::scan_backend_applies_to` is the static mirror the
 apply path reads, because the server constructs no scanner adapters and
 so has nobody to ask, and a parity guard in `hort-worker` — the one

@@ -1,58 +1,49 @@
-//! What an artifact's stored bytes **are** — the fact a content-scanning
-//! adapter needs before it can put those bytes somewhere its analyzers
-//! will look at them.
+//! The **shape** a format gives one of its stored rows — the key that
+//! format's capabilities answer by.
 //!
-//! A scanner like Trivy selects its analyzers by file name, file
-//! extension and directory layout: `*.jar`/`*.war`/`*.ear`/`*.par` go to
-//! the Java-archive analyzer, `pom.xml` to the Maven analyzer,
-//! `*.dist-info/METADATA` to the Python analyzer, an OS package database
-//! under `var/lib/…` to the distro analyzers. It does not sniff content
-//! and, in filesystem mode, does not open archives. So the bytes alone
-//! are not enough: the adapter has to know whether it is holding a Java
-//! archive, a POM, a wheel, a source tarball or a container layer in
-//! order to materialise it under a name (or as a tree) the analyzers
-//! recognise.
+//! A format handler classifies each row it stores
+//! ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)),
+//! and two questions are then asked of the format **for that shape**:
 //!
-//! That knowledge belongs to the format, not to the scanner, which is
-//! why it arrives through
-//! [`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)
-//! and travels to the adapter on
-//! [`ScanTarget`](crate::ports::scanner::ScanTarget). Each handler
-//! answers from what it already knows about its own layout — a Maven
-//! path's extension, an OCI row's path prefix, the single payload shape
-//! npm and cargo publish.
+//! - its **payload layout** — how the bytes are put on disk for a scanner
+//!   that reads them, and what they are read for
+//!   ([`PayloadMaterialisation`](crate::ports::format_handler::PayloadMaterialisation),
+//!   through [`payload_layout_of`](crate::ports::format_handler::payload_layout_of));
+//! - its **composition role** — whether the row is a constituent of a
+//!   composition assessed as one unit, the composition itself, or neither
+//!   ([`CompositeFormat`](crate::ports::format_handler::CompositeFormat),
+//!   through [`CompositionRole::of`](crate::types::CompositionRole::of)).
+//!
+//! The shape names neither answer. It used to carry the first: a scanner
+//! adapter matched on it to choose a file name, an extraction and a
+//! subcommand, which made the adapter the holder of every format's
+//! layout. The layout is now the format's own declaration, and what is
+//! left here is the one value both questions are asked about — which is
+//! what keeps a row's role and the materialisation its scan is given from
+//! being answered for two different readings of the row.
 //!
 //! [`ArtifactKind::Other`] is the honest default for anything no handler
-//! claims. It does **not** mean "scan it generically": there is no
-//! generic materialisation that makes an unknown blob analysable, so a
-//! scanner that receives it reports that it had nothing to analyse
-//! rather than an empty — and therefore clean-looking — finding list.
+//! claims, and the shape of every row a handler does not classify. No
+//! compiled-in format gives it a layout or a role but *neither*, so a
+//! scanner handed such a row reports that it had nothing to analyse rather
+//! than an empty — and therefore clean-looking — finding list. The answer
+//! is still the format's: a format that distinguishes none of its rows
+//! answers for this shape, so it never has to add a variant here to
+//! declare how its bytes are laid out.
 
 use std::fmt;
 
-/// The shape of an artifact's payload, as its format handler
-/// understands it.
+/// The shape of a stored row, as its format handler classifies it.
 ///
-/// Deliberately coarse: one variant per *materialisation* a scanner
-/// adapter has to perform, not one per media type. Two media types that
-/// end up as the same file-with-this-extension or the same extracted
-/// tree share a variant.
-///
-/// A kind is the row's **shape** and nothing more. Which part a row of
-/// that shape plays in a composition is not this type's to say: it is the
-/// answer of the row's own format's composite capability
-/// ([`CompositionRole::of`](crate::types::CompositionRole::of)), and a
-/// format without that capability gives every one of its shapes the role
-/// *neither*.
+/// Deliberately coarse: one variant per shape a format distinguishes when
+/// it is asked how the row's bytes are materialised or what part the row
+/// plays in a composition — not one per media type. What each answer *is*
+/// lives with the format that produces the shape, beside its handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
-    /// A Java archive — `.jar`, `.war`, `.ear` or `.par`. Analysed as a
-    /// single file; the analyzer opens the archive itself and reads the
-    /// embedded `META-INF/maven/**/pom.properties` coordinates, so the
-    /// only thing that matters is that the file keeps its extension.
+    /// A Maven Java archive — `.jar`, `.war`, `.ear` or `.par`.
     MavenJar,
-    /// A Maven POM — an XML dependency declaration, analysed under the
-    /// name `pom.xml`.
+    /// A Maven POM — the project's XML dependency declaration.
     MavenPom,
     /// An npm package tarball (gzip-tar, `package/` prefixed).
     NpmTarball,
@@ -69,24 +60,20 @@ pub enum ArtifactKind {
     /// is projected at the same path prefix and stored with
     /// `application/octet-stream` regardless of the role the manifest
     /// that names it assigns it, so no handler can tell a layer from a
-    /// config without opening the bytes.
-    ///
-    /// The container is therefore one of two inputs to the
-    /// materialisation and not the whole of it. A tar (plain or gzip) can
-    /// be extracted as a root filesystem, but *whether it should be* is
-    /// the manifests' statement rather than the bytes' shape: an OCI
-    /// artifact's payload layer is a gzip tar too and is not a filesystem
-    /// anything runs, so a package finding read out of one is a statement
-    /// about nothing (ADR 0064 D6). The declared role travels beside this
-    /// kind on
-    /// [`ScanTarget::layer_role`](crate::ports::scanner::ScanTarget::layer_role);
-    /// anything that is not a tar carries no package surface either way.
+    /// config without opening the bytes. Its format therefore cannot name
+    /// the container and declares the payload opaque: the consumer
+    /// recognises the container from the bytes, and whether a tar should
+    /// be read as a root filesystem at all is the manifests' statement
+    /// rather than the bytes' shape — an OCI artifact's payload layer is a
+    /// gzip tar too and is not a filesystem anything runs (ADR 0064 D6).
+    /// That statement travels beside this shape on
+    /// [`ScanTarget::layer_role`](crate::ports::scanner::ScanTarget::layer_role).
     OciBlob,
     /// An OCI manifest or index — a JSON descriptor that names blobs by
     /// digest and carries no package content of its own.
     OciManifest,
-    /// No handler claims these bytes. There is no materialisation that
-    /// makes them analysable.
+    /// No handler claims these bytes, or the handler that does gives them
+    /// no finer shape. No compiled-in format gives this shape a layout.
     Other,
 }
 
@@ -123,7 +110,7 @@ mod tests {
     use super::*;
 
     /// Every variant has a distinct identifier — a collision would make
-    /// two different materialisations indistinguishable in a log line.
+    /// two different shapes indistinguishable in a log line.
     #[test]
     fn as_str_is_unique_per_variant() {
         let all = [

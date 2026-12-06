@@ -78,12 +78,14 @@ impl StoragePort for NoStorage {
 
 /// The real adapters, constructed the way the worker constructs them
 /// minus the operator-tunable knobs — no health check, no binary, no
-/// storage round-trip.
+/// storage round-trip. Trivy is handed the same compiled-in handlers the
+/// worker hands it, because its coverage is read off their declarations.
 fn adapters() -> Vec<Arc<dyn ScannerPort>> {
     vec![
         Arc::new(TrivyAdapter::new(
             TrivyConfig::default(),
             Arc::new(NoStorage),
+            compiled_in_format_handlers().values().map(AsRef::as_ref),
         )),
         Arc::new(OsvScannerAdapter::new(OsvScannerConfig::default())),
     ]

@@ -7,13 +7,14 @@ use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     read_fetched_document, require_https_metadata_url, ChecksumSource, DependencySpec, DownloadLeg,
     DownloadMetadataRequest, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
-    MetadataHost, MetadataUrlSubject, PayloadSbom, PayloadSbomExtraction, SbomResolution,
-    UrlSchemeRule, VersionDiscovery, VersionOrdering,
+    MetadataHost, MetadataUrlSubject, PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction,
+    SbomResolution, UrlSchemeRule, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
+    PayloadAccess, PayloadLayout, PayloadShape, Placement, Sbom, SbomComponent,
 };
 
 use crate::range_resolvers::resolve_pep440_range_max;
@@ -787,6 +788,13 @@ impl FormatHandler for PyPiFormatHandler {
         Some(self)
     }
 
+    /// `Some(self)` — a wheel and a gzip sdist each have a layout a
+    /// content scanner reads; see the [`PayloadMaterialisation`] impl
+    /// below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+
     /// Parse a download path like `simple/{project}/{filename}` into coordinates.
     ///
     /// Version is not extracted from the filename — it comes from upload
@@ -1087,6 +1095,61 @@ impl FormatHandler for PyPiFormatHandler {
 // ---------------------------------------------------------------------------
 // PayloadSbom — the dependency declaration is in the artifact
 // ---------------------------------------------------------------------------
+
+/// How a PyPI row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for PyPiFormatHandler {
+    /// Both distributions unpack as they are named, at the root:
+    ///
+    /// - **A wheel** is a ZIP whose `*.dist-info/METADATA` is exactly what
+    ///   an installer copies into `site-packages` — **installed** package
+    ///   metadata, which an analyzer reads where installed packages are
+    ///   read. Its evidence is [`EvidenceClass::Installed`].
+    /// - **A gzip sdist** is a tar whose `PKG-INFO` and, where the build
+    ///   left one, `*.egg-info/` are read the same way, so its evidence is
+    ///   [`EvidenceClass::Installed`] too. That is today's claim, and it
+    ///   is measured incomplete: an sdist is a *source* distribution, and
+    ///   the pre-build declarations a modern one carries are not read
+    ///   under it at all — a package whose post-build metadata reads
+    ///   empty can still have findings there. Whether the set grows to
+    ///   include [`EvidenceClass::Declaration`] is a separate change from
+    ///   this declaration, because it is one that changes verdicts.
+    ///
+    /// The long-tail sdist containers (`.zip`, `.tar.bz2`, `.egg`) are not
+    /// given these shapes by `scan_kind`, so they have no layout.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(
+        &self,
+        kind: ArtifactKind,
+        _artifact: &hort_domain::entities::artifact::Artifact,
+    ) -> Option<PayloadLayout> {
+        let tree = |container| PayloadShape::Tree {
+            container,
+            placement: Placement::AtRoot,
+        };
+        match kind {
+            ArtifactKind::PyWheel => Some(PayloadLayout::new(
+                tree(ArchiveContainer::Zip),
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::PySdist => Some(PayloadLayout::new(
+                tree(ArchiveContainer::GzipTar),
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
 
 /// PyPI's [`PayloadSbom`] participation: the BOM's components come from
 /// the distribution's **own** dependency declaration — `Requires-Dist`
@@ -7668,6 +7731,67 @@ Long description body.\n" as &[u8];
                 *expected,
                 "{path}"
             );
+        }
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    #[test]
+    fn a_wheel_is_a_zip_tree_read_as_installed_metadata() {
+        let row = crate::test_support::artifact_row_at("simple/p/p-1.0-py3-none-any.whl");
+        assert_eq!(
+            PyPiFormatHandler.layout(ArtifactKind::PyWheel, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::Zip,
+                    placement: Placement::AtRoot,
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(PyPiFormatHandler.payload_materialisation().is_some());
+    }
+
+    /// **A gzip sdist declares `{Installed}` — today's claim, and a
+    /// measured-incomplete one.** An sdist is a source distribution, and the
+    /// pre-build declarations a modern one carries are not read under this
+    /// claim. Growing the set to include `Declaration` is the change that
+    /// owns that gap — a one-line data change at this declaration, made in
+    /// its own unit because it changes verdicts. When it lands, this test is
+    /// the one that should change with it.
+    #[test]
+    fn a_gzip_sdist_declares_only_installed_evidence_which_is_todays_incomplete_claim() {
+        let row = crate::test_support::artifact_row_at("simple/p/p-1.0.tar.gz");
+        let layout = PyPiFormatHandler
+            .layout(ArtifactKind::PySdist, &row)
+            .expect("a gzip sdist has a layout");
+        assert_eq!(
+            layout.shape(),
+            &PayloadShape::Tree {
+                container: ArchiveContainer::GzipTar,
+                placement: Placement::AtRoot,
+            }
+        );
+        assert_eq!(
+            layout.evidence(),
+            EvidenceClasses::only(EvidenceClass::Installed)
+        );
+        assert!(!layout.evidence().contains(EvidenceClass::Declaration));
+    }
+
+    #[test]
+    fn no_other_shape_has_a_pypi_layout() {
+        let row = crate::test_support::artifact_row_at("simple/legacy/legacy-1.0.zip");
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(PyPiFormatHandler.layout(kind, &row), None, "{kind}");
         }
     }
 }

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use hort_adapters_scanner_trivy::{TrivyAdapter, TrivyConfig};
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
+use hort_domain::ports::format_handler::payload_layout_of;
 use hort_domain::ports::scanner::{LayerRole, ScanTarget, ScanUnit, ScannerPort};
 use hort_domain::ports::storage::{PutResult, StoragePort};
 use hort_domain::ports::BoxFuture;
@@ -102,14 +103,27 @@ async fn trivy_scan_timeout_kills_hung_child_within_configured_window() {
         timeout: Duration::from_millis(100),
         ..TrivyConfig::default()
     };
-    let adapter = TrivyAdapter::new(cfg, Arc::new(TinyStorage));
+    let handlers = hort_formats::compiled_in_format_handlers();
+    let adapter = TrivyAdapter::new(
+        cfg,
+        Arc::new(TinyStorage),
+        handlers.values().map(AsRef::as_ref),
+    );
     let hash = placeholder_hash();
     let coords = jar_coords();
+    // The layout the Maven handler declares for this row, as the scan run
+    // resolves it.
+    let layout = payload_layout_of(
+        handlers["maven"].as_ref(),
+        ArtifactKind::MavenJar,
+        &hort_formats::test_support::artifact_row_at(&coords.path),
+    );
     let target = ScanTarget {
         unit: ScanUnit::Blob(&hash),
         format: "maven",
         coords: &coords,
         kind: ArtifactKind::MavenJar,
+        layout: layout.as_ref(),
         // A Java archive is nobody's image layer; the role asks nothing.
         layer_role: LayerRole::Unknown,
     };

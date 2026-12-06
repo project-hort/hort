@@ -43,12 +43,14 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
     ChecksumCandidate, ChecksumSource, DependencySpec, DownloadLeg, DownloadMetadataRequest,
-    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, GroupMembership, PayloadSbom,
-    PayloadSbomExtraction, SbomResolution, VersionDiscovery, VersionOrdering,
+    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, GroupMembership,
+    PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction, SbomResolution, VersionDiscovery,
+    VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses, PathSegment,
+    PayloadAccess, PayloadLayout, PayloadShape, Sbom, SbomComponent,
 };
 
 use crate::publish_identity::IdentityCheck;
@@ -706,6 +708,91 @@ impl FormatHandler for MavenFormatHandler {
     fn payload_sbom(&self) -> Option<&dyn PayloadSbom> {
         Some(self)
     }
+
+    /// `Some(self)` — a Java archive and a POM each have a layout a
+    /// content scanner reads; see the [`PayloadMaterialisation`] impl
+    /// below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+}
+
+/// The name a Java archive is put on disk under when nothing better is
+/// available. Any name in [`JAVA_ARCHIVE_EXTENSIONS`] would do — what
+/// matters is that the suffix is one the Java-archive analyzer claims.
+const FALLBACK_JAVA_ARCHIVE_LEAF: PathSegment = PathSegment::literal("artifact.jar");
+
+/// How a Maven row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for MavenFormatHandler {
+    /// - **A Java archive** is one file, kept whole under a name with its
+    ///   own suffix ([`java_archive_leaf`]): an analyzer selects it by that
+    ///   suffix and opens the archive itself. It is a **built** artifact,
+    ///   read for what it carries — the classes and embedded
+    ///   `pom.properties` coordinates of the code that is installed — so
+    ///   its evidence is [`EvidenceClass::Installed`].
+    /// - **A POM** is one file, placed as `pom.xml`, the name a Maven
+    ///   project's declaration goes under and the only name an analyzer
+    ///   reads one by. It is the **declaration** of what a build will
+    ///   resolve, not of anything installed, so its evidence is
+    ///   [`EvidenceClass::Declaration`].
+    /// - **Anything else** a Maven repository stores — checksum and
+    ///   signature sidecars, `maven-metadata.xml`, `.module` descriptors,
+    ///   packagings outside the Java-archive set — has no layout: no
+    ///   analyzer reads a surface out of it.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(
+        &self,
+        kind: ArtifactKind,
+        artifact: &hort_domain::entities::artifact::Artifact,
+    ) -> Option<PayloadLayout> {
+        match kind {
+            ArtifactKind::MavenJar => Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: java_archive_leaf(artifact),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::MavenPom => Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("pom.xml"),
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration),
+            )),
+            ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
+
+/// The file name a Java archive row is put on disk under.
+///
+/// The row's own basename when it is a contained name with a Java-archive
+/// suffix — which keeps `.war` / `.ear` / `.par` as they are — else one
+/// reconstructed from the coordinates (`<artifactId>-<version>.jar`, the
+/// group dropped because its dots would read as extensions), else
+/// [`FALLBACK_JAVA_ARCHIVE_LEAF`]. Every step goes through
+/// [`PathSegment::new`], so repository data can never put a separator or
+/// a relative-path token into the name.
+fn java_archive_leaf(artifact: &hort_domain::entities::artifact::Artifact) -> PathSegment {
+    let basename = artifact.path.rsplit('/').next().unwrap_or(&artifact.path);
+    if is_java_archive_filename(basename) {
+        if let Some(leaf) = PathSegment::new(basename) {
+            return leaf;
+        }
+    }
+    let artifact_id = artifact.name.rsplit(':').next().unwrap_or(&artifact.name);
+    let version = artifact.version.as_deref().unwrap_or("unknown");
+    PathSegment::new(&format!("{artifact_id}-{version}.jar")).unwrap_or(FALLBACK_JAVA_ARCHIVE_LEAF)
 }
 
 impl VersionDiscovery for MavenFormatHandler {
@@ -3166,5 +3253,112 @@ mod tests {
             )),
             ArtifactKind::Other
         );
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    /// A Maven row named `name` at `path`, at `version`.
+    fn maven_row(
+        name: &str,
+        version: Option<&str>,
+        path: &str,
+    ) -> hort_domain::entities::artifact::Artifact {
+        let mut row = crate::test_support::artifact_row_at(path);
+        row.name = name.to_string();
+        row.name_as_published = name.to_string();
+        row.version = version.map(str::to_string);
+        row
+    }
+
+    fn leaf(name: &str, version: Option<&str>, path: &str) -> String {
+        java_archive_leaf(&maven_row(name, version, path))
+            .as_str()
+            .to_string()
+    }
+
+    #[test]
+    fn a_java_archive_keeps_its_own_name_and_suffix() {
+        for (path, expected) in [
+            (
+                "org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar",
+                "log4j-core-2.14.1.jar",
+            ),
+            ("com/example/app/1.0/app-1.0.war", "app-1.0.war"),
+            ("com/example/app/1.0/app-1.0.EAR", "app-1.0.EAR"),
+        ] {
+            assert_eq!(leaf("com.example:app", Some("1.0"), path), expected);
+        }
+    }
+
+    #[test]
+    fn a_java_archive_name_is_reconstructed_from_coordinates_when_the_path_is_unusable() {
+        // A path whose last segment is not a Java archive name at all.
+        assert_eq!(
+            leaf(
+                "org.apache.logging.log4j:log4j-core",
+                Some("2.14.1"),
+                "org/apache/logging/log4j/log4j-core/2.14.1/"
+            ),
+            "log4j-core-2.14.1.jar"
+        );
+        // A Java-archive suffix on a name that is not a contained one.
+        assert_eq!(leaf("g:a", Some("1.0"), "g/a/1.0/a\\1.0.jar"), "a-1.0.jar");
+        // A relative-path token as the last segment.
+        assert_eq!(leaf("g:a", Some("1.0"), "g/a/1.0/.."), "a-1.0.jar");
+        // No version recorded.
+        assert_eq!(leaf("g:a", None, ""), "a-unknown.jar");
+    }
+
+    /// The reconstructed name must never smuggle a path separator out of
+    /// repository data.
+    #[test]
+    fn a_java_archive_name_falls_back_when_the_coordinates_are_not_contained() {
+        assert_eq!(
+            leaf("g:../../evil", Some("1.0"), "no-extension"),
+            FALLBACK_JAVA_ARCHIVE_LEAF.as_str()
+        );
+    }
+
+    #[test]
+    fn a_java_archive_and_a_pom_are_each_one_file_read_for_their_own_class() {
+        let jar = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
+        assert_eq!(
+            MavenFormatHandler.layout(ArtifactKind::MavenJar, &jar),
+            Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("a-1.0.jar")
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        let pom = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom");
+        assert_eq!(
+            MavenFormatHandler.layout(ArtifactKind::MavenPom, &pom),
+            Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("pom.xml")
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration)
+            ))
+        );
+        assert!(MavenFormatHandler.payload_materialisation().is_some());
+    }
+
+    /// No shape but the two Maven produces is given a layout here — a
+    /// sidecar included, and every other format's shape.
+    #[test]
+    fn no_other_shape_has_a_maven_layout() {
+        let row = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar.sha1");
+        for kind in [
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(MavenFormatHandler.layout(kind, &row), None, "{kind}");
+        }
     }
 }

@@ -424,12 +424,6 @@ const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
          Split owner: the format declares its ecosystem, OSV owns which ecosystems it matches.",
     ),
     (
-        "crates/hort-adapters-scanner-trivy/src/workspace.rs",
-        "const FORMAT_KINDS",
-        "Which artifact kinds Trivy can materialise per format: the adapter's half of the \
-         scanner reach whose core half is `hort-app/src/scanning.rs`.",
-    ),
-    (
         "crates/hort-http-core/src/middleware/auth.rs",
         "fn is_oci_path",
         "OCI's inbound auth posture, spelled as a path prefix a second time beside the \
@@ -539,21 +533,6 @@ const INVENTORY: &[Decision] = &[
             OSV_FORMATS: lit:{cargo maven npm pypi}
             TRIVY_FORMATS: lit:{cargo maven npm oci pypi}
             scan_backend_applies_to: const:{OSV_FORMATS TRIVY_FORMATS} lit:{osv trivy}
-        "#,
-    },
-    Decision {
-        id: "scan-kind",
-        fact: "Which artifact kind the scanner is told a stored artifact is.",
-        owner: "The format handler, through `FormatHandler::scan_kind`.",
-        disposition: Remedy(
-            "Scan materialisation becomes a port the format implements, so the \
-                             scanner stops matching on a closed domain enum of kinds.",
-        ),
-        sites: r#"
-        hort-app/src/use_cases/scan_kind_resolution.rs
-            scan_kind_of: ArtifactKind::Other
-        hort-domain/src/ports/format_handler.rs
-            FormatHandler::scan_kind: ArtifactKind::Other
         "#,
     },
     Decision {
@@ -1137,6 +1116,22 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
+        id: "scan-kind",
+        fact: "Which shape a stored row has when no handler classifies it.",
+        owner: "The format handler, through `FormatHandler::scan_kind`.",
+        disposition: NotAGate(
+            "The default shape, which names no format: a format's own capabilities \
+                               answer for it like any other shape (its layout through \
+                               `PayloadMaterialisation`), and no scanner matches on a shape.",
+        ),
+        sites: r#"
+        hort-app/src/use_cases/scan_kind_resolution.rs
+            scan_shape_of: ArtifactKind::Other
+        hort-domain/src/ports/format_handler.rs
+            FormatHandler::scan_kind: ArtifactKind::Other
+        "#,
+    },
+    Decision {
         id: "format-contract",
         fact: "A member of the format contract.",
         owner: "Each format handler, through its own implementation.",
@@ -1154,10 +1149,12 @@ const INVENTORY: &[Decision] = &[
                 member:format_key member:is_provenance_constituent
                 member:metadata_expected_max_bytes member:metadata_strategy member:normalize_name
                 member:parse_download_path member:parse_upstream_checksum
-                member:payload_contains_components member:payload_sbom
-                member:protocol_native_integrity member:resolve_mutable_version member:scan_kind
+                member:payload_contains_components member:payload_materialisation
+                member:payload_sbom member:protocol_native_integrity
+                member:resolve_mutable_version member:scan_kind
                 member:upstream_checksum_metadata_path member:upstream_index_projection_key
                 member:version_discovery
+            PayloadMaterialisation: member:layout
             PayloadSbom: member:extract_sbom_from_payload
             VersionDiscovery: member:download_legs member:download_metadata_requests
                 member:extract_dependency_specs member:extract_upstream_versions
@@ -2206,7 +2203,7 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         (
             Axis::Variant,
             "hort-app/src/use_cases/scan_kind_resolution.rs",
-            "scan_kind_of",
+            "scan_shape_of",
             "ArtifactKind::Other",
         ),
         (

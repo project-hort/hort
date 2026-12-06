@@ -1,6 +1,8 @@
 use crate::error::DomainResult;
 use crate::oci::{ImageLayout, ImageLayoutLayer};
-use crate::types::{ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, Sbom};
+use crate::types::{
+    ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, PayloadLayout, Sbom,
+};
 
 use super::BoxFuture;
 
@@ -263,8 +265,8 @@ impl std::fmt::Display for LayerRole {
 /// analyzers from file names, extensions and directory layout, so an
 /// adapter has to materialise the CAS bytes under a name — or as a tree —
 /// its analyzers recognise. The bare content hash cannot answer "under
-/// what name?", which is why this struct carries the format identity and
-/// the [`ArtifactKind`] alongside it.
+/// what name?", which is why this struct carries the format's own answer
+/// to it, the [`PayloadLayout`], alongside the format identity.
 ///
 /// A backend that adjudicates something other than the payload (the OSV
 /// adapter scans the supplied SBOM) reads only the fields it needs and
@@ -281,19 +283,32 @@ pub struct ScanTarget<'a> {
     /// diagnostics and for the format × backend attribution an operator
     /// needs when a pairing turns out to analyse nothing.
     pub format: &'a str,
-    /// The artifact's coordinates. The adapter derives a natural file
-    /// name from these when the kind is materialised as a single file
-    /// (a `.jar` has to keep its extension, and `log4j-core-2.14.1.jar`
-    /// is more use in a report than a bare digest).
+    /// The artifact's coordinates — what the row is called. No backend in
+    /// this workspace reads them: the names a materialisation writes are
+    /// [`Self::layout`]'s, already derived from them by the format that
+    /// owns the naming rule.
     pub coords: &'a ArtifactCoords,
-    /// What the bytes are, per the format handler
-    /// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)).
+    /// The shape the format handler gave the row
+    /// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)),
+    /// **for attribution only**: it is what an operator reads on a log
+    /// line to know which kind of row a backend was handed.
     ///
-    /// The kind of the artifact *row* — for a composed image that is the
-    /// manifest, whose own bytes carry no package surface. The
-    /// materialisation of a composition comes from
-    /// [`ScanUnit::Image`], never from this field.
+    /// It is not a materialisation input. How the bytes are put on disk
+    /// is [`Self::layout`], which the format declares for this shape; an
+    /// adapter that chose a layout from the kind would be holding a second
+    /// copy of every format's declaration, which is the copy this field
+    /// stopped being.
     pub kind: ArtifactKind,
+    /// How the row's bytes are materialised, as its own format declares it
+    /// ([`payload_layout_of`](crate::ports::format_handler::payload_layout_of))
+    /// — `None` when nothing about them is a scanner's to read: a
+    /// descriptor document, a row no format classifies, a format that
+    /// declares no materialisation.
+    ///
+    /// The layout of the artifact *row* — for a composed image that is the
+    /// manifest, which has none. The materialisation of a composition
+    /// comes from [`ScanUnit::Image`], never from this field.
+    pub layout: Option<&'a PayloadLayout>,
     /// What hort's own manifests declare about this row's place in a
     /// composed image (ADR 0064 D6) — see [`LayerRole`].
     ///
@@ -760,10 +775,10 @@ pub trait ScannerPort: Send + Sync {
     /// `"osv"`). Must match the registry name registered at startup.
     fn name(&self) -> &str;
 
-    /// Whether this backend can produce a verdict for at least one
-    /// artifact kind of the given repository format (`trivy` → every
-    /// format whose kinds it can materialise; `osv` → every format whose
-    /// handler exposes an SBOM). The orchestrator does not invoke a
+    /// Whether this backend can produce a verdict for at least one row of
+    /// the given repository format (`trivy` → every format whose handler
+    /// declares a payload layout, which it materialises; `osv` → every
+    /// format whose handler exposes an SBOM). The orchestrator does not invoke a
     /// backend on a format it does not apply to, because such an
     /// invocation can only ever return the absence of a verdict — an
     /// inert pairing that would look like coverage in a policy while
@@ -907,23 +922,34 @@ mod tests {
     /// The target is `Copy` so an adapter can pass it by value into a
     /// helper without the orchestrator having to clone coords.
     #[test]
-    fn scan_target_carries_identity_and_kind_and_is_copy() {
+    fn scan_target_carries_identity_kind_and_layout_and_is_copy() {
+        use crate::types::{EvidenceClass, EvidenceClasses, PathSegment, PayloadShape};
+
         let h = hash();
         let c = coords();
+        let layout = PayloadLayout::new(
+            PayloadShape::SingleFile {
+                leaf: PathSegment::literal("log4j-core-2.14.1.jar"),
+            },
+            EvidenceClasses::only(EvidenceClass::Installed),
+        );
         let target = ScanTarget {
             unit: ScanUnit::Blob(&h),
             format: "maven",
             coords: &c,
             kind: ArtifactKind::MavenJar,
+            layout: Some(&layout),
             layer_role: LayerRole::Unknown,
         };
         let copied = target;
         assert_eq!(copied.format, "maven");
         assert_eq!(copied.kind, ArtifactKind::MavenJar);
+        assert_eq!(copied.layout, Some(&layout));
         assert_eq!(copied.subject_hash(), &h);
         assert!(copied.coords.path.ends_with(".jar"));
         // Both bindings remain usable — that is what `Copy` buys.
         assert_eq!(target.kind, copied.kind);
+        assert_eq!(target.layout, copied.layout);
     }
 
     /// The layer digests and media types the strict parse resolved, in

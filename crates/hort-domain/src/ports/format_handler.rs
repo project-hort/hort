@@ -1,9 +1,10 @@
 use bytes::Bytes;
 
+use crate::entities::artifact::Artifact;
 use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
 use crate::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
-use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, Sbom};
+use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, PayloadLayout, Sbom};
 
 /// How a format handler wants ingest to persist its payload metadata.
 ///
@@ -1017,6 +1018,82 @@ pub trait CompositeFormat: Send + Sync {
     fn is_constituent_kind(&self, kind: ArtifactKind) -> bool;
 }
 
+/// Declaring how this format's stored bytes are put on disk for a content
+/// scanner — the **payload materialisation** capability.
+///
+/// A scanner that reads a payload selects its analyzers by file name and
+/// directory layout, so the bytes have to land under a name, or as a tree,
+/// that the ecosystem's tooling recognises: a Java archive keeps its
+/// extension, a POM is the project file `pom.xml`, an npm package is
+/// planted where an installed package lives. That knowledge is the
+/// format's, and a format states it here as a [`PayloadLayout`] — a shape
+/// and the classes of evidence the bytes are read for (see
+/// [`crate::types::payload_layout`]).
+///
+/// # Declarative, never executing
+///
+/// The answer is a value. Nothing here reads the payload, opens an
+/// archive or names a location on disk: the scanner adapter owns all
+/// three — the bounded extraction route, the workspace root every
+/// relative path is joined onto, and the refusal when something does not
+/// fit. A format that executed its own plan would put filesystem writes in
+/// the crate that parses untrusted bytes and open a second extraction path
+/// beside the bounded one; one that named a destination would hand a
+/// traversal surface to repository data.
+///
+/// # Keyed by the row's shape
+///
+/// The input is the [`ArtifactKind`] this format's own
+/// [`FormatHandler::scan_kind`] gave the row, plus the row for the values a
+/// layout carries (a file name, a package directory). The shape is the
+/// one key the format's capabilities answer by — the composition role
+/// ([`CompositeFormat`]) is read off the same value — so a row's layout and
+/// its role cannot be answered for two different shapes.
+///
+/// # What a declaration claims
+///
+/// A format that implements this claims that at least one of its shapes
+/// has a layout a payload-reading backend can execute, and that claim is
+/// what puts the format in such a backend's coverage. It stands on
+/// evidence, not on the declaration: a test that materialises a
+/// known-vulnerable fixture of the format **through this implementation**
+/// and gets a finding back. For a backend in this workspace that test lives
+/// with the backend's adapter — Trivy's in
+/// `hort-adapters-scanner-trivy/tests/materialisation_evidence.rs`, which
+/// takes each layout from the registered handler rather than writing it
+/// down a second time — and a contributed format adds its case there.
+pub trait PayloadMaterialisation: Send + Sync {
+    /// How a row of shape `kind` is materialised, with `artifact` supplying
+    /// the values the layout names; `None` when that shape carries nothing
+    /// a scanner reads (a descriptor document, a sidecar, a row the format
+    /// does not classify).
+    ///
+    /// `kind` is the answer this format's own
+    /// [`FormatHandler::scan_kind`] gave `artifact`. A shape this format
+    /// never gives a row has no layout here.
+    fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout>;
+}
+
+/// The layout `artifact`'s bytes are materialised as, per `handler` — the
+/// single place a row's layout is resolved.
+///
+/// `kind` is what `handler`'s own [`FormatHandler::scan_kind`] said about
+/// the row. `None` both when the format declares no
+/// [`PayloadMaterialisation`] and when it declares one that gives this
+/// shape no layout: either way nothing about these bytes is a scanner's
+/// to read, and a consumer handed `None` reports that rather than an empty
+/// finding list.
+#[must_use]
+pub fn payload_layout_of(
+    handler: &dyn FormatHandler,
+    kind: ArtifactKind,
+    artifact: &Artifact,
+) -> Option<PayloadLayout> {
+    handler
+        .payload_materialisation()
+        .and_then(|materialisation| materialisation.layout(kind, artifact))
+}
+
 /// The repository format whose protocol `handler` speaks: its own
 /// [`FormatHandler::format_key`], as a [`RepositoryFormat`].
 ///
@@ -1305,7 +1382,7 @@ pub trait FormatHandler: Send + Sync {
     ///
     /// A `true` answer grants **no release authority whatsoever** — it
     /// only suppresses a terminal self-rejection.
-    fn is_provenance_constituent(&self, artifact: &crate::entities::artifact::Artifact) -> bool {
+    fn is_provenance_constituent(&self, artifact: &Artifact) -> bool {
         let _ = artifact;
         false
     }
@@ -1443,16 +1520,17 @@ pub trait FormatHandler: Send + Sync {
         None
     }
 
-    /// What this artifact's stored bytes **are**, so a content scanner
-    /// can materialise them the way its analyzers expect.
+    /// What **shape** this artifact's stored row has — the key this
+    /// format's capabilities answer by.
     ///
-    /// A scanner like Trivy selects analyzers by file name, extension and
-    /// directory layout and does not open archives in filesystem mode, so
-    /// an adapter handed only a content hash has no way to write the
-    /// bytes down under a name any analyzer will look at. The knowledge
-    /// of what the bytes are belongs to the format, so it is answered
-    /// here and travels to the adapter on
-    /// [`ScanTarget`](crate::ports::scanner::ScanTarget).
+    /// Two of them read it: the composition role
+    /// ([`CompositeFormat`], through
+    /// [`CompositionRole::of`](crate::types::CompositionRole::of)) and the
+    /// payload layout ([`PayloadMaterialisation`], through
+    /// [`payload_layout_of`]). The shape names neither answer itself; it is
+    /// the one value both are taken for, so a row's role and the
+    /// materialisation its scan is given cannot be answered for two
+    /// different readings of the row.
     ///
     /// Answer from what the handler already knows about its own layout —
     /// a Maven path's extension, an OCI row's path prefix, the one
@@ -1462,10 +1540,11 @@ pub trait FormatHandler: Send + Sync {
     ///
     /// Default [`ArtifactKind::Other`] — the honest answer for a format
     /// whose payload is opaque. It does **not** mean "scan it
-    /// generically": there is no generic materialisation, so a scanner
-    /// handed `Other` reports that it had nothing to analyse rather than
-    /// an empty (clean-looking) finding list.
-    fn scan_kind(&self, artifact: &crate::entities::artifact::Artifact) -> ArtifactKind {
+    /// generically": `Other` has a layout only where the format declares
+    /// one for it — no compiled-in format does — so a scanner handed such a
+    /// row is handed none and reports that it had nothing to analyse
+    /// rather than an empty (clean-looking) finding list.
+    fn scan_kind(&self, artifact: &Artifact) -> ArtifactKind {
         let _ = artifact;
         ArtifactKind::Other
     }
@@ -1494,6 +1573,24 @@ pub trait FormatHandler: Send + Sync {
     /// participating set against an exhaustive `RepositoryFormat` match, so
     /// "only OCI today" is measured rather than remembered.
     fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        None
+    }
+
+    /// `Some` iff this format declares the [`PayloadMaterialisation`]
+    /// capability — how its rows' bytes are put on disk for a scanner that
+    /// reads the payload. Default `None`.
+    ///
+    /// The accessor shape of [`version_discovery`](Self::version_discovery),
+    /// for the reason recorded there: the declaration and the
+    /// implementation are one fact, so `None` cannot claim a
+    /// materialisation the format does not have. `None` is the honest
+    /// answer for a format whose bytes no scanner can be shown: none of
+    /// its rows has a layout ([`payload_layout_of`]), and a payload-reading
+    /// backend has nothing of it to analyse.
+    ///
+    /// cargo, maven, npm, oci and pypi return `Some(self)`, each with its
+    /// implementation beside its handler.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
         None
     }
 
@@ -2135,7 +2232,7 @@ mod tests {
     /// Build an artifact row good enough to classify. Only `path` and
     /// `content_type` carry any signal for `scan_kind`; the rest exists
     /// to satisfy the struct.
-    fn scan_kind_artifact(path: &str) -> crate::entities::artifact::Artifact {
+    fn scan_kind_artifact(path: &str) -> Artifact {
         use crate::entities::artifact::{Artifact, QuarantineStatus};
         Artifact {
             id: uuid::Uuid::nil(),
@@ -2162,6 +2259,79 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    /// A format that declares no materialisation gives no row a layout,
+    /// whatever shape the row has: a scanner that reads the payload has
+    /// nothing of this format to read, and is told so rather than handed a
+    /// guess.
+    #[test]
+    fn a_format_without_the_capability_gives_no_row_a_layout() {
+        assert!(DefaultsOnlyHandler.payload_materialisation().is_none());
+        let row = scan_kind_artifact("whatever/1.0.0/thing.jar");
+        for kind in crate::types::composition_role::doubles::every_kind() {
+            assert_eq!(
+                payload_layout_of(&DefaultsOnlyHandler, kind, &row),
+                None,
+                "{kind}"
+            );
+        }
+    }
+
+    /// A format with the capability is asked for the shape its own
+    /// classification gave the row, and its answer — a layout, or none for
+    /// a shape that carries nothing to read — is what the resolver returns.
+    #[test]
+    fn the_layout_resolver_returns_the_formats_answer_for_the_rows_shape() {
+        use crate::types::{EvidenceClass, EvidenceClasses, PathSegment, PayloadShape};
+
+        struct NamesItsLeaf;
+        impl FormatHandler for NamesItsLeaf {
+            fn format_key(&self) -> &str {
+                "names-its-leaf"
+            }
+            fn parse_download_path(&self, path: &str) -> DomainResult<ArtifactCoords> {
+                DefaultsOnlyHandler.parse_download_path(path)
+            }
+            fn normalize_name(&self, name: &str) -> String {
+                name.to_owned()
+            }
+            fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+                Some(self)
+            }
+        }
+        impl PayloadMaterialisation for NamesItsLeaf {
+            fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout> {
+                (kind == ArtifactKind::MavenPom).then(|| {
+                    PayloadLayout::new(
+                        PayloadShape::SingleFile {
+                            leaf: PathSegment::new(&artifact.name).expect("a contained name"),
+                        },
+                        EvidenceClasses::only(EvidenceClass::Declaration),
+                    )
+                })
+            }
+        }
+
+        assert_eq!(NamesItsLeaf.format_key(), "names-its-leaf");
+        assert_eq!(NamesItsLeaf.normalize_name("n"), "n");
+        assert!(NamesItsLeaf.parse_download_path("p").is_ok());
+
+        let row = scan_kind_artifact("a/1.0.0/a-1.0.0.pom");
+        let layout =
+            payload_layout_of(&NamesItsLeaf, ArtifactKind::MavenPom, &row).expect("a layout");
+        assert_eq!(
+            layout.shape(),
+            &PayloadShape::SingleFile {
+                leaf: PathSegment::literal("x")
+            },
+            "the leaf comes from the row the format was handed"
+        );
+        assert_eq!(
+            payload_layout_of(&NamesItsLeaf, ArtifactKind::Other, &row),
+            None,
+            "a shape the format gives no layout has none"
+        );
     }
 
     /// A handler that does not classify its payload inherits `Other` —
@@ -2256,7 +2426,7 @@ mod tests {
     /// enforce, for every format at once.
     #[test]
     fn default_is_provenance_constituent_is_false() {
-        let artifact = crate::entities::artifact::Artifact {
+        let artifact = Artifact {
             id: uuid::Uuid::nil(),
             repository_id: uuid::Uuid::nil(),
             name: "pkg".into(),

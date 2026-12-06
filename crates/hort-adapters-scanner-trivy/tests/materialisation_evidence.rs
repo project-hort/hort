@@ -1,5 +1,14 @@
 //! Evidence tests — a **real** `trivy` binary, one case per artifact
-//! kind, proving the materialisation actually reaches the analyzers.
+//! kind, proving the materialisation each format declares actually reaches
+//! the analyzers.
+//!
+//! **This is where a format's evidence obligation lives.** A format's
+//! `PayloadMaterialisation` declaration says how its bytes are laid out
+//! and what they are read for; whether an analyzer then claims them is a
+//! fact about the scanner, which only running it establishes. Every
+//! compiled-in format has its cases here, and a contributed format adds
+//! its own — a known-vulnerable fixture, materialised through its handler's
+//! declaration, that yields a finding.
 //!
 //! # Why these exist and why they need a real binary
 //!
@@ -38,8 +47,10 @@
 //!
 //! # What each case pins
 //!
-//! The target column is the adapter's own choice, derived from the kind
-//! — these tests exercise it rather than set it, which is the point: a
+//! The layout column is the format's declaration, read off its registered
+//! handler, and the target column is the adapter's map from the declared
+//! evidence class (`Declaration` → `fs`, `Installed` → `rootfs`) — these
+//! tests exercise both rather than set either, which is the point: a
 //! post-build artifact scanned under `fs` runs no analyzer at all, and
 //! the finding assertions below are what catches that.
 //!
@@ -91,6 +102,7 @@ use std::sync::Arc;
 use hort_adapters_scanner_trivy::{TrivyAdapter, TrivyConfig};
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
+use hort_domain::ports::format_handler::payload_layout_of;
 use hort_domain::ports::scanner::{
     LayerRole, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
 };
@@ -164,7 +176,13 @@ fn coords(
     }
 }
 
-/// Run the real `trivy` against `bytes` materialised as `kind`.
+/// Run the real `trivy` against `bytes` materialised as the registered
+/// handler for `coords.format` declares a row of shape `kind` at `coords`.
+///
+/// The layout is the handler's own declaration — never one written down
+/// here — so each case is evidence for the declaration production
+/// executes, and a contributed format's case is one more call of this
+/// helper with its own handler registered.
 ///
 /// Returns `None` when `TRIVY_BIN` is unset, so each test can self-skip.
 async fn scan_fixture(
@@ -181,19 +199,31 @@ async fn scan_fixture(
         db_dir: std::env::var("TRIVY_CACHE_DIR").ok().map(PathBuf::from),
         ..TrivyConfig::default()
     };
-    let adapter = TrivyAdapter::new(config, Arc::new(FixtureStorage { bytes }));
+    let handlers = hort_formats::compiled_in_format_handlers();
+    let adapter = TrivyAdapter::new(
+        config,
+        Arc::new(FixtureStorage { bytes }),
+        handlers.values().map(AsRef::as_ref),
+    );
+    let format = match coords.format {
+        RepositoryFormat::Maven => "maven",
+        RepositoryFormat::Npm => "npm",
+        RepositoryFormat::Cargo => "cargo",
+        RepositoryFormat::Pypi => "pypi",
+        _ => "oci",
+    };
+    let mut row = hort_formats::test_support::artifact_row_at(&coords.path);
+    row.name.clone_from(&coords.name);
+    row.name_as_published.clone_from(&coords.name_as_published);
+    row.version.clone_from(&coords.version);
+    let layout = payload_layout_of(handlers[format].as_ref(), kind, &row);
     let hash = placeholder_hash();
     let target = ScanTarget {
         unit: ScanUnit::Blob(&hash),
-        format: match coords.format {
-            RepositoryFormat::Maven => "maven",
-            RepositoryFormat::Npm => "npm",
-            RepositoryFormat::Cargo => "cargo",
-            RepositoryFormat::Pypi => "pypi",
-            _ => "oci",
-        },
+        format,
         coords,
         kind,
+        layout: layout.as_ref(),
         // These fixtures prove an analyzer claims each format's
         // materialisation. For the OCI layer that means the layer
         // materialisation, so the role is the one a manifest declaring
