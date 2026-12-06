@@ -80,32 +80,61 @@ impl MetadataStrategy {
 // The https rule for a metadata-supplied download URL
 // ---------------------------------------------------------------------------
 
-/// Which upstream-metadata field a download URL was recovered from — the
-/// context [`require_https_metadata_url`] needs in order to say what it
-/// refused.
+/// What [`require_https_metadata_url`] calls the URL it refused: the
+/// format's own clause, rendered into `upstream {clause}: {url}`.
 ///
-/// A closed set rather than two `&str` parameters: the refusal wording is
-/// part of the contract the wire mapping and the operator-facing logs read,
-/// and a caller that could pass any string could spell it differently at
-/// each site. That divergence is the whole failure this rule exists to end.
+/// # Whose wording this is
+///
+/// The clause names a field of one format's metadata document — npm's
+/// `dist.tarball`, PyPI's `urls[].url` — so it is a statement about that
+/// format, and the format states it (ADR 0069 D2). The domain holds the
+/// **verdict** (the scheme test in [`require_https_metadata_url`]) and the
+/// **shape** of the refusal; it holds no format's noun. A format that
+/// recovers a download URL from its metadata adds one constant of this type
+/// in its own crate and edits nothing here (ADR 0069 D3).
+///
+/// # What keeps the wording from drifting
+///
+/// The refusal wording is what operators search the logs for. It does not
+/// reach the wire: the per-format 502 mappings key off the error *type*
+/// and send a fixed body, so the clause travels in the `Validation`
+/// message, its `Display`, and the `warn!` that carries it. A clause each
+/// call site spelled for itself could read differently at each site, and
+/// two sites of one format disagreeing is exactly the drift a single rule
+/// exists to end. What prevents that is **where the value is defined**,
+/// not this type: each format defines its clause **once**, as a `pub const`
+/// of this type beside its metadata parser (npm's is
+/// `hort_formats::npm::NPM_TARBALL_URL_SUBJECT`), and every call site either
+/// names that constant or forwards the one a [`DownloadLeg`] declares.
+///
+/// The type cannot carry that guarantee by itself, and does not claim to.
+/// A `&'static str` is any literal, written anywhere, and a formatted
+/// string can be leaked into one; Rust has no way to make "constructed only
+/// from the format's constant" a property of a type. So it is held by
+/// `crates/hort-app/tests/https_rule_is_single_sourced.rs`, which pins
+/// every production construction of this type to one `pub const` per
+/// format and every call site to the constant it names, and by review. What
+/// the type does buy is that a clause built per call takes a deliberate
+/// leak rather than a `format!` — it holds no `String` and no
+/// `impl Display` — and that no bare string stands where a subject belongs:
+/// every construction spells `MetadataUrlSubject::new`, which is the token
+/// the guard counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataUrlSubject {
-    /// PyPI's per-version JSON manifest `urls[].url`.
-    PypiFileUrl,
-    /// npm's packument `versions[<version>].dist.tarball`.
-    NpmTarballUrl,
-}
+pub struct MetadataUrlSubject(&'static str);
 
 impl MetadataUrlSubject {
-    /// The refusal clause, rendered into
-    /// `upstream {clause}: {url}`. Each arm reproduces verbatim the
-    /// message its format's call sites produced before they shared one
-    /// rule, so no log search or wire assertion changes.
+    /// A subject whose refusals read `upstream {refusal_clause}: {url}`.
+    /// `const`, so a format defines its clause as a `pub const` and every
+    /// site names that constant.
+    #[must_use]
+    pub const fn new(refusal_clause: &'static str) -> Self {
+        Self(refusal_clause)
+    }
+
+    /// The clause, as the format defined it. Private: the rule below is its
+    /// only reader, so the rendering has one shape.
     fn refusal_clause(self) -> &'static str {
-        match self {
-            Self::PypiFileUrl => "PyPI returned non-https URL",
-            Self::NpmTarballUrl => "npm returned non-https tarball URL",
-        }
+        self.0
     }
 }
 
@@ -128,7 +157,9 @@ impl MetadataUrlSubject {
 /// with no request behind them (`hort-app`). ADR 0008 forbids `hort-app`
 /// depending on an `hort-http-*` crate, so a format crate cannot host it;
 /// the rule is a pure, I/O-free predicate over a string, so the domain
-/// layer — which every one of those three already depends on — can.
+/// layer — which every one of those three already depends on — can. The
+/// wording of a refusal is the one part that is not the domain's, and it
+/// arrives as the caller's [`MetadataUrlSubject`].
 ///
 /// All five copies of this check that lived at call sites are gone, and
 /// `crates/hort-app/tests/https_rule_is_single_sourced.rs` is what keeps
@@ -1976,15 +2007,18 @@ mod tests {
 
     // -- require_https_metadata_url -----------------------------------------
 
-    /// An `https://` URL passes for every subject. The rule is about the
+    /// A subject the domain's own tests report under. Deliberately no
+    /// format's clause: those are the formats' to define and to pin, and a
+    /// domain test re-typing one would be a copy agreeing with itself.
+    const TEST_SUBJECT: MetadataUrlSubject =
+        MetadataUrlSubject::new("test upstream returned non-https URL");
+
+    /// An `https://` URL passes whatever the subject. The rule is about the
     /// scheme and nothing else — host, port, path and query are the
-    /// upstream's business.
+    /// upstream's business, and the subject only names a refusal.
     #[test]
-    fn https_metadata_url_is_accepted_for_every_subject() {
-        for subject in [
-            MetadataUrlSubject::PypiFileUrl,
-            MetadataUrlSubject::NpmTarballUrl,
-        ] {
+    fn https_metadata_url_is_accepted_whatever_the_subject() {
+        for subject in [TEST_SUBJECT, MetadataUrlSubject::new("")] {
             assert!(require_https_metadata_url(
                 "https://files.pythonhosted.org/packages/ab/x-1.0.tar.gz",
                 subject
@@ -1994,37 +2028,19 @@ mod tests {
         }
     }
 
-    /// The two refusal messages are reproduced verbatim from the call
-    /// sites that each used to spell their own copy of this check. They
-    /// are what operators grep for and what the per-format wire mappings
-    /// carry into a 502 `cause`, so they are part of the contract — not
-    /// incidental wording.
+    /// A refusal is a `Validation` rendered as `upstream {clause}: {url}`,
+    /// with the caller's clause reproduced byte for byte — the domain adds
+    /// the frame and nothing else, so the wording a format pins in its own
+    /// tests is the wording an operator searches for.
     #[test]
-    fn non_https_metadata_url_is_refused_with_the_format_s_own_wording() {
-        let err = require_https_metadata_url(
-            "http://insecure/x-1.0.tar.gz",
-            MetadataUrlSubject::PypiFileUrl,
-        )
-        .unwrap_err();
+    fn a_refusal_renders_the_caller_s_clause_verbatim() {
+        let err =
+            require_https_metadata_url("http://insecure/x-1.0.tar.gz", TEST_SUBJECT).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
         assert_eq!(
             err.to_string(),
             DomainError::Validation(
-                "upstream PyPI returned non-https URL: http://insecure/x-1.0.tar.gz".to_string()
-            )
-            .to_string()
-        );
-
-        let err = require_https_metadata_url(
-            "http://insecure/x/-/x-1.0.0.tgz",
-            MetadataUrlSubject::NpmTarballUrl,
-        )
-        .unwrap_err();
-        assert!(matches!(err, DomainError::Validation(_)));
-        assert_eq!(
-            err.to_string(),
-            DomainError::Validation(
-                "upstream npm returned non-https tarball URL: http://insecure/x/-/x-1.0.0.tgz"
+                "upstream test upstream returned non-https URL: http://insecure/x-1.0.tar.gz"
                     .to_string()
             )
             .to_string()
@@ -2048,27 +2064,30 @@ mod tests {
             " https://files.example/x-1.0.tar.gz",
         ] {
             assert!(
-                require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl).is_err(),
+                require_https_metadata_url(url, TEST_SUBJECT).is_err(),
                 "{url:?} must be refused"
             );
         }
     }
 
-    /// The subject enum is a closed set with distinct renderings, so a
-    /// future third format cannot silently inherit another's wording.
+    /// A subject is its clause: two subjects are equal exactly when their
+    /// clauses are, which is what lets a [`DownloadLeg`] carrying one be
+    /// compared in a test. `const`, so a format's clause is a `pub const`.
     #[test]
-    fn metadata_url_subjects_render_distinctly() {
-        assert_ne!(
-            MetadataUrlSubject::PypiFileUrl.refusal_clause(),
-            MetadataUrlSubject::NpmTarballUrl.refusal_clause()
+    fn a_subject_is_its_clause() {
+        const OTHER: MetadataUrlSubject = MetadataUrlSubject::new("other returned non-https URL");
+        assert_eq!(
+            TEST_SUBJECT.refusal_clause(),
+            "test upstream returned non-https URL"
         );
-        assert_ne!(
-            MetadataUrlSubject::PypiFileUrl,
-            MetadataUrlSubject::NpmTarballUrl
+        assert_ne!(TEST_SUBJECT, OTHER);
+        assert_eq!(
+            TEST_SUBJECT,
+            MetadataUrlSubject::new("test upstream returned non-https URL")
         );
-        let copied = MetadataUrlSubject::NpmTarballUrl;
-        assert_eq!(copied, MetadataUrlSubject::NpmTarballUrl);
-        let _ = format!("{copied:?}");
+        let copied = OTHER;
+        assert_eq!(copied, OTHER);
+        assert!(format!("{copied:?}").contains("other returned non-https URL"));
     }
 
     // -- split_metadata_files_per_version -----------------------------------

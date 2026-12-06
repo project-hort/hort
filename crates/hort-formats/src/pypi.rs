@@ -79,6 +79,19 @@ pub use version_ordering::Pep440Ordering;
 /// See explanation/format-handlers.md + ADR 0005.
 pub struct PyPiFormatHandler;
 
+/// What PyPI calls a per-version JSON `urls[].url` it refuses under
+/// [`require_https_metadata_url`] — PyPI's one definition of that wording.
+/// Every PyPI call site of the rule names this constant (this module's
+/// `urls[]` parser, `hort-http-pypi`'s pull-through), and the prefetch path
+/// forwards it from the download leg, so all of them refuse in the same
+/// words.
+///
+/// The text is what operators search the logs for, so it is pinned
+/// verbatim by this module's tests; changing it is an operator-visible
+/// change, not a tidy-up.
+pub const PYPI_FILE_URL_SUBJECT: MetadataUrlSubject =
+    MetadataUrlSubject::new("PyPI returned non-https URL");
+
 /// Maximum length of a PEP 503 normalised project name in bytes. PEP 503
 /// itself does not impose a hard cap; PEP 426 metadata sets practical
 /// limits well below 256 bytes. Rejected at the path-parser boundary.
@@ -2423,7 +2436,7 @@ impl VersionDiscovery for PyPiFormatHandler {
                     filename: Some(filename.to_string()),
                     reference: DownloadRef::AbsoluteUrl {
                         url: url.to_string(),
-                        scheme: UrlSchemeRule::Https(MetadataUrlSubject::PypiFileUrl),
+                        scheme: UrlSchemeRule::Https(PYPI_FILE_URL_SUBJECT),
                     },
                     checksum: ChecksumSource::Published(checksum),
                     gates_the_remaining_legs: false,
@@ -3163,7 +3176,7 @@ pub fn extract_upstream_file_url(
         ))
     })?;
 
-    require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl)?;
+    require_https_metadata_url(url, PYPI_FILE_URL_SUBJECT)?;
 
     Ok(url.to_string())
 }
@@ -4550,18 +4563,24 @@ mod tests {
         );
     }
 
+    /// Distinct from the file-fixture test: confirm `http://` specifically
+    /// hits the non-https branch (regression guard against accidentally
+    /// accepting http via a typo like `http`) — and is refused in PyPI's
+    /// own words. The full message is pinned rather than a fragment of it:
+    /// [`PYPI_FILE_URL_SUBJECT`] is what operators search the logs for, and
+    /// it reads exactly as it did when each call site spelled it.
     #[test]
     fn extract_upstream_file_url_http_scheme_explicitly_rejected() {
-        // Distinct from the file-fixture test: confirm http:// specifically
-        // hits the non-https branch (regression guard against accidentally
-        // accepting http via a typo like `http`).
         let body =
             br#"{"urls":[{"filename":"x-1.0.tar.gz","url":"http://example.com/x-1.0.tar.gz"}]}"#;
         let err = extract_upstream_file_url(body, "x-1.0.tar.gz", PYPI_TEST_MAX).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("non-https"),
-            "unexpected message: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream PyPI returned non-https URL: http://example.com/x-1.0.tar.gz".to_string()
+            )
+            .to_string()
         );
     }
 
@@ -4701,7 +4720,7 @@ mod tests {
             filename: Some(filename.to_string()),
             reference: DownloadRef::AbsoluteUrl {
                 url: url.to_string(),
-                scheme: UrlSchemeRule::Https(MetadataUrlSubject::PypiFileUrl),
+                scheme: UrlSchemeRule::Https(PYPI_FILE_URL_SUBJECT),
             },
             checksum: ChecksumSource::Published(
                 UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, sha256.to_string()).unwrap(),

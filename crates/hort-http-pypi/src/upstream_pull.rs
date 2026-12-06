@@ -39,9 +39,7 @@ use hort_domain::entities::artifact::Artifact;
 use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
-use hort_domain::ports::format_handler::{
-    require_https_metadata_url, FormatHandler, MetadataUrlSubject,
-};
+use hort_domain::ports::format_handler::{require_https_metadata_url, FormatHandler};
 use hort_domain::types::checksum::UpstreamPublishedChecksum;
 use hort_domain::types::ArtifactCoords;
 // The tarball-pull recovers `url`, `digests.sha256`, and `upload_time`
@@ -50,7 +48,7 @@ use hort_domain::types::ArtifactCoords;
 use hort_formats::pypi::projection::{
     PypiVersionFileInfo, PypiVersionJsonProjection, PypiVersionJsonProjector,
 };
-use hort_formats::pypi::PyPiFormatHandler;
+use hort_formats::pypi::{PyPiFormatHandler, PYPI_FILE_URL_SUBJECT};
 use hort_http_core::context::AppContext;
 
 /// Discriminated failure modes for [`try_upstream_file_pull`]. Wire
@@ -719,7 +717,7 @@ fn url_from_entry(entry: &PypiVersionFileInfo, filename: &str) -> DomainResult<S
             "upstream PyPI urls[] entry for {filename} is missing a string url field"
         ))
     })?;
-    require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl)?;
+    require_https_metadata_url(url, PYPI_FILE_URL_SUBJECT)?;
     Ok(url.to_string())
 }
 

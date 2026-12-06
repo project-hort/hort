@@ -51,13 +51,11 @@ use hort_domain::entities::artifact::Artifact;
 use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
-use hort_domain::ports::format_handler::{
-    require_https_metadata_url, FormatHandler, MetadataUrlSubject,
-};
+use hort_domain::ports::format_handler::{require_https_metadata_url, FormatHandler};
 use hort_domain::types::checksum::UpstreamPublishedChecksum;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::npm::projection::NpmVersionEntry;
-use hort_formats::npm::NpmFormatHandler;
+use hort_formats::npm::{NpmFormatHandler, NPM_TARBALL_URL_SUBJECT};
 use hort_http_core::context::AppContext;
 
 use crate::packument::{fetch_raw_with_cache, PackumentFetchError};
@@ -706,7 +704,7 @@ fn tarball_url_from_entry(entry: &NpmVersionEntry, version: &str) -> DomainResul
             "upstream npm version {version} is missing dist.tarball"
         ))
     })?;
-    require_https_metadata_url(tarball, MetadataUrlSubject::NpmTarballUrl)?;
+    require_https_metadata_url(tarball, NPM_TARBALL_URL_SUBJECT)?;
     Ok(tarball.to_string())
 }
 

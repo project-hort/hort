@@ -39,6 +39,19 @@ pub use version_ordering::NpmSemverOrdering;
 /// See explanation/format-handlers.md + ADR 0005.
 pub struct NpmFormatHandler;
 
+/// What npm calls a packument `versions[<version>].dist.tarball` it refuses
+/// under [`require_https_metadata_url`] — npm's one definition of that
+/// wording. Every npm call site of the rule names this constant (this
+/// module's packument parsers, `hort-http-npm`'s pull-through), and the
+/// prefetch path forwards it from the download leg, so all of them refuse
+/// in the same words.
+///
+/// The text is what operators search the logs for, so it is pinned
+/// verbatim by this module's tests; changing it is an operator-visible
+/// change, not a tidy-up.
+pub const NPM_TARBALL_URL_SUBJECT: MetadataUrlSubject =
+    MetadataUrlSubject::new("npm returned non-https tarball URL");
+
 /// Per-version-object cap used when the `FormatHandler`
 /// trait methods drive the [`NpmPackumentProjector`]. The HTTP-adapter
 /// serve path threads the `HORT_UPSTREAM_PROJECTOR_VERSION_OBJECT_MAX_SIZE`
@@ -1251,7 +1264,7 @@ impl VersionDiscovery for NpmFormatHandler {
             filename: None,
             reference: DownloadRef::AbsoluteUrl {
                 url,
-                scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                scheme: UrlSchemeRule::Https(NPM_TARBALL_URL_SUBJECT),
             },
             checksum: ChecksumSource::Published(checksum),
             gates_the_remaining_legs: false,
@@ -1343,7 +1356,7 @@ impl NpmFormatHandler {
             }
         };
 
-        require_https_metadata_url(&tarball, MetadataUrlSubject::NpmTarballUrl)?;
+        require_https_metadata_url(&tarball, NPM_TARBALL_URL_SUBJECT)?;
 
         Ok(tarball)
     }
@@ -1488,7 +1501,7 @@ pub fn extract_upstream_tarball_url(
             ))
         })?;
 
-    require_https_metadata_url(tarball, MetadataUrlSubject::NpmTarballUrl)?;
+    require_https_metadata_url(tarball, NPM_TARBALL_URL_SUBJECT)?;
 
     Ok(tarball.to_string())
 }
@@ -3283,16 +3296,23 @@ mod tests {
         );
     }
 
+    /// Downgrade-attack guard: any scheme other than https is refused even
+    /// when the rest of the packument is well-formed — and refused in npm's
+    /// own words. The full message is pinned rather than a fragment of it:
+    /// [`NPM_TARBALL_URL_SUBJECT`] is what operators search the logs for,
+    /// and it reads exactly as it did when each call site spelled it.
     #[test]
     fn extract_upstream_tarball_url_non_https_returns_validation_error() {
-        // Downgrade-attack guard: any scheme other than https must be rejected
-        // even if the rest of the packument shape is well-formed.
         let body = br#"{"versions":{"1.0.0":{"dist":{"tarball":"http://evil.example/foo.tgz"}}}}"#;
         let err = extract_upstream_tarball_url(body, "1.0.0", NPM_TEST_MAX).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("https"),
-            "message must mention https: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream npm returned non-https tarball URL: http://evil.example/foo.tgz"
+                    .to_string()
+            )
+            .to_string()
         );
     }
 
@@ -4279,7 +4299,7 @@ mod tests {
                 filename: None,
                 reference: DownloadRef::AbsoluteUrl {
                     url: "https://registry.npmjs.org/express/-/express-4.18.2.tgz".to_string(),
-                    scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                    scheme: UrlSchemeRule::Https(NPM_TARBALL_URL_SUBJECT),
                 },
                 checksum: ChecksumSource::Published(published),
                 gates_the_remaining_legs: false,
@@ -4407,9 +4427,13 @@ mod tests {
             .resolve_download_url_from_metadata(&mut std::io::Cursor::new(&body[..]), &coords)
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("non-https"),
-            "unexpected message: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream npm returned non-https tarball URL: http://insecure.example/p.tgz"
+                    .to_string()
+            )
+            .to_string()
         );
     }
 
