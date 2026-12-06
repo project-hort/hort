@@ -686,15 +686,19 @@ async fn fetch_sidecar_body(
 /// per-format and per-repository, so it can never carry another origin's
 /// bytes. Coalescing is kept wherever it is sound: a `.sha512`- or
 /// `.sha256`-verified pull keeps its full cross-origin reach and the `"_any"`
-/// metric sentinel with it.
+/// metric sentinel with it. That reach covers the fetch and its bytes, not a
+/// miss: a failed attempt answers only the request that produced it, so both
+/// keys are handed the same request — the floor coalesces on it, and the
+/// digest key records its misses under it.
 ///
-/// The per-repo key is built from the repo-relative Maven path rather than a
-/// composed absolute URL, mirroring the sidecar leg's [`DedupKey::metadata`]
-/// key in `fetch_sidecar_body`: the path maps 1:1 onto the resolved mapping's
-/// upstream layout, and Maven resolves exactly one mapping per repository, so
-/// `(repo_id, path)` already identifies one upstream file. Composing the URL
-/// here would mean a second, divergent copy of the upstream adapter's
-/// `compose_url` inside a format crate.
+/// The request is the repo-relative Maven path rather than a composed
+/// absolute URL, mirroring the sidecar leg's [`DedupKey::metadata`] key in
+/// `fetch_sidecar_body`: the path is what the artifact fetch hands the
+/// resolved mapping, it maps 1:1 onto that mapping's upstream layout, and
+/// Maven resolves exactly one mapping per repository, so `(repo_id, path)`
+/// already identifies one upstream file. Composing the URL here would mean a
+/// second, divergent copy of the upstream adapter's `compose_url` inside a
+/// format crate.
 fn blob_dedup_key(
     algorithm: HashAlgorithm,
     upstream_checksum: &UpstreamPublishedChecksum,
@@ -702,7 +706,13 @@ fn blob_dedup_key(
     artifact_path: &str,
 ) -> DedupKey {
     if algorithm.may_name_content_across_origins() {
-        DedupKey::blob_by_hash(algorithm_token(algorithm), upstream_checksum.hex())
+        DedupKey::blob_by_hash(
+            algorithm_token(algorithm),
+            upstream_checksum.hex(),
+            "maven",
+            repo_id,
+            artifact_path,
+        )
     } else {
         DedupKey::blob_by_url("maven", repo_id, artifact_path)
     }
@@ -1848,9 +1858,8 @@ mod tests {
         // Strong digests keep the cross-repository, cross-format reach and
         // the `"_any"` metric sentinel that advertises it.
         for strong in [&sha256, &sha512] {
-            let key = blob_dedup_key(strong.algorithm(), strong, repo_id, ARTIFACT_PATH);
             assert_eq!(
-                key.format_label(),
+                blob_dedup_key(strong.algorithm(), strong, repo_id, ARTIFACT_PATH).format_label(),
                 "_any",
                 "a strong digest must keep the cross-format window"
             );
@@ -1875,15 +1884,31 @@ mod tests {
             "the floor key must differ per upstream file"
         );
         // Two repositories declaring the same SHA-1 hex share NOTHING, where
-        // two declaring the same SHA-256 hex share everything.
+        // two declaring the same SHA-256 hex share the coalescing window and
+        // the bytes it fetches. A miss is not shared: it answers only the
+        // request that produced it.
+        let here = blob_dedup_key(HashAlgorithm::Sha256, &sha256, repo_id, ARTIFACT_PATH);
+        let elsewhere = blob_dedup_key(
+            HashAlgorithm::Sha256,
+            &sha256,
+            Uuid::new_v4(),
+            "org/other/bar/2.0/bar-2.0.jar",
+        );
+        assert_eq!(here.serialised_for_test(), elsewhere.serialised_for_test());
+        assert_ne!(here.miss_key_for_test(), elsewhere.miss_key_for_test());
+        // The request a strong digest scopes its miss to is the one the
+        // floor coalesces on for the same fetch, byte for byte.
+        let request = floor_key
+            .serialised_for_test()
+            .strip_prefix("pulldedup:blob_by_url:")
+            .expect("the floor is the URL-keyed keyspace");
+        assert_eq!(request, format!("maven:{repo_id}:{ARTIFACT_PATH}"));
         assert_eq!(
-            blob_dedup_key(HashAlgorithm::Sha256, &sha256, repo_id, ARTIFACT_PATH),
-            blob_dedup_key(
-                HashAlgorithm::Sha256,
-                &sha256,
-                Uuid::new_v4(),
-                "org/other/bar/2.0/bar-2.0.jar"
-            ),
+            here.miss_key_for_test(),
+            format!(
+                "pulldedup:blob_by_hash_miss:sha256:{}:{request}",
+                "b".repeat(64)
+            )
         );
     }
 

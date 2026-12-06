@@ -1433,7 +1433,7 @@ const INVENTORY: &[Decision] = &[
                 body_too_large ca_unknown checksum connection dns network not_found parse
                 pin_mismatch rate_limited timeout unauthorized upstream_4xx upstream_5xx}
             decode_outcome: lit:{bytes_b64 content_hash expires_at failed in_flight kind leader
-                message succeeded_blob succeeded_metadata upstream_kind}
+                message released succeeded_blob succeeded_metadata upstream_kind}
             upstream_kind_from_str: lit:{body_too_large ca_unknown checksum_mismatch network_error
                 not_found parse_error pin_mismatch rate_limited success timeout unauthorized
                 upstream_4xx upstream_5xx}

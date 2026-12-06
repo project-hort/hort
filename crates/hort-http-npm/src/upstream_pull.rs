@@ -416,7 +416,7 @@ pub(crate) async fn try_upstream_tarball_pull(
     //    version that publishes no integrity) falls back to
     //    `blob_by_url`.
     let blob_dedup_key = match entry.integrity.as_deref() {
-        Some(sri) => DedupKey::blob_by_hash("sha512", sri),
+        Some(sri) => DedupKey::blob_by_hash("sha512", sri, "npm", repo.id, &tarball_url),
         None => DedupKey::blob_by_url("npm", repo.id, &tarball_url),
     };
     // The upstream-asserted publish timestamp is the projection's
@@ -1190,7 +1190,7 @@ mod tests {
             try_upstream_tarball_pull(&ctx, &repo, "express", "4.18.2", "express-4.18.2.tgz")
                 .await
                 .expect_err("an absent tarball is a miss");
-            let tarball_key = DedupKey::blob_by_hash("sha512", &sri);
+            let tarball_key = DedupKey::blob_by_hash("sha512", &sri, "npm", repo.id, url);
             let window = not_found_window_secs(&mocks, &tarball_key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,

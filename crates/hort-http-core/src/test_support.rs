@@ -886,11 +886,16 @@ pub async fn read_mirror(mocks: &MockPorts, key: &str) -> Option<Vec<u8>> {
 /// when there is no record, or when it is anything other than a `NotFound`
 /// failure, so a test reading a window cannot be satisfied by the wrong
 /// outcome.
+///
+/// The record is read where `key` keeps a miss — on a digest-keyed leg that
+/// is the key's own request, not the election key every request for the
+/// digest shares — so a leg whose key was built for another request than
+/// the one it fetched finds nothing here.
 pub async fn not_found_window_secs(mocks: &MockPorts, key: &hort_app::pull_dedup::DedupKey) -> u64 {
     use hort_domain::ports::ephemeral_store::EphemeralStore;
     let stored = mocks
         .ephemeral_evictable
-        .get(key.serialised_for_test())
+        .get(key.miss_key_for_test())
         .await
         .expect("the negative-cache read must succeed");
     assert!(

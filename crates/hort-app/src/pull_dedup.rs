@@ -161,8 +161,9 @@ pub struct PullDedupConfig {
     /// that one bounds the fetch itself; this one bounds how long the
     /// *cluster lock* survives without a successful heartbeat. Too
     /// tight a value abandons an otherwise-healthy, still-heartbeating
-    /// leader (a follower observes the lock expired with no terminal
-    /// outcome and re-elects) on a large/slow blob fetch even though
+    /// leader (a polling follower observes the lock expired with no
+    /// terminal outcome and fails its request, and the next request
+    /// elects a second leader) on a large/slow blob fetch even though
     /// the leader is making progress.
     pub leader_lock_ttl: Duration,
 }
@@ -307,8 +308,38 @@ impl DedupNamespace {
 /// Identifies a single coalescing window. Constructed via the
 /// associated functions; never assembled by hand.
 ///
-/// The `serialised` field is the wire-stable byte string written to
-/// `EphemeralStore`; Layer A uses it as the `DashMap` key too.
+/// # Two projections: who may wait together, and who may share a miss
+///
+/// The **election key** (`serialised`) carries the *liveness* of an
+/// attempt: the Layer-A `DashMap` entry, the Layer-B election, the
+/// in-flight record and a terminal success all live under it, and every
+/// caller holding an equal election key joins one window.
+///
+/// The **miss key** carries a *negative* answer. **A miss answers only
+/// the request that produced it; a success answers everyone.** A success
+/// is upstream-independent — content is content, so a digest one upstream
+/// served is the digest every caller asked for. A miss is not: a `404`, a
+/// timeout or a refuted checksum is the upstream's answer to one request,
+/// and handing it to a caller whose request differs answers that caller's
+/// live request with someone else's absence.
+///
+/// So a miss is keyed by the **request identity** — the format, the
+/// repository, and the URL or path the leg fetches — which one private
+/// function builds for every keyspace. [`Self::metadata`] and
+/// [`Self::blob_by_url`] coalesce on the request identity already, so a
+/// miss is recorded under the election key itself. [`Self::blob_by_hash`]
+/// coalesces on the digest alone, which is coarser than any one request,
+/// so its miss key adds the request: the election stays shared and the
+/// answer to a failed attempt does not.
+///
+/// No per-format concept enters the key. A request already names
+/// whatever its upstream answers per — the repository, an OCI path prefix
+/// and image name, an npm tarball URL — so nothing has to be chosen as a
+/// discriminator, and nothing is normalised: two spellings are two
+/// requests, which can cost a repeated miss and can never merge two
+/// upstreams. The cost of keying this narrowly lands on the miss path,
+/// where latency matters least.
+///
 /// `format` is captured separately (rather than parsed back out of
 /// `serialised`) so metric emission can stay zero-allocation per
 /// call.
@@ -321,9 +352,12 @@ pub struct DedupKey {
     /// dedup boundary); the format is `"_any"` in that case so the
     /// metric has a stable cardinality footprint.
     format: String,
-    /// Stable byte-string for the `EphemeralStore` key and the
-    /// Layer-A `DashMap` key.
+    /// The election key: the stable byte-string for the Layer-B
+    /// `EphemeralStore` record and the Layer-A `DashMap` key.
     serialised: String,
+    /// Where a miss is recorded when that is narrower than
+    /// `serialised`; `None` means under `serialised` itself.
+    miss: Option<String>,
 }
 
 impl DedupKey {
@@ -333,11 +367,12 @@ impl DedupKey {
     /// same upstream do NOT share metadata coalescing because they
     /// may carry different trust configs.
     pub fn metadata(format: &str, repo_id: uuid::Uuid, url: &str) -> Self {
-        let serialised = format!("pulldedup:meta:{format}:{repo_id}:{url}");
+        let serialised = format!("pulldedup:meta:{}", request_identity(format, repo_id, url));
         Self {
             namespace: DedupNamespace::Metadata,
             format: format.to_owned(),
             serialised,
+            miss: None,
         }
     }
 
@@ -346,11 +381,15 @@ impl DedupKey {
     /// repository for the same trust-isolation reason as
     /// [`Self::metadata`].
     pub fn blob_by_url(format: &str, repo_id: uuid::Uuid, url: &str) -> Self {
-        let serialised = format!("pulldedup:blob_by_url:{format}:{repo_id}:{url}");
+        let serialised = format!(
+            "pulldedup:blob_by_url:{}",
+            request_identity(format, repo_id, url)
+        );
         Self {
             namespace: DedupNamespace::BlobByUrl,
             format: format.to_owned(),
             serialised,
+            miss: None,
         }
     }
 
@@ -361,6 +400,26 @@ impl DedupKey {
     /// the natural dedup boundary because two callers of any shape
     /// asking for the same bytes can share the result. The metric
     /// `format` label is the literal `"_any"` sentinel.
+    ///
+    /// # The request scopes a miss, and nothing else
+    ///
+    /// `format`, `repo_id` and `url` are the request the caller's fetch
+    /// makes: the URL or path it hands its upstream, given exactly as
+    /// [`Self::blob_by_url`] would be given it — and a leg that falls back
+    /// to that key passes both constructors the same three values. The
+    /// election key is `(algorithm, hex_digest)` alone, so callers making
+    /// any request for the digest still wait on one attempt and share its
+    /// success. The request reaches only the miss key: when the attempt
+    /// fails, the failure answers the request that produced it, and a
+    /// caller making any other request — from another repository, through
+    /// another path prefix, or under another image name — elects and asks
+    /// its upstream instead of inheriting the answer (see [`DedupKey`]).
+    ///
+    /// The miss key keeps `(algorithm, hex_digest)` beside the request. A
+    /// checksum refused against one declared digest is no answer to the
+    /// same URL fetched against another, and with the digest in it a miss
+    /// key stays narrower than the election key, so a miss is only ever
+    /// read inside the window whose attempt wrote it.
     ///
     /// # Precondition — `algorithm` must be strong enough to NAME content
     ///
@@ -390,18 +449,33 @@ impl DedupKey {
     /// string (`sha512-<base64>`) as `hex_digest`, and OCI passes a digest
     /// recovered from a descriptor, so there is no single validated
     /// `(algorithm, digest)` domain value every caller already holds.
-    pub fn blob_by_hash(algorithm: &str, hex_digest: &str) -> Self {
+    pub fn blob_by_hash(
+        algorithm: &str,
+        hex_digest: &str,
+        format: &str,
+        repo_id: uuid::Uuid,
+        url: &str,
+    ) -> Self {
         let serialised = format!("pulldedup:blob_by_hash:{algorithm}:{hex_digest}");
+        let request = request_identity(format, repo_id, url);
+        let miss = format!("pulldedup:blob_by_hash_miss:{algorithm}:{hex_digest}:{request}");
         Self {
             namespace: DedupNamespace::BlobByHash,
             format: "_any".to_owned(),
             serialised,
+            miss: Some(miss),
         }
     }
 
     /// `format` label value used on metric emissions for this key.
     pub fn format_label(&self) -> &str {
         &self.format
+    }
+
+    /// The key a miss for this caller is recorded under — the election
+    /// key itself unless a miss is scoped narrower than the election.
+    fn miss_key(&self) -> &str {
+        self.miss.as_deref().unwrap_or(&self.serialised)
     }
 
     /// Short SHA-256 prefix of the serialised key bytes — for the
@@ -418,6 +492,15 @@ impl DedupKey {
         }
         s
     }
+}
+
+/// The identity of the request a leg makes: the format, the repository and
+/// the URL or path its fetch asks the upstream for. The URL-keyed keyspaces
+/// coalesce on it, and the digest-keyed keyspace records its misses under
+/// it, so the two cannot drift into different spellings of one request.
+/// `url` goes last because it is the only component that may contain `:`.
+fn request_identity(format: &str, repo_id: uuid::Uuid, url: &str) -> String {
+    format!("{format}:{repo_id}:{url}")
 }
 
 // ---------------------------------------------------------------------------
@@ -455,12 +538,40 @@ pub enum DedupOutcome {
         message: String,
         expires_at_unix_secs: u64,
     },
+    /// The attempt under this election key has ended, and its answer was
+    /// a miss recorded under the leader's own miss key rather than here
+    /// (see [`DedupKey`]). Written only under an election key whose
+    /// misses are scoped narrower than it. It answers nothing: a caller
+    /// that reads it consults **its own** miss key and, finding nothing
+    /// there, elects through `attempt` — a single-use token, so exactly
+    /// one of the callers released by this marker leads the next attempt.
+    ///
+    /// Without it the leader would leave nothing under the election key
+    /// once its answer moved, and every follower polling that key would
+    /// wait out `follower_wait` and answer `503` — an outage in place of
+    /// the wrong `404` the scoped miss key removes.
+    ///
+    /// `kind`, `message` and `expires_at_unix_secs` are the leader's
+    /// failure, and no caller in this release reads them. They are on
+    /// the wire so that a replica still running the previous release,
+    /// which does not know this record, decodes it as the `Failed` it
+    /// would have written itself — so a rolling upgrade's mixed fleet
+    /// behaves as that release did rather than polling a record it
+    /// cannot read until `follower_wait` runs out.
+    Released {
+        attempt: String,
+        kind: UpstreamErrorKind,
+        message: String,
+        expires_at_unix_secs: u64,
+    },
 }
 
 /// Discriminator-tagged JSON wire encoding for [`DedupOutcome`].
 /// Forward-compatible: a future variant the reader does not know
-/// surfaces as a deserialisation error and the polling follower
-/// retries `put_if_absent`.
+/// decodes to nothing. A caller about to elect treats such a record as
+/// stale and overwrites it with its own in-flight record; a polling
+/// follower keeps polling it until it decodes, disappears or
+/// `follower_wait` runs out.
 fn encode_outcome(outcome: &DedupOutcome) -> Bytes {
     let json = match outcome {
         DedupOutcome::InFlight {
@@ -495,13 +606,28 @@ fn encode_outcome(outcome: &DedupOutcome) -> Bytes {
             "message": message,
             "expires_at": expires_at_unix_secs,
         }),
+        // A `failed` record carrying `released` — see the variant for why
+        // the marker keeps the shape an older reader decodes as `Failed`.
+        DedupOutcome::Released {
+            attempt,
+            kind,
+            message,
+            expires_at_unix_secs,
+        } => serde_json::json!({
+            "kind": "failed",
+            "upstream_kind": kind.as_str(),
+            "message": message,
+            "expires_at": expires_at_unix_secs,
+            "released": attempt,
+        }),
     };
     Bytes::from(serde_json::to_vec(&json).expect("serde_json on owned Value never fails"))
 }
 
 /// Decode the wire format. Returns `None` for any unrecognised shape
 /// (forward-compatibility — a future variant the reader does not
-/// know surfaces as `None` and the follower re-attempts election).
+/// know surfaces as `None`; see [`encode_outcome`] for what each
+/// reader does with it).
 fn decode_outcome(bytes: &[u8]) -> Option<DedupOutcome> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let kind = v.get("kind")?.as_str()?;
@@ -531,11 +657,22 @@ fn decode_outcome(bytes: &[u8]) -> Option<DedupOutcome> {
             let kind = upstream_kind_from_str(upstream_kind_str)?;
             let message = v.get("message")?.as_str()?.to_owned();
             let expires_at_unix_secs = v.get("expires_at")?.as_u64()?;
-            Some(DedupOutcome::Failed {
-                kind,
-                message,
-                expires_at_unix_secs,
-            })
+            // Read `released` before anything else is concluded: a
+            // marker decoded as `Failed` is a miss handed to a caller it
+            // does not belong to.
+            match v.get("released") {
+                Some(attempt) => Some(DedupOutcome::Released {
+                    attempt: attempt.as_str()?.to_owned(),
+                    kind,
+                    message,
+                    expires_at_unix_secs,
+                }),
+                None => Some(DedupOutcome::Failed {
+                    kind,
+                    message,
+                    expires_at_unix_secs,
+                }),
+            }
         }
         _ => None,
     }
@@ -637,10 +774,25 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 // Service
 // ---------------------------------------------------------------------------
 
-/// Shared Layer-A coalescing map. `Weak` so a leader's drop (panic,
-/// early return) automatically clears the entry on the next
-/// `DashMap::get`.
-type LayerAMap = DashMap<DedupKey, Weak<broadcast::Sender<DedupOutcome>>>;
+/// Shared Layer-A coalescing map, keyed by the **election key**
+/// (`DedupKey::serialised`) — callers that may wait on one attempt
+/// together, whatever their miss key.
+type LayerAMap = DashMap<String, LayerAEntry>;
+
+/// The in-process broadcast a leader announces its terminal outcome on.
+type OutcomeSender = broadcast::Sender<DedupOutcome>;
+
+/// One in-process leader's broadcast handle.
+#[derive(Clone)]
+struct LayerAEntry {
+    /// `Weak` so a leader's drop (panic, early return) automatically
+    /// clears the entry on the next `DashMap::get`.
+    tx: Weak<OutcomeSender>,
+    /// The leader's miss key. A follower adopts a broadcast `Failed`
+    /// only when this equals its own — the in-process half of the rule
+    /// the Layer-B [`DedupOutcome::Released`] marker carries.
+    miss_key: String,
+}
 
 /// RAII guard constructed immediately after a leader inserts its
 /// Layer-A broadcast entry (D3 / D4 of issue #55). Closes every exit
@@ -655,6 +807,11 @@ type LayerAMap = DashMap<DedupKey, Weak<broadcast::Sender<DedupOutcome>>>;
 struct LeaderGuard {
     layer_a: Arc<LayerAMap>,
     key: DedupKey,
+    /// This leader's own sender, so cleanup removes this leader's entry
+    /// and never a successor's: a follower released by this leader's
+    /// unshared miss can elect and insert under the same election key
+    /// while this leader is still between its broadcast and its cleanup.
+    tx: Weak<OutcomeSender>,
     heartbeat: Option<tokio::task::AbortHandle>,
     disarmed: bool,
 }
@@ -663,14 +820,23 @@ impl LeaderGuard {
     fn new(
         layer_a: Arc<LayerAMap>,
         key: DedupKey,
+        tx: Weak<OutcomeSender>,
         heartbeat: Option<tokio::task::AbortHandle>,
     ) -> Self {
         Self {
             layer_a,
             key,
+            tx,
             heartbeat,
             disarmed: false,
         }
+    }
+
+    /// Remove this leader's Layer-A entry, if it is still the one there.
+    fn evict(&self) {
+        self.layer_a.remove_if(&self.key.serialised, |_, entry| {
+            Weak::ptr_eq(&entry.tx, &self.tx)
+        });
     }
 
     /// Abort the heartbeat early — before the terminal write — so it
@@ -691,7 +857,7 @@ impl LeaderGuard {
     /// broadcast send so follower ordering is unchanged.
     fn disarm(&mut self) {
         self.disarmed = true;
-        self.layer_a.remove(&self.key);
+        self.evict();
     }
 }
 
@@ -713,7 +879,7 @@ impl Drop for LeaderGuard {
                 self.key.format_label(),
                 DedupOutcomeLabel::LeaderCancelled,
             );
-            self.layer_a.remove(&self.key);
+            self.evict();
         }
     }
 }
@@ -944,8 +1110,12 @@ impl PullDedup {
         // -----------------------------------------------------------
         // Layer A — try to JOIN an existing in-process broadcast.
         // -----------------------------------------------------------
-        if let Some(weak) = self.layer_a.get(&key).map(|entry| entry.value().clone()) {
-            if let Some(tx) = weak.upgrade() {
+        let joined = self
+            .layer_a
+            .get(&key.serialised)
+            .map(|entry| entry.value().clone());
+        if let Some(entry) = joined {
+            if let Some(tx) = entry.tx.upgrade() {
                 let mut rx = tx.subscribe();
                 debug!(
                     layer = DedupLayer::InProcess.as_metric_label(),
@@ -958,22 +1128,28 @@ impl PullDedup {
                         // the leader's `Arc<Sender>` is the only
                         // remaining strong reference.
                         drop(tx);
-                        let label = match &outcome {
-                            DedupOutcome::SucceededMetadata { .. }
-                            | DedupOutcome::SucceededBlob { .. } => {
-                                DedupOutcomeLabel::FollowerWaitedHit
-                            }
-                            DedupOutcome::Failed { .. } => DedupOutcomeLabel::FollowerWaitedFailure,
-                            DedupOutcome::InFlight { .. } => {
-                                // Defensive — leader never broadcasts
-                                // InFlight (only terminal outcomes
-                                // hit the channel). Treat as a
-                                // failure for label classification.
-                                DedupOutcomeLabel::FollowerWaitedFailure
-                            }
-                        };
-                        emit_total(DedupLayer::InProcess, key.format_label(), label);
-                        return self.handle_follower_outcome(&key, DedupLayer::InProcess, outcome);
+                        let failed = matches!(outcome, DedupOutcome::Failed { .. });
+                        if !failed || entry.miss_key == key.miss_key() {
+                            emit_total(
+                                DedupLayer::InProcess,
+                                key.format_label(),
+                                layer_a_follower_label(&outcome),
+                            );
+                            return self.handle_follower_outcome(
+                                &key,
+                                DedupLayer::InProcess,
+                                outcome,
+                            );
+                        }
+                        // The leader's miss answers the request it made,
+                        // not ours. Its Layer-B record is the release
+                        // marker by now, so the election below finds our
+                        // own miss key empty and elects.
+                        debug!(
+                            format = key.format_label(),
+                            namespace = key.namespace.as_str(),
+                            "in-process leader missed for another request; electing in layer B"
+                        );
                     }
                     Ok(Err(broadcast::error::RecvError::Closed)) => {
                         // Sender dropped before sending — leader
@@ -1010,7 +1186,9 @@ impl PullDedup {
                             namespace = key.namespace.as_str(),
                             "layer-A follower wait ceiling exceeded; leader appears wedged — evicting entry and falling through to layer B"
                         );
-                        self.layer_a.remove(&key);
+                        self.layer_a.remove_if(&key.serialised, |_, current| {
+                            Weak::ptr_eq(&current.tx, &entry.tx)
+                        });
                         emit_total(
                             DedupLayer::InProcess,
                             key.format_label(),
@@ -1082,7 +1260,27 @@ impl PullDedup {
                 Some(DedupOutcome::InFlight { .. }) => {
                     // Active in-flight on first read — drop into the
                     // poll loop as a follower.
-                    return self.layer_b_follower_poll(&key).await;
+                    return self.follow(&key, not_found_ttl, fetch_fn).await;
+                }
+                Some(DedupOutcome::Released { attempt, .. }) => {
+                    // The last attempt missed, for a request that may
+                    // not be ours. Nothing to wait for: act on it now.
+                    return match self.claim_released(&key, &attempt).await {
+                        Claim::OwnMiss(outcome) => {
+                            emit_total(
+                                DedupLayer::Cluster,
+                                key.format_label(),
+                                DedupOutcomeLabel::NegativeCacheHit,
+                            );
+                            self.handle_follower_outcome(&key, DedupLayer::Cluster, outcome)
+                        }
+                        Claim::Elected => self.run_as_leader(&key, not_found_ttl, fetch_fn).await,
+                        Claim::Taken => self.follow(&key, not_found_ttl, fetch_fn).await,
+                        Claim::LayerBDown => {
+                            self.run_as_leader_layer_b_down(&key, not_found_ttl, fetch_fn)
+                                .await
+                        }
+                    };
                 }
                 None => {
                     // Decode failed — forward-compatibility path.
@@ -1098,16 +1296,29 @@ impl PullDedup {
             }
         }
 
+        // Nothing under the election key answers this caller. A miss
+        // scoped to its request outlives the marker that announced it
+        // — the miss keeps the window its upstream mapping declared, the
+        // marker only `leader_lock_ttl` — so it is read before electing
+        // past it.
+        if key.miss.is_some() {
+            if let Some(outcome) = self.own_live_miss(&key).await {
+                emit_total(
+                    DedupLayer::Cluster,
+                    key.format_label(),
+                    DedupOutcomeLabel::NegativeCacheHit,
+                );
+                return self.handle_follower_outcome(&key, DedupLayer::Cluster, outcome);
+            }
+        }
+
         // Attempt to elect ourselves leader. `put_if_absent` is the
         // cluster-wide CAS primitive. If a stale record blocks the
         // create, overwrite via `put` (we already classified it as
         // stale above; no other caller can have raced because the
         // overwrite carries our InFlight payload).
         let leader_lock_ttl = self.config.leader_lock_ttl;
-        let in_flight = encode_outcome(&DedupOutcome::InFlight {
-            leader: self.replica_id.clone(),
-            expires_at_unix_secs: now_unix_secs().saturating_add(leader_lock_ttl.as_secs()),
-        });
+        let in_flight = self.in_flight_record();
         let elected = if stale_record_to_overwrite {
             match self
                 .ephemeral
@@ -1140,7 +1351,7 @@ impl PullDedup {
                 Ok(false) => {
                     // Another replica won the election — become a
                     // follower on the same key.
-                    return self.layer_b_follower_poll(&key).await;
+                    return self.follow(&key, not_found_ttl, fetch_fn).await;
                 }
                 Err(e) => {
                     // Layer B unavailable — fail-open.
@@ -1162,6 +1373,186 @@ impl PullDedup {
         debug_assert!(elected);
 
         self.run_as_leader(&key, not_found_ttl, fetch_fn).await
+    }
+
+    /// The in-flight record a newly elected leader writes under the
+    /// election key — the lock its heartbeat then keeps alive.
+    fn in_flight_record(&self) -> Bytes {
+        encode_outcome(&DedupOutcome::InFlight {
+            leader: self.replica_id.clone(),
+            expires_at_unix_secs: now_unix_secs()
+                .saturating_add(self.config.leader_lock_ttl.as_secs()),
+        })
+    }
+
+    /// Wait on the attempt under `key`'s election key as a Layer-B
+    /// follower, and lead the next one if that attempt releases this
+    /// caller to (see [`DedupOutcome::Released`]).
+    async fn follow<F, Fut>(
+        &self,
+        key: &DedupKey,
+        not_found_ttl: Option<Duration>,
+        fetch_fn: F,
+    ) -> Result<BlobOrMetadataOk, AppError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<BlobOrMetadataOk, AppError>> + Send,
+    {
+        match self.layer_b_follower_poll(key).await? {
+            Followed::Answer(ok) => Ok(ok),
+            Followed::Lead => self.run_as_leader(key, not_found_ttl, fetch_fn).await,
+            Followed::LeadLayerBDown => {
+                self.run_as_leader_layer_b_down(key, not_found_ttl, fetch_fn)
+                    .await
+            }
+        }
+    }
+
+    /// Act on a [`DedupOutcome::Released`] marker read under `key`'s
+    /// election key.
+    ///
+    /// The released attempt's answer was a miss recorded for the
+    /// leader's request, so the first question is whether one is
+    /// recorded for **this caller's**. A caller making the leader's own
+    /// request finds the leader's miss there — the leader writes it
+    /// before the marker — and adopts it.
+    ///
+    /// Only a caller with no live miss of its own re-elects, and the
+    /// marker's `attempt` token makes that single-flight: the token is
+    /// claimed with `put_if_absent`, so of every caller one marker
+    /// releases — in this process or any other — exactly one leads the
+    /// next attempt and the rest follow it. Reading the marker and
+    /// overwriting it instead would let every released caller lead at
+    /// once.
+    async fn claim_released(&self, key: &DedupKey, attempt: &str) -> Claim {
+        if let Some(outcome) = self.own_live_miss(key).await {
+            return Claim::OwnMiss(outcome);
+        }
+        let leader_lock_ttl = self.config.leader_lock_ttl;
+        let token = format!("pulldedup:reelect:{attempt}");
+        match self
+            .ephemeral
+            .put_if_absent(&token, Bytes::new(), leader_lock_ttl)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Claim::Taken,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "ephemeral put_if_absent for re-election failed; fail-open as leader"
+                );
+                emit_total(
+                    DedupLayer::Cluster,
+                    key.format_label(),
+                    DedupOutcomeLabel::LayerBUnavailable,
+                );
+                return Claim::LayerBDown;
+            }
+        }
+        match self
+            .ephemeral
+            .put(&key.serialised, self.in_flight_record(), leader_lock_ttl)
+            .await
+        {
+            Ok(()) => Claim::Elected,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "ephemeral put for re-election failed; fail-open as leader"
+                );
+                emit_total(
+                    DedupLayer::Cluster,
+                    key.format_label(),
+                    DedupOutcomeLabel::LayerBUnavailable,
+                );
+                Claim::LayerBDown
+            }
+        }
+    }
+
+    /// This caller's own live miss, if one is recorded: a `Failed` under
+    /// its miss key whose window has not passed. A read or decode failure
+    /// counts as no miss, so the caller elects and asks its upstream —
+    /// the fail-open direction every other Layer-B read here takes.
+    async fn own_live_miss(&self, key: &DedupKey) -> Option<DedupOutcome> {
+        let bytes = self.ephemeral.get(key.miss_key()).await.ok()??;
+        let outcome = decode_outcome(&bytes)?;
+        match &outcome {
+            DedupOutcome::Failed {
+                expires_at_unix_secs,
+                ..
+            } if !is_expired(*expires_at_unix_secs) => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// Persist a leader's terminal outcome. Best-effort, like every
+    /// write here: a lost record costs a duplicate fetch, never a wrong
+    /// answer, and the leader's own result still flows back to its
+    /// caller.
+    ///
+    /// A success — content is content — and a miss on a key whose misses
+    /// are not scoped go under the election key, where every follower of
+    /// the window reads them. A miss on a key whose misses **are** scoped
+    /// goes under the leader's miss key, and the election key gets a
+    /// [`DedupOutcome::Released`] marker so the followers are released
+    /// rather than left polling a lock nobody holds. **In that order**: a
+    /// follower making the leader's own request reads the marker and then
+    /// its miss key, and must find the answer there rather than electing
+    /// past it.
+    async fn record_terminal(&self, key: &DedupKey, outcome: &DedupOutcome, ttl: Duration) {
+        match (&key.miss, outcome) {
+            (
+                Some(miss_key),
+                DedupOutcome::Failed {
+                    kind,
+                    message,
+                    expires_at_unix_secs,
+                },
+            ) => {
+                self.persist(miss_key, outcome, ttl).await;
+                let marker = DedupOutcome::Released {
+                    attempt: uuid::Uuid::new_v4().to_string(),
+                    kind: *kind,
+                    message: message.clone(),
+                    expires_at_unix_secs: *expires_at_unix_secs,
+                };
+                // As long as a success record lingers, for the same
+                // reason: every follower still polling must get to read it.
+                self.persist(&key.serialised, &marker, self.config.leader_lock_ttl)
+                    .await;
+            }
+            _ => self.persist(&key.serialised, outcome, ttl).await,
+        }
+    }
+
+    /// Open this leader's Layer-A broadcast and publish it under the
+    /// election key, beside the leader's miss key so an in-process
+    /// follower can tell whether a broadcast miss is its own.
+    fn open_layer_a(&self, key: &DedupKey) -> (Arc<OutcomeSender>, Weak<OutcomeSender>) {
+        let (tx, _rx) = broadcast::channel::<DedupOutcome>(LAYER_A_CHANNEL_CAPACITY);
+        let tx = Arc::new(tx);
+        let weak = Arc::downgrade(&tx);
+        self.layer_a.insert(
+            key.serialised.clone(),
+            LayerAEntry {
+                tx: weak.clone(),
+                miss_key: key.miss_key().to_owned(),
+            },
+        );
+        (tx, weak)
+    }
+
+    /// Write one terminal record, logging rather than surfacing a
+    /// failed write (see [`Self::record_terminal`]).
+    async fn persist(&self, key: &str, outcome: &DedupOutcome, ttl: Duration) {
+        if let Err(e) = self.ephemeral.put(key, encode_outcome(outcome), ttl).await {
+            warn!(
+                error = %e,
+                "ephemeral put for terminal outcome failed; followers will re-elect"
+            );
+        }
     }
 
     /// Leader path with a healthy Layer B. Set up the Layer-A
@@ -1191,10 +1582,7 @@ impl PullDedup {
         );
 
         // Layer-A broadcast.
-        let (tx_strong, _rx_drop) = broadcast::channel::<DedupOutcome>(LAYER_A_CHANNEL_CAPACITY);
-        let tx_strong = Arc::new(tx_strong);
-        let weak = Arc::downgrade(&tx_strong);
-        self.layer_a.insert(key.clone(), weak);
+        let (tx_strong, weak) = self.open_layer_a(key);
 
         // Heartbeat — spawn BEFORE the fetch. `guard` closes every
         // exit path (success, error, leader-deadline timeout, panic,
@@ -1203,6 +1591,7 @@ impl PullDedup {
         let mut guard = LeaderGuard::new(
             self.layer_a.clone(),
             key.clone(),
+            weak,
             Some(heartbeat_handle.abort_handle()),
         );
 
@@ -1242,17 +1631,8 @@ impl PullDedup {
                     expires_at_unix_secs: now_unix_secs()
                         .saturating_add(self.config.ttl_timeout.as_secs()),
                 };
-                let terminal_bytes = encode_outcome(&outcome);
-                if let Err(e) = self
-                    .ephemeral
-                    .put(&key.serialised, terminal_bytes, self.config.ttl_timeout)
-                    .await
-                {
-                    warn!(
-                        error = %e,
-                        "ephemeral put for leader-timeout terminal failed; followers will re-elect"
-                    );
-                }
+                self.record_terminal(key, &outcome, self.config.ttl_timeout)
+                    .await;
                 let _ = tx_strong.send(outcome);
                 // Remove AFTER the broadcast send — same ordering
                 // guarantee as the happy path below.
@@ -1291,7 +1671,6 @@ impl PullDedup {
         // local result still flows back to our own caller). Use
         // `put` (replaces any in-flight record we wrote earlier);
         // CAS-vs-late-leader collisions are tolerated (best-effort persist).
-        let terminal_bytes = encode_outcome(&outcome);
         let terminal_ttl = match &outcome {
             DedupOutcome::Failed {
                 expires_at_unix_secs,
@@ -1302,16 +1681,7 @@ impl PullDedup {
             // natural ceiling.
             _ => self.config.leader_lock_ttl,
         };
-        if let Err(e) = self
-            .ephemeral
-            .put(&key.serialised, terminal_bytes, terminal_ttl)
-            .await
-        {
-            warn!(
-                error = %e,
-                "ephemeral put for terminal outcome failed; followers will re-elect"
-            );
-        }
+        self.record_terminal(key, &outcome, terminal_ttl).await;
 
         // Broadcast to Layer-A followers.
         let _ = tx_strong.send(outcome);
@@ -1348,16 +1718,13 @@ impl PullDedup {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = Result<BlobOrMetadataOk, AppError>> + Send,
     {
-        let (tx_strong, _rx_drop) = broadcast::channel::<DedupOutcome>(LAYER_A_CHANNEL_CAPACITY);
-        let tx_strong = Arc::new(tx_strong);
-        let weak = Arc::downgrade(&tx_strong);
-        self.layer_a.insert(key.clone(), weak);
+        let (tx_strong, weak) = self.open_layer_a(key);
 
         // No heartbeat here — Layer B is down, so there is no cluster
         // lock to keep alive. `guard` still closes the Layer-A
         // cleanup path (D4) for every exit — success, error,
         // leader-deadline timeout, panic, or cancellation.
-        let mut guard = LeaderGuard::new(self.layer_a.clone(), key.clone(), None);
+        let mut guard = LeaderGuard::new(self.layer_a.clone(), key.clone(), weak, None);
 
         let started = std::time::Instant::now();
         let fetch_res = match tokio::time::timeout(self.config.leader_deadline, fetch_fn()).await {
@@ -1420,10 +1787,21 @@ impl PullDedup {
     /// on a backoff schedule. Exits on:
     /// - Terminal outcome present → return it (or the negative-cache
     ///   `Failed`).
-    /// - Key absent (TTL expired without terminal) → re-attempt
-    ///   election (returns `LockExpiredReElected`).
+    /// - Key absent (the lock TTL expired without a terminal outcome)
+    ///   → count `lock_expired_re_elected` and return an error to the
+    ///   caller. This call does not elect: the request fails, and the
+    ///   next request for the key finds it absent and elects.
+    /// - Layer-B read error → count `layer_b_unavailable` and return an
+    ///   error to the caller; a follower whose poll fails does not lead.
     /// - Wall-clock exceeds `follower_wait` → 503 fall-through.
-    async fn layer_b_follower_poll(&self, key: &DedupKey) -> Result<BlobOrMetadataOk, AppError> {
+    /// - A [`DedupOutcome::Released`] marker → this caller's own miss if
+    ///   one is recorded, else the re-election the marker hands out
+    ///   ([`Followed::Lead`]) or, when another caller took it, the next
+    ///   attempt to keep waiting on.
+    ///
+    /// An undecodable record is none of these: the loop keeps polling
+    /// until the record decodes, disappears or `follower_wait` runs out.
+    async fn layer_b_follower_poll(&self, key: &DedupKey) -> Result<Followed, AppError> {
         let started = std::time::Instant::now();
         let mut backoff_idx = 0usize;
         loop {
@@ -1459,7 +1837,31 @@ impl PullDedup {
                             DedupOutcomeLabel::FollowerWaitedFailure,
                         );
                         emit_wait(DedupLayer::Cluster, key.format_label(), started.elapsed());
-                        return self.handle_follower_outcome(key, DedupLayer::Cluster, outcome);
+                        return self
+                            .handle_follower_outcome(key, DedupLayer::Cluster, outcome)
+                            .map(Followed::Answer);
+                    }
+                    Some(DedupOutcome::Released { attempt, .. }) => {
+                        match self.claim_released(key, &attempt).await {
+                            Claim::OwnMiss(outcome) => {
+                                emit_total(
+                                    DedupLayer::Cluster,
+                                    key.format_label(),
+                                    DedupOutcomeLabel::FollowerWaitedFailure,
+                                );
+                                emit_wait(
+                                    DedupLayer::Cluster,
+                                    key.format_label(),
+                                    started.elapsed(),
+                                );
+                                return self
+                                    .handle_follower_outcome(key, DedupLayer::Cluster, outcome)
+                                    .map(Followed::Answer);
+                            }
+                            Claim::Elected => return Ok(Followed::Lead),
+                            Claim::Taken => continue,
+                            Claim::LayerBDown => return Ok(Followed::LeadLayerBDown),
+                        }
                     }
                     Some(outcome) => {
                         emit_total(
@@ -1468,15 +1870,21 @@ impl PullDedup {
                             DedupOutcomeLabel::FollowerWaitedHit,
                         );
                         emit_wait(DedupLayer::Cluster, key.format_label(), started.elapsed());
-                        return self.handle_follower_outcome(key, DedupLayer::Cluster, outcome);
+                        return self
+                            .handle_follower_outcome(key, DedupLayer::Cluster, outcome)
+                            .map(Followed::Answer);
                     }
                     None => {
                         // Decode failed — forward-compatibility path.
-                        // Treat as absent and re-attempt election.
+                        // Not an answer this replica can read: keep
+                        // polling the same key.
                     }
                 },
                 Ok(None) => {
-                    // Lock expired without terminal — re-elect.
+                    // Lock expired without terminal. Counted under
+                    // `lock_expired_re_elected`, but this call does not
+                    // elect: it fails, and the next request for the key
+                    // finds it absent and elects.
                     emit_total(
                         DedupLayer::Cluster,
                         key.format_label(),
@@ -1492,8 +1900,9 @@ impl PullDedup {
                     ));
                 }
                 Err(e) => {
-                    // Read failure — fail-open: bail out and let the
-                    // caller treat this as a coalesce miss.
+                    // Read failure — bail out with an error. Unlike a
+                    // failed election, this does not fail open: the
+                    // follower neither leads nor fetches.
                     warn!(error = %e, "ephemeral get failed during follower poll");
                     emit_total(
                         DedupLayer::Cluster,
@@ -1594,6 +2003,13 @@ impl PullDedup {
                     "pull-dedup: follower observed non-terminal in_flight".into(),
                 ))
             }
+            DedupOutcome::Released { .. } => {
+                // Defensive — a marker answers nothing; every reader of
+                // one hands it to `claim_released` instead.
+                Err(AppError::External(
+                    "pull-dedup: follower observed a release marker, which answers nothing".into(),
+                ))
+            }
         }
     }
 }
@@ -1606,6 +2022,13 @@ impl DedupKey {
     pub fn serialised_for_test(&self) -> &str {
         &self.serialised
     }
+
+    /// Where this caller's miss is recorded — the election key, or the
+    /// request-scoped key a digest-keyed window keeps a failure under.
+    /// Test-only, like [`Self::serialised_for_test`].
+    pub fn miss_key_for_test(&self) -> &str {
+        self.miss_key()
+    }
 }
 
 /// Discriminator carried through the inner generic dispatch so the
@@ -1615,6 +2038,29 @@ impl DedupKey {
 enum BlobOrMetadataOk {
     Metadata(Bytes),
     Blob(ContentHash),
+}
+
+/// How a Layer-B follower's wait ended, when it did not end in an error.
+enum Followed {
+    /// The leader's answer, which this follower may share.
+    Answer(BlobOrMetadataOk),
+    /// The attempt it waited on released it, and it won the re-election.
+    Lead,
+    /// As `Lead`, except Layer B failed under the re-election: lead
+    /// without the cluster lock.
+    LeadLayerBDown,
+}
+
+/// What [`PullDedup::claim_released`] found for one caller.
+enum Claim {
+    /// The caller's own request has a live miss: that is its answer.
+    OwnMiss(DedupOutcome),
+    /// The caller took the marker's re-election and holds the lock.
+    Elected,
+    /// Another released caller took it; wait on the attempt it starts.
+    Taken,
+    /// Layer B failed under the re-election: lead without it.
+    LayerBDown,
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,6 +2114,21 @@ fn classify_app_error(e: &AppError) -> UpstreamErrorKind {
         UpstreamErrorKind::NetworkError
     } else {
         UpstreamErrorKind::Upstream5xx
+    }
+}
+
+/// The `outcome` label a Layer-A follower emits for the outcome it
+/// adopts. A leader broadcasts only its terminal outcome, never
+/// `InFlight` and never the Layer-B release marker; those two arms are
+/// defensive and classify as a failure.
+fn layer_a_follower_label(outcome: &DedupOutcome) -> DedupOutcomeLabel {
+    match outcome {
+        DedupOutcome::SucceededMetadata { .. } | DedupOutcome::SucceededBlob { .. } => {
+            DedupOutcomeLabel::FollowerWaitedHit
+        }
+        DedupOutcome::Failed { .. }
+        | DedupOutcome::InFlight { .. }
+        | DedupOutcome::Released { .. } => DedupOutcomeLabel::FollowerWaitedFailure,
     }
 }
 
@@ -1956,6 +2417,50 @@ mod tests {
                 .block_on(f());
         });
         snapshotter.snapshot().into_vec()
+    }
+
+    /// Every `tracing` event `f` emits on this thread, one line each as
+    /// `field=value` pairs. The layer answers `sometimes` for every
+    /// callsite, so an interest another test's thread cached as `never`
+    /// cannot hide an event from it.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Events(Arc<Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
+            }
+
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut line = String::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        line.push_str(&format!("{}={value:?} ", field.name()));
+                    },
+                );
+                self.0.lock().unwrap().push(line);
+            }
+        }
+
+        let events = Events::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let lines = events.0.lock().unwrap().clone();
+        (out, lines)
+    }
+
+    fn logged_containing(events: &[String], text: &str) -> usize {
+        events.iter().filter(|e| e.contains(text)).count()
     }
 
     fn counter_for(rows: &[SnapshotRow], outcome: &str) -> u64 {
@@ -2473,8 +2978,8 @@ mod tests {
                 let mut rx = loop {
                     if let Some(tx) = dd
                         .layer_a
-                        .get(&key)
-                        .and_then(|entry| entry.value().upgrade())
+                        .get(key.serialised_for_test())
+                        .and_then(|entry| entry.value().tx.upgrade())
                     {
                         break tx.subscribe();
                     }
@@ -2536,7 +3041,13 @@ mod tests {
 
     #[test]
     fn dedup_key_blob_by_hash_format_label_is_any_sentinel() {
-        let key = DedupKey::blob_by_hash("sha256", "abc");
+        let key = DedupKey::blob_by_hash(
+            "sha256",
+            "abc",
+            "npm",
+            uuid::Uuid::nil(),
+            "/abc/-/abc-1.0.0.tgz",
+        );
         assert_eq!(
             key.format_label(),
             "_any",
@@ -3042,7 +3553,13 @@ mod tests {
     fn handle_follower_outcome_succeeded_blob_returns_hash() {
         let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
         let dd = PullDedup::new(store, PullDedupConfig::defaults());
-        let key = DedupKey::blob_by_hash("sha256", "abc");
+        let key = DedupKey::blob_by_hash(
+            "sha256",
+            "abc",
+            "npm",
+            uuid::Uuid::nil(),
+            "/abc/-/abc-1.0.0.tgz",
+        );
         let hex = "0".repeat(64);
         let hash: ContentHash = hex.parse().unwrap();
         let outcome = DedupOutcome::SucceededBlob {
@@ -3062,7 +3579,13 @@ mod tests {
         capture(|| async {
             let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
             let dd = PullDedup::new(store, PullDedupConfig::defaults());
-            let key = DedupKey::blob_by_hash("sha256", "abc");
+            let key = DedupKey::blob_by_hash(
+                "sha256",
+                "abc",
+                "npm",
+                uuid::Uuid::nil(),
+                "/abc/-/abc-1.0.0.tgz",
+            );
             let hex = "1".repeat(64);
             let hash: ContentHash = hex.parse().unwrap();
             let res = dd
@@ -3476,7 +3999,7 @@ mod tests {
             // put_if_absent) before the follower joins.
             tokio::time::sleep(Duration::from_millis(15)).await;
             assert!(
-                dd.layer_a.get(&key).is_some(),
+                dd.layer_a.get(key.serialised_for_test()).is_some(),
                 "leader must be visible in layer-A before the follower joins"
             );
 
@@ -3589,7 +4112,7 @@ mod tests {
                 .await;
             assert!(res.is_err());
             assert!(
-                dd.layer_a.get(&key).is_none(),
+                dd.layer_a.get(key.serialised_for_test()).is_none(),
                 "layer-A entry must be evicted after a leader-deadline timeout"
             );
         });
@@ -3611,11 +4134,22 @@ mod tests {
         // Placeholder Layer-A entry for the guard to evict — its
         // value is never upgraded by this test, only its presence in
         // the map matters.
-        dd.layer_a.insert(key.clone(), Weak::new());
+        dd.layer_a.insert(
+            key.serialised_for_test().to_owned(),
+            LayerAEntry {
+                tx: Weak::new(),
+                miss_key: key.miss_key().to_owned(),
+            },
+        );
         let heartbeat = dd.spawn_heartbeat(key.serialised_for_test().to_owned());
         let heartbeat_abort = heartbeat.abort_handle();
         {
-            let _guard = LeaderGuard::new(dd.layer_a.clone(), key.clone(), Some(heartbeat_abort));
+            let _guard = LeaderGuard::new(
+                dd.layer_a.clone(),
+                key.clone(),
+                Weak::new(),
+                Some(heartbeat_abort),
+            );
             // `_guard` drops here WITHOUT `disarm()` — simulates
             // cancellation / an exit path that never reached the
             // terminal write.
@@ -3626,7 +4160,7 @@ mod tests {
             "the heartbeat must be aborted when the guard drops without disarm (D3)"
         );
         assert!(
-            dd.layer_a.get(&key).is_none(),
+            dd.layer_a.get(key.serialised_for_test()).is_none(),
             "the layer-A entry must be evicted when the guard drops without disarm (D4)"
         );
     }
@@ -3656,7 +4190,7 @@ mod tests {
             // before cancelling.
             tokio::time::sleep(Duration::from_millis(15)).await;
             assert!(
-                dd.layer_a.get(&key).is_some(),
+                dd.layer_a.get(key.serialised_for_test()).is_some(),
                 "leader must be visible in layer-A before cancellation"
             );
 
@@ -3669,7 +4203,7 @@ mod tests {
             tokio::task::yield_now().await;
 
             assert!(
-                dd.layer_a.get(&key).is_none(),
+                dd.layer_a.get(key.serialised_for_test()).is_none(),
                 "layer-A entry must not survive leader cancellation (D4)"
             );
         });
@@ -3678,5 +4212,1251 @@ mod tests {
             1,
             "the guard must emit leader_cancelled when dropped without a terminal outcome"
         );
+    }
+
+    // ---- A digest-keyed miss answers only the request that produced it ----
+    //
+    // `DedupKey::blob_by_hash` shares one election across every request for
+    // a digest and one success with them; a failure is recorded for the
+    // leader's request alone, and the election key gets a `Released` marker
+    // so the followers are let go instead of polling a lock nobody holds.
+    // Two requests differ whether they come from two repositories, through
+    // two path prefixes or under two image names — at this layer a request
+    // is opaque.
+
+    const DIGEST: &str = "4f0a9c";
+
+    /// A repository id.
+    fn repo(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+
+    /// The path the `n`th request for `digest` asks its upstream for.
+    fn request(digest: &str, n: u128) -> String {
+        format!("/v2/name-{n}/blobs/sha256:{digest}")
+    }
+
+    /// The key a caller making the `n`th request for [`DIGEST`] holds: one
+    /// digest, a different request per `n`.
+    fn digest_key(n: u128) -> DedupKey {
+        DedupKey::blob_by_hash("sha256", DIGEST, "oci", repo(1), &request(DIGEST, n))
+    }
+
+    fn hash_of(c: char) -> ContentHash {
+        c.to_string().repeat(64).parse().unwrap()
+    }
+
+    /// Long enough that a follower waiting legitimately never reaches the
+    /// `follower_wait` ceiling — so a `503` in these tests can only mean a
+    /// follower was left polling a lock nobody holds.
+    fn patient_cfg() -> PullDedupConfig {
+        PullDedupConfig {
+            follower_wait: Duration::from_secs(5),
+            ..fast_cfg()
+        }
+    }
+
+    fn decoded(store: &InMemoryEphemeralStore, key: &str) -> Option<DedupOutcome> {
+        store.live(key).and_then(|e| decode_outcome(&e.value))
+    }
+
+    /// Block until the election key holds an in-flight record, i.e. the
+    /// leader has elected and a later caller will follow it.
+    async fn until_in_flight(store: &InMemoryEphemeralStore, key: &DedupKey) {
+        loop {
+            if let Some(DedupOutcome::InFlight { .. }) = decoded(store, key.serialised_for_test()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The attempt token a `Released` marker hands out, read off the store.
+    fn released_attempt(store: &InMemoryEphemeralStore, key: &DedupKey) -> String {
+        let marker = decoded(store, key.serialised_for_test());
+        assert!(
+            matches!(marker, Some(DedupOutcome::Released { .. })),
+            "expected a release marker under the election key, got {marker:?}"
+        );
+        let wire: serde_json::Value =
+            serde_json::from_slice(&encode_outcome(&marker.unwrap())).unwrap();
+        wire["released"].as_str().unwrap().to_owned()
+    }
+
+    /// A fetch closure that counts its runs and serves `hash`.
+    fn serving(
+        calls: &Arc<AtomicUsize>,
+        hash: &ContentHash,
+    ) -> impl FnOnce() -> futures::future::Ready<Result<ContentHash, AppError>> {
+        let calls = calls.clone();
+        let hash = hash.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(Ok(hash))
+        }
+    }
+
+    /// Wraps [`InMemoryEphemeralStore`] and changes it in exactly the ways
+    /// a test names, passing everything else through:
+    ///
+    /// - `yield_on_get` yields once inside every `get`, the way a networked
+    ///   store does. Without it every operation of the in-memory double
+    ///   completes in one poll, so two callers on one runtime never both
+    ///   read a record before either writes — and a race for an election or
+    ///   a re-election could never be lost by anyone.
+    /// - `put` / `put_if_absent` fail that operation on keys with the given
+    ///   prefix, reaching the fail-open arms a whole-store failure
+    ///   ([`FailingEphemeralStore`]) cannot: that one fails the first read
+    ///   and the election, long before a release is claimed.
+    struct ShapedStore {
+        inner: Arc<InMemoryEphemeralStore>,
+        yield_on_get: bool,
+        put: Option<&'static str>,
+        put_if_absent: Option<&'static str>,
+    }
+
+    impl ShapedStore {
+        /// `inner`, unchanged; shape it with struct-update syntax.
+        fn over(inner: &Arc<InMemoryEphemeralStore>) -> Self {
+            Self {
+                inner: inner.clone(),
+                yield_on_get: false,
+                put: None,
+                put_if_absent: None,
+            }
+        }
+    }
+
+    fn fails(prefix: Option<&'static str>, key: &str) -> bool {
+        prefix.is_some_and(|p| key.starts_with(p))
+    }
+
+    fn simulated<T: Send + 'static>() -> BoxFuture<'static, DomainResult<T>> {
+        Box::pin(async { Err(DomainError::Invariant("simulated".into())) })
+    }
+
+    impl EphemeralStore for ShapedStore {
+        fn get(&self, key: &str) -> BoxFuture<'_, DomainResult<Option<Bytes>>> {
+            let read = self.inner.get(key);
+            if !self.yield_on_get {
+                return read;
+            }
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                read.await
+            })
+        }
+        fn put(&self, k: &str, v: Bytes, ttl: Duration) -> BoxFuture<'_, DomainResult<()>> {
+            if fails(self.put, k) {
+                return simulated();
+            }
+            self.inner.put(k, v, ttl)
+        }
+        fn put_if_absent(
+            &self,
+            k: &str,
+            v: Bytes,
+            ttl: Duration,
+        ) -> BoxFuture<'_, DomainResult<bool>> {
+            if fails(self.put_if_absent, k) {
+                return simulated();
+            }
+            self.inner.put_if_absent(k, v, ttl)
+        }
+        fn compare_and_swap(
+            &self,
+            k: &str,
+            ev: u64,
+            v: Bytes,
+            ttl: Duration,
+        ) -> BoxFuture<'_, DomainResult<Option<u64>>> {
+            self.inner.compare_and_swap(k, ev, v, ttl)
+        }
+        fn delete(&self, k: &str) -> BoxFuture<'_, DomainResult<()>> {
+            self.inner.delete(k)
+        }
+        fn extend_ttl(&self, k: &str, ttl: Duration) -> BoxFuture<'_, DomainResult<()>> {
+            self.inner.extend_ttl(k, ttl)
+        }
+    }
+
+    #[test]
+    fn blob_by_hash_shares_the_election_and_scopes_the_miss_to_the_request() {
+        let a = digest_key(1);
+        let b = digest_key(2);
+        assert_eq!(
+            a.serialised_for_test(),
+            b.serialised_for_test(),
+            "two requests for one digest wait on one election"
+        );
+        assert_ne!(
+            a.miss_key_for_test(),
+            b.miss_key_for_test(),
+            "and each keeps its own miss"
+        );
+        assert_ne!(a.miss_key_for_test(), a.serialised_for_test());
+        assert!(
+            !a.miss_key_for_test().starts_with(a.serialised_for_test()),
+            "a miss key must never extend an election key, or one could be read as the other"
+        );
+
+        // One request checked against two declared digests is two
+        // requests: a checksum refused against one says nothing about the
+        // other, and each miss key stays inside its own election window.
+        let other_digest =
+            DedupKey::blob_by_hash("sha256", "77aa", "oci", repo(1), &request(DIGEST, 1));
+        assert_ne!(other_digest.miss_key_for_test(), a.miss_key_for_test());
+
+        // The request identity is the one the URL-keyed keyspace coalesces
+        // on: a leg that falls back to `blob_by_url` for the same fetch
+        // keys its miss under the same request, byte for byte.
+        let url = "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz";
+        let fallback = DedupKey::blob_by_url("npm", repo(1), url);
+        let by_hash = DedupKey::blob_by_hash("sha512", "sha512-AbC/+=", "npm", repo(1), url);
+        let identity = fallback
+            .serialised_for_test()
+            .strip_prefix("pulldedup:blob_by_url:")
+            .expect("the URL-keyed keyspace's prefix");
+        assert_eq!(identity, format!("npm:{}:{url}", repo(1)));
+        assert_eq!(
+            by_hash.miss_key_for_test(),
+            format!("pulldedup:blob_by_hash_miss:sha512:sha512-AbC/+=:{identity}")
+        );
+        assert_eq!(
+            by_hash.serialised_for_test(),
+            "pulldedup:blob_by_hash:sha512:sha512-AbC/+="
+        );
+
+        // The URL-keyed keyspaces coalesce on the request already; a miss
+        // stays under the election key, which keeps its wire shape.
+        for (key, wire) in [
+            (
+                DedupKey::metadata("npm", repo(1), "/left-pad"),
+                format!("pulldedup:meta:npm:{}:/left-pad", repo(1)),
+            ),
+            (
+                DedupKey::blob_by_url("npm", repo(1), "/left-pad/-/left-pad-1.0.0.tgz"),
+                format!(
+                    "pulldedup:blob_by_url:npm:{}:/left-pad/-/left-pad-1.0.0.tgz",
+                    repo(1)
+                ),
+            ),
+        ] {
+            assert_eq!(key.serialised_for_test(), wire);
+            assert_eq!(key.miss_key_for_test(), key.serialised_for_test());
+        }
+    }
+
+    /// Build the release marker first, and prove it: a follower waiting on
+    /// a leader making ANOTHER request whose fetch misses is released —
+    /// not left polling the election key until `follower_wait` runs out and
+    /// it answers 503 — and then elects and fetches from its own upstream.
+    #[test]
+    fn a_follower_making_another_request_is_released_by_the_leaders_miss_and_fetches() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            // Two replicas over one cluster store: the follower waits in
+            // Layer B, where the release marker is the only thing that can
+            // let it go.
+            let replica_a = Arc::new(PullDedup::new(store.clone(), patient_cfg()));
+            let replica_b = PullDedup::new(store, patient_cfg());
+            let key_a = digest_key(1);
+            let key_b = digest_key(2);
+            let hash = hash_of('a');
+
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let leader = tokio::spawn(async move {
+                replica_a
+                    .coalesce_blob(key_a, Some(Duration::from_secs(3600)), || async move {
+                        let _ = release_rx.await;
+                        Err(not_found_err())
+                    })
+                    .await
+            });
+            until_in_flight(&inner, &key_b).await;
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let follower = replica_b.coalesce_blob(key_b, None, serving(&calls, &hash));
+            let release = async {
+                // The follower is past its first read and polling by now.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = release_tx.send(());
+            };
+            let (followed, ()) = tokio::join!(follower, release);
+
+            assert_eq!(
+                followed.expect("released, not 503, and not handed the other request's 404"),
+                hash
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "it asked its own upstream");
+            assert!(
+                leader.await.unwrap().is_err(),
+                "the leader's own caller sees its miss"
+            );
+        });
+        assert_eq!(counter_for(&snap, "follower_fellthrough_503"), 0);
+        assert_eq!(counter_for(&snap, "follower_waited_failure"), 0);
+        assert_eq!(counter_for(&snap, "leader_started"), 2);
+    }
+
+    /// The point of the whole change, sequentially and inside the hour the
+    /// first request's miss is cached for: that 404 answers its own request,
+    /// and a second request, which the upstream serves, gets the digest.
+    #[test]
+    fn a_miss_on_one_request_does_not_answer_another_request() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let dd = PullDedup::new(store, patient_cfg());
+            let key_a = digest_key(1);
+            let key_b = digest_key(2);
+            let hash = hash_of('b');
+
+            let missed = dd
+                .coalesce_blob(key_a.clone(), Some(Duration::from_secs(3600)), || async {
+                    Err(not_found_err())
+                })
+                .await;
+            assert!(missed.is_err());
+            assert!(
+                matches!(
+                    decoded(&inner, key_a.miss_key_for_test()),
+                    Some(DedupOutcome::Failed {
+                        kind: UpstreamErrorKind::NotFound,
+                        ..
+                    })
+                ),
+                "the miss is recorded for the request the upstream answered"
+            );
+            released_attempt(&inner, &key_a);
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let served = dd
+                .coalesce_blob(key_b, None, serving(&calls, &hash))
+                .await
+                .expect("inside request 1's hour, request 2 still gets the digest");
+            assert_eq!(served, hash);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Once the digest has been fetched, request 1 is served it
+            // too, inside its own window: a success is shared — content is
+            // content — and the election key is read before any miss.
+            let again = dd.coalesce_blob(key_a, None, serving(&calls, &hash)).await;
+            assert_eq!(again.unwrap(), hash);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "served from the shared success"
+            );
+        });
+        assert_eq!(counter_for(&snap, "leader_started"), 2);
+    }
+
+    /// One URL fetched against two declared digests is two requests. The
+    /// upstream's bytes refusing one digest answer that request for its
+    /// window and nothing else: the same URL fetched against another digest
+    /// — an upstream that republished, or metadata refreshed in between —
+    /// asks the upstream again.
+    #[test]
+    fn a_refused_checksum_does_not_answer_the_same_url_declared_with_another_digest() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let dd = PullDedup::new(inner.clone(), patient_cfg());
+            let url = "https://files.example/packages/demo-1.0.tar.gz";
+            let refused = DedupKey::blob_by_hash("sha256", DIGEST, "pypi", repo(1), url);
+            let redeclared = DedupKey::blob_by_hash("sha256", "77aa", "pypi", repo(1), url);
+
+            let missed = dd
+                .coalesce_blob(refused.clone(), None, || async {
+                    Err(AppError::External("upstream checksum mismatch".into()))
+                })
+                .await;
+            assert!(missed.is_err());
+            assert!(matches!(
+                decoded(&inner, refused.miss_key_for_test()),
+                Some(DedupOutcome::Failed {
+                    kind: UpstreamErrorKind::ChecksumMismatch,
+                    ..
+                })
+            ));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hash = hash_of('c');
+            assert_eq!(
+                dd.coalesce_blob(redeclared, None, serving(&calls, &hash))
+                    .await
+                    .expect("another declared digest is another request"),
+                hash
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "it asked the upstream");
+
+            // The refused request itself is still answered by its miss.
+            assert!(dd
+                .coalesce_blob(refused, None, serving(&calls, &hash))
+                .await
+                .is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+        assert_eq!(counter_for(&snap, "negative_cache_hit"), 1);
+        assert_eq!(counter_for(&snap, "leader_started"), 2);
+    }
+
+    /// What is deliberately kept: different requests for one digest an
+    /// upstream serves still produce ONE fetch, shared — across
+    /// replicas (Layer B) and inside one (Layer A), and with a caller
+    /// arriving after it lands.
+    #[test]
+    fn requests_for_one_digest_still_share_one_fetch() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let replica_1 = Arc::new(PullDedup::new(store.clone(), patient_cfg()));
+            let replica_2 = PullDedup::new(store, patient_cfg());
+            let hash = hash_of('c');
+            let calls = Arc::new(AtomicUsize::new(0));
+
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let leader = tokio::spawn({
+                let replica = replica_1.clone();
+                let calls = calls.clone();
+                let hash = hash.clone();
+                async move {
+                    replica
+                        .coalesce_blob(digest_key(1), None, || async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let _ = release_rx.await;
+                            Ok(hash)
+                        })
+                        .await
+                }
+            });
+            until_in_flight(&inner, &digest_key(1)).await;
+
+            let in_process = replica_1.coalesce_blob(digest_key(2), None, serving(&calls, &hash));
+            let other_replica =
+                replica_2.coalesce_blob(digest_key(3), None, serving(&calls, &hash));
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = release_tx.send(());
+            };
+            let (r2, r3, ()) = tokio::join!(in_process, other_replica, release);
+            assert_eq!(r2.unwrap(), hash);
+            assert_eq!(r3.unwrap(), hash);
+            assert_eq!(leader.await.unwrap().unwrap(), hash);
+
+            let late = replica_2
+                .coalesce_blob(digest_key(4), None, serving(&calls, &hash))
+                .await;
+            assert_eq!(late.unwrap(), hash);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "one fetch served four requests"
+            );
+        });
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "in_process"),
+            1
+        );
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "cluster"),
+            2
+        );
+    }
+
+    /// A follower making the leader's OWN request on another replica reads
+    /// the release marker, finds the leader's miss under its miss key, and
+    /// adopts it without a fetch — the miss is written before the marker.
+    #[test]
+    fn a_follower_making_the_same_request_adopts_the_released_miss() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let replica_a = Arc::new(PullDedup::new(store.clone(), patient_cfg()));
+            let replica_b = PullDedup::new(store, patient_cfg());
+            let key = digest_key(1);
+
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let leader = tokio::spawn({
+                let key = key.clone();
+                async move {
+                    replica_a
+                        .coalesce_blob(key, None, || async move {
+                            let _ = release_rx.await;
+                            Err(not_found_err())
+                        })
+                        .await
+                }
+            });
+            until_in_flight(&inner, &key).await;
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let follower = replica_b.coalesce_blob(key, None, serving(&calls, &hash_of('d')));
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = release_tx.send(());
+            };
+            let (followed, ()) = tokio::join!(follower, release);
+            let err = followed.expect_err("the same request shares its own miss");
+            assert!(err.to_string().contains("not_found"), "got {err}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "and does not fetch again");
+            assert!(leader.await.unwrap().is_err());
+        });
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_failure", "cluster"),
+            1
+        );
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+    }
+
+    /// Layer A carries the same rule in-process: a follower through the
+    /// leader's request adopts the broadcast miss; a follower making
+    /// another request on the same replica elects and fetches.
+    #[test]
+    fn in_process_followers_adopt_only_their_own_requests_miss() {
+        let (snap, events) = logged(|| {
+            capture(|| async {
+                let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
+                let dd = Arc::new(PullDedup::new(store, patient_cfg()));
+                let key_a = digest_key(1);
+                let key_b = digest_key(2);
+                let hash = hash_of('e');
+
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let leader = tokio::spawn({
+                    let dd = dd.clone();
+                    let key_a = key_a.clone();
+                    async move {
+                        dd.coalesce_blob(key_a, None, || async move {
+                            let _ = release_rx.await;
+                            Err(not_found_err())
+                        })
+                        .await
+                    }
+                });
+                while dd.layer_a.get(key_a.serialised_for_test()).is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                let calls = Arc::new(AtomicUsize::new(0));
+                let same_request = dd.coalesce_blob(key_a, None, serving(&calls, &hash));
+                let other_request = dd.coalesce_blob(key_b, None, serving(&calls, &hash));
+                let release = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = release_tx.send(());
+                };
+                let (same, other, ()) = tokio::join!(same_request, other_request, release);
+                assert!(same.is_err(), "the leader's request shares the miss");
+                assert_eq!(other.expect("another request is not handed it"), hash);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(leader.await.unwrap().is_err());
+            })
+        });
+        assert_eq!(
+            logged_containing(&events, "in-process leader missed for another request"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_failure", "in_process"),
+            1
+        );
+        assert_eq!(counter_for(&snap, "leader_started"), 2);
+    }
+
+    /// One marker hands out ONE re-election. Two requests that both
+    /// read the marker before either acts — which a store yielding on
+    /// reads makes happen — still produce one fetch: one takes the attempt
+    /// token, the other follows the attempt it starts. Overwriting the
+    /// marker instead would let both lead.
+    #[test]
+    fn a_release_marker_hands_out_exactly_one_re_election() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let dd = PullDedup::new(
+                Arc::new(ShapedStore {
+                    yield_on_get: true,
+                    ..ShapedStore::over(&inner)
+                }),
+                patient_cfg(),
+            );
+            let missed = dd
+                .coalesce_blob(digest_key(1), None, || async { Err(not_found_err()) })
+                .await;
+            assert!(missed.is_err());
+
+            let hash = hash_of('f');
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (b, c) = tokio::join!(
+                dd.coalesce_blob(digest_key(2), None, serving(&calls, &hash)),
+                dd.coalesce_blob(digest_key(3), None, serving(&calls, &hash)),
+            );
+            assert_eq!(b.unwrap(), hash);
+            assert_eq!(c.unwrap(), hash);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "exactly one released caller fetched"
+            );
+        });
+        assert_eq!(counter_for(&snap, "leader_started"), 2);
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "cluster"),
+            1
+        );
+    }
+
+    /// A caller that arrives at a marker whose re-election is already
+    /// taken waits on the attempt the taker starts — on arrival and again
+    /// on every poll that still finds the marker — and shares its answer.
+    #[test]
+    fn a_caller_finding_the_re_election_taken_waits_for_its_answer() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let dd = PullDedup::new(store.clone(), patient_cfg());
+            let key = digest_key(2);
+            let missed = dd
+                .coalesce_blob(digest_key(1), None, || async { Err(not_found_err()) })
+                .await;
+            assert!(missed.is_err());
+            // Another replica took the re-election and is slow to write its
+            // lock: the marker is still what the election key holds.
+            let attempt = released_attempt(&inner, &key);
+            assert!(store
+                .put_if_absent(
+                    &format!("pulldedup:reelect:{attempt}"),
+                    Bytes::new(),
+                    Duration::from_secs(90),
+                )
+                .await
+                .unwrap());
+
+            let hash = hash_of('9');
+            let answer = async {
+                // Past the follower's first poll, which still finds the marker.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let record = encode_outcome(&DedupOutcome::SucceededBlob {
+                    content_hash: hash.clone(),
+                });
+                store
+                    .put(key.serialised_for_test(), record, Duration::from_secs(90))
+                    .await
+                    .unwrap();
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (waited, ()) = tokio::join!(
+                dd.coalesce_blob(key.clone(), None, serving(&calls, &hash_of('0'))),
+                answer
+            );
+            assert_eq!(waited.unwrap(), hash, "it shares the taker's answer");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "and never fetched itself");
+        });
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "cluster"),
+            1
+        );
+        assert_eq!(counter_for(&snap, "follower_fellthrough_503"), 0);
+    }
+
+    /// The marker lives `leader_lock_ttl`; a miss lives the window its
+    /// upstream mapping declared. Once the marker is gone the miss still
+    /// answers its own request — and only its own.
+    #[test]
+    fn a_miss_outlives_its_marker_for_its_own_request_only() {
+        let snap = capture(|| async {
+            let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
+            let dd = PullDedup::new(store.clone(), patient_cfg());
+            let own = digest_key(1);
+            let miss = encode_outcome(&DedupOutcome::Failed {
+                kind: UpstreamErrorKind::NotFound,
+                message: "upstream:not_found: absent".into(),
+                expires_at_unix_secs: now_unix_secs() + 3600,
+            });
+            store
+                .put(own.miss_key_for_test(), miss, Duration::from_secs(3600))
+                .await
+                .unwrap();
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hash = hash_of('1');
+            assert!(dd
+                .coalesce_blob(own, None, serving(&calls, &hash))
+                .await
+                .is_err());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "its own request: a negative-cache hit"
+            );
+
+            let other = digest_key(2);
+            assert_eq!(
+                dd.coalesce_blob(other, None, serving(&calls, &hash))
+                    .await
+                    .unwrap(),
+                hash
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "another request elects and fetches"
+            );
+        });
+        assert_eq!(counter_for(&snap, "negative_cache_hit"), 1);
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+    }
+
+    /// A miss whose window has passed, or that cannot be read back, is no
+    /// answer: the caller elects and asks its upstream, at the marker and
+    /// with no marker at all.
+    #[test]
+    fn a_stale_or_unreadable_own_miss_is_no_answer() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let dd = PullDedup::new(store.clone(), patient_cfg());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hash = hash_of('2');
+
+            // A stale miss and a released election key.
+            let key = digest_key(1);
+            assert!(dd
+                .coalesce_blob(key.clone(), None, || async { Err(not_found_err()) })
+                .await
+                .is_err());
+            let stale = encode_outcome(&DedupOutcome::Failed {
+                kind: UpstreamErrorKind::NotFound,
+                message: "stale".into(),
+                expires_at_unix_secs: now_unix_secs().saturating_sub(60),
+            });
+            store
+                .put(key.miss_key_for_test(), stale, Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(
+                dd.coalesce_blob(key, None, serving(&calls, &hash))
+                    .await
+                    .unwrap(),
+                hash
+            );
+
+            // An undecodable miss and no election record at all.
+            let other =
+                DedupKey::blob_by_hash("sha256", "77aa", "oci", repo(1), &request("77aa", 1));
+            store
+                .put(
+                    other.miss_key_for_test(),
+                    Bytes::from_static(b"not json"),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dd.coalesce_blob(other, None, serving(&calls, &hash))
+                    .await
+                    .unwrap(),
+                hash
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        });
+        assert_eq!(counter_for(&snap, "negative_cache_hit"), 0);
+    }
+
+    /// A leader abandoned at its deadline on a digest-keyed window records
+    /// its `Timeout` for its request and releases the election key like
+    /// any other miss: a timeout answers one request too.
+    #[test]
+    fn a_leader_timeout_on_a_digest_keyed_window_is_scoped_like_any_miss() {
+        capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let cfg = PullDedupConfig {
+                leader_deadline: Duration::from_millis(30),
+                ..patient_cfg()
+            };
+            let dd = PullDedup::new(store, cfg);
+            let key = digest_key(1);
+            let res = dd
+                .coalesce_blob(key.clone(), None, std::future::pending)
+                .await;
+            assert!(res.is_err());
+            assert!(matches!(
+                decoded(&inner, key.miss_key_for_test()),
+                Some(DedupOutcome::Failed {
+                    kind: UpstreamErrorKind::Timeout,
+                    ..
+                })
+            ));
+            released_attempt(&inner, &key);
+        });
+    }
+
+    /// A lost miss record costs a duplicate fetch, never a wrong answer:
+    /// the leader still releases its followers, and the next caller making
+    /// its request finds no miss and asks again.
+    #[test]
+    fn a_terminal_write_that_fails_is_logged_and_costs_a_refetch() {
+        let (_, events) = logged(|| {
+            capture(|| async {
+                let inner = Arc::new(InMemoryEphemeralStore::new());
+                let dd = PullDedup::new(
+                    Arc::new(ShapedStore {
+                        put: Some("pulldedup:blob_by_hash_miss:"),
+                        ..ShapedStore::over(&inner)
+                    }),
+                    patient_cfg(),
+                );
+                let key = digest_key(1);
+                assert!(dd
+                    .coalesce_blob(key.clone(), None, || async { Err(not_found_err()) })
+                    .await
+                    .is_err());
+                assert!(decoded(&inner, key.miss_key_for_test()).is_none());
+                released_attempt(&inner, &key);
+
+                let calls = Arc::new(AtomicUsize::new(0));
+                let hash = hash_of('3');
+                assert_eq!(
+                    dd.coalesce_blob(key, None, serving(&calls, &hash))
+                        .await
+                        .unwrap(),
+                    hash
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            })
+        });
+        assert_eq!(
+            logged_containing(&events, "ephemeral put for terminal outcome failed"),
+            1,
+            "the lost miss record is logged: {events:?}"
+        );
+    }
+
+    /// Layer B failing under a re-election — at the token or at the lock —
+    /// fails open exactly as a failed election does: the caller leads
+    /// without the cluster and fetches. Reached on arrival at the marker
+    /// and from a follower's poll.
+    #[test]
+    fn a_re_election_layer_b_cannot_record_fails_open_as_leader() {
+        let (snap, events) = logged(|| {
+            capture(|| async {
+                for (put, put_if_absent) in [
+                    (None, Some("pulldedup:reelect:")),
+                    (Some("pulldedup:blob_by_hash:"), None),
+                ] {
+                    let inner = Arc::new(InMemoryEphemeralStore::new());
+                    // Seed the marker through the healthy store: the failure
+                    // under test is the re-election's, not the leader's.
+                    let healthy = PullDedup::new(inner.clone(), patient_cfg());
+                    assert!(healthy
+                        .coalesce_blob(digest_key(1), None, || { async { Err(not_found_err()) } })
+                        .await
+                        .is_err());
+
+                    let dd = PullDedup::new(
+                        Arc::new(ShapedStore {
+                            put,
+                            put_if_absent,
+                            ..ShapedStore::over(&inner)
+                        }),
+                        patient_cfg(),
+                    );
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let hash = hash_of('4');
+                    let key = digest_key(2);
+                    assert_eq!(
+                        dd.coalesce_blob(key, None, serving(&calls, &hash))
+                            .await
+                            .unwrap(),
+                        hash
+                    );
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                }
+
+                // From a poll: the follower was waiting on an attempt when the
+                // marker landed, and the token write fails under it.
+                let inner = Arc::new(InMemoryEphemeralStore::new());
+                let key = digest_key(2);
+                let ghost = encode_outcome(&DedupOutcome::InFlight {
+                    leader: "ghost".into(),
+                    expires_at_unix_secs: now_unix_secs() + 90,
+                });
+                inner
+                    .put(key.serialised_for_test(), ghost, Duration::from_secs(90))
+                    .await
+                    .unwrap();
+                let dd = PullDedup::new(
+                    Arc::new(ShapedStore {
+                        put_if_absent: Some("pulldedup:reelect:"),
+                        ..ShapedStore::over(&inner)
+                    }),
+                    patient_cfg(),
+                );
+                let marker = encode_outcome(&DedupOutcome::Released {
+                    attempt: "polled".into(),
+                    kind: UpstreamErrorKind::NotFound,
+                    message: "upstream:not_found".into(),
+                    expires_at_unix_secs: now_unix_secs() + 30,
+                });
+                let land = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    inner
+                        .put(key.serialised_for_test(), marker, Duration::from_secs(90))
+                        .await
+                        .unwrap();
+                };
+                let calls = Arc::new(AtomicUsize::new(0));
+                let hash = hash_of('5');
+                let (polled, ()) = tokio::join!(
+                    dd.coalesce_blob(key.clone(), None, serving(&calls, &hash)),
+                    land
+                );
+                assert_eq!(polled.unwrap(), hash);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            })
+        });
+        assert_eq!(
+            logged_containing(&events, "ephemeral put_if_absent for re-election failed"),
+            2,
+            "{events:?}"
+        );
+        assert_eq!(
+            logged_containing(&events, "ephemeral put for re-election failed"),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(counter_for(&snap, "layer_b_unavailable"), 3);
+        assert_eq!(counter_for(&snap, "follower_fellthrough_503"), 0);
+    }
+
+    #[test]
+    fn a_release_marker_round_trips() {
+        let marker = DedupOutcome::Released {
+            attempt: "token-1".into(),
+            kind: UpstreamErrorKind::NotFound,
+            message: "upstream:not_found".into(),
+            expires_at_unix_secs: 1_000_000,
+        };
+        let read = decode_outcome(&encode_outcome(&marker)).expect("decodes");
+        assert_eq!(format!("{read:?}"), format!("{marker:?}"));
+        let malformed = br#"{"kind":"failed","upstream_kind":"not_found","message":"m","expires_at":1,"released":7}"#;
+        assert!(decode_outcome(malformed).is_none());
+    }
+
+    /// The previous release decodes a `failed` record by its four fields
+    /// and ignores the rest. A marker therefore reads, to a replica still
+    /// running it during a rolling upgrade, as exactly the `Failed` that
+    /// release would have written itself — rather than as a record it
+    /// cannot decode and polls until `follower_wait` runs out.
+    #[test]
+    fn a_release_marker_reads_to_the_previous_release_as_its_own_failure() {
+        let marker = encode_outcome(&DedupOutcome::Released {
+            attempt: "token-2".into(),
+            kind: UpstreamErrorKind::NotFound,
+            message: "upstream:not_found".into(),
+            expires_at_unix_secs: 2_000_000,
+        });
+        let mut previous_view: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+        assert_eq!(previous_view["kind"], "failed");
+        previous_view.as_object_mut().unwrap().remove("released");
+        let bytes = serde_json::to_vec(&previous_view).unwrap();
+        let previous_failure = DedupOutcome::Failed {
+            kind: UpstreamErrorKind::NotFound,
+            message: "upstream:not_found".into(),
+            expires_at_unix_secs: 2_000_000,
+        };
+        let read = decode_outcome(&bytes).expect("decodes");
+        assert_eq!(format!("{read:?}"), format!("{previous_failure:?}"));
+    }
+
+    #[test]
+    fn handle_follower_outcome_refuses_a_release_marker() {
+        let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
+        let dd = PullDedup::new(store, PullDedupConfig::defaults());
+        let key = digest_key(1);
+        let marker = DedupOutcome::Released {
+            attempt: "x".into(),
+            kind: UpstreamErrorKind::NotFound,
+            message: "m".into(),
+            expires_at_unix_secs: 0,
+        };
+        let err = dd
+            .handle_follower_outcome(&key, DedupLayer::Cluster, marker)
+            .unwrap_err();
+        assert!(err.to_string().contains("release marker"), "got {err}");
+    }
+
+    #[test]
+    fn layer_a_follower_label_counts_only_a_success_as_a_hit() {
+        let failure = DedupOutcomeLabel::FollowerWaitedFailure.as_metric_label();
+        let hit = DedupOutcomeLabel::FollowerWaitedHit.as_metric_label();
+        for (outcome, expected) in [
+            (
+                DedupOutcome::SucceededMetadata {
+                    bytes: Bytes::from_static(b"x"),
+                },
+                hit,
+            ),
+            (
+                DedupOutcome::SucceededBlob {
+                    content_hash: hash_of('6'),
+                },
+                hit,
+            ),
+            (
+                DedupOutcome::Failed {
+                    kind: UpstreamErrorKind::NotFound,
+                    message: "m".into(),
+                    expires_at_unix_secs: 0,
+                },
+                failure,
+            ),
+            (
+                DedupOutcome::InFlight {
+                    leader: "l".into(),
+                    expires_at_unix_secs: 0,
+                },
+                failure,
+            ),
+            (
+                DedupOutcome::Released {
+                    attempt: "a".into(),
+                    kind: UpstreamErrorKind::NotFound,
+                    message: "m".into(),
+                    expires_at_unix_secs: 0,
+                },
+                failure,
+            ),
+        ] {
+            assert_eq!(
+                layer_a_follower_label(&outcome).as_metric_label(),
+                expected,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Two replicas that both find the election key empty race
+    /// `put_if_absent` for it — a store yielding on reads lets both read
+    /// before either writes. The loser follows the winner and is served
+    /// its fetch: one upstream call between two requests that share a
+    /// digest.
+    #[test]
+    fn a_replica_losing_the_election_race_follows_the_winner() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let replica = || {
+                PullDedup::new(
+                    Arc::new(ShapedStore {
+                        yield_on_get: true,
+                        ..ShapedStore::over(&inner)
+                    }),
+                    patient_cfg(),
+                )
+            };
+            let (replica_a, replica_b) = (replica(), replica());
+            let hash = hash_of('6');
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (a, b) = tokio::join!(
+                replica_a.coalesce_blob(digest_key(1), None, serving(&calls, &hash)),
+                replica_b.coalesce_blob(digest_key(2), None, serving(&calls, &hash)),
+            );
+            assert_eq!(a.unwrap(), hash);
+            assert_eq!(b.unwrap(), hash);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "cluster"),
+            1
+        );
+    }
+
+    /// The keys that already carry the repository keep sharing a miss:
+    /// a Layer-B follower of a URL-keyed leg is handed the leader's 404
+    /// through its poll, and its own fetch never runs.
+    #[test]
+    fn a_layer_b_follower_of_a_repository_keyed_leg_adopts_the_leaders_miss() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let replica_a = PullDedup::new(store.clone(), patient_cfg());
+            let replica_b = PullDedup::new(store, patient_cfg());
+            let key = DedupKey::blob_by_url("npm", repo(1), "/left-pad/-/left-pad-1.0.0.tgz");
+
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let leader = tokio::spawn({
+                let key = key.clone();
+                async move {
+                    replica_a
+                        .coalesce_blob(key, None, || async move {
+                            let _ = release_rx.await;
+                            Err(not_found_err())
+                        })
+                        .await
+                }
+            });
+            until_in_flight(&inner, &key).await;
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let follower = replica_b.coalesce_blob(key, None, serving(&calls, &hash_of('7')));
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = release_tx.send(());
+            };
+            let (followed, ()) = tokio::join!(follower, release);
+            assert!(
+                followed.is_err(),
+                "the follower shares its repository's miss"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(leader.await.unwrap().is_err());
+        });
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_failure", "cluster"),
+            1
+        );
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+    }
+
+    /// The shaped store changes only what a test names: every operation
+    /// outside its prefixes reaches the store beneath unchanged, so a test
+    /// built on it is measuring the code under test, not the double.
+    #[test]
+    fn a_shaped_store_passes_through_what_it_does_not_shape() {
+        capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store = ShapedStore {
+                yield_on_get: true,
+                put: Some("shaped:"),
+                put_if_absent: Some("shaped:"),
+                ..ShapedStore::over(&inner)
+            };
+            let ttl = Duration::from_secs(60);
+            assert!(store
+                .put_if_absent("plain", Bytes::from_static(b"1"), ttl)
+                .await
+                .unwrap());
+            store
+                .put("plain", Bytes::from_static(b"2"), ttl)
+                .await
+                .unwrap();
+            assert!(store
+                .compare_and_swap("plain", 2, Bytes::from_static(b"3"), ttl)
+                .await
+                .unwrap()
+                .is_some());
+            store.extend_ttl("plain", ttl).await.unwrap();
+            assert_eq!(
+                store.get("plain").await.unwrap(),
+                Some(Bytes::from_static(b"3"))
+            );
+            store.delete("plain").await.unwrap();
+            assert_eq!(inner.get("plain").await.unwrap(), None);
+
+            assert!(store.put("shaped:k", Bytes::new(), ttl).await.is_err());
+            assert!(store
+                .put_if_absent("shaped:k", Bytes::new(), ttl)
+                .await
+                .is_err());
+        });
+    }
+
+    /// The leader's own request, made again while the marker still
+    /// stands, reads the marker, finds its own miss behind it and is
+    /// answered there — no fetch, and the marker's re-election is left for
+    /// a request that has no answer.
+    #[test]
+    fn a_repeat_of_the_missing_request_is_answered_at_the_marker() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let dd = PullDedup::new(inner.clone(), patient_cfg());
+            let key = digest_key(1);
+            assert!(dd
+                .coalesce_blob(key.clone(), Some(Duration::from_secs(3600)), || async {
+                    Err(not_found_err())
+                })
+                .await
+                .is_err());
+            let attempt = released_attempt(&inner, &key);
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            assert!(dd
+                .coalesce_blob(key.clone(), None, serving(&calls, &hash_of('8')))
+                .await
+                .is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                released_attempt(&inner, &key),
+                attempt,
+                "the marker was not claimed"
+            );
+        });
+        assert_eq!(counter_for_layer(&snap, "negative_cache_hit", "cluster"), 1);
+        assert_eq!(counter_for(&snap, "leader_started"), 1);
+    }
+
+    /// A record a polling follower cannot decode — the shape a newer
+    /// release might write — is not an answer, not an absent lock and not
+    /// a reason to elect: the follower keeps polling the same key and takes
+    /// the answer that lands there next, without fetching.
+    #[test]
+    fn a_polling_follower_keeps_polling_past_a_record_it_cannot_decode() {
+        let snap = capture(|| async {
+            let inner = Arc::new(InMemoryEphemeralStore::new());
+            let store: Arc<dyn EphemeralStore> = inner.clone();
+            let dd = PullDedup::new(store.clone(), patient_cfg());
+            let key = digest_key(1);
+            let ghost = encode_outcome(&DedupOutcome::InFlight {
+                leader: "ghost".into(),
+                expires_at_unix_secs: now_unix_secs() + 90,
+            });
+            store
+                .put(key.serialised_for_test(), ghost, Duration::from_secs(90))
+                .await
+                .unwrap();
+
+            let hash = hash_of('a');
+            let rewrite = async {
+                // Before the first poll (250 ms): a record this replica
+                // cannot read replaces the lock.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                store
+                    .put(
+                        key.serialised_for_test(),
+                        Bytes::from_static(b"{\"kind\":\"from_a_newer_release\"}"),
+                        Duration::from_secs(90),
+                    )
+                    .await
+                    .unwrap();
+                // After the first poll, before the second (750 ms): the
+                // answer lands under the same key.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let record = encode_outcome(&DedupOutcome::SucceededBlob {
+                    content_hash: hash.clone(),
+                });
+                store
+                    .put(key.serialised_for_test(), record, Duration::from_secs(90))
+                    .await
+                    .unwrap();
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (followed, ()) = tokio::join!(
+                dd.coalesce_blob(key.clone(), None, serving(&calls, &hash_of('b'))),
+                rewrite
+            );
+            assert_eq!(followed.unwrap(), hash, "it waited for the answer");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "and never fetched");
+        });
+        assert_eq!(
+            counter_for_layer(&snap, "follower_waited_hit", "cluster"),
+            1
+        );
+        assert_eq!(counter_for(&snap, "leader_started"), 0);
+        assert_eq!(counter_for(&snap, "lock_expired_re_elected"), 0);
+        assert_eq!(counter_for(&snap, "follower_fellthrough_503"), 0);
     }
 }
