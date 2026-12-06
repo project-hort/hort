@@ -1121,6 +1121,14 @@ mod tests {
         MockRepositoryUpstreamMappingRepository, MockStoragePort, MockUpstreamProxy,
     };
 
+    /// The subject the stub handlers' download legs declare. The stubs' own
+    /// clause, not npm's or PyPI's: those are each format's to define, in a
+    /// crate this one cannot depend on, and what these tests pin is that
+    /// the leaf applies the rule a leg declares — not the words a refusal
+    /// is reported in.
+    const STUB_SUBJECT: MetadataUrlSubject =
+        MetadataUrlSubject::new("stub upstream returned non-https URL");
+
     fn sha256_hex(content: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(content))
@@ -1473,7 +1481,7 @@ mod tests {
                 filename: None,
                 reference: DownloadRef::AbsoluteUrl {
                     url,
-                    scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                    scheme: UrlSchemeRule::Https(STUB_SUBJECT),
                 },
                 checksum: ChecksumSource::Published(checksum),
                 gates_the_remaining_legs: false,
@@ -1645,7 +1653,7 @@ mod tests {
                         filename: Some(filename.to_string()),
                         reference: DownloadRef::AbsoluteUrl {
                             url: url.to_string(),
-                            scheme: UrlSchemeRule::Https(MetadataUrlSubject::PypiFileUrl),
+                            scheme: UrlSchemeRule::Https(STUB_SUBJECT),
                         },
                         checksum: ChecksumSource::Published(checksum),
                         gates_the_remaining_legs: false,
@@ -3012,7 +3020,7 @@ mod tests {
                     Ok(scripted_leg(
                         DownloadRef::AbsoluteUrl {
                             url: "http://plain.example/scripted.bin".into(),
-                            scheme: UrlSchemeRule::Https(MetadataUrlSubject::NpmTarballUrl),
+                            scheme: UrlSchemeRule::Https(STUB_SUBJECT),
                         },
                         true,
                     )),

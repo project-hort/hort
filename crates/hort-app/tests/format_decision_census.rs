@@ -265,11 +265,6 @@ const CORRELATED: &[Correlated] = &[
         why: "Maven's index",
     },
     Correlated {
-        enumeration: "MetadataUrlSubject",
-        variants: &["*"],
-        why: "npm's and PyPI's download URLs",
-    },
-    Correlated {
         enumeration: "NodeConstituents",
         variants: &["*"],
         why: "an OCI manifest's nodes",
@@ -521,19 +516,6 @@ const INVENTORY: &[Decision] = &[
         sites: r#"
         hort-app/src/provenance.rs
             TIER1_PROVENANCE_CAPABLE_FORMATS: lit:oci
-        "#,
-    },
-    Decision {
-        id: "metadata-url-subject",
-        fact: "What a download URL recovered from upstream metadata is called when it is refused.",
-        owner: "The caller that recovered the URL: the format's own pull path.",
-        disposition: Remedy(
-            "The subject becomes a clause the caller supplies, so the domain enum \
-                             naming npm and PyPI goes.",
-        ),
-        sites: r#"
-        hort-domain/src/ports/format_handler.rs
-            MetadataUrlSubject::refusal_clause: MetadataUrlSubject::{NpmTarballUrl PypiFileUrl}
         "#,
     },
     Decision {
