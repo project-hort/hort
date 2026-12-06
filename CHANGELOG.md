@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `hort-server reconcile-groups` now heals Maven and Gradle artifacts left out of
   their group; pass `--since` to reach links lost more than seven days ago (#469).
+- A cached upstream `404` now answers only the request that received it, so it no
+  longer hides the same digest from another repository, path prefix or image (#469).
 
 ## [0.19.0] - 2026-12-04
 

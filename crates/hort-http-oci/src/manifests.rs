@@ -1571,9 +1571,11 @@ pub(super) async fn try_upstream_manifest_pull(
     //   content is identical. This is the correct behaviour: the
     //   tag→digest mapping is what we are protecting.
     // - **Digest-ref** (`sha256:...`): use `coalesce_blob` keyed on
-    //   `blob_by_hash("sha256", &hex)`. The digest is canonical and
+    //   `blob_by_hash("sha256", &hex, …)`. The digest is canonical and
     //   the natural dedup boundary; cross-repo callers asking for the
-    //   same bytes share a single window.
+    //   same bytes share a single window. A miss answers only its own
+    //   request, `/v2/{name}/manifests/{digest}` in this repository —
+    //   the tag leg's path shape.
     if is_digest_ref {
         try_upstream_manifest_pull_by_digest(
             ctx,
@@ -1624,7 +1626,13 @@ async fn try_upstream_manifest_pull_by_digest(
         None => return UpstreamManifestPullOutcome::Internal,
     };
 
-    let blob_dedup_key = DedupKey::blob_by_hash("sha256", upstream_digest.as_ref());
+    let blob_dedup_key = DedupKey::blob_by_hash(
+        "sha256",
+        upstream_digest.as_ref(),
+        "oci",
+        repo.id,
+        &format!("/v2/{name}/manifests/{reference}"),
+    );
     let blob_proxy = ctx
         .upstream_proxy
         .for_format(&crate::UPSTREAM_PROXY_FORMAT)
@@ -6171,7 +6179,8 @@ mod tests {
     /// legs' negative-cache windows: the tag pull, which coalesces
     /// through `coalesce_to_hash` under a per-repository metadata key,
     /// and the digest pull, which coalesces through `coalesce_blob` under
-    /// the digest. Nothing is seeded upstream, so each leg 404s; the
+    /// the digest and keeps its miss under the same request path the tag
+    /// pull is keyed by. Nothing is seeded upstream, so each leg 404s; the
     /// window is read back out of the store, so a leg that dropped the
     /// override reports the 30 s deployment default here instead.
     #[test]
@@ -6224,7 +6233,13 @@ mod tests {
                     "{label}: an absent digest is a miss, got {}",
                     manifest_outcome_variant_name(&by_digest)
                 );
-                let digest_key = DedupKey::blob_by_hash("sha256", &absent_digest);
+                let digest_key = DedupKey::blob_by_hash(
+                    "sha256",
+                    &absent_digest,
+                    "oci",
+                    repo.id,
+                    &format!("/v2/{full_name}/manifests/sha256:{absent_digest}"),
+                );
                 let window = not_found_window_secs(&mocks, &digest_key).await;
                 assert!(
                     window.abs_diff(expected_secs) <= 5,
@@ -10010,7 +10025,7 @@ mod tests {
     //    a metadata key `(format=oci, repo_id, /v2/{name}/manifests/{tag})`
     //    (broadcasts the resolved hash, not the bytes — ADR 0026).
     //  - **Digest-ref** (`sha256:<hex>` in reference): `coalesce_blob`
-    //    keyed on `blob_by_hash("sha256", &hex)`.
+    //    keyed on `blob_by_hash("sha256", &hex, …)`.
     //
     // We test the tag-ref shape end-to-end here (concurrent +
     // negative-cache). The digest-ref shape shares the same

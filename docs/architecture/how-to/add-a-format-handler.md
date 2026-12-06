@@ -272,16 +272,22 @@ fallback is the mis-attribution the registry exists to remove.
 Build `dedup_key` via `DedupKey::metadata(format, repo_id, url)` or
 `DedupKey::blob_by_url(format, repo_id, url)` (see
 `crates/hort-app/src/pull_dedup.rs`). Both are scoped
-`{format}:{repo_id}:{urlhash}` — coalescing across `repository_id` or
+`{format}:{repo_id}:{url}` — coalescing across `repository_id` or
 across formats is forbidden by design for these two constructors (it would
 let one repository's upstream response leak into another's cache). A
-third constructor, `DedupKey::blob_by_hash(algorithm, hex_digest)`, is
-**deliberately the opposite**: cross-repository *and* cross-format,
-because the content hash is itself the natural dedup boundary — two
-callers of any shape asking for the same bytes can safely share the
-result. Failure outcomes (`404`, `5xx`, `429`, network errors, timeouts,
-checksum mismatches) coalesce into the same short-cached response for
-every follower; do not write a second-attempt loop on top.
+third constructor, `DedupKey::blob_by_hash(algorithm, hex_digest,
+format, repo_id, url)`, is **deliberately the opposite** for the fetch:
+cross-repository *and* cross-format, because the content hash is itself
+the natural dedup boundary — two callers of any shape asking for the
+same bytes can safely share the result. A failure is not shared that
+widely, because a miss answers only the request that produced it and a
+success answers everyone: pass the same `format`, `repo_id` and `url`
+you would pass `blob_by_url` for that fetch — the URL or path your
+closure hands the upstream — and a failed attempt answers only callers
+making that request. Failure outcomes (`404`, `5xx`, `429`, network
+errors, timeouts, checksum mismatches) coalesce into the same
+short-cached response for every follower making that request; do not
+write a second-attempt loop on top.
 
 For a worked example see the four shipped formats:
 `crates/hort-http-cargo/src/upstream_pull.rs` (Cargo NDJSON +

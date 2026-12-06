@@ -353,7 +353,13 @@ pub(crate) async fn try_upstream_crate_pull(
     //    for the leader and route follower-side errors through `Internal`
     //    (followers never re-attempt; they surface the cached failure to
     //    the client).
-    let blob_dedup_key = DedupKey::blob_by_hash("sha256", upstream_checksum.hex());
+    let blob_dedup_key = DedupKey::blob_by_hash(
+        "sha256",
+        upstream_checksum.hex(),
+        "cargo",
+        repo.id,
+        &download_url,
+    );
     let blob_proxy = ctx
         .upstream_proxy
         .for_format(&crate::UPSTREAM_PROXY_FORMAT)
@@ -907,7 +913,13 @@ mod tests {
                 let key = match seeded_legs {
                     0 => DedupKey::metadata("cargo", repo.id, "/config.json"),
                     1 => DedupKey::metadata("cargo", repo.id, "/se/rd/serde"),
-                    _ => DedupKey::blob_by_hash("sha256", &cksum),
+                    _ => DedupKey::blob_by_hash(
+                        "sha256",
+                        &cksum,
+                        "cargo",
+                        repo.id,
+                        &artifact_path("serde", "1.0.0"),
+                    ),
                 };
                 let window = not_found_window_secs(&mocks, &key).await;
                 assert!(

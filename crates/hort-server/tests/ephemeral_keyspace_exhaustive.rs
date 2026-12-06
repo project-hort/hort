@@ -143,22 +143,30 @@ use hort_app::ephemeral_keyspace::keyspace_class;
 ///    function definitions. The same prefix is verified through the
 ///    in-module sites in `crates/hort-http-oci/src/upload_session.rs`
 ///    (which DO statically resolve via the same-file `fn session_key`).
-/// 3. `crates/hort-app/src/pull_dedup.rs:944` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `layer_b_election`'s stale-record-overwrite branch),
-/// 4. `crates/hort-app/src/pull_dedup.rs:964` (`self.ephemeral.put_if_absent(&key.serialised, ...)`),
-/// 5. `crates/hort-app/src/pull_dedup.rs:1073` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `run_as_leader`'s leader-deadline-timeout branch — issue #55;
-///    writes the `Failed(Timeout)` negative-cache terminal when the
-///    leader's `fetch_fn` is abandoned at `leader_deadline`),
-/// 6. `crates/hort-app/src/pull_dedup.rs:1132` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `run_as_leader`'s happy-path terminal write).
-///    All four call sites pass `&key.serialised` where `key:
-///    &DedupKey` is a function parameter. `DedupKey::serialised` IS
-///    constructed in this same file via
-///    `let serialised = format!("pulldedup:meta:{...}", ...)` (and
-///    `pulldedup:blob_by_url:`, `pulldedup:blob_by_hash:`) inside the
-///    constructors, but the walker's struct-field resolver does not
-///    follow constructor calls that return a struct. The
+/// 3. `crates/hort-app/src/pull_dedup.rs:1325` `layer_b_election`
+///    (`self.ephemeral.put(&key.serialised, ...)` in the
+///    stale-record-overwrite branch),
+/// 4. `crates/hort-app/src/pull_dedup.rs:1347` `layer_b_election`
+///    (`self.ephemeral.put_if_absent(&key.serialised, ...)`, the
+///    election itself),
+/// 5. `crates/hort-app/src/pull_dedup.rs:1455` `claim_released`
+///    (`self.ephemeral.put(&key.serialised, ...)` — the caller that won
+///    a release marker's re-election baton records itself in flight
+///    over the marker),
+/// 6. `crates/hort-app/src/pull_dedup.rs:1550` `persist`
+///    (`self.ephemeral.put(key, ...)` — every terminal record: the
+///    happy-path and leader-deadline-timeout outcomes, a digest-keyed
+///    miss under its request-scoped miss key, and the release marker
+///    that miss leaves under the election key).
+///    Items 3–5 pass `&key.serialised` where `key: &DedupKey` is a
+///    function parameter; item 6 passes a `&str` parameter its callers
+///    fill from `&key.serialised` or from the key's miss key. Both
+///    `DedupKey::serialised` and the miss key ARE constructed in this
+///    same file via `let serialised = format!("pulldedup:meta:{...}",
+///    ...)` (and `pulldedup:blob_by_url:`, `pulldedup:blob_by_hash:`,
+///    `pulldedup:blob_by_hash_miss:`) inside the constructors, but the
+///    walker's struct-field resolver does not follow constructor calls
+///    that return a struct. The
 ///    `pulldedup:` prefix is therefore registered as forward-blind
 ///    in [`FORWARD_REGISTERED_PREFIXES`]. Refactoring the call sites
 ///    to format the key inline (`let key = format!("pulldedup:meta:
@@ -176,10 +184,13 @@ use hort_app::ephemeral_keyspace::keyspace_class;
 // pre-existing pull_dedup.rs sites; not a new class of dynamic write.
 const EXPECTED_DYNAMIC_COUNT: usize = 5;
 
-/// Prefixes that are registered in `KEYSPACE_REGISTRY` but not yet
-/// reachable from any write-side call site. Today only `pulldedup:`
-/// is here — pull-through deduplication registers it forward; the
-/// first writes against it land with the pull-dedup implementation.
+/// Prefixes that are registered in `KEYSPACE_REGISTRY` but whose
+/// reachability this walker cannot establish from a statically
+/// resolved call site. Today only `pulldedup:` is here: its election
+/// and terminal writes go through `&key.serialised` and are counted as
+/// dynamic (items 3–6 above). One write against it does resolve — the
+/// re-election baton, `pulldedup:reelect:` — but the prefix's
+/// reachability does not rest on that one, so it stays listed.
 const FORWARD_REGISTERED_PREFIXES: &[&str] = &["pulldedup:"];
 
 /// Writable methods on `EphemeralStore` that this walker scans for.

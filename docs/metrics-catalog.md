@@ -2836,21 +2836,39 @@ Emitted by `hort_app::pull_dedup::PullDedup::coalesce_metadata` and
 `coalesce_blob` when a format handler wraps an upstream-proxy fetch.
 Two-layer coalescing:
 
-- **Layer A** (`layer="in_process"`) — per-replica
-  `DashMap<DedupKey, broadcast::Sender>`; followers join the in-flight
-  broadcast on the same pod with zero round-trips.
+- **Layer A** (`layer="in_process"`) — per-replica map from the
+  election key to the in-flight leader's `broadcast::Sender`; followers
+  join the in-flight broadcast on the same pod with zero round-trips.
 - **Layer B** (`layer="cluster"`) — `EphemeralStore::put_if_absent`
   keyed lock + status broadcast. Cluster-wide; followers either
   short-circuit on a negative-cache hit, wait on the leader's CAS
-  write, or re-attempt election when the lock TTL expires without a
-  terminal outcome.
+  write, or — when the lock TTL expires without a terminal outcome —
+  fail the request, leaving the next request to elect.
+
+**A miss answers only the request that produced it; a success answers
+everyone.** Coalescing keyed by content hash (`DedupKey::blob_by_hash`)
+elects one leader per digest across every repository, and a fetched
+blob answers all of them. A failure does not: the leader records it
+under a key carrying its request — the URL or path it fetched, in its
+repository — and leaves a short-lived release marker under the election
+key. A follower making the same request adopts the failure; a follower
+making another request — from another repository, through another
+`pathPrefix`, or under another OCI image name — finds no miss of its
+own, and exactly one such follower is re-elected to ask its upstream
+while the rest wait on it. The same holds within one replica: an
+in-process follower adopts a broadcast failure only when it answers its
+own request. Metadata and URL-keyed coalescing already key on the
+request and are unaffected.
 
 **`outcome` label semantics** (closed taxonomy of 10; source of truth:
 `hort_app::metrics::DedupOutcomeLabel`):
 
 - `leader_started` — this caller won leader election (Layer A
-  vacant arm OR Layer B `put_if_absent → true`). The fetch closure
-  ran exactly once across the coalescing window.
+  vacant arm OR Layer B `put_if_absent → true`, or — on a
+  digest-keyed leg — the re-election a released miss hands to a
+  caller making another request). The fetch closure ran exactly once
+  across the coalescing window; on a digest-keyed leg, once per
+  request that missed.
 - `follower_waited_hit` — follower waited on either layer and then
   observed a `Succeeded*` outcome — the leader's fetch landed and
   the follower returned the cached result without contacting the
@@ -2859,7 +2877,9 @@ Two-layer coalescing:
   then observed a `Failed` outcome from the leader (4xx, 5xx,
   timeout, checksum mismatch, …). Follower returned the same error
   to its client without contacting the upstream — the load-bearing
-  negative-cache property.
+  negative-cache property. On a digest-keyed leg only a follower
+  making the leader's request is counted here; a follower making
+  another request is released to its own election instead.
 - `follower_fellthrough_503` — follower waited up to
   `HORT_PULL_DEDUP_FOLLOWER_WAIT_SECS` (default `300`) and the leader
   still had not produced a terminal outcome. Fall-through is a
@@ -2868,12 +2888,16 @@ Two-layer coalescing:
 - `negative_cache_hit` — caller arrived during a `Failed`-with-
   future-`expires_at` window and short-circuited on the cached
   failure WITHOUT re-attempting `put_if_absent`. Distinct from
-  `follower_waited_failure` because no waiting actually happened.
+  `follower_waited_failure` because no waiting actually happened. On
+  a digest-keyed leg the window is the one recorded for the caller's
+  own request.
 - `lock_expired_re_elected` — Layer-B lock TTL expired without a
-  terminal outcome (the previous leader pod died mid-fetch or its
-  heartbeat task crashed). The caller won the re-election
-  `put_if_absent` and became the new leader. Logged at `info!` —
-  operationally interesting transition.
+  terminal outcome while a follower was polling it (the previous
+  leader pod died mid-fetch or its heartbeat task crashed). Despite
+  the name, the follower does not elect itself: its request fails
+  with an error, and the next request for the key finds the lock gone
+  and elects. Logged at `info!` — operationally interesting
+  transition.
 - `follower_lagged` — Layer-A `broadcast::Receiver` returned
   `Lagged(_)` because the channel capacity (64) was exceeded. The
   follower fell through to a Layer-B `get` on the same key —
@@ -2885,15 +2909,19 @@ Two-layer coalescing:
   provides per-replica coalescing for any other concurrent caller
   on the same pod. Cluster-wide coalescing is degraded; correctness
   is preserved by the existing CAS + path-conflict short-circuit.
+  The one exception is a follower whose poll read fails: it returns
+  an error to its caller rather than leading.
 - `leader_timeout` — the leader's fetch closure did not complete
   within `HORT_PULL_DEDUP_LEADER_TIMEOUT_SECS` (default `600`,
   issue #55). The leader is abandoned: a `Failed(Timeout)` terminal
   is written (using `ttl_timeout`'s TTL as the negative-cache
   window) so waiting followers cache the failure rather than
   re-electing immediately, and the Layer-A entry is evicted so the
-  *next* caller elects fresh. **This is the alertable signal for a
-  recurrence of #53 (a wedged coalesce leader poisoning every
-  follower on the pod).** `hort_pull_dedup_wait_seconds` does
+  *next* caller elects fresh. On a digest-keyed leg the timeout is a
+  miss like any other: it answers the leader's request, and
+  followers making other requests are released to re-elect.
+  **This is the alertable signal for a recurrence of #53 (a wedged
+  coalesce leader poisoning every follower on the pod).** `hort_pull_dedup_wait_seconds` does
   **not** cover this case — `emit_wait` fires only after `fetch_fn`
   returns, and a wedged leader's `fetch_fn` never does, so this
   counter is the *only* signal a wedge occurred. Do not "fix" the
@@ -2909,8 +2937,9 @@ Two-layer coalescing:
 taxonomy (`oci`, `pypi`, `npm`, `cargo`, …) for the metadata and
 URL-keyed paths. Content-hash-keyed coalescing (`DedupKey::blob_by_hash`)
 is cross-format — two callers of any shape asking for the same bytes
-share a coalescing window — so the `format` label collapses to the
-literal `_any` sentinel. This keeps the `format`-axis cardinality
+share a coalescing window, and its fetched bytes, though not its
+misses — so the `format` label collapses to the literal `_any`
+sentinel. This keeps the `format`-axis cardinality
 bounded at the same envelope as `hort_upstream_fetch_total` plus one.
 
 **Cardinality envelope:**
@@ -2940,7 +2969,7 @@ skill rule "result enums live with the emitting layer".
 
 **Tunable knobs** (parsed in `hort-server::config`):
 
-- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL. The deployment default: an `UpstreamMapping` declaring `spec.notFoundCacheSeconds` overrides it for that upstream, on every format's pull-through legs.
+- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL. The deployment default: an `UpstreamMapping` declaring `spec.notFoundCacheSeconds` overrides it for the misses that mapping's upstream produces, on every format's pull-through legs. A miss answers only the request that produced it, digest-keyed legs included.
 - `HORT_PULL_DEDUP_TTL_UNAVAILABLE_SECS` (default `10`) — `Failed(RateLimited | Upstream5xx | Upstream4xx | Unauthorized)`.
 - `HORT_PULL_DEDUP_TTL_TIMEOUT_SECS` (default `10`) — `Failed(Timeout | NetworkError)`.
 - `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (default `60`) — `Failed(ChecksumMismatch | ParseError | BodyTooLarge | PinMismatch | CaUnknown)`.

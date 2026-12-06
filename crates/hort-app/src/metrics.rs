@@ -1574,9 +1574,9 @@ pub enum DedupLayer {
     InProcess,
     /// Cluster Layer B — `EphemeralStore::put_if_absent` keyed lock
     /// + status broadcast. Followers either short-circuit on a
-    ///   negative-cache hit, wait on the leader's CAS write, or
-    ///   re-attempt election when the lock TTL expires without a
-    ///   terminal outcome.
+    ///   negative-cache hit, wait on the leader's CAS write, or — when
+    ///   the lock TTL expires without a terminal outcome — fail the
+    ///   request, leaving the next request to elect.
     Cluster,
 }
 
@@ -1624,11 +1624,12 @@ pub enum DedupOutcomeLabel {
     /// `FollowerWaitedFailure` because no waiting actually happened —
     /// the cached terminal record was read directly.
     NegativeCacheHit,
-    /// Layer-B lock TTL expired without a terminal outcome (the
-    /// previous leader pod died mid-fetch or its heartbeat task
-    /// crashed). This caller won the re-election `put_if_absent` and
-    /// became the new leader. Logged at `info!` — operationally
-    /// interesting transition.
+    /// Layer-B lock TTL expired without a terminal outcome while a
+    /// follower was polling it (the previous leader pod died mid-fetch
+    /// or its heartbeat task crashed). Despite the name, the follower
+    /// does not elect itself: its request fails with an error, and the
+    /// next request for the key finds the lock gone and elects. Logged
+    /// at `info!` — operationally interesting transition.
     LockExpiredReElected,
     /// Layer-A `broadcast::Receiver` returned `Lagged(_)` because the
     /// channel capacity (64) was exceeded. The follower fell through
@@ -1642,6 +1643,8 @@ pub enum DedupOutcomeLabel {
     /// per-replica coalescing for any other concurrent caller on the
     /// same pod. Cluster-wide coalescing is degraded; correctness is
     /// preserved by the existing CAS + path-conflict short-circuit.
+    /// The one exception is a follower whose poll read fails: it
+    /// returns an error to its caller rather than leading.
     LayerBUnavailable,
     /// The leader's `fetch_fn` did not complete within
     /// `PullDedupConfig::leader_deadline` (issue #55). The leader is

@@ -396,7 +396,13 @@ pub(crate) async fn try_upstream_file_pull(
     //    checksum mismatch); followers observe the cached `Failed`
     //    outcome and surface a wrapped `AppError::External` —
     //    typed-error discrimination is a leader-only concern.
-    let blob_dedup_key = DedupKey::blob_by_hash("sha256", upstream_checksum.hex());
+    let blob_dedup_key = DedupKey::blob_by_hash(
+        "sha256",
+        upstream_checksum.hex(),
+        "pypi",
+        repo.id,
+        &absolute_url,
+    );
     // Capture the upstream-asserted publish timestamp from the projection
     // entry's `upload_time` (parsed at projection time from the filename-
     // matched `urls[i].upload_time_iso_8601`). Best-effort: missing /
@@ -1386,7 +1392,7 @@ mod tests {
             try_upstream_file_pull(&ctx, &repo, "requests", "requests-2.31.0.tar.gz")
                 .await
                 .expect_err("an absent file is a miss");
-            let file_key = DedupKey::blob_by_hash("sha256", &sha);
+            let file_key = DedupKey::blob_by_hash("sha256", &sha, "pypi", repo.id, url);
             let window = not_found_window_secs(&mocks, &file_key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,

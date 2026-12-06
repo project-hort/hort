@@ -1473,14 +1473,28 @@ blobs — negative-caches a miss from this upstream for the declared
 window. Unlike `spec.upstreamNamePrefix`, which only OCI consumes, there
 is no format the field is refused on.
 
-One reach to be aware of: a leg that knows the artifact's digest before
-fetching it (an OCI blob or digest-pinned manifest, an npm tarball with a
-declared `integrity`, a PyPI file, a `.crate`, a Maven artifact verified
-by SHA-256 or SHA-512) coalesces on that digest across every repository
-that asks for it. A `404` on such a leg is cached under the digest, for
-the window the mapping that saw it declares, so another repository
-asking an upstream that does carry those bytes inside that window gets
-the cached miss.
+**A miss answers only the request that produced it; a success answers
+everyone.** A leg that knows the artifact's digest before fetching it (an
+OCI blob or digest-pinned manifest, an npm tarball with a declared
+`integrity`, a PyPI file, a `.crate`, a Maven artifact verified by
+SHA-256 or SHA-512) coalesces on that digest across every repository
+that asks for it: concurrent requests share one upstream fetch, and
+fetched bytes serve them all. A `404` on such a leg is cached, for the
+window this mapping declares, for the request that received it — the
+same URL or path, in the same repository, checked against the same
+digest. Any other request for the digest inside that window still asks
+its upstream, whether it comes from another repository, through another
+`pathPrefix`, or under another OCI image name behind the same prefix, so
+a long window cannot hide bytes an upstream serves to a different
+request.
+
+A Maven or OCI request is identified by its repository-relative path, so if you
+re-point a mapping's `upstreamUrl` **in place** rather than declaring the new
+upstream under its own `pathPrefix`, a `404` recorded against the old upstream
+keeps answering that path until the window you declared passes. Shorten
+`notFoundCacheSeconds` before such a migration, or give the new upstream its
+own prefix. npm, PyPI and cargo are unaffected: their request is the absolute
+URL their upstream metadata supplied, so re-pointing changes it.
 
 ---
 
