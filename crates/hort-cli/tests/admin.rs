@@ -124,6 +124,96 @@ async fn task_invoke_posts_to_correct_url_for_kind() {
     );
 }
 
+/// An in-process kind answers with what its run reported; table output
+/// prints it beside the id, JSON output carries it verbatim.
+#[tokio::test]
+async fn task_invoke_prints_an_in_process_result_summary() {
+    {
+        let _g = lock_env();
+        clear_env();
+    }
+
+    let body = r#"{"task_job_id":"33333333-3333-3333-3333-333333333333","result_summary":{"orphan_count":2}}"#;
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/api/v1/admin/tasks/staging-sweep")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .expect(2)
+        .create_async()
+        .await;
+
+    for (output, expected) in [
+        (OutputFormat::Table, r#"result_summary: {"orphan_count":2}"#),
+        (OutputFormat::Json, r#""orphan_count": 2"#),
+    ] {
+        let mut output_buf = Vec::new();
+        hort_cli::admin::task_invoke::run_with_output(
+            test_client(&server.url()),
+            TaskInvokeArgs {
+                kind: "staging-sweep".to_string(),
+                params_file: None,
+                idempotency_key: None,
+                idempotency_key_window: None,
+            },
+            output,
+            &mut output_buf,
+        )
+        .await
+        .expect("invoke must succeed");
+        let printed = String::from_utf8(output_buf).expect("utf8");
+        assert!(
+            printed.contains("33333333-3333-3333-3333-333333333333"),
+            "{printed}"
+        );
+        assert!(printed.contains(expected), "{printed}");
+    }
+    m.assert_async().await;
+}
+
+/// A failed in-process run is a non-2xx answer, so the invocation — and
+/// a CronJob running it — exits with an error that names the run.
+#[tokio::test]
+async fn task_invoke_fails_on_a_failed_in_process_run() {
+    {
+        let _g = lock_env();
+        clear_env();
+    }
+
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/api/v1/admin/tasks/staging-sweep")
+        .with_status(500)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"error":"staging sweep is blind","task_job_id":"44444444-4444-4444-4444-444444444444"}"#,
+        )
+        .create_async()
+        .await;
+
+    let mut output_buf = Vec::new();
+    let err = hort_cli::admin::task_invoke::run_with_output(
+        test_client(&server.url()),
+        TaskInvokeArgs {
+            kind: "staging-sweep".to_string(),
+            params_file: None,
+            idempotency_key: None,
+            idempotency_key_window: None,
+        },
+        OutputFormat::Table,
+        &mut output_buf,
+    )
+    .await
+    .expect_err("a failed run must fail the invocation");
+    let message = format!("{err:#}");
+    assert!(message.contains("500"), "{message}");
+    assert!(
+        message.contains("44444444-4444-4444-4444-444444444444"),
+        "{message}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test 2 — task_invoke_with_params_file_sends_body
 // ---------------------------------------------------------------------------

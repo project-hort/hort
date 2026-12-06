@@ -234,6 +234,10 @@ pub mod scanner_worker_query_use_case;
 // `GET /api/v1/repositories/:name/security-score` and
 // `GET /api/v1/security-score`.
 pub mod security_score_use_case;
+// Staging-orphan sweep (kind `staging-sweep`). An in-process task: it
+// runs on the server replica that receives the invocation, because the
+// staging bytes it reclaims live on that replica's own staging volume.
+pub mod staging_sweep;
 // Pure-async filter evaluation function. See
 // `docs/architecture/explanation/event-notifications.md`.
 pub mod subscription_filter;

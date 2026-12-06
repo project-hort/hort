@@ -1593,6 +1593,39 @@ pub trait JobsRepository: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Record a task run that executed **in the server process** (a
+    /// [`crate::events::IN_PROCESS_TASK_KINDS`] member) as one terminal
+    /// `jobs` row with the caller-chosen `record.job_id`.
+    ///
+    /// The row is born terminal — `completed` with the run's
+    /// `result_summary`, or `failed` with its reason — and is never
+    /// `pending` or `running`, so no dispatcher can claim it and no other
+    /// writer ever touches its result state: the run that inserts it is
+    /// its only owner. That is what lets an in-process run keep the two
+    /// things a queued run's row gives an operator — a
+    /// `GET /api/v1/admin/tasks/{id}` record, and the newest-completed
+    /// input the boot-time liveness gauges read through
+    /// [`Self::last_completed_at_by_kind`] — without a claim/dispatch
+    /// lifecycle that would hand the work to a process that cannot do it.
+    ///
+    /// The id is the caller's because the caller audits the invocation
+    /// (`TaskInvoked`) under that id **before** the run starts.
+    ///
+    /// **Default implementation:** returns
+    /// `Err(DomainError::Invariant("not implemented"))` — a fixture that
+    /// does not record runs must not report one as recorded.
+    fn record_in_process_run<'a>(
+        &'a self,
+        record: &'a InProcessRunRecord,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        let _ = record;
+        Box::pin(async {
+            Err(DomainError::Invariant(
+                "record_in_process_run not implemented".into(),
+            ))
+        })
+    }
+
     /// Claim up to `batch_size` pending rows whose `kind` is in `kinds`,
     /// transitioning them from `pending` → `running` atomically via
     /// `FOR UPDATE SKIP LOCKED`. Returns the post-update rows as
@@ -2079,6 +2112,40 @@ pub trait JobsRepository: Send + Sync {
             ))
         })
     }
+}
+
+/// How an in-process task run ended. See
+/// [`JobsRepository::record_in_process_run`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum InProcessRunOutcome {
+    /// The run finished; `result_summary` lands on the row as a
+    /// completed task's summary does.
+    Completed { result_summary: serde_json::Value },
+    /// The run did not do its job; `reason` lands on the row's
+    /// `last_error`. There is no retry flag: nothing re-drives an
+    /// in-process run except the next invocation.
+    Failed { reason: String },
+}
+
+/// One in-process task run, as [`JobsRepository::record_in_process_run`]
+/// writes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InProcessRunRecord {
+    /// The row's id — the one the run's `TaskInvoked` already carries.
+    pub job_id: Uuid,
+    /// The task kind; an [`crate::events::IN_PROCESS_TASK_KINDS`] member.
+    pub kind: String,
+    /// The invocation params, as the `TaskInvoked` digest was computed
+    /// over them.
+    pub params: serde_json::Value,
+    /// The principal that invoked the run.
+    pub actor_id: Uuid,
+    /// When the run started — the row's `created_at`.
+    pub started_at: DateTime<Utc>,
+    /// When the run ended — the row's `updated_at`, and its
+    /// `completed_at` on a completed run.
+    pub finished_at: DateTime<Utc>,
+    pub outcome: InProcessRunOutcome,
 }
 
 /// One row to insert via
@@ -2932,6 +2999,28 @@ mod tests {
         repo.record_run_completion("verify-event-chain", Utc::now())
             .await
             .expect("default impl returns Ok(())");
+    }
+
+    /// `JobsRepository::record_in_process_run` default impl refuses: a
+    /// fixture that does not record runs must not claim to have recorded
+    /// one.
+    #[tokio::test]
+    async fn record_in_process_run_default_impl_returns_invariant_error() {
+        let repo: Box<dyn JobsRepository> = Box::new(Bare);
+        let record = InProcessRunRecord {
+            job_id: Uuid::new_v4(),
+            kind: "staging-sweep".into(),
+            params: serde_json::json!({}),
+            actor_id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            outcome: InProcessRunOutcome::Failed { reason: "x".into() },
+        };
+        let err = repo
+            .record_in_process_run(&record)
+            .await
+            .expect_err("default impl must refuse");
+        assert!(matches!(err, DomainError::Invariant(_)), "{err:?}");
     }
 
     /// `JobsRepository::claim_pending_by_kinds` default impl returns

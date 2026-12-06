@@ -74,6 +74,10 @@ pub mod referrers;
 // handlers call it from their own withholding gates and nothing outside
 // the crate emits an OCI refusal.
 pub(crate) mod refusal;
+// The OCI upload as the owner of its staged bytes: the staging sweep asks
+// it whether a session is still live (`OciStagingOwner`), and every OCI
+// staging write carries its name (`OCI_STAGING_OWNER`).
+pub mod staging_owner;
 pub(crate) mod tag;
 pub mod tags;
 pub(crate) mod tail;

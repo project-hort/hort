@@ -55,6 +55,16 @@
 //! - `enqueue` instrumented with `#[tracing::instrument(skip(self))]`
 //!   (architect-skill anti-pattern: do NOT use `#[instrument(err)]`).
 //!
+//! # In-process kinds
+//!
+//! A kind in [`IN_PROCESS_TASK_KINDS`] is never queued: its state lives
+//! on the server replica that receives the invocation, so a worker could
+//! not see it. [`TaskUseCase::run_in_process`] runs it inside the request
+//! instead — authorize, audit (`TaskInvoked`, **before** the run), run the
+//! registered [`InProcessTask`], and record the outcome as one terminal
+//! `jobs` row under the audited id. [`TaskUseCase::enqueue`] refuses such
+//! a kind, because a queued row of it is a row nothing will ever claim.
+//!
 //! # Transaction semantics
 //!
 //! The `EventStore` port does not expose a way to share a `sqlx` transaction
@@ -64,6 +74,7 @@
 //! transaction support to the event-store port can replace this with a true
 //! atomic two-phase write.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -75,14 +86,16 @@ use hort_domain::entities::rbac::Permission;
 use hort_domain::error::DomainError;
 use hort_domain::events::{
     describe_repository_scope, task_invocation_destructive_authority,
-    task_invocation_repository_scope, task_kind_is_destructive, Actor, ApiActor, DomainEvent,
-    StreamId, TaskInvoked, ADMIN_INVOKABLE_TASK_KINDS,
+    task_invocation_repository_scope, task_kind_is_destructive, task_kind_runs_in_process, Actor,
+    ApiActor, DomainEvent, StreamId, TaskInvoked, ADMIN_INVOKABLE_TASK_KINDS,
+    IN_PROCESS_TASK_KINDS,
 };
 use hort_domain::ports::event_store::{AppendEvents, EventToAppend, ExpectedVersion};
 use hort_domain::ports::jobs_repository::{
-    CompensatingDelete, EnqueueOutcome, JobRow, JobsRepository, ListJobsFilter, ListJobsPage,
-    TriggerSource,
+    CompensatingDelete, EnqueueOutcome, InProcessRunOutcome, InProcessRunRecord, JobRow,
+    JobsRepository, ListJobsFilter, ListJobsPage, TriggerSource,
 };
+use hort_domain::ports::BoxFuture;
 use hort_domain::types::task_tier::queue_priority;
 use hort_domain::types::IdempotencyKey;
 
@@ -103,11 +116,39 @@ use crate::use_cases::{
 /// from the enum is what makes that spelling impossible.
 const ADMIN_INVOKE_TRIGGER_SOURCE: &str = TriggerSource::Manual.as_str();
 
+/// A task that runs inside the server process that receives its
+/// invocation — the executor of an [`IN_PROCESS_TASK_KINDS`] member.
+///
+/// Deliberately a different trait from
+/// [`TaskHandler`](hort_domain::ports::task_handler::TaskHandler): an
+/// in-process task acts on state local to the replica that serves the
+/// protocol, and a worker that registered it would run it against a
+/// process that has none of that state. Not implementing `TaskHandler`
+/// is what keeps it out of a worker's dispatch table.
+pub trait InProcessTask: Send + Sync {
+    /// The task kind this executes; an [`IN_PROCESS_TASK_KINDS`] member.
+    fn kind(&self) -> &'static str;
+
+    /// Run once. Infallible by signature: a run that could not do its
+    /// job says so as [`InProcessRunOutcome::Failed`], which is recorded
+    /// on the run's `jobs` row like any other outcome.
+    fn run<'a>(&'a self, params: &'a serde_json::Value) -> BoxFuture<'a, InProcessRunOutcome>;
+}
+
+/// The result of [`TaskUseCase::run_in_process`]: the id of the run's
+/// terminal `jobs` row (and of its `TaskInvoked`), and how it ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InProcessRun {
+    pub job_id: Uuid,
+    pub outcome: InProcessRunOutcome,
+}
+
 /// Application use case for admin-task enqueue operations.
 pub struct TaskUseCase {
     jobs: Arc<dyn JobsRepository>,
     events: Arc<EventStorePublisher>,
     rbac: Arc<ArcSwap<RbacEvaluator>>,
+    in_process: HashMap<&'static str, Arc<dyn InProcessTask>>,
 }
 
 impl TaskUseCase {
@@ -117,7 +158,36 @@ impl TaskUseCase {
         events: Arc<EventStorePublisher>,
         rbac: Arc<ArcSwap<RbacEvaluator>>,
     ) -> Self {
-        Self { jobs, events, rbac }
+        Self {
+            jobs,
+            events,
+            rbac,
+            in_process: HashMap::new(),
+        }
+    }
+
+    /// Register the executor of an in-process task kind.
+    ///
+    /// # Errors
+    ///
+    /// `Validation` when `task.kind()` is not an [`IN_PROCESS_TASK_KINDS`]
+    /// member (it would never be reached: the invoke path only runs
+    /// members in-process) or already has an executor (two executors for
+    /// one kind leave which one runs to registration order).
+    pub fn with_in_process_task(mut self, task: Arc<dyn InProcessTask>) -> AppResult<Self> {
+        let kind = task.kind();
+        if !task_kind_runs_in_process(kind) {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "task kind {kind:?} is not an in-process kind; expected one of \
+                 {IN_PROCESS_TASK_KINDS:?}"
+            ))));
+        }
+        if self.in_process.insert(kind, task).is_some() {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "in-process task kind {kind:?} registered twice"
+            ))));
+        }
+        Ok(self)
     }
 
     /// Authorize `actor` to invoke task `kind`, **before** semantic param
@@ -456,6 +526,15 @@ impl TaskUseCase {
                 "unknown task kind {kind:?}; expected one of {ADMIN_INVOKABLE_TASK_KINDS:?}"
             ))));
         }
+        // 1b. An in-process kind is never queued: no worker handles it, so
+        //     the row would sit `pending` forever while the caller was
+        //     told it had been accepted.
+        if task_kind_runs_in_process(kind) {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "task kind {kind:?} runs in the server process that receives the \
+                 invocation and is never queued"
+            ))));
+        }
 
         // 2. Per-kind authz (defense-in-depth: the handler calls this
         //    first, before param-validate / idempotency probe; calling it
@@ -622,6 +701,116 @@ impl TaskUseCase {
         Ok(outcome)
     }
 
+    /// Run an [`IN_PROCESS_TASK_KINDS`] member inside this request.
+    ///
+    /// Steps:
+    /// 1. Validate `kind` is admin-invokable **and** in-process.
+    /// 2. Per-invocation authz via [`Self::authorize_kind`] — the same
+    ///    gate a queued invocation passes.
+    /// 3. Choose the run's id and append its `TaskInvoked` on the
+    ///    kind-routed audit stream **before** running anything: an
+    ///    in-process task acts immediately, so an audit append that fails
+    ///    afterwards would leave an action with no record of who asked
+    ///    for it. A failed append returns the error and nothing runs.
+    /// 4. Run the registered [`InProcessTask`].
+    /// 5. Record the outcome as one terminal `jobs` row under the audited
+    ///    id ([`JobsRepository::record_in_process_run`]) — the row an
+    ///    operator reads back through `GET /api/v1/admin/tasks/{id}`, and
+    ///    the newest-completed input the kind's boot-time liveness gauge
+    ///    reads.
+    ///
+    /// # Errors
+    ///
+    /// `Validation` for an unknown or queued kind; `Forbidden` from the
+    /// authz gate; `Invariant` when no executor is registered for the
+    /// kind (a composition defect); the event-store error when the audit
+    /// append fails (nothing ran); and the repository error when the run
+    /// happened but its row could not be written — logged at `error!`
+    /// with the outcome, because the work is done and only its record is
+    /// missing.
+    #[tracing::instrument(skip(self))]
+    pub async fn run_in_process(
+        &self,
+        actor: &CallerPrincipal,
+        kind: &str,
+        params: &serde_json::Value,
+    ) -> AppResult<InProcessRun> {
+        if !ADMIN_INVOKABLE_TASK_KINDS.contains(&kind) || !task_kind_runs_in_process(kind) {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "task kind {kind:?} does not run in-process; expected one of \
+                 {IN_PROCESS_TASK_KINDS:?}"
+            ))));
+        }
+        self.authorize_kind(actor, kind, params)?;
+        let task = self.in_process.get(kind).cloned().ok_or_else(|| {
+            AppError::Domain(DomainError::Invariant(format!(
+                "no in-process executor registered for task kind {kind:?}"
+            )))
+        })?;
+
+        let job_id = Uuid::new_v4();
+        let started_at = chrono::Utc::now();
+        let stream_id = Self::task_audit_stream(kind);
+        let event = DomainEvent::TaskInvoked(TaskInvoked {
+            task_job_id: job_id,
+            kind: kind.to_string(),
+            params_digest: TaskInvoked::compute_params_digest(params),
+            duplicate_of: None,
+        });
+        let correlation_id = Uuid::new_v4();
+        append_any_with_conflict_retry(
+            self.events.as_ref(),
+            EVENT_APPEND_RETRY_ATTEMPTS,
+            event_append_backoff,
+            || AppendEvents {
+                stream_id: stream_id.clone(),
+                expected_version: ExpectedVersion::Any,
+                events: vec![EventToAppend::new(event.clone())],
+                correlation_id,
+                causation_id: None,
+                actor: Actor::Api(ApiActor {
+                    user_id: actor.user_id,
+                }),
+            },
+        )
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(
+                %job_id,
+                kind,
+                error = %err,
+                "TaskInvoked append failed; the in-process task was not run",
+            );
+        })?;
+
+        let outcome = task.run(params).await;
+
+        let record = InProcessRunRecord {
+            job_id,
+            kind: kind.to_string(),
+            params: params.clone(),
+            actor_id: actor.user_id,
+            started_at,
+            finished_at: chrono::Utc::now(),
+            outcome,
+        };
+        if let Err(err) = self.jobs.record_in_process_run(&record).await {
+            tracing::error!(
+                %job_id,
+                kind,
+                outcome = ?record.outcome,
+                error = %err,
+                "in-process task ran but its jobs row could not be written; the TaskInvoked \
+                 audit event names a job id with no row",
+            );
+            return Err(err.into());
+        }
+        Ok(InProcessRun {
+            job_id,
+            outcome: record.outcome,
+        })
+    }
+
     /// List jobs with optional filtering and cursor-based pagination.
     ///
     /// Delegates to [`JobsRepository::list_jobs`]. Read-only — no RBAC
@@ -672,12 +861,15 @@ mod tests {
     use hort_domain::ports::event_store::{
         AppendEvents, AppendResult, EventStore, ReadFrom, SubscribeFrom,
     };
-    use hort_domain::ports::jobs_repository::{JobsRepository, ResultWriteOutcome, ScanJob};
+    use hort_domain::ports::jobs_repository::{
+        InProcessRunOutcome, JobsRepository, ResultWriteOutcome, ScanJob,
+    };
     use hort_domain::ports::BoxFuture;
     use hort_domain::types::ContentHash;
 
     use crate::rbac::RbacEvaluator;
-    use crate::use_cases::test_support::MockEventStore;
+    use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+    use crate::use_cases::test_support::{MockEventStore, MockJobsRepository};
 
     // -----------------------------------------------------------------------
     // Mock infrastructure
@@ -1343,10 +1535,35 @@ mod tests {
         assert_eq!(payload.params_digest, expected_digest);
     }
 
-    /// Test — every value in `ADMIN_INVOKABLE_TASK_KINDS` is accepted.
+    /// Test — every queued value in `ADMIN_INVOKABLE_TASK_KINDS` is
+    /// accepted, and every in-process one is refused without touching a
+    /// port (a queued row of it is a row no worker will ever claim).
     #[tokio::test]
     async fn enqueue_all_valid_kinds_accepted() {
         for kind in ADMIN_INVOKABLE_TASK_KINDS {
+            if task_kind_runs_in_process(kind) {
+                let use_case = TaskUseCase::new(
+                    Arc::new(PanicJobsRepository),
+                    crate::event_store_publisher::wrap_for_test(Arc::new(PanicEventStore)),
+                    rbac_with_task_invoke_and_destructive(),
+                );
+                let result = use_case
+                    .enqueue(
+                        &caller_with_destructive_grants(),
+                        kind,
+                        &serde_json::json!({}),
+                        None,
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        &result,
+                        Err(AppError::Domain(DomainError::Validation(msg))) if msg.contains("never queued")
+                    ),
+                    "an in-process kind {kind:?} must be refused, got {result:?}"
+                );
+                continue;
+            }
             let job_id = Uuid::new_v4();
             let jobs = Arc::new(RecordingJobsRepository::new(job_id));
             let events = Arc::new(RecordingEventStore::new());
@@ -1368,6 +1585,276 @@ mod tests {
                 "expected Ok for valid kind {kind:?}, got {result:?}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // In-process runs
+    // -----------------------------------------------------------------------
+
+    /// An in-process task whose outcome is scripted and whose runs are
+    /// counted.
+    struct ScriptedTask {
+        kind: &'static str,
+        outcome: InProcessRunOutcome,
+        runs: Mutex<usize>,
+    }
+
+    impl ScriptedTask {
+        fn new(kind: &'static str, outcome: InProcessRunOutcome) -> Self {
+            Self {
+                kind,
+                outcome,
+                runs: Mutex::new(0),
+            }
+        }
+        fn runs(&self) -> usize {
+            *self.runs.lock().unwrap()
+        }
+    }
+
+    impl InProcessTask for ScriptedTask {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn run<'a>(&'a self, _params: &'a serde_json::Value) -> BoxFuture<'a, InProcessRunOutcome> {
+            *self.runs.lock().unwrap() += 1;
+            let outcome = self.outcome.clone();
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn completed() -> InProcessRunOutcome {
+        InProcessRunOutcome::Completed {
+            result_summary: serde_json::json!({"orphan_count": 0}),
+        }
+    }
+
+    fn in_process_use_case(
+        jobs: Arc<MockJobsRepository>,
+        events: Arc<RecordingEventStore>,
+        task: Arc<ScriptedTask>,
+    ) -> TaskUseCase {
+        TaskUseCase::new(
+            jobs as _,
+            crate::event_store_publisher::wrap_for_test(events),
+            rbac_with_task_invoke(),
+        )
+        .with_in_process_task(task)
+        .expect("staging-sweep is an in-process kind")
+    }
+
+    #[test]
+    fn with_in_process_task_refuses_a_queued_kind_and_a_second_executor() {
+        let base = || {
+            TaskUseCase::new(
+                Arc::new(PanicJobsRepository),
+                crate::event_store_publisher::wrap_for_test(Arc::new(PanicEventStore)),
+                rbac_deny_all(),
+            )
+        };
+        let queued = Arc::new(ScriptedTask::new("noop", completed()));
+        let err = base()
+            .with_in_process_task(queued)
+            .err()
+            .expect("a queued kind must be refused");
+        assert!(
+            matches!(&err, AppError::Domain(DomainError::Validation(m)) if m.contains("not an in-process kind")),
+            "{err:?}"
+        );
+
+        let first = Arc::new(ScriptedTask::new("staging-sweep", completed()));
+        let second = Arc::new(ScriptedTask::new("staging-sweep", completed()));
+        let err = base()
+            .with_in_process_task(first)
+            .unwrap()
+            .with_in_process_task(second)
+            .err()
+            .expect("a second executor must be refused");
+        assert!(
+            matches!(&err, AppError::Domain(DomainError::Validation(m)) if m.contains("registered twice")),
+            "{err:?}"
+        );
+    }
+
+    /// The happy path: audit first, then run, then one terminal row under
+    /// the audited id carrying the outcome, the params and the actor.
+    #[tokio::test]
+    async fn run_in_process_audits_runs_and_records_one_row_under_the_audited_id() {
+        let jobs = Arc::new(MockJobsRepository::new());
+        let events = Arc::new(RecordingEventStore::new());
+        let task = Arc::new(ScriptedTask::new("staging-sweep", completed()));
+        let use_case = in_process_use_case(jobs.clone(), events.clone(), task.clone());
+        let actor = caller_with_task_admin_role();
+        let params = serde_json::json!({});
+
+        let run = use_case
+            .run_in_process(&actor, "staging-sweep", &params)
+            .await
+            .expect("the run succeeds");
+
+        assert_eq!(run.outcome, completed());
+        assert_eq!(task.runs(), 1);
+
+        let appends = events.append_calls();
+        assert_eq!(appends.len(), 1);
+        assert_eq!(
+            appends[0].batch.stream_id.category,
+            StreamCategory::Authorization
+        );
+        match &appends[0].batch.events[0].event {
+            DomainEvent::TaskInvoked(payload) => {
+                assert_eq!(payload.task_job_id, run.job_id);
+                assert_eq!(payload.kind, "staging-sweep");
+                assert_eq!(
+                    payload.params_digest,
+                    TaskInvoked::compute_params_digest(&params)
+                );
+                assert_eq!(payload.duplicate_of, None);
+            }
+            other => panic!("expected TaskInvoked, got {other:?}"),
+        }
+
+        let rows = jobs.in_process_runs();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].job_id, run.job_id);
+        assert_eq!(rows[0].kind, "staging-sweep");
+        assert_eq!(rows[0].actor_id, actor.user_id);
+        assert_eq!(rows[0].params, params);
+        assert_eq!(rows[0].outcome, completed());
+        assert!(rows[0].finished_at >= rows[0].started_at);
+    }
+
+    /// A failed run is recorded as failed, and returned as such.
+    #[tokio::test]
+    async fn run_in_process_records_a_failed_outcome() {
+        let failed = InProcessRunOutcome::Failed {
+            reason: "blind".into(),
+        };
+        let jobs = Arc::new(MockJobsRepository::new());
+        let task = Arc::new(ScriptedTask::new("staging-sweep", failed.clone()));
+        let use_case =
+            in_process_use_case(jobs.clone(), Arc::new(RecordingEventStore::new()), task);
+        let run = use_case
+            .run_in_process(
+                &caller_with_task_admin_role(),
+                "staging-sweep",
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.outcome, failed);
+        assert_eq!(jobs.in_process_runs()[0].outcome, failed);
+    }
+
+    /// No audit, no run: an append that fails stops the task from
+    /// running, writes no row, and says why in the log.
+    #[test]
+    fn run_in_process_does_not_run_when_the_audit_append_fails() {
+        let jobs = Arc::new(MockJobsRepository::new());
+        let task = Arc::new(ScriptedTask::new("staging-sweep", completed()));
+        let use_case = in_process_use_case(
+            jobs.clone(),
+            Arc::new(RecordingEventStore::new_failing()),
+            task.clone(),
+        );
+        let (result, events) = capture_audit_events(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(use_case.run_in_process(
+                    &caller_with_task_admin_role(),
+                    "staging-sweep",
+                    &serde_json::json!({}),
+                ))
+        });
+        let err = result.expect_err("a failed audit append must fail the call");
+        assert!(
+            matches!(err, AppError::Domain(DomainError::Conflict(_))),
+            "{err:?}"
+        );
+        assert_eq!(task.runs(), 0, "nothing runs un-audited");
+        assert!(jobs.in_process_runs().is_empty());
+        assert!(
+            events.iter().any(|e| e.level == tracing::Level::WARN
+                && e.fields.get("kind").map(String::as_str) == Some("staging-sweep")
+                && e.fields.contains_key("error")
+                && e.fields
+                    .get("message")
+                    .is_some_and(|m| m.contains("was not run"))),
+            "the refused run must be logged with its kind and error: {events:?}"
+        );
+    }
+
+    /// The run happened but its row could not be written: the error is
+    /// returned (and logged) rather than reported as success.
+    #[tokio::test]
+    async fn run_in_process_surfaces_a_row_write_failure() {
+        let jobs = Arc::new(MockJobsRepository::new());
+        jobs.fail_next_in_process_run(DomainError::Invariant("row write failed".into()));
+        let task = Arc::new(ScriptedTask::new("staging-sweep", completed()));
+        let use_case = in_process_use_case(
+            jobs.clone(),
+            Arc::new(RecordingEventStore::new()),
+            task.clone(),
+        );
+        let err = use_case
+            .run_in_process(
+                &caller_with_task_admin_role(),
+                "staging-sweep",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect_err("a failed row write must fail the call");
+        assert!(
+            matches!(err, AppError::Domain(DomainError::Invariant(_))),
+            "{err:?}"
+        );
+        assert_eq!(task.runs(), 1);
+    }
+
+    /// Refusals before anything happens: a queued kind, an unknown kind,
+    /// an unauthorized caller, and an in-process kind with no executor.
+    #[tokio::test]
+    async fn run_in_process_refuses_before_touching_any_port() {
+        let panicking = |rbac| {
+            TaskUseCase::new(
+                Arc::new(PanicJobsRepository),
+                crate::event_store_publisher::wrap_for_test(Arc::new(PanicEventStore)),
+                rbac,
+            )
+        };
+        let actor = caller_with_task_admin_role();
+        let params = serde_json::json!({});
+
+        for kind in ["noop", "not-a-kind"] {
+            let err = panicking(rbac_with_task_invoke())
+                .run_in_process(&actor, kind, &params)
+                .await
+                .expect_err("only in-process kinds run in-process");
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::Validation(m)) if m.contains("does not run in-process")),
+                "{kind}: {err:?}"
+            );
+        }
+
+        let err = panicking(rbac_deny_all())
+            .run_in_process(&caller_no_roles(), "staging-sweep", &params)
+            .await
+            .expect_err("an unauthorized caller is refused");
+        assert!(
+            matches!(err, AppError::Domain(DomainError::Forbidden(_))),
+            "{err:?}"
+        );
+
+        let err = panicking(rbac_with_task_invoke())
+            .run_in_process(&actor, "staging-sweep", &params)
+            .await
+            .expect_err("no executor registered");
+        assert!(
+            matches!(&err, AppError::Domain(DomainError::Invariant(m)) if m.contains("no in-process executor")),
+            "{err:?}"
+        );
     }
 
     /// Test 11 — unknown kind fails before RBAC, even for unauthorized

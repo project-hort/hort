@@ -1882,22 +1882,32 @@ set (that is the structural fix for the old counter's TTL-refresh leak).
 |--------|------|--------|------|
 | `hort_stateful_upload_staging_orphans_cleaned_total` | counter | `format` | — |
 
-Emitted by the staging-orphan sweep task once per orphaned staging
-entry it deletes. **The sweep is a worker task** — the `StagingSweepHandler`
-`TaskHandler` (`hort_app::task_handlers::staging_sweep`), not an
-in-process `hort-server` scheduler; cadence is
-driven by an external k8s CronJob (or operator host cron) POSTing
-`/api/v1/admin/tasks/staging-sweep`, NOT an `HORT_STAGING_SWEEP_INTERVAL_SECS`
-timer (that knob no longer exists; the historical 300 s default is now
-the documented CronJob `schedule:`). Each tick reaps
-`stateful_upload_staging` filesystem entries whose matching
-`EphemeralStore` session key has already TTL'd out.
+Emitted by the staging-orphan sweep once per orphaned staging entry it
+deletes. **The sweep runs in `hort-server`**, on the replica that
+receives `POST /api/v1/admin/tasks/staging-sweep`
+(`hort_app::use_cases::staging_sweep`, an in-process task kind): staged
+bytes live on the writing replica's own volume, so that is the only
+process that can see them. Nothing inside the server schedules it —
+cadence is an external k8s CronJob (or operator host cron) POSTing the
+route, not an in-process timer. With several replicas, each invocation
+sweeps the one replica it lands on.
+
+An entry is deleted only when its owner is known, its last write is
+older than the staging window (`HORT_STAGING_MAX_AGE_SECS`, never
+shorter than `HORT_OCI_SESSION_MAX_AGE_SECS` and defaulting to it), and
+the owner reports its session ended — for OCI, the session record in
+the durable ephemeral store no longer exists. `format` carries the
+owner's name; `oci` is the only owner today and the value this series
+has always had.
 
 The metric has **no `result` axis** by design: every emission
-represents exactly one successful orphan deletion. Errors during the
-sweep (failed `list`, failed individual `delete`) are logged at
-`warn!` / `error!` and do not increment any counter — the next sweep
-tick retries the same entries.
+represents exactly one successful orphan deletion. Every other
+disposition — live, too young, no owner, unknown owner, undated,
+liveness lookup failed, delete failed — is counted in the run's
+`result_summary` (on the invoke response and the task row), not here; a
+failed `delete` or lookup is retried by the next tick. A sweep whose
+staging area does not exist fails the run (non-2xx to the caller, a
+`failed` task row) rather than reporting an empty tick.
 
 **No `expired` variant on `hort_stateful_upload_sessions_total`.** TTL
 eviction in the ephemeral store is silent: the in-memory adapter's
@@ -1908,11 +1918,12 @@ inferring from this orphan-cleaned counter (an orphaned staging
 entry implies an expired session, but the converse is not true —
 sessions can expire without ever creating a staging file).
 
-`format` cardinality is bounded by the format taxonomy in the
-architectural-direction doc (~40 known formats). Today the
-sweep emits only `format="oci"`; future formats with chunked upload
-(Maven chunked PUT, Git LFS batch transfer) will pass their own
-format token through `staging_sweep::session_key`.
+`format` cardinality is bounded by the set of registered staging owners
+(one per stateful-upload format, ~40 known formats at most). Today the
+sweep emits only `format="oci"`; a future format with chunked upload
+(Maven chunked PUT, Git LFS batch transfer) stages under its own
+`StagingOwner` name and registers its own `StagingOwnerLiveness`, and
+that name is its label value.
 
 ### Staging-sweep liveness
 
@@ -1930,10 +1941,22 @@ pure `hort_domain::policy::evaluate_staging_sweep_liveness` predicate,
 and sets the gauge: `0.0` when a sweep completed within
 `HORT_STAGING_SWEEP_STALENESS_MULTIPLIER × HORT_STAGING_SWEEP_EXPECTED_INTERVAL_SECS`
 (defaults `3 × 300 s`), `1.0` when overdue or when no sweep has ever
-completed. A `warn!` is logged on both the overdue and never-ran
+completed. A sweep run writes its row in the server process that ran
+it; only a run that **completed** counts — a blind run (staging area
+missing) writes a `failed` row and does not reset the clock.
+
+**What `0` does not assert.** That the sweep reclaimed anything, that
+it was able to reclaim anything, that what it deleted was safe to
+delete, or that every replica was reached: a punctual sweep that
+deletes nothing, or everything, reads exactly like a healthy one.
+A sweep that deleted nothing for weeks while running on schedule is the
+failure this gauge cannot see; the run's own `result_summary`
+(`candidate_count`, `orphan_count`, `live_count`, `unowned_count`,
+`unknown_owner_count`, …, on the invoke response and the task row) is
+where that shows. A `warn!` is logged on both the overdue and never-ran
 paths naming the remediation (enable the `staging-sweep` CronJob —
 `scheduledTasks.adminTasksEnabled=true` + `scheduledTasks.stagingSweep.enabled=true`
-— or run `hort-cli admin task staging-sweep`).
+— or run `hort-cli admin task invoke staging-sweep`).
 
 **Why a boolean, why no labels, why boot-only.** `hort-server` is
 deliberately scheduler-free (no in-process `tokio::time` scheduler);
@@ -1947,9 +1970,14 @@ boolean (not a `_staleness_seconds`) is chosen deliberately: the value
 is a boot-time snapshot, so a continuously-decaying seconds gauge
 would be misleading between restarts, whereas the boolean correctly
 reflects "as of the last boot, the sweep was/was not overdue" and is
-the directly-actionable alert signal. **No labels** — there is one
-global staging area per deployment; a per-anything label would be
-unbounded-by-construction with no analytical value. The metric is
+the directly-actionable alert signal. **No labels** — the input is
+the newest completed `staging-sweep` row fleet-wide, so the gauge
+answers "is anybody sweeping", not "has this replica been swept". Each
+replica has its own staging area and one invocation sweeps one replica,
+so with several replicas a replica is swept only on the ticks the Service
+routes to it; a per-replica label would be unbounded by
+construction (pod names) and still could not say which replica an
+invocation will land on. The metric is
 emitted on the healthy path too (`0.0`) so a fresh scrape always sees
 the series (absence vs `0.0` is ambiguous to dashboards), matching the
 `hort_unsafe_config_active` convention.

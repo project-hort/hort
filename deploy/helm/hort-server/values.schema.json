@@ -1068,7 +1068,7 @@
           }
         },
         "stagingSweep": {
-          "description": "executionPath: admin-task. Staging-area upload expiry sweep.",
+          "description": "executionPath: admin-task. Staging-orphan sweep: the invocation runs in hort-server on the replica it reaches and reclaims that replica's staged upload bytes whose session has ended and whose last write is older than HORT_STAGING_MAX_AGE_SECS.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -1181,7 +1181,7 @@
       }
     },
     "worker": {
-      "description": "Multi-kind worker Deployment (Trivy + osv-scanner + cron-rescan-tick + advisory-watch-tick + staging-sweep + noop). Default disabled; operators opt in by setting `enabled: true`.",
+      "description": "Multi-kind worker Deployment (Trivy + osv-scanner + cron-rescan-tick + advisory-watch-tick + noop, and more). Default disabled; operators opt in by setting `enabled: true`.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

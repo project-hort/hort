@@ -68,7 +68,6 @@ use hort_adapters_postgres::user_repo::PgUserRepository;
 use hort_adapters_scanner_osv::{OsvScannerAdapter, OsvScannerConfig};
 use hort_adapters_scanner_trivy::{TrivyAdapter, TrivyConfig};
 use hort_adapters_storage::builders::{build_s3_object_store, build_s3_storage, S3StorageOpts};
-use hort_adapters_storage::filesystem_stateful_upload_staging::FilesystemStatefulUploadStaging;
 use hort_adapters_storage::FilesystemStorage;
 use hort_app::destructive_task_reauthorization::DestructiveTaskReauthorizer;
 // The ONE shared event-chain anchoring predicate. The worker (writer)
@@ -90,7 +89,7 @@ use hort_app::task_handlers::{
     ProvenanceVerifyHandler, QuarantineReleaseSweepHandler, ReplaySeenPruneHandler,
     RetentionEvaluateHandler, RetentionPurgeHandler, ScanRowRetentionSweepHandler, ScanTaskHandler,
     ScannerRegistryPruneHandler, SeedImportHandler, ServiceAccountRotationHandler,
-    StagingSweepHandler, WheelMetadataBackfillHandler,
+    WheelMetadataBackfillHandler,
 };
 use hort_app::use_cases::api_token_use_case::{ApiTokenIssuanceConfig, ApiTokenUseCase};
 use hort_config::schema_compat::{
@@ -147,7 +146,6 @@ use hort_domain::ports::scanner::{ScanBackendClaim, ScannerPort};
 use hort_domain::ports::scanner_registry_repository::ScannerRegistryRepository;
 use hort_domain::ports::secret_port::SecretPort;
 use hort_domain::ports::service_account_repository::ServiceAccountRepository;
-use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
@@ -760,8 +758,8 @@ pub async fn build_app_context(
     );
 
     // -----------------------------------------------------------------
-    // 12. Register the cron-rescan, advisory-watch, NoopTaskHandler, and
-    //     StagingSweepHandler. Per-kind concurrency rationale:
+    // 12. Register the cron-rescan, advisory-watch and NoopTaskHandler.
+    //     Per-kind concurrency rationale:
     //
     //       scan                  → 1  (parallelism via replicas)
     //       cron-rescan-tick      → 1  (single-active; bulk-INSERT
@@ -770,7 +768,6 @@ pub async fn build_app_context(
     //                                   `(artifact_id) WHERE kind='scan'`)
     //       advisory-watch-tick   → 1  (per-ecosystem bulk-zip download
     //                                   monopolises bandwidth)
-    //       staging-sweep         → 1  (single-active per worker replica)
     //       noop                  → 16 (parallelism-tolerant; raised
     //                                   in production so the diagnostic
     //                                   canary doesn't head-of-line
@@ -778,6 +775,11 @@ pub async fn build_app_context(
     //
     //     Single-active enforcement is two-layer: this semaphore is the
     //     second layer; k8s `concurrencyPolicy: Forbid` is the first.
+    //
+    //     `staging-sweep` is deliberately absent: it is an in-process
+    //     kind (`IN_PROCESS_TASK_KINDS`) the server runs on the replica
+    //     whose staging volume holds the bytes. A worker sweeping its own
+    //     staging directory would enumerate a directory no upload writes.
     // -----------------------------------------------------------------
     let rescan_candidates: Arc<dyn RescanCandidatesRepository> =
         Arc::new(PgRescanCandidatesRepository::new(pool.clone()));
@@ -785,14 +787,6 @@ pub async fn build_app_context(
         Arc::new(PgAdvisorySyncStateRepository::new(pool.clone()));
     let sbom_components: Arc<dyn SbomComponentRepository> =
         Arc::new(PgSbomComponentRepository::new(pool.clone()));
-    // Filesystem-backed staging port. The sweep only needs `list` /
-    // `delete` — no `append` / `stream_read` — and the constructor
-    // creates the root if missing (it is mkdir-idempotent). Same adapter
-    // `hort-server` uses.
-    let stateful_upload_staging: Arc<dyn StatefulUploadStagingPort> = Arc::new(
-        FilesystemStatefulUploadStaging::new(cfg.stateful_upload_staging_dir.clone()),
-    );
-
     dispatcher.register(
         Arc::new(CronRescanTickHandler::new(rescan_candidates, jobs.clone())),
         1, // single-active — see table above
@@ -805,13 +799,6 @@ pub async fn build_app_context(
             advisory_sync_state,
             artifacts.clone(),
             repositories.clone(),
-        )),
-        1, // single-active — see table above
-    );
-    dispatcher.register(
-        Arc::new(StagingSweepHandler::new(
-            stateful_upload_staging,
-            ephemeral_evictable.clone(),
         )),
         1, // single-active — see table above
     );
@@ -829,8 +816,8 @@ pub async fn build_app_context(
     //       enqueue-quarantine-release-sweep` subcommand, bypassing the
     //       svc-token / `hort-cli` HTTP path.
     //
-    //       Concurrency = 1 — single-active. Mirrors cron-rescan-tick /
-    //       staging-sweep posture.
+    //       Concurrency = 1 — single-active. Mirrors the cron-rescan-tick
+    //       posture.
     // -----------------------------------------------------------------
     let quarantine_release_candidates: Arc<dyn QuarantineReleaseCandidatesRepository> =
         Arc::new(PgQuarantineReleaseCandidatesRepository::new(pool.clone()));
@@ -1392,7 +1379,7 @@ pub async fn build_app_context(
     //       + operator anchor keys) the prune only needs the Postgres
     //       pool — the `jwt_replay_seen` table lives in the same
     //       database. The handler is always registered (like
-    //       cron-rescan-tick / staging-sweep) and
+    //       cron-rescan-tick) and
     //       `/api/v1/admin/tasks/replay-seen-prune` is always live.
     //
     //       Concurrency = 1 — a single `DELETE … WHERE expires_at <

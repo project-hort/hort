@@ -91,8 +91,17 @@ authority deliberately.
 
 ```sh
 $ hort-cli admin task invoke staging-sweep
-…
+task_job_id: 7c0e…
+result_summary: {"candidate_count":3,"orphan_count":1,"live_count":2,…}
 ```
+
+Most kinds are queued for a worker and the response is only the task
+id. `staging-sweep` is different: it runs inside the `hort-server`
+replica that receives the request, over that replica's staging
+directory, and the response carries what the run did. A run that
+could not sweep — the replica's staging directory is missing — is an
+error exit naming the task id, not an empty result. With several
+replicas, one invocation sweeps one of them.
 
 ### Inspect scanner workers
 

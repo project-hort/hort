@@ -87,8 +87,8 @@ members = [
     "crates/hort-server",
     # Multi-kind worker binary. Standalone process that claims jobs from
     # the shared `jobs` table and dispatches to the registered `TaskHandler`
-    # for each `kind` (scan, cron-rescan-tick, advisory-watch-tick,
-    # staging-sweep, noop). hort-server does NOT depend on this crate; the
+    # for each `kind` (scan, cron-rescan-tick, advisory-watch-tick, noop,
+    # and more). hort-server does NOT depend on this crate; the
     # only shared surface is `hort-app` + `hort-adapters-postgres`.
     "crates/hort-worker",
     # CLI binary (pure HTTP client, no DSN, zero hort-domain / hort-app /

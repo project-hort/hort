@@ -3,7 +3,7 @@ name = "hort-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "hort v2 worker binary — multi-kind job dispatcher (scan, cron-rescan-tick, advisory-watch-tick, staging-sweep, noop)"
+description = "hort v2 worker binary — multi-kind job dispatcher (scan, cron-rescan-tick, advisory-watch-tick, noop, and more)"
 # Not published: the release set is every member whose `publish` names a registry.
 publish = false
 

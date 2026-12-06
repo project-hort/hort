@@ -8,6 +8,9 @@
 //!    `..` traversal or injection).
 //! 3. POST the body to `/api/v1/admin/tasks/<kind>`.
 //! 4. Print the `task_job_id` in table mode or the full JSON in JSON mode.
+//!    An in-process kind (`staging-sweep`) has already run when the
+//!    response arrives; its `result_summary` is printed beside the id.
+//!    A run that failed is a non-2xx response and so an error exit.
 //!
 //! `--params-file <path>` is the only body-input mechanism in v1.
 //! `--param k=v` style is deferred post-v1.
@@ -158,6 +161,9 @@ pub async fn run_with_output(
         }
         OutputFormat::Table => {
             writeln!(out, "task_job_id: {}", resp.task_job_id)?;
+            if let Some(summary) = &resp.result_summary {
+                writeln!(out, "result_summary: {summary}")?;
+            }
         }
     }
 

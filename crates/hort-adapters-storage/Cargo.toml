@@ -24,6 +24,8 @@ sha2         = { workspace = true }
 # key's canonical lowercase-hex form is produced here.
 hex          = { workspace = true }
 uuid         = { workspace = true }
+# Staging entries report their last-write time in the domain's clock type.
+chrono       = { workspace = true }
 object_store = { workspace = true }
 tracing      = { workspace = true }
 thiserror    = { workspace = true }

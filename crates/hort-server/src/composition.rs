@@ -88,6 +88,7 @@ use hort_app::use_cases::repository_access::{RbacAccess, RepositoryAccessUseCase
 use hort_app::use_cases::repository_use_case::RepositoryUseCase;
 use hort_app::use_cases::security_score_use_case::SecurityScoreUseCase;
 use hort_app::use_cases::self_service_prefetch_use_case::SelfServicePrefetchUseCase;
+use hort_app::use_cases::staging_sweep::StagingSweepUseCase;
 use hort_app::use_cases::subscription_use_case::{SubscriptionUseCase, SubscriptionUseCaseConfig};
 use hort_app::use_cases::task_use_case::TaskUseCase;
 use hort_app::use_cases::virtual_resolution::VirtualResolutionUseCase;
@@ -389,14 +390,32 @@ const STAGING_SWEEP_OVERDUE_METRIC: &str = "hort_staging_sweep_overdue";
 /// Boot-time liveness signal for the
 /// `staging-sweep` task.
 ///
-/// `hort-server` is scheduler-free (ADR 0028):
-/// `staging-sweep` runs as a worker `TaskHandler` whose k8s
-/// CronJob is `cronJobs.enabled:false` by default. A deployment that
-/// upgrades without enabling the CronJob (the documented-safe default)
-/// or runs non-k8s gets **no staging sweep at all** — orphaned
+/// `hort-server` is scheduler-free (ADR 0028): `staging-sweep` executes
+/// in the server process — the replica that receives
+/// `POST /api/v1/admin/tasks/staging-sweep`, because staging bytes live
+/// on that replica's own volume — but nothing inside the server decides
+/// *when*. The k8s CronJob that sends the invocation is
+/// `cronJobs.enabled:false` by default. A deployment that upgrades
+/// without enabling the CronJob (the documented-safe default) or runs
+/// non-k8s gets **no staging sweep at all** — orphaned
 /// `stateful_upload_staging` entries accumulate unbounded until ingest
 /// fails on a full filesystem, and nothing alerts. An attacker
 /// triggering many incomplete uploads accelerates it.
+///
+/// Each in-process run writes one terminal `jobs` row, and only a
+/// **completed** run moves `last_completed_at_by_kind`: a sweep that ran
+/// blind (its staging area missing) records a failed row and leaves the
+/// gauge heading for overdue rather than reading as a clean tick. With
+/// several replicas the gauge is fleet-wide — one replica's completed
+/// sweep satisfies it — so it alarms on "nobody is sweeping", not on
+/// "this replica has not been swept".
+///
+/// **What `0` does not assert.** That the sweep reclaimed anything, that
+/// it could reclaim anything, that what it deleted was safe to delete, or
+/// that every replica was reached: a punctual sweep that deletes nothing,
+/// or everything, reads exactly like a healthy one here. Whether a run
+/// was able to see and judge its entries is in that run's `result_summary`
+/// (`candidate_count` and the per-disposition counts), not in this gauge.
 ///
 /// The pure overdue/healthy decision lives in
 /// [`hort_domain::policy::evaluate_staging_sweep_liveness`] (zero-I/O,
@@ -413,8 +432,8 @@ const STAGING_SWEEP_OVERDUE_METRIC: &str = "hort_staging_sweep_overdue";
 /// is set once at boot and scraped continuously; Prometheus alerts on
 /// `max_over_time(hort_staging_sweep_overdue[…]) > 0`, the same
 /// alarm shape the other boot-emitted
-/// signals use. A minimal in-process sweep is
-/// considered-and-declined for the same reason.
+/// signals use. The sweep itself runs in-process, but only when
+/// invoked from outside, so the process still schedules nothing.
 ///
 /// The gauge is emitted on **both** paths (`0.0` when healthy) so a
 /// fresh scrape always sees the series — absence vs `0.0` is ambiguous
@@ -1564,6 +1583,58 @@ fn build_event_publisher(
     }
 }
 
+/// The two durations the staging sweep is built from, threaded in from
+/// `Config` by `cli::serve`.
+#[derive(Debug, Clone, Copy)]
+pub struct StagingSweepTiming {
+    /// `HORT_OCI_SESSION_MAX_AGE_SECS` — the same value `cli::serve`
+    /// hands the OCI routes as `OciHttpConfig::session_max_age_secs`, so
+    /// the lifetime the sweep is told about is the one the upload
+    /// handlers apply.
+    pub oci_session_max_age: std::time::Duration,
+    /// `HORT_STAGING_MAX_AGE_SECS`, or `None` to default to the longest
+    /// session lifetime.
+    pub window: Option<std::time::Duration>,
+}
+
+/// Build the in-process staging sweep over the staging port and the
+/// durable ephemeral store this process's upload handlers use.
+///
+/// Both arguments must be the very instances the context is assembled
+/// from: the sweep lists what `staging` holds, and `OciStagingOwner`
+/// answers liveness from the session records in `ephemeral_durable`.
+/// Handed another store, every live session would read as ended.
+///
+/// # Errors
+///
+/// A staging window shorter than the OCI session lifetime (or any other
+/// configuration the sweep refuses) is a boot refusal naming both
+/// variables — an inverted pair would make the bytes of a live upload old
+/// enough to reclaim.
+fn build_staging_sweep(
+    staging: Arc<dyn StatefulUploadStagingPort>,
+    ephemeral_durable: Arc<dyn EphemeralStore>,
+    timing: StagingSweepTiming,
+) -> DomainResult<StagingSweepUseCase> {
+    let oci = Arc::new(hort_http_oci::staging_owner::OciStagingOwner::new(
+        ephemeral_durable,
+        timing.oci_session_max_age,
+    ));
+    StagingSweepUseCase::new(staging, vec![oci], timing.window).map_err(|err| {
+        let message = format!(
+            "refusing to boot: {err} (HORT_STAGING_MAX_AGE_SECS={}, \
+             HORT_OCI_SESSION_MAX_AGE_SECS={}; the staging window must be at least the \
+             session lifetime, and defaults to it when unset)",
+            timing
+                .window
+                .map_or_else(|| "unset".to_owned(), |w| w.as_secs().to_string()),
+            timing.oci_session_max_age.as_secs(),
+        );
+        tracing::error!("{message}");
+        hort_domain::error::DomainError::Validation(message)
+    })
+}
+
 /// Format-agnostic stateful-upload staging
 /// (filesystem) boot-time fail-loud gate. "Wired unconditionally; an
 /// unhealthy adapter does NOT block startup — handlers surface
@@ -2655,6 +2726,10 @@ pub async fn build_app_context(
     // runs an apply itself. Parked on `AppContext` behind an `ArcSwap`
     // for the admin apply-status endpoint (ADR 0058).
     gitops_apply_status: Option<GitopsApplyStatus>,
+    // The staging sweep's window and the OCI session lifetime it is
+    // checked against (`HORT_STAGING_MAX_AGE_SECS`,
+    // `HORT_OCI_SESSION_MAX_AGE_SECS`). An inverted pair refuses boot.
+    staging_sweep_timing: StagingSweepTiming,
 ) -> DomainResult<BuildAppContextOutput> {
     // See `build_event_publisher` for the publisher/lifecycle-adapter
     // split rationale (why lifecycle appends do NOT broadcast).
@@ -2726,6 +2801,17 @@ pub async fn build_app_context(
     let ephemeral_evictable = ephemeral_stores.evictable;
     let ephemeral_durable = ephemeral_stores.durable;
     let ephemeral_url_hashes = ephemeral_stores.url_hashes;
+
+    // The staging sweep runs in this process, over the staging port and
+    // the session store the upload handlers below are handed — the same
+    // two `Arc`s, which is what makes what it lists the bytes they wrote
+    // and what it asks the records they keep. Built here, before anything
+    // else consumes either, so a refused window stops boot early.
+    let staging_sweep = Arc::new(build_staging_sweep(
+        stateful_upload_staging.clone(),
+        ephemeral_durable.clone(),
+        staging_sweep_timing,
+    )?);
 
     // Pull-through deduplication service. Built
     // ONCE here and threaded onto `AppContext.pull_dedup`; format crates
@@ -3276,11 +3362,16 @@ pub async fn build_app_context(
     // because the ingest-time scan auto-enqueue needs
     // it earlier than this admin-task site.
     let task_rbac = rbac_swap_from_auth(&auth);
-    let task_use_case = Arc::new(TaskUseCase::new(
-        jobs_repo.clone(),
-        event_publisher.clone(),
-        task_rbac,
-    ));
+    //
+    // `staging-sweep` is a member of `IN_PROCESS_TASK_KINDS` and this is
+    // its only registration, so the two refusals `with_in_process_task`
+    // has (a queued kind, a second executor) cannot occur here; both are
+    // pinned by `TaskUseCase`'s own tests.
+    let task_use_case = Arc::new(
+        TaskUseCase::new(jobs_repo.clone(), event_publisher.clone(), task_rbac)
+            .with_in_process_task(staging_sweep)
+            .expect("staging-sweep is an in-process kind registered exactly once"),
+    );
 
     // `ManualRescanUseCase` for the
     // `POST /api/v1/artifacts/:id/rescan` endpoint. Shares the same
@@ -3996,6 +4087,60 @@ mod tests {
     use super::*;
     use crate::config::ConfigError;
     use hort_config::ExtraCaParseError;
+
+    // ----------------------------------------------------------------
+    // Staging sweep wiring.
+    // ----------------------------------------------------------------
+
+    fn staging_sweep_with(
+        timing: StagingSweepTiming,
+    ) -> (DomainResult<StagingSweepUseCase>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(dir.path().to_path_buf()),
+        );
+        let sessions: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
+        (build_staging_sweep(staging, sessions, timing), dir)
+    }
+
+    /// An inverted window refuses boot, and the refusal names both
+    /// variables an operator has to change, with their values.
+    #[tokio::test]
+    async fn a_staging_window_shorter_than_the_oci_session_lifetime_refuses_boot() {
+        let (built, _dir) = staging_sweep_with(StagingSweepTiming {
+            oci_session_max_age: std::time::Duration::from_secs(3600),
+            window: Some(std::time::Duration::from_secs(600)),
+        });
+        let Err(hort_domain::error::DomainError::Validation(message)) = built else {
+            panic!("an inverted window must be refused");
+        };
+        assert!(
+            message.contains("HORT_STAGING_MAX_AGE_SECS=600"),
+            "{message}"
+        );
+        assert!(
+            message.contains("HORT_OCI_SESSION_MAX_AGE_SECS=3600"),
+            "{message}"
+        );
+        assert!(
+            message.contains("shorter than the oci upload-session lifetime"),
+            "{message}"
+        );
+    }
+
+    /// Unset, the window is the OCI session lifetime; longer is accepted
+    /// as given; equal is the boundary and accepted.
+    #[tokio::test]
+    async fn the_staging_window_defaults_to_the_oci_session_lifetime_and_may_exceed_it() {
+        let hour = std::time::Duration::from_secs(3600);
+        for (window, expected) in [(None, hour), (Some(hour), hour), (Some(hour * 3), hour * 3)] {
+            let (built, _dir) = staging_sweep_with(StagingSweepTiming {
+                oci_session_max_age: hour,
+                window,
+            });
+            assert_eq!(built.expect("a valid window builds").window(), expected);
+        }
+    }
 
     // ----------------------------------------------------------------
     // `resolve_redis_url` + per-class store

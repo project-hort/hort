@@ -785,6 +785,13 @@ async fn run_async() -> anyhow::Result<()> {
         // DSN-only boot). Parked on `AppContext` for
         // `GET /api/v1/admin/gitops/apply-status`.
         gitops_apply_status,
+        // The in-process staging sweep's window and the OCI session
+        // lifetime it must not undercut — the same
+        // `oci_session_max_age_secs` the OCI routes are built with below.
+        composition::StagingSweepTiming {
+            oci_session_max_age: Duration::from_secs(cfg.oci_session_max_age_secs),
+            window: cfg.staging_max_age_secs.map(Duration::from_secs),
+        },
     )
     .await
     .context("building app context")?;

@@ -2287,7 +2287,7 @@ build-images:hort-server:
 # pushed to `${REGISTRY}/${IMAGE_PREFIX}/hort-worker`. The worker carries
 # Trivy + osv-scanner CLI binaries on top of the standard Rust build stage
 # and runs the multi-kind TaskDispatcher (scan, cron-rescan-tick,
-# advisory-watch-tick, staging-sweep, noop). The Helm chart's
+# advisory-watch-tick, noop, and more). The Helm chart's
 # `worker.image.repository` default points here.
 #
 # Build artefact lands in `build_info/worker_image_tag` +

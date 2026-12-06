@@ -78,6 +78,8 @@ use hort_formats::oci::OciFormatHandler;
 use hort_http_core::context::AppContext;
 use hort_http_core::upload_session_cap::{self, AdmitOutcome};
 
+use crate::staging_owner::OCI_STAGING_OWNER;
+
 use super::coords::oci_blob_coords;
 
 /// The stateful-upload format token this adapter passes to the generic
@@ -615,8 +617,8 @@ impl ContentRange {
 ///    adapter emits `400 BLOB_UPLOAD_INVALID` — **before** any byte
 ///    reaches staging, which is what makes the claim a serialisation
 ///    rather than a bookkeeping update.
-/// 4. `ctx.stateful_upload_staging.append_at(session_id, offset, limit,
-///    stream)` — writes the body bytes at the claimed offset, bounded by
+/// 4. `ctx.stateful_upload_staging.append_at(OCI_STAGING_OWNER, session_id,
+///    offset, limit, stream)` — writes the body bytes at the claimed offset, bounded by
 ///    the claimed budget. Non-retryable; a failure here leaves the record
 ///    over-stating staging, so the session is wedged (the client restarts
 ///    with a fresh `POST`) but the staging file cannot be grown any
@@ -861,7 +863,7 @@ async fn append_chunk_core(
 
     let appended = ctx
         .stateful_upload_staging
-        .append_at(session_id, offset, limit, stream)
+        .append_at(OCI_STAGING_OWNER, session_id, offset, limit, stream)
         .await
         .map_err(AppError::from)?;
 
@@ -988,8 +990,8 @@ async fn cas_bytes_received(
 /// 2. `ctx.ephemeral_durable.delete(session_key)` — drop the in-flight session
 ///    row from the ephemeral store so subsequent PATCH/PUT on the same
 ///    UUID hit the `BLOB_UPLOAD_UNKNOWN` path.
-/// 3. `ctx.stateful_upload_staging.delete(session_id)` — drop the
-///    staging file.
+/// 3. `ctx.stateful_upload_staging.delete(OCI_STAGING_OWNER, session_id)` —
+///    drop the staging file.
 ///
 /// Crash windows:
 ///
@@ -997,14 +999,19 @@ async fn cas_bytes_received(
 ///   atomic at the use-case boundary (either both land or neither),
 ///   and the client sees an error. The session + staging are still
 ///   live; the next PATCH/PUT from the client either succeeds (new
-///   content, same session) or the GC sweep reaps on TTL expiry.
+///   content, same session) or the session TTL expires and the staging
+///   sweep reclaims the bytes it left.
 /// - **Between steps 1 and 2:** the ingest event + CAS blob are
 ///   committed but the session key lingers. The session TTL expires
-///   on its own; the GC sweep is belt-and-braces. A client retry on
-///   the same session UUID finds stale state but the artifact is
-///   already durable so the retry is a no-op at the registry level.
+///   on its own, and until it does the staging sweep leaves the bytes
+///   alone. A client retry on the same session UUID finds stale state
+///   but the artifact is already durable so the retry is a no-op at the
+///   registry level.
 /// - **Between steps 2 and 3:** the session is gone but the staging
-///   file orphans. The GC sweep reaps staging by mtime age.
+///   file orphans. The staging sweep reclaims it once
+///   [`crate::staging_owner::OciStagingOwner`] reports the session
+///   ended and the bytes are older than the staging window — it asks the
+///   session record, not the file's age alone.
 /// - **Digest-mismatch path:** the CAS blob rollback is performed
 ///   *inside* `IngestUseCase::ingest`. This function's only
 ///   responsibility is to additionally drop the session + staging so
@@ -1012,7 +1019,7 @@ async fn cas_bytes_received(
 ///
 /// Cleanup failures on steps 2–3 log `warn!` and fall through —
 /// returning a 500 after a successful ingest would lie about the
-/// artifact's state. GC reaps the orphan.
+/// artifact's state. The staging sweep reclaims the orphan.
 ///
 /// # Metrics
 ///
@@ -1196,16 +1203,21 @@ async fn finalize_core(
 
     // --- Open staging. If the session exists but staging does not,
     // that's an invariant breach: `append_chunk` + `initiate` always
-    // leave these two halves consistent. The GC sweep is the only
-    // legitimate mechanism that could race a finalize and
-    // remove staging underneath it — we surface `Invariant` so the
+    // leave these two halves consistent. The staging sweep deletes a
+    // session's bytes only once `OciStagingOwner` reports the record
+    // gone, so it can race only a finalize that began in the last
+    // instant of the session's lifetime — we surface `Invariant` so the
     // handler returns 500 and the operator sees the loud log. The
     // error mapping intentionally turns a `NotFound { entity:
     // "stateful_upload_staging" }` into an `Invariant` rather than
     // re-using the `BLOB_UPLOAD_UNKNOWN` envelope — the session is
     // present (we just decoded it) so the client's upload is not
     // "unknown"; something server-side is wrong.
-    let staging_reader = match ctx.stateful_upload_staging.stream_read(session_id).await {
+    let staging_reader = match ctx
+        .stateful_upload_staging
+        .stream_read(OCI_STAGING_OWNER, session_id)
+        .await
+    {
         Ok(r) => r,
         Err(DomainError::NotFound { .. }) => {
             tracing::warn!(
@@ -1323,7 +1335,7 @@ async fn finalize_core(
 ///
 /// Each leg logs `warn!` on failure and continues so the caller can
 /// still surface the ingest result (success or Conflict) to the
-/// client. The GC sweep picks up anything left behind.
+/// client. The staging sweep reclaims anything left behind.
 async fn cleanup_session_and_staging(
     ctx: &AppContext,
     key: &str,
@@ -1339,11 +1351,16 @@ async fn cleanup_session_and_staging(
             "OCI finalize: EphemeralStore delete failed; session will TTL out"
         );
     }
-    if let Err(e) = ctx.stateful_upload_staging.delete(session_id).await {
+    if let Err(e) = ctx
+        .stateful_upload_staging
+        .delete(OCI_STAGING_OWNER, session_id)
+        .await
+    {
         tracing::warn!(
             session_id = %session_id,
             err = ?e,
-            "OCI finalize: staging delete failed; GC sweep will reap orphan"
+            "OCI finalize: staging delete failed; the staging sweep reclaims it once the \
+             staging window has passed"
         );
     }
     // Release the per-`(repo, principal)` cap slot via the generic
@@ -4568,7 +4585,7 @@ mod tests {
         // Seed the session row in the ephemeral store but NEVER write
         // any staging bytes. The stream_read path hits NotFound
         // which the finalize function maps to `Invariant`. This is
-        // the "GC sweep raced us" branch.
+        // the "staging sweep raced us" branch.
         run(async {
             let handle = PrometheusBuilder::new().build_recorder().handle();
             let (ctx, mocks) = build_mock_ctx(handle);

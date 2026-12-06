@@ -402,6 +402,17 @@ const CORRELATED: &[Correlated] = &[
 /// when either kind moves, so the list cannot silently describe code that is
 /// gone.
 const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
+    // Which stateful-upload sessions are still live, under which key and in
+    // which store. Relocated: the staging sweep in the core held a copy of
+    // OCI's session key, and the copy drifted from the key OCI writes. The
+    // sweep now asks each owner through `StagingOwnerLiveness`, and the
+    // owner answers from its own key and store.
+    (
+        "crates/hort-http-oci/src/staging_owner.rs",
+        "let key = session_key(\"oci\", session_id);",
+        "Relocated: whether an OCI upload session is still live, answered by the OCI upload \
+         crate from the session key and store its own handlers write.",
+    ),
     (
         "crates/hort-adapters-scanner-osv/src/cyclonedx.rs",
         "fn ecosystem_supported",
@@ -629,24 +640,6 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "staging-session-key",
-        fact: "Which stateful-upload sessions the staging orphan sweep can find, and under which \
-               key.",
-        owner: "The inbound crate that writes the session: OCI's upload session.",
-        disposition: Unresolved(
-            "This is a live defect: the sweep holds a copy of OCI's session \
-                                 key that has drifted from the key the OCI inbound crate writes. \
-                                 Does the fix make the key a value the writing crate exports and \
-                                 the sweep imports, or only re-synchronise the copy and leave a \
-                                 second format's sessions unswept?",
-        ),
-        sites: r#"
-        hort-app/src/task_handlers/staging_sweep.rs
-            FORMAT_OCI: const:FORMAT_OCI
-            FORMAT_OCI_METRIC_LABEL: const:FORMAT_OCI_METRIC_LABEL
-        "#,
-    },
-    Decision {
         id: "sidecar-metadata",
         fact: "Which artifacts carry a sidecar metadata blob, how it is extracted, and how \
                missing ones are backfilled.",
@@ -741,6 +734,7 @@ const INVENTORY: &[Decision] = &[
             TaskDispatcher::append_failure_audit: const:ADMIN_INVOKABLE_TASK_KINDS
         hort-app/src/use_cases/task_use_case.rs
             TaskUseCase::enqueue: const:ADMIN_INVOKABLE_TASK_KINDS
+            TaskUseCase::run_in_process: const:ADMIN_INVOKABLE_TASK_KINDS
         hort-domain/src/events/authorization_events.rs
             ADMIN_INVOKABLE_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep
                 cron-rescan-tick eventstore-archive eventstore-checkpoint jobs-row-retention-sweep
@@ -752,6 +746,7 @@ const INVENTORY: &[Decision] = &[
             DESTROY_CONTENT_TASK_KINDS: lit:{retention-evaluate retention-purge}
             DESTROY_RECORD_TASK_KINDS: lit:eventstore-archive
             DESTRUCTIVE_TASK_KINDS: lit:{eventstore-archive retention-evaluate retention-purge}
+            IN_PROCESS_TASK_KINDS: lit:staging-sweep
             EVENT_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep cron-rescan-tick
                 eventstore-archive eventstore-checkpoint jobs-row-retention-sweep noop
                 oci-index-child-ingest oci-membership-edge-backfill policy-reevaluation prefetch
@@ -766,6 +761,7 @@ const INVENTORY: &[Decision] = &[
             task_invocation_destructive_authority: const:RETENTION_EVALUATE_TASK_KIND
             task_invocation_repository_scope: const:{RETENTION_EVALUATE_REPOSITORY_SCOPE_KEY
                 RETENTION_EVALUATE_TASK_KIND}
+            task_kind_runs_in_process: const:IN_PROCESS_TASK_KINDS
         hort-domain/src/ports/jobs_repository.rs
             NO_REQUEUE_ON_LEASE_EXPIRY_KINDS: lit:{eventstore-archive eventstore-checkpoint
                 retention-evaluate retention-purge seed-import service-account-rotation
@@ -2081,9 +2077,9 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         ),
         (
             Axis::StringKeyed,
-            "hort-app/src/task_handlers/staging_sweep.rs",
-            "FORMAT_OCI",
-            "const:FORMAT_OCI",
+            "hort-app/src/task_handlers/wheel_metadata_backfill.rs",
+            "WHEEL_METADATA_KIND",
+            "const:WHEEL_METADATA_KIND",
         ),
         (
             Axis::StringKeyed,

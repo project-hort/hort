@@ -422,6 +422,20 @@ pub struct Config {
     /// max-age would prune every session immediately (including live
     /// ones) and set a zero TTL, which is never operator-meaningful.
     pub oci_session_max_age_secs: u64,
+    /// The staging window, in seconds: staged upload bytes last written
+    /// more recently than this are never reclaimed by the staging sweep,
+    /// whatever their owner says. Parsed from `HORT_STAGING_MAX_AGE_SECS`;
+    /// unset means "the longest upload-session lifetime" — today
+    /// [`Self::oci_session_max_age_secs`].
+    ///
+    /// It may be longer than the session lifetime, never shorter: a
+    /// window shorter than the time a session can stay live would make
+    /// the bytes of a live session old enough to reclaim, so the
+    /// composition root refuses to boot with one, naming both variables.
+    /// Zero surfaces as [`ConfigError::ValueNotPositive`]; a value above
+    /// [`STAGING_MAX_AGE_CEILING_SECS`] (30 days) as
+    /// [`ConfigError::InvalidValue`].
+    pub staging_max_age_secs: Option<u64>,
     /// Bound on how long a cold pull-through blob GET will wait for its
     /// own artifact's async scan to release it before falling back to
     /// the normal `503 + Retry-After` (issue #65). Parsed from
@@ -961,6 +975,7 @@ impl std::fmt::Debug for Config {
             oci_legacy_catalog_enabled,
             oci_max_sessions_per_principal,
             oci_session_max_age_secs,
+            staging_max_age_secs,
             oci_pullthrough_release_wait_secs,
             quarantine_retry_after_floor_secs,
             ephemeral_store_backend,
@@ -1049,6 +1064,7 @@ impl std::fmt::Debug for Config {
                 oci_max_sessions_per_principal,
             )
             .field("oci_session_max_age_secs", oci_session_max_age_secs)
+            .field("staging_max_age_secs", staging_max_age_secs)
             .field(
                 "oci_pullthrough_release_wait_secs",
                 oci_pullthrough_release_wait_secs,
@@ -2125,6 +2141,11 @@ impl Config {
         // reference window.
         let oci_session_max_age_secs = parse_oci_session_max_age_secs()?;
 
+        // Staging window for the in-process staging sweep. Its ordering
+        // against the session lifetime is checked where both meet the
+        // sweep, in the composition root.
+        let staging_max_age_secs = parse_staging_max_age_secs()?;
+
         // OCI pull-through cold-blob release-race bounded-await (#65).
         // 0 disables (today's immediate-503 behaviour).
         let oci_pullthrough_release_wait_secs = parse_oci_pullthrough_release_wait_secs()?;
@@ -2379,6 +2400,7 @@ impl Config {
             oci_legacy_catalog_enabled,
             oci_max_sessions_per_principal,
             oci_session_max_age_secs,
+            staging_max_age_secs,
             oci_pullthrough_release_wait_secs,
             quarantine_retry_after_floor_secs,
             ephemeral_store_backend,
@@ -3001,6 +3023,32 @@ fn parse_oci_session_max_age_secs() -> Result<u64, ConfigError> {
         return Err(ConfigError::InvalidValue {
             var: VAR,
             reason: format!("must be <= {OCI_SESSION_MAX_AGE_CEILING_SECS} (7 days; got {secs})"),
+        });
+    }
+    Ok(secs)
+}
+
+/// Upper bound on `HORT_STAGING_MAX_AGE_SECS`: 30 days. The window only
+/// has to outlast an upload session (at most
+/// [`OCI_SESSION_MAX_AGE_CEILING_SECS`], 7 days); a value far beyond any
+/// session is not a window but a sweep that never reclaims anything, and
+/// is far more likely a unit slip (minutes or milliseconds typed as
+/// seconds) than an intent, so it is rejected at boot.
+const STAGING_MAX_AGE_CEILING_SECS: u64 = 30 * 24 * 60 * 60; // 2592000
+
+/// Parse `HORT_STAGING_MAX_AGE_SECS`.
+///
+/// Absent or empty → `None` (the window defaults to the longest
+/// upload-session lifetime). Non-integer → [`ConfigError::InvalidInt`];
+/// zero → [`ConfigError::ValueNotPositive`]; above
+/// [`STAGING_MAX_AGE_CEILING_SECS`] → [`ConfigError::InvalidValue`].
+fn parse_staging_max_age_secs() -> Result<Option<u64>, ConfigError> {
+    const VAR: &str = "HORT_STAGING_MAX_AGE_SECS";
+    let secs = parse_positive_optional::<u64>(VAR)?;
+    if let Some(secs) = secs.filter(|secs| *secs > STAGING_MAX_AGE_CEILING_SECS) {
+        return Err(ConfigError::InvalidValue {
+            var: VAR,
+            reason: format!("must be <= {STAGING_MAX_AGE_CEILING_SECS} (30 days; got {secs})"),
         });
     }
     Ok(secs)
@@ -4095,6 +4143,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_staging_max_age_unset_accept_zero_and_ceiling_reject() {
+        const VAR: &str = "HORT_STAGING_MAX_AGE_SECS";
+        temp_env::with_var(VAR, None::<&str>, || {
+            assert_eq!(parse_staging_max_age_secs().unwrap(), None);
+        });
+        temp_env::with_var(VAR, Some("7200"), || {
+            assert_eq!(parse_staging_max_age_secs().unwrap(), Some(7200));
+        });
+        temp_env::with_var(VAR, Some("0"), || {
+            assert!(matches!(
+                parse_staging_max_age_secs().unwrap_err(),
+                ConfigError::ValueNotPositive { .. }
+            ));
+        });
+        temp_env::with_var(VAR, Some("an hour"), || {
+            assert!(matches!(
+                parse_staging_max_age_secs().unwrap_err(),
+                ConfigError::InvalidInt { .. }
+            ));
+        });
+        temp_env::with_var(VAR, Some(&STAGING_MAX_AGE_CEILING_SECS.to_string()), || {
+            assert_eq!(
+                parse_staging_max_age_secs().unwrap(),
+                Some(STAGING_MAX_AGE_CEILING_SECS)
+            );
+        });
+        temp_env::with_var(
+            VAR,
+            Some(&(STAGING_MAX_AGE_CEILING_SECS + 1).to_string()),
+            || {
+                assert!(matches!(
+                    parse_staging_max_age_secs().unwrap_err(),
+                    ConfigError::InvalidValue { var, .. } if var == VAR
+                ));
+            },
+        );
+    }
+
     /// The quarantine `Retry-After` floor: the default is the shared
     /// constant and not a second copy of the number, and zero is refused.
     ///
@@ -4225,6 +4312,7 @@ mod tests {
             oci_legacy_catalog_enabled: false,
             oci_max_sessions_per_principal: 32,
             oci_session_max_age_secs: 3600,
+            staging_max_age_secs: None,
             oci_pullthrough_release_wait_secs: 10,
             quarantine_retry_after_floor_secs:
                 hort_http_core::artifact_gate::DEFAULT_QUARANTINE_RETRY_AFTER_FLOOR_SECS.get(),
@@ -4352,6 +4440,7 @@ mod tests {
             oci_legacy_catalog_enabled: false,
             oci_max_sessions_per_principal: 32,
             oci_session_max_age_secs: 3600,
+            staging_max_age_secs: None,
             oci_pullthrough_release_wait_secs: 10,
             quarantine_retry_after_floor_secs:
                 hort_http_core::artifact_gate::DEFAULT_QUARANTINE_RETRY_AFTER_FLOOR_SECS.get(),

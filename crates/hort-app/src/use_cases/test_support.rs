@@ -69,8 +69,8 @@ use hort_domain::ports::format_handler::{
 };
 use hort_domain::ports::identity_provider::{IdentityProvider, IdpClaims, OidcValidationError};
 use hort_domain::ports::jobs_repository::{
-    ClaimReservation, CompensatingDelete, JobRow, JobsRepository, ListJobsFilter, ListJobsPage,
-    ResultWriteOutcome, ScanJob,
+    ClaimReservation, CompensatingDelete, InProcessRunRecord, JobRow, JobsRepository,
+    ListJobsFilter, ListJobsPage, ResultWriteOutcome, ScanJob,
 };
 use hort_domain::ports::kubernetes_secret_writer::{
     KubernetesSecretWriter, ManagedSecret, ManagedSecretSpec,
@@ -90,7 +90,9 @@ use hort_domain::ports::repository_upstream_mapping_repository::{
 };
 use hort_domain::ports::scan_findings_repository::{ScanFindingsRepository, ScanFindingsRow};
 use hort_domain::ports::service_account_repository::ServiceAccountRepository;
-use hort_domain::ports::stateful_upload_staging::{StagingAppend, StatefulUploadStagingPort};
+use hort_domain::ports::stateful_upload_staging::{
+    StagedUpload, StagingAppend, StagingListing, StagingOwner, StatefulUploadStagingPort,
+};
 use hort_domain::ports::storage::{CasIntegrityFailure, PutResult, StoragePort, StreamItem};
 use hort_domain::ports::upstream_proxy::{
     ArtifactFetch, BlobFetch, BlobStream, ManifestFetch, ManifestFetchOutcome,
@@ -7130,14 +7132,21 @@ impl ArtifactGroupLifecyclePort for MockArtifactGroupLifecyclePort {
 // ---------------------------------------------------------------------------
 
 /// In-memory mock for [`StatefulUploadStagingPort`]. Writes land at the
-/// caller's asserted offset in a `Vec<u8>` per session id; `stream_read`
-/// returns an `AsyncRead` wrapping a cursor over the bytes; `delete` is
-/// idempotent. Matches the real `FilesystemStatefulUploadStaging`'s
-/// semantics — including the gap refusal, the unaccounted-tail
-/// truncation and the `truncated` over-budget signal — without touching
-/// disk.
+/// caller's asserted offset in a `Vec<u8>` per `(owner, session id)`;
+/// `stream_read` returns an `AsyncRead` wrapping a cursor over the bytes;
+/// `delete` is idempotent; `list` reports each entry's owner and the
+/// time of its last write. Matches the real
+/// `FilesystemStatefulUploadStaging`'s semantics — including the gap
+/// refusal, the unaccounted-tail truncation, the `truncated` over-budget
+/// signal and owner separation — without touching disk.
 pub struct MockStatefulUploadStagingPort {
-    chunks: Mutex<HashMap<Uuid, Vec<u8>>>,
+    chunks: Mutex<HashMap<(StagingOwner, Uuid), StagedBytes>>,
+}
+
+/// One mock staging entry: its bytes and when they were last written.
+struct StagedBytes {
+    bytes: Vec<u8>,
+    last_written_at: DateTime<Utc>,
 }
 
 impl MockStatefulUploadStagingPort {
@@ -7153,17 +7162,46 @@ impl MockStatefulUploadStagingPort {
         self.chunks.lock().unwrap().len()
     }
 
-    /// Total staged bytes for `session_id`, or `None` if no chunk was
-    /// ever appended under that id. Used by tests that need to assert
-    /// the finalize path drained the correct payload.
+    /// Total staged bytes for `session_id` under any owner, or `None` if
+    /// no chunk was ever appended under that id. Used by tests that need
+    /// to assert the finalize path drained the correct payload.
     pub fn bytes_for(&self, session_id: Uuid) -> Option<Vec<u8>> {
-        self.chunks.lock().unwrap().get(&session_id).cloned()
+        self.chunks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((_, id), _)| *id == session_id)
+            .map(|(_, staged)| staged.bytes.clone())
+    }
+
+    /// The owners holding an entry for `session_id`. Used by tests that
+    /// assert a writer records the owner its liveness answer speaks for.
+    pub fn owners_of(&self, session_id: Uuid) -> Vec<StagingOwner> {
+        let mut owners: Vec<StagingOwner> = self
+            .chunks
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(_, id)| *id == session_id)
+            .map(|(owner, _)| *owner)
+            .collect();
+        owners.sort_by_key(|owner| owner.as_str());
+        owners
+    }
+
+    /// Move every entry's last write `by` into the past: what a listing
+    /// reads once that much time has gone by since the writes.
+    pub fn backdate_all(&self, by: chrono::Duration) {
+        for entry in self.chunks.lock().unwrap().values_mut() {
+            entry.last_written_at -= by;
+        }
     }
 }
 
 impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
     fn append_at(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
         offset: u64,
         limit: u64,
@@ -7187,8 +7225,13 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
             }
 
             let mut chunks = self.chunks.lock().unwrap();
-            let entry = chunks.entry(session_id).or_default();
-            let current = entry.len() as u64;
+            let entry = chunks
+                .entry((owner, session_id))
+                .or_insert_with(|| StagedBytes {
+                    bytes: Vec::new(),
+                    last_written_at: Utc::now(),
+                });
+            let current = entry.bytes.len() as u64;
             // Position-checked write, same three cases as the filesystem
             // adapter: refuse a gap, drop an unaccounted tail, then write.
             if current < offset {
@@ -7197,10 +7240,11 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
                      staging holds {current} bytes"
                 )));
             }
-            entry.truncate(offset as usize);
-            entry.extend_from_slice(&buf);
+            entry.bytes.truncate(offset as usize);
+            entry.bytes.extend_from_slice(&buf);
+            entry.last_written_at = Utc::now();
             Ok(StagingAppend {
-                total: entry.len() as u64,
+                total: entry.bytes.len() as u64,
                 truncated,
             })
         })
@@ -7208,14 +7252,15 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
 
     fn stream_read(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
     ) -> BoxFuture<'_, DomainResult<Box<dyn AsyncRead + Send + Unpin>>> {
         let result = self
             .chunks
             .lock()
             .unwrap()
-            .get(&session_id)
-            .cloned()
+            .get(&(owner, session_id))
+            .map(|staged| staged.bytes.clone())
             .ok_or_else(|| DomainError::NotFound {
                 entity: "stateful_upload_staging",
                 id: session_id.to_string(),
@@ -7226,24 +7271,28 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
         })
     }
 
-    fn delete(&self, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
+    fn delete(&self, owner: StagingOwner, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
         // Idempotent — missing files are `Ok(())` per the port contract.
-        self.chunks.lock().unwrap().remove(&session_id);
+        self.chunks.lock().unwrap().remove(&(owner, session_id));
         Box::pin(async move { Ok(()) })
     }
 
-    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<Vec<Uuid>>> {
+    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<StagingListing>> {
         // Bounded enumeration — match the filesystem adapter's contract:
-        // cap at `max`, ordering unspecified.
-        let ids: Vec<Uuid> = self
+        // cap at `max`; every entry this mock holds records its owner.
+        let entries: Vec<StagedUpload> = self
             .chunks
             .lock()
             .unwrap()
-            .keys()
-            .copied()
+            .iter()
             .take(max)
+            .map(|((owner, id), staged)| StagedUpload {
+                owner: Some(owner.as_str().to_owned()),
+                session_id: *id,
+                last_written_at: Some(staged.last_written_at),
+            })
             .collect();
-        Box::pin(async move { Ok(ids) })
+        Box::pin(async move { Ok(StagingListing::Present(entries)) })
     }
 }
 
@@ -9168,6 +9217,11 @@ pub struct MockJobsRepository {
     /// in order — so a test can assert the observation asks about every
     /// class rather than only the reserved ones.
     band_sample_calls: Mutex<Vec<Vec<hort_domain::ports::jobs_repository::PriorityBand>>>,
+    /// Terminal rows written by `record_in_process_run`, in order.
+    in_process_runs: Mutex<Vec<InProcessRunRecord>>,
+    /// When `Some`, the next `record_in_process_run` returns this error
+    /// after recording the row it was asked to write (one-shot).
+    in_process_run_error: Mutex<Option<DomainError>>,
 }
 
 /// Recorded call to `enqueue_scan` — used by the manual-rescan use case
@@ -9222,6 +9276,8 @@ impl Default for MockJobsRepository {
             band_samples: Mutex::new(Vec::new()),
             band_samples_error: Mutex::new(None),
             band_sample_calls: Mutex::new(Vec::new()),
+            in_process_runs: Mutex::new(Vec::new()),
+            in_process_run_error: Mutex::new(None),
         }
     }
 }
@@ -9229,6 +9285,17 @@ impl Default for MockJobsRepository {
 impl MockJobsRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The terminal rows `record_in_process_run` was asked to write.
+    pub fn in_process_runs(&self) -> Vec<InProcessRunRecord> {
+        self.in_process_runs.lock().unwrap().clone()
+    }
+
+    /// Configure `record_in_process_run` to return an error on the next
+    /// call (one-shot).
+    pub fn fail_next_in_process_run(&self, err: DomainError) {
+        *self.in_process_run_error.lock().unwrap() = Some(err);
     }
 
     /// Seed rows returned by `list_jobs`.
@@ -9796,6 +9863,18 @@ impl JobsRepository for MockJobsRepository {
     fn get_job<'a>(&'a self, job_id: Uuid) -> BoxFuture<'a, DomainResult<Option<JobRow>>> {
         let row = self.get_rows.lock().unwrap().get(&job_id).cloned();
         Box::pin(async move { Ok(row) })
+    }
+
+    fn record_in_process_run<'a>(
+        &'a self,
+        record: &'a InProcessRunRecord,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        self.in_process_runs.lock().unwrap().push(record.clone());
+        let result = match self.in_process_run_error.lock().unwrap().take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        Box::pin(async move { result })
     }
 
     fn claim_pending_by_kinds<'a>(
@@ -10792,6 +10871,8 @@ mod tests {
         assert_eq!(mock.entry_count(), 1);
     }
 
+    const MOCK_OWNER: StagingOwner = StagingOwner::new("oci");
+
     #[tokio::test]
     async fn mock_staging_stream_read_returns_appended_bytes() {
         let staging = MockStatefulUploadStagingPort::new();
@@ -10801,12 +10882,18 @@ mod tests {
         // onto the first.
         let first: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"hello ".to_vec()));
-        staging.append_at(session_id, 0, 6, first).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 6, first)
+            .await
+            .unwrap();
         let second: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"world".to_vec()));
-        staging.append_at(session_id, 6, 5, second).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 6, 5, second)
+            .await
+            .unwrap();
 
-        let mut reader = staging.stream_read(session_id).await.unwrap();
+        let mut reader = staging.stream_read(MOCK_OWNER, session_id).await.unwrap();
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"hello world");
@@ -10817,7 +10904,7 @@ mod tests {
         // discard the success half of the `Result` to keep the panic
         // message formatter happy.
         let missing = staging
-            .stream_read(Uuid::new_v4())
+            .stream_read(MOCK_OWNER, Uuid::new_v4())
             .await
             .err()
             .expect("stream_read on unknown id must fail");
@@ -10834,15 +10921,47 @@ mod tests {
         let staging = MockStatefulUploadStagingPort::new();
         // Deleting a never-created id is OK — the port contract says
         // finalize and GC may race against each other.
-        staging.delete(Uuid::new_v4()).await.unwrap();
+        staging.delete(MOCK_OWNER, Uuid::new_v4()).await.unwrap();
 
         let session_id = Uuid::new_v4();
         let payload: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"payload".to_vec()));
-        staging.append_at(session_id, 0, 7, payload).await.unwrap();
-        staging.delete(session_id).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 7, payload)
+            .await
+            .unwrap();
+        staging.delete(MOCK_OWNER, session_id).await.unwrap();
         // Second delete of the same id must also be OK.
-        staging.delete(session_id).await.unwrap();
+        staging.delete(MOCK_OWNER, session_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mock_staging_separates_owners_and_lists_them() {
+        const OTHER: StagingOwner = StagingOwner::new("lfs");
+        let staging = MockStatefulUploadStagingPort::new();
+        let session_id = Uuid::new_v4();
+        let a: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(b"a".to_vec()));
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 1, a)
+            .await
+            .unwrap();
+        let b: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(b"b".to_vec()));
+        staging.append_at(OTHER, session_id, 0, 1, b).await.unwrap();
+
+        assert_eq!(staging.owners_of(session_id), vec![OTHER, MOCK_OWNER]);
+        assert_eq!(staging.session_count(), 2);
+
+        let StagingListing::Present(entries) = staging.list(10).await.unwrap() else {
+            panic!("the mock's staging area is always present");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.session_id == session_id && e.last_written_at.is_some()));
+
+        staging.delete(OTHER, session_id).await.unwrap();
+        assert_eq!(staging.owners_of(session_id), vec![MOCK_OWNER]);
+        assert_eq!(staging.bytes_for(session_id), Some(b"a".to_vec()));
     }
 
     // ------------------------------------------------------------------

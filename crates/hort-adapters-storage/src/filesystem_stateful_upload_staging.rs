@@ -1,9 +1,16 @@
 //! Filesystem-backed `StatefulUploadStagingPort` adapter.
 //!
-//! Stores in-flight upload chunks under `<root>/<session_id>.part`.
+//! Stores in-flight upload chunks under `<root>/<owner>.<session_id>.part`.
 //! The `.part` suffix and the flat layout keep the staging tree
 //! unambiguously separate from any CAS naming scheme — there is no
-//! filename a CAS adapter can emit that collides with `<uuid>.part`.
+//! filename a CAS adapter can emit that collides with `<owner>.<uuid>.part`.
+//!
+//! The owner prefix is how the entry records whose session it is
+//! ([`StagingOwner`]): an owner name is `[a-z0-9_]` only, so the first
+//! `.` is always the separator and the remainder is the UUID. A bare
+//! `<uuid>.part` is an entry written before owners were recorded; it is
+//! listed with no owner, which a sweep treats as "cannot establish whose
+//! it is" and leaves in place.
 //!
 //! Design: see `docs/architecture/how-to/oci-pull-through.md` §5 for OCI
 //! stateful-upload context.
@@ -25,13 +32,17 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use hort_domain::error::{DomainError, DomainResult};
-use hort_domain::ports::stateful_upload_staging::{StagingAppend, StatefulUploadStagingPort};
+use hort_domain::ports::stateful_upload_staging::{
+    is_valid_staging_owner_name, StagedUpload, StagingAppend, StagingListing, StagingOwner,
+    StatefulUploadStagingPort,
+};
 use hort_domain::ports::BoxFuture;
 
 /// Copy-buffer size for streaming appends. 64 KiB matches the CAS
@@ -211,29 +222,67 @@ impl FilesystemStatefulUploadStaging {
         Ok(())
     }
 
-    /// Resolve a session UUID to its `.part` file path.
-    fn resolve(&self, session_id: Uuid) -> PathBuf {
+    /// Resolve an `(owner, session UUID)` pair to its `.part` file path.
+    fn resolve(&self, owner: StagingOwner, session_id: Uuid) -> PathBuf {
         // `Uuid::to_string` yields the hyphenated lowercase form,
         // which is the format OCI handlers echo in `Location:
         // /v2/.../blobs/uploads/<uuid>`. Using the same string here
         // keeps staging filenames grep-able against handler logs.
-        self.root.join(format!("{session_id}{STAGING_SUFFIX}"))
+        self.root.join(format!(
+            "{owner}{OWNER_SEPARATOR}{session_id}{STAGING_SUFFIX}"
+        ))
+    }
+}
+
+/// Separator between the owner prefix and the session UUID in a staging
+/// filename. Never part of an owner name (see
+/// [`is_valid_staging_owner_name`]) and never part of a hyphenated UUID.
+const OWNER_SEPARATOR: char = '.';
+
+/// What a name found in the staging root is.
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedEntry {
+    /// `<owner>.<uuid>.part` — an entry that records its owner.
+    Owned(String, Uuid),
+    /// `<uuid>.part` — an entry written before owners were recorded.
+    Unowned(Uuid),
+    /// Anything else: the boot-time probe, operator-dropped files, stray
+    /// directories. Not a staging entry.
+    Litter,
+}
+
+/// Classify one name from the staging root.
+fn parse_entry_name(name: &str) -> ParsedEntry {
+    let Some(stem) = name.strip_suffix(STAGING_SUFFIX) else {
+        return ParsedEntry::Litter;
+    };
+    match stem.split_once(OWNER_SEPARATOR) {
+        Some((owner, id)) if is_valid_staging_owner_name(owner) => match Uuid::parse_str(id) {
+            Ok(id) => ParsedEntry::Owned(owner.to_owned(), id),
+            Err(_) => ParsedEntry::Litter,
+        },
+        Some(_) => ParsedEntry::Litter,
+        None => match Uuid::parse_str(stem) {
+            Ok(id) => ParsedEntry::Unowned(id),
+            Err(_) => ParsedEntry::Litter,
+        },
     }
 }
 
 impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
     fn append_at(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
         offset: u64,
         limit: u64,
         mut stream: Box<dyn AsyncRead + Send + Unpin>,
     ) -> BoxFuture<'_, DomainResult<StagingAppend>> {
         Box::pin(async move {
-            debug!(%session_id, offset, limit, op = "append_at", "stateful upload staging write");
+            debug!(%owner, %session_id, offset, limit, op = "append_at", "stateful upload staging write");
 
             ensure_dir(&self.root).await?;
-            let path = self.resolve(session_id);
+            let path = self.resolve(owner, session_id);
 
             // Opened WITHOUT `O_APPEND`: the write position is the
             // caller's asserted `offset`, not the file's end at the
@@ -382,11 +431,12 @@ impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
 
     fn stream_read(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
     ) -> BoxFuture<'_, DomainResult<Box<dyn AsyncRead + Send + Unpin>>> {
         Box::pin(async move {
-            debug!(%session_id, op = "stream_read", "stateful upload staging stream_read");
-            let path = self.resolve(session_id);
+            debug!(%owner, %session_id, op = "stream_read", "stateful upload staging stream_read");
+            let path = self.resolve(owner, session_id);
 
             match fs::File::open(&path).await {
                 Ok(file) => Ok(Box::new(file) as Box<dyn AsyncRead + Send + Unpin>),
@@ -419,19 +469,19 @@ impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
         })
     }
 
-    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<Vec<Uuid>>> {
+    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<StagingListing>> {
         Box::pin(async move {
             debug!(max, op = "list", "stateful upload staging list");
 
-            // The staging root may not exist yet on a fresh deployment that
-            // has not seen its first chunk — treat that as an empty list,
-            // consistent with `delete`'s NotFound-tolerance posture. Any
-            // other read_dir error is infrastructure-class and surfaces as
-            // Invariant.
+            // A missing root is reported as `Absent`, never as an empty
+            // listing: "there is no staging area here" and "the staging
+            // area is empty" are different facts, and a sweep that cannot
+            // tell them apart reports a clean tick while looking at
+            // nothing. Any other read_dir error is infrastructure-class.
             let mut entries = match fs::read_dir(&self.root).await {
                 Ok(rd) => rd,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Vec::new());
+                    return Ok(StagingListing::Absent);
                 }
                 Err(e) => {
                     warn!(
@@ -445,8 +495,15 @@ impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
                 }
             };
 
-            let mut out = Vec::with_capacity(max.min(64));
-            while out.len() < max {
+            // Entries that record an owner fill the budget first; entries
+            // that do not are only kept up to whatever budget is left. A
+            // sweep can never delete an unowned entry, so if they shared
+            // the budget in directory order, enough of them would crowd
+            // out — on every tick, since directory order is stable — the
+            // entries it can act on. Both buffers are bounded by `max`.
+            let mut owned = Vec::with_capacity(max.min(64));
+            let mut unowned = Vec::new();
+            while owned.len() < max {
                 let entry = match entries.next_entry().await {
                     Ok(Some(entry)) => entry,
                     Ok(None) => break,
@@ -462,10 +519,6 @@ impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
                     }
                 };
 
-                // Defensive: parse `<uuid>.part`. Anything that doesn't
-                // strip the suffix or doesn't parse as a Uuid is litter
-                // (operator-dropped files, stray subdirs) and the sweep
-                // skips it silently — the next sweep retries everything.
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
                     debug!(
@@ -474,29 +527,55 @@ impl StatefulUploadStagingPort for FilesystemStatefulUploadStaging {
                     );
                     continue;
                 };
-                let Some(stem) = name_str.strip_suffix(STAGING_SUFFIX) else {
-                    debug!(
-                        name = name_str,
-                        "skipping non-`.part` entry in staging root"
-                    );
-                    continue;
-                };
-                match Uuid::parse_str(stem) {
-                    Ok(id) => out.push(id),
-                    Err(_) => {
-                        debug!(name = name_str, "skipping non-uuid entry in staging root");
+                let (owner, session_id) = match parse_entry_name(name_str) {
+                    ParsedEntry::Owned(owner, id) => (Some(owner), id),
+                    ParsedEntry::Unowned(id) => {
+                        if unowned.len() >= max {
+                            continue;
+                        }
+                        (None, id)
                     }
+                    ParsedEntry::Litter => {
+                        debug!(
+                            name = name_str,
+                            "skipping non-staging entry in staging root"
+                        );
+                        continue;
+                    }
+                };
+                // An entry whose mtime cannot be read — including one
+                // removed between the directory read and the stat — is
+                // listed with no age. The port's contract makes a sweep
+                // leave such an entry alone, which is the only safe answer
+                // for bytes whose age is unknown.
+                let last_written_at = entry
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .map(DateTime::<Utc>::from);
+                let staged = StagedUpload {
+                    owner,
+                    session_id,
+                    last_written_at,
+                };
+                if staged.owner.is_some() {
+                    owned.push(staged);
+                } else {
+                    unowned.push(staged);
                 }
             }
 
-            Ok(out)
+            let room = max - owned.len();
+            owned.extend(unowned.into_iter().take(room));
+            Ok(StagingListing::Present(owned))
         })
     }
 
-    fn delete(&self, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
+    fn delete(&self, owner: StagingOwner, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
         Box::pin(async move {
-            debug!(%session_id, op = "delete", "stateful upload staging delete");
-            let path = self.resolve(session_id);
+            debug!(%owner, %session_id, op = "delete", "stateful upload staging delete");
+            let path = self.resolve(owner, session_id);
 
             match fs::remove_file(&path).await {
                 Ok(()) => Ok(()),
@@ -627,6 +706,9 @@ mod tests {
 
     use super::*;
 
+    /// The owner every test writes under unless it is testing owners.
+    const T: StagingOwner = StagingOwner::new("oci");
+
     /// Build a `FilesystemStatefulUploadStaging` rooted in a fresh TempDir.
     fn staging(dir: &tempfile::TempDir) -> FilesystemStatefulUploadStaging {
         FilesystemStatefulUploadStaging::new(dir.path().to_path_buf())
@@ -646,10 +728,10 @@ mod tests {
         session: Uuid,
         bytes: &[u8],
     ) -> DomainResult<StagingAppend> {
-        let offset = std::fs::metadata(s.resolve(session))
+        let offset = std::fs::metadata(s.resolve(T, session))
             .map(|m| m.len())
             .unwrap_or(0);
-        s.append_at(session, offset, bytes.len() as u64, reader(bytes))
+        s.append_at(T, session, offset, bytes.len() as u64, reader(bytes))
             .await
     }
 
@@ -664,7 +746,7 @@ mod tests {
         assert_eq!(out.total, 11);
         assert!(!out.truncated);
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"hello world");
@@ -679,22 +761,22 @@ mod tests {
         let session = Uuid::new_v4();
 
         let t1 = s
-            .append_at(session, 0, 8, reader(b"chunk-A|"))
+            .append_at(T, session, 0, 8, reader(b"chunk-A|"))
             .await
             .unwrap();
         assert_eq!(t1.total, 8);
         let t2 = s
-            .append_at(session, 8, 8, reader(b"chunk-B|"))
+            .append_at(T, session, 8, 8, reader(b"chunk-B|"))
             .await
             .unwrap();
         assert_eq!(t2.total, 16);
         let t3 = s
-            .append_at(session, 16, 7, reader(b"chunk-C"))
+            .append_at(T, session, 16, 7, reader(b"chunk-C"))
             .await
             .unwrap();
         assert_eq!(t3.total, 23);
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
         // Each write names its own offset, so the order is the offsets'
@@ -703,19 +785,19 @@ mod tests {
         assert_eq!(out, b"chunk-A|chunk-B|chunk-C");
     }
 
-    /// The filename uses the UUID's hyphenated lowercase default form
-    /// plus a `.part` suffix. Pins the contract the module docstring
-    /// makes — the CAS adapter cannot emit a 36-char-plus-`.part` name
-    /// via any legitimate code path.
+    /// The filename is the owner, a `.`, the UUID's hyphenated lowercase
+    /// default form, and a `.part` suffix. Pins the contract the module
+    /// docstring makes — the CAS adapter cannot emit such a name via any
+    /// legitimate code path, and the owner is recoverable from it.
     #[tokio::test]
-    async fn staging_file_is_named_session_uuid_dot_part() {
+    async fn staging_file_is_named_owner_dot_session_uuid_dot_part() {
         let dir = tempfile::tempdir().unwrap();
         let s = staging(&dir);
         let session = Uuid::new_v4();
 
         write_tail(&s, session, b"x").await.unwrap();
 
-        let expected = dir.path().join(format!("{session}.part"));
+        let expected = dir.path().join(format!("oci.{session}.part"));
         assert!(
             expected.exists(),
             "expected staging file at {}; got entries: {:?}",
@@ -754,14 +836,14 @@ mod tests {
         let sa = Arc::clone(&s);
         let sb = Arc::clone(&s);
 
-        let ta = tokio::spawn(async move { sa.append_at(session, 0, 10, reader(a)).await });
-        let tb = tokio::spawn(async move { sb.append_at(session, 0, 10, reader(b)).await });
+        let ta = tokio::spawn(async move { sa.append_at(T, session, 0, 10, reader(a)).await });
+        let tb = tokio::spawn(async move { sb.append_at(T, session, 0, 10, reader(b)).await });
 
         let (ra, rb) = tokio::join!(ta, tb);
         ra.unwrap().unwrap();
         rb.unwrap().unwrap();
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
 
@@ -785,7 +867,7 @@ mod tests {
         write_tail(&s, session, b"0123456789").await.unwrap();
 
         let err = s
-            .append_at(session, 20, 5, reader(b"abcde"))
+            .append_at(T, session, 20, 5, reader(b"abcde"))
             .await
             .expect_err("a write past the end must be refused");
         match err {
@@ -798,7 +880,7 @@ mod tests {
             other => panic!("expected Invariant, got {other:?}"),
         }
 
-        let len = std::fs::metadata(s.resolve(session)).unwrap().len();
+        let len = std::fs::metadata(s.resolve(T, session)).unwrap().len();
         assert_eq!(len, 10, "a refused write must not change the file");
     }
 
@@ -817,15 +899,15 @@ mod tests {
         write_tail(&s, session, b"GOOD").await.unwrap();
         // Debris: four more bytes nobody's record knows about.
         write_tail(&s, session, b"junk").await.unwrap();
-        assert_eq!(std::fs::metadata(s.resolve(session)).unwrap().len(), 8);
+        assert_eq!(std::fs::metadata(s.resolve(T, session)).unwrap().len(), 8);
 
         let out = s
-            .append_at(session, 4, 5, reader(b"BYTES"))
+            .append_at(T, session, 4, 5, reader(b"BYTES"))
             .await
             .expect("a write at the recorded offset must succeed");
         assert_eq!(out.total, 9);
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut bytes = Vec::new();
         r.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"GOODBYTES", "the junk tail must be gone");
@@ -841,13 +923,13 @@ mod tests {
         let session = Uuid::new_v4();
 
         let out = s
-            .append_at(session, 0, 4, reader(b"0123456789"))
+            .append_at(T, session, 0, 4, reader(b"0123456789"))
             .await
             .unwrap();
         assert!(out.truncated, "an over-budget body must report truncated");
         assert_eq!(out.total, 4, "the file must stop at the budget");
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut bytes = Vec::new();
         r.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"0123");
@@ -864,7 +946,10 @@ mod tests {
         let s = staging(&dir);
         let session = Uuid::new_v4();
 
-        let out = s.append_at(session, 0, 4, reader(b"0123")).await.unwrap();
+        let out = s
+            .append_at(T, session, 0, 4, reader(b"0123"))
+            .await
+            .unwrap();
         assert!(!out.truncated);
         assert_eq!(out.total, 4);
     }
@@ -880,11 +965,14 @@ mod tests {
 
         let body = vec![7u8; CHUNK_SIZE * 3];
         let limit = (CHUNK_SIZE as u64) + 123;
-        let out = s.append_at(session, 0, limit, reader(&body)).await.unwrap();
+        let out = s
+            .append_at(T, session, 0, limit, reader(&body))
+            .await
+            .unwrap();
         assert!(out.truncated);
         assert_eq!(out.total, limit);
         assert_eq!(
-            std::fs::metadata(s.resolve(session)).unwrap().len(),
+            std::fs::metadata(s.resolve(T, session)).unwrap().len(),
             limit,
             "the measured file length must equal the budget"
         );
@@ -900,7 +988,7 @@ mod tests {
         let session = Uuid::new_v4();
 
         // Never written — file does not exist.
-        s.delete(session)
+        s.delete(T, session)
             .await
             .expect("delete must tolerate missing file");
     }
@@ -914,14 +1002,14 @@ mod tests {
 
         write_tail(&s, session, b"to-be-deleted").await.unwrap();
 
-        let path = dir.path().join(format!("{session}.part"));
+        let path = dir.path().join(format!("oci.{session}.part"));
         assert!(path.exists(), "file must exist after the write");
 
-        s.delete(session).await.unwrap();
+        s.delete(T, session).await.unwrap();
         assert!(!path.exists(), "file must be gone after delete");
 
         // Second delete is idempotent.
-        s.delete(session).await.unwrap();
+        s.delete(T, session).await.unwrap();
     }
 
     /// `stream_read` on a nonexistent session surfaces `NotFound` with
@@ -932,7 +1020,7 @@ mod tests {
         let s = staging(&dir);
         let session = Uuid::new_v4();
 
-        match s.stream_read(session).await {
+        match s.stream_read(T, session).await {
             Err(DomainError::NotFound {
                 entity: "stateful_upload_staging",
                 id,
@@ -955,14 +1043,14 @@ mod tests {
         let s = staging(&dir);
         let session = Uuid::new_v4();
 
-        let out = s.append_at(session, 0, 0, reader(b"")).await.unwrap();
+        let out = s.append_at(T, session, 0, 0, reader(b"")).await.unwrap();
         assert_eq!(out.total, 0);
         assert!(!out.truncated);
 
-        let path = dir.path().join(format!("{session}.part"));
+        let path = dir.path().join(format!("oci.{session}.part"));
         assert!(path.exists(), "file must exist after zero-byte append");
 
-        let mut r = s.stream_read(session).await.unwrap();
+        let mut r = s.stream_read(T, session).await.unwrap();
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
         assert!(out.is_empty());
@@ -981,19 +1069,19 @@ mod tests {
             .await
             .unwrap();
 
-        let mut ra = s.stream_read(session_a).await.unwrap();
+        let mut ra = s.stream_read(T, session_a).await.unwrap();
         let mut out_a = Vec::new();
         ra.read_to_end(&mut out_a).await.unwrap();
         assert_eq!(out_a, b"session-a-bytes");
 
-        let mut rb = s.stream_read(session_b).await.unwrap();
+        let mut rb = s.stream_read(T, session_b).await.unwrap();
         let mut out_b = Vec::new();
         rb.read_to_end(&mut out_b).await.unwrap();
         assert_eq!(out_b, b"session-b-bytes-longer");
 
         // Deleting one does not affect the other.
-        s.delete(session_a).await.unwrap();
-        let mut rb2 = s.stream_read(session_b).await.unwrap();
+        s.delete(T, session_a).await.unwrap();
+        let mut rb2 = s.stream_read(T, session_b).await.unwrap();
         let mut out_b2 = Vec::new();
         rb2.read_to_end(&mut out_b2).await.unwrap();
         assert_eq!(out_b2, b"session-b-bytes-longer");
@@ -1023,7 +1111,7 @@ mod tests {
         }
     }
 
-    /// `delete` on a path whose `<uuid>.part` entry is a directory
+    /// `delete` on a path whose `<owner>.<uuid>.part` entry is a directory
     /// surfaces the non-NotFound IO branch as `DomainError::Invariant`.
     /// `remove_file` on a directory yields `IsADirectory` (or
     /// equivalent), which the adapter must NOT swallow — only NotFound
@@ -1034,10 +1122,10 @@ mod tests {
         let s = staging(&dir);
         let session = Uuid::new_v4();
 
-        let path = dir.path().join(format!("{session}.part"));
+        let path = dir.path().join(format!("oci.{session}.part"));
         std::fs::create_dir_all(&path).unwrap();
 
-        match s.delete(session).await {
+        match s.delete(T, session).await {
             Err(DomainError::Invariant(msg)) => {
                 assert!(
                     msg.contains("stateful upload staging delete failed"),
@@ -1051,27 +1139,72 @@ mod tests {
 
     // -- list -------------------------------------------------------------
     //
-    // Staging-orphan sweep enumeration. The adapter must cap at `max`,
-    // skip non-Uuid entries (defensive — the kernel surface lets a tool /
-    // test drop a stray file in the staging root), and return at most one
-    // entry per `<uuid>.part` file.
+    // Staging-orphan sweep enumeration. The adapter must report an absent
+    // root as `Absent` (never as an empty listing), cap at `max`, list
+    // owned entries before unowned ones, skip entries that are not
+    // staging files, and report each entry's owner and last-write time.
 
-    /// Empty staging directory → empty list.
-    #[tokio::test]
-    async fn list_on_empty_dir_returns_empty_vec() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = staging(&dir);
-
-        let ids = s.list(10).await.unwrap();
-        assert!(ids.is_empty(), "expected empty list, got {ids:?}");
+    fn present(listing: StagingListing) -> Vec<StagedUpload> {
+        match listing {
+            StagingListing::Present(entries) => entries,
+            StagingListing::Absent => panic!("expected a present staging root"),
+        }
     }
 
-    /// `max` larger than the population → return everything.
+    fn sorted_ids(entries: &[StagedUpload]) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = entries.iter().map(|e| e.session_id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Empty staging directory → a present, empty listing.
     #[tokio::test]
-    async fn list_with_fewer_entries_than_max_returns_all() {
+    async fn list_on_empty_dir_returns_present_and_empty() {
         let dir = tempfile::tempdir().unwrap();
         let s = staging(&dir);
 
+        let entries = present(s.list(10).await.unwrap());
+        assert!(entries.is_empty(), "expected empty list, got {entries:?}");
+    }
+
+    /// A staging root that does not exist is `Absent` — not an empty
+    /// listing. A sweep that read it as empty would report a clean tick
+    /// while seeing nothing.
+    #[tokio::test]
+    async fn list_on_missing_root_returns_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+        std::fs::remove_dir(dir.path()).unwrap();
+
+        assert_eq!(s.list(10).await.unwrap(), StagingListing::Absent);
+    }
+
+    /// A staging root that is a file is an infrastructure error, not an
+    /// absent or empty area.
+    #[tokio::test]
+    async fn list_on_root_that_is_a_file_is_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        let s = FilesystemStatefulUploadStaging::new(root.clone());
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        match s.list(10).await {
+            Err(DomainError::Invariant(msg)) => {
+                assert!(msg.contains("stateful upload staging list failed"), "{msg}");
+            }
+            other => panic!("expected Invariant, got {other:?}"),
+        }
+    }
+
+    /// `max` larger than the population → return everything, each with
+    /// the owner it was written under and a last-write time.
+    #[tokio::test]
+    async fn list_with_fewer_entries_than_max_returns_all_with_owner_and_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+
+        let before = Utc::now() - chrono::Duration::seconds(5);
         let mut expected: Vec<Uuid> = Vec::new();
         for _ in 0..5 {
             let session = Uuid::new_v4();
@@ -1079,11 +1212,70 @@ mod tests {
             expected.push(session);
         }
 
-        let mut ids = s.list(10).await.unwrap();
-        assert_eq!(ids.len(), 5, "expected 5 entries, got {}", ids.len());
-        ids.sort();
+        let entries = present(s.list(10).await.unwrap());
+        assert_eq!(
+            entries.len(),
+            5,
+            "expected 5 entries, got {}",
+            entries.len()
+        );
         expected.sort();
-        assert_eq!(ids, expected);
+        assert_eq!(sorted_ids(&entries), expected);
+        for e in &entries {
+            assert_eq!(e.owner.as_deref(), Some("oci"));
+            let written = e
+                .last_written_at
+                .expect("a freshly written entry has an mtime");
+            assert!(written >= before, "mtime {written} predates the write");
+        }
+    }
+
+    /// Two owners writing the same session UUID address two entries, and
+    /// the listing tells them apart.
+    #[tokio::test]
+    async fn list_reports_each_owner_of_a_shared_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+        const OTHER: StagingOwner = StagingOwner::new("lfs");
+        let session = Uuid::new_v4();
+
+        s.append_at(T, session, 0, 1, reader(b"a")).await.unwrap();
+        s.append_at(OTHER, session, 0, 2, reader(b"bb"))
+            .await
+            .unwrap();
+
+        let mut owners: Vec<String> = present(s.list(10).await.unwrap())
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.session_id, session);
+                e.owner.unwrap()
+            })
+            .collect();
+        owners.sort();
+        assert_eq!(owners, vec!["lfs".to_owned(), "oci".to_owned()]);
+
+        // Deleting one owner's entry leaves the other's.
+        s.delete(T, session).await.unwrap();
+        let mut r = s.stream_read(OTHER, session).await.unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"bb");
+    }
+
+    /// A bare `<uuid>.part` — the layout before owners were recorded — is
+    /// listed with no owner, so a sweep can see it and leave it alone.
+    #[tokio::test]
+    async fn list_reports_a_bare_uuid_entry_as_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+        let legacy = Uuid::new_v4();
+        std::fs::write(dir.path().join(format!("{legacy}.part")), b"old").unwrap();
+
+        let entries = present(s.list(10).await.unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, legacy);
+        assert_eq!(entries[0].owner, None);
+        assert!(entries[0].last_written_at.is_some());
     }
 
     /// `max` smaller than the population → cap at `max` exactly. The
@@ -1100,22 +1292,68 @@ mod tests {
             // this test fast — `append_at` does an open + stat + flush per
             // session and 1500 round-trips dwarfs the test runner's
             // patience.
-            std::fs::File::create(dir.path().join(format!("{session}.part"))).unwrap();
+            std::fs::File::create(dir.path().join(format!("oci.{session}.part"))).unwrap();
         }
 
-        let ids = s.list(1000).await.unwrap();
+        let entries = present(s.list(1000).await.unwrap());
         assert_eq!(
-            ids.len(),
+            entries.len(),
             1000,
             "list must cap at max=1000, got {}",
-            ids.len()
+            entries.len()
         );
     }
 
-    /// Non-Uuid entries (e.g. an operator-dropped README) are silently
-    /// skipped — the sweep cannot afford to fail on filesystem detritus.
+    /// Unowned entries never crowd owned ones out of the budget: with
+    /// more unowned entries than `max`, every owned entry is still
+    /// listed, and unowned ones only fill what is left.
     #[tokio::test]
-    async fn list_skips_non_uuid_entries() {
+    async fn list_puts_owned_entries_before_unowned_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+
+        for _ in 0..50 {
+            std::fs::File::create(dir.path().join(format!("{}.part", Uuid::new_v4()))).unwrap();
+        }
+        let mut owned = Vec::new();
+        for _ in 0..3 {
+            let session = Uuid::new_v4();
+            std::fs::File::create(dir.path().join(format!("oci.{session}.part"))).unwrap();
+            owned.push(session);
+        }
+        owned.sort();
+
+        // Budget smaller than the unowned population.
+        let entries = present(s.list(10).await.unwrap());
+        assert_eq!(entries.len(), 10);
+        let listed_owned: Vec<Uuid> = {
+            let mut v: Vec<Uuid> = entries
+                .iter()
+                .filter(|e| e.owner.is_some())
+                .map(|e| e.session_id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(listed_owned, owned, "every owned entry must be listed");
+        assert!(
+            entries[..3].iter().all(|e| e.owner.is_some()),
+            "owned entries come first: {entries:?}"
+        );
+        assert!(entries[3..].iter().all(|e| e.owner.is_none()));
+
+        // A budget the owned entries fill on their own lists only them.
+        let entries = present(s.list(2).await.unwrap());
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.owner.is_some()));
+    }
+
+    /// Entries that are not staging files (an operator-dropped README, a
+    /// malformed owner, a stray directory, the boot-time probe) are
+    /// skipped silently — the sweep cannot afford to fail on filesystem
+    /// detritus.
+    #[tokio::test]
+    async fn list_skips_non_staging_entries() {
         let dir = tempfile::tempdir().unwrap();
         let s = staging(&dir);
 
@@ -1125,16 +1363,56 @@ mod tests {
         write_tail(&s, a, b"x").await.unwrap();
         write_tail(&s, b, b"y").await.unwrap();
 
-        // Defensive litter — neither is a parseable Uuid filename.
+        // Defensive litter — none is a staging filename.
         std::fs::write(dir.path().join("README.txt"), b"hi").unwrap();
         std::fs::write(dir.path().join("not-a-uuid.part"), b"hi").unwrap();
+        std::fs::write(dir.path().join("oci.not-a-uuid.part"), b"hi").unwrap();
+        std::fs::write(
+            dir.path()
+                .join(format!("Bad-Owner.{}.part", Uuid::new_v4())),
+            b"hi",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".hort-staging-writable-probe"), b"ok").unwrap();
         std::fs::create_dir(dir.path().join("subdir")).unwrap();
 
-        let mut ids = s.list(10).await.unwrap();
-        ids.sort();
+        let entries = present(s.list(10).await.unwrap());
         let mut expected = vec![a, b];
         expected.sort();
-        assert_eq!(ids, expected);
+        assert_eq!(sorted_ids(&entries), expected);
+    }
+
+    /// The name classifier, case by case.
+    #[test]
+    fn parse_entry_name_classifies_every_shape() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            parse_entry_name(&format!("oci.{id}.part")),
+            ParsedEntry::Owned("oci".into(), id)
+        );
+        assert_eq!(
+            parse_entry_name(&format!("{id}.part")),
+            ParsedEntry::Unowned(id)
+        );
+        assert_eq!(parse_entry_name(&format!("oci.{id}")), ParsedEntry::Litter);
+        assert_eq!(parse_entry_name("oci.nope.part"), ParsedEntry::Litter);
+        assert_eq!(
+            parse_entry_name(&format!("OCI.{id}.part")),
+            ParsedEntry::Litter
+        );
+        assert_eq!(parse_entry_name("nope.part"), ParsedEntry::Litter);
+    }
+
+    /// A deleted entry is not listed on the next enumeration.
+    #[tokio::test]
+    async fn list_after_delete_does_not_report_the_deleted_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = staging(&dir);
+        let a = Uuid::new_v4();
+        write_tail(&s, a, b"x").await.unwrap();
+        assert_eq!(present(s.list(10).await.unwrap()).len(), 1);
+        s.delete(T, a).await.unwrap();
+        assert!(present(s.list(10).await.unwrap()).is_empty());
     }
 
     // ----------------------------------------------------------------------
@@ -1163,7 +1441,7 @@ mod tests {
 
         write_tail(&s, session, b"chunk-bytes").await.unwrap();
 
-        let path = dir.path().join(format!("{session}.part"));
+        let path = dir.path().join(format!("oci.{session}.part"));
         let meta = std::fs::metadata(&path).unwrap();
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(

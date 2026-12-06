@@ -2482,6 +2482,7 @@ name = "hort-adapters-storage"
 version = "0.20.0-dev"
 dependencies = [
  "bytes",
+ "chrono",
  "futures",
  "hex",
  "hort-config",
