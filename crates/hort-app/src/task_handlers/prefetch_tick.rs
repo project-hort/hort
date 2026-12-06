@@ -179,7 +179,7 @@ use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::task_tier::queue_priority;
 
-use crate::use_cases::index_serve_filter::{ordering_for_format, VersionOrdering};
+use crate::use_cases::index_serve_filter::{ordering_for_handler, VersionOrdering};
 use crate::use_cases::prefetch_use_case::PrefetchUseCase;
 
 // ---------------------------------------------------------------------------
@@ -761,9 +761,11 @@ impl TaskHandler for PrefetchTickHandler {
                         }
                     };
 
-                    // Resolve the canonical per-format comparator. The
-                    // pre-flight above already established that this
-                    // format participates in the VersionDiscovery
+                    // Resolve the comparator of the protocol the handler
+                    // speaks — for a repository declared with an alias,
+                    // its protocol's, since that is whose versions these
+                    // are. The pre-flight above already established that
+                    // this handler participates in the VersionDiscovery
                     // capability group, and participation-implies-ordering
                     // is a structural invariant a DB-free guard test
                     // enforces across every `RepositoryFormat` variant —
@@ -775,7 +777,7 @@ impl TaskHandler for PrefetchTickHandler {
                     // runtime" failure the pairing exists to prevent: say
                     // so at ERROR and tick a counter an operator can
                     // alert on.
-                    let Some(ordering) = ordering_for_format(&repo.format) else {
+                    let Some(ordering) = ordering_for_handler(handler.as_ref()) else {
                         tracing::error!(
                             repository = %repo.key,
                             format = ?repo.format,
@@ -2435,6 +2437,60 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    /// A `gradle` repository resolves the Maven handler — the registry
+    /// registers it under `gradle` as well, the shape mirrored here — and
+    /// its versions are Maven versions, so the tick plans them in Maven
+    /// order. Keyed by the declared format there would be no comparator:
+    /// the policy gitops accepted for it would plan nothing.
+    #[tokio::test]
+    async fn scheduled_tick_plans_a_gradle_repository_in_its_protocol_s_ordering() {
+        let r = repo_with(
+            "gradle-mirror",
+            RepositoryFormat::Gradle,
+            enabled_scheduled_policy(),
+        );
+        let repo_id = r.id;
+        let repos = Arc::new(MockRepoRepo::returning(vec![r]));
+        let arts = Arc::new(
+            MockArtRepo::new()
+                .with_names(repo_id, vec!["com.example:lib"])
+                .with_held(
+                    repo_id,
+                    "com.example:lib",
+                    vec![("1.2.0", QuarantineStatus::Released)],
+                ),
+        );
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        proxy.insert_metadata(
+            "",
+            "/com/example/lib/maven-metadata.xml",
+            maven_metadata_with_versions(&["1.2.0", "1.10.0", "1.9.0"]),
+        );
+        let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+        mappings
+            .upsert(catchall_mapping(repo_id))
+            .await
+            .expect("upsert");
+        let mut handlers = handlers_for_maven();
+        let maven = Arc::clone(&handlers["maven"]);
+        handlers.insert("gradle".to_string(), maven);
+        let jobs = Arc::new(MockJobsRepository::default());
+        let handler = make_handler_with_jobs(repos, arts, proxy, mappings, handlers, jobs.clone());
+
+        handler
+            .run(&serde_json::Value::Null, make_context())
+            .await
+            .expect("Ok");
+
+        let batches = jobs.prefetch_batch_calls();
+        assert_eq!(batches.len(), 1);
+        let versions: Vec<&str> = batches[0]
+            .iter()
+            .map(|r| r.params["version"].as_str().unwrap())
+            .collect();
+        assert_eq!(versions, vec!["1.10.0", "1.9.0"]);
     }
 
     /// The residual `ordering_for_format` → `None` branch, reachable

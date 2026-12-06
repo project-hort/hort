@@ -496,6 +496,13 @@ impl FormatHandler for NpmFormatHandler {
         "npm"
     }
 
+    /// Yarn and pnpm are npm-registry clients: they read the same
+    /// packument and fetch the same tarball. Bower is not — its registry
+    /// resolves a name to a Git endpoint — so it is not listed.
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Yarn, RepositoryFormat::Pnpm]
+    }
+
     /// npm publishes exactly one payload shape: the gzip-tar package
     /// tarball, stored at a `.tgz` path. Anything else under an npm
     /// repository is a packument (metadata, never an artifact row with

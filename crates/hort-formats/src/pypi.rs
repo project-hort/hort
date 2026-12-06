@@ -719,6 +719,14 @@ impl FormatHandler for PyPiFormatHandler {
         "pypi"
     }
 
+    /// Poetry resolves and publishes through PyPI's Simple API and upload
+    /// endpoint. Conda is not listed: conda speaks `repodata.json` and its
+    /// own package containers, a different protocol under a different
+    /// handler (see `RepositoryFormat::Conda`).
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Poetry]
+    }
+
     /// A PyPI file's own name states its distribution format: `.whl` is
     /// the PEP 427 zip carrying `*.dist-info/METADATA`, and a `.tar.gz`
     /// is the sdist carrying `PKG-INFO`. Those are the two containers a

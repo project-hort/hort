@@ -120,16 +120,7 @@ async fn run_async(args: ReconcileGroupsArgs) -> anyhow::Result<ReconcileReport>
         include_repository_label,
     ));
 
-    // Wire the three compiled-in handlers (pypi, cargo, npm); formats
-    // without a wired handler silently skip.
-    //
-    // Deferred post-v1: the populated-from-`$WASM_PLUGIN_DIR` registry
-    // is gated on the future WASM-format-modules work (ADR 0005). No
-    // pre-v1 action expected.
-    let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-    handlers.insert("pypi".into(), Arc::new(PyPiFormatHandler));
-    handlers.insert("cargo".into(), Arc::new(CargoFormatHandler));
-    handlers.insert("npm".into(), Arc::new(NpmFormatHandler));
+    let handlers = reconcile_handlers();
 
     let use_case = GroupReconcileUseCase::new(
         event_publisher,
@@ -157,6 +148,25 @@ async fn run_async(args: ReconcileGroupsArgs) -> anyhow::Result<ReconcileReport>
     Ok(report)
 }
 
+/// The handlers the sweep routes a repository's format through: pypi, cargo
+/// and npm; formats without one silently skip.
+///
+/// Built through [`hort_formats::registry_of`], the one place a registry
+/// key is derived from a handler, so the aliases those handlers list
+/// (`poetry`, `yarn`, `pnpm`) reach them here exactly as they do in the
+/// scan and prefetch paths. Hand-inserting keys would leave every alias
+/// repository `handler_declined`.
+///
+/// Deferred post-v1: the populated-from-`$WASM_PLUGIN_DIR` registry is
+/// gated on the future WASM-format-modules work (ADR 0005).
+fn reconcile_handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
+    hort_formats::registry_of([
+        Arc::new(PyPiFormatHandler) as Arc<dyn FormatHandler>,
+        Arc::new(CargoFormatHandler),
+        Arc::new(NpmFormatHandler),
+    ])
+}
+
 /// Map a [`ReconcileReport`] to an [`ExitCode`].
 ///
 /// Always [`ExitCode::SUCCESS`] on a successful run — see module
@@ -175,6 +185,22 @@ mod tests {
     struct TestCli {
         #[command(subcommand)]
         command: super::super::Command,
+    }
+
+    // -- handlers -----------------------------------------------------------
+
+    /// A `poetry`, `yarn` or `pnpm` repository's groups reconcile through
+    /// its protocol's handler, not `handler_declined`.
+    #[test]
+    fn the_sweep_resolves_the_aliases_its_handlers_list() {
+        let handlers = reconcile_handlers();
+        for (alias, protocol) in [("poetry", "pypi"), ("yarn", "npm"), ("pnpm", "npm")] {
+            assert!(
+                Arc::ptr_eq(&handlers[alias], &handlers[protocol]),
+                "{alias}"
+            );
+        }
+        assert_eq!(handlers.len(), 6, "{:?}", handlers.keys());
     }
 
     // -- CLI parsing --------------------------------------------------------

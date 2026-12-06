@@ -825,7 +825,7 @@ mod tests {
         for format in ["npm", "pypi", "cargo", "maven"] {
             assert!(a.applies_to(format), "{format} has an SBOM source");
         }
-        for format in ["oci", "gradle", "generic", "", "NPM"] {
+        for format in ["oci", "conda", "generic", "", "NPM"] {
             assert!(!a.applies_to(format), "{format} has no SBOM source");
         }
     }

@@ -139,10 +139,6 @@ const HOMONYMS: &[(&str, &str)] = &[
         "generic",
         "`RepositoryFormat::Generic` is a raw-file repository with no protocol",
     ),
-    (
-        "native",
-        "the second half of `CondaNative`; every `native_*` identifier would read as conda",
-    ),
     ("nu", "the first half of `NuGet` as the splitter reads it"),
     ("get", "the second half of `NuGet`; `get` is every accessor"),
     (
@@ -646,27 +642,27 @@ const INVENTORY: &[Decision] = &[
         hort-config/src/repository.rs
             validate_format_field: RepositoryFormat::Other lit:{... cargo docker maven npm pypi}
         hort-domain/src/entities/repository.rs
+            <module>: lit:CondaNative
+            DEPRECATED_FORMAT_SPELLINGS: RepositoryFormat::Conda lit:conda_native
             KNOWN_FORMATS: RepositoryFormat::{Alpine Ansible Bazel Bower Buildx Cargo Chef
-                Chocolatey Cocoapods Composer Conan Conda CondaNative Cran Debian Docker Generic
-                Gitlfs Go Gradle Helm HelmOci Hex Huggingface Incus Jetbrains Lxc Maven Mlmodel Npm
-                Nuget Oci Opentofu Opkg Oras P2 Pnpm Podman Poetry Powershell Protobuf Pub Puppet
-                Pypi Rpm Rubygems Sbt Swift Terraform Vagrant Vscode WasmOci Yarn} lit:{alpine
-                ansible bazel bower buildx cargo chef chocolatey cocoapods composer conan conda
-                conda_native cran debian docker generic gitlfs go gradle helm helm_oci hex
-                huggingface incus jetbrains lxc maven mlmodel npm nuget oci opentofu opkg oras p2
-                pnpm podman poetry powershell protobuf pub puppet pypi rpm rubygems sbt swift
-                terraform vagrant vscode wasm_oci yarn}
+                Chocolatey Cocoapods Composer Conan Conda Cran Debian Docker Generic Gitlfs Go
+                Gradle Helm HelmOci Hex Huggingface Incus Jetbrains Lxc Maven Mlmodel Npm Nuget Oci
+                Opentofu Opkg Oras P2 Pnpm Podman Poetry Powershell Protobuf Pub Puppet Pypi Rpm
+                Rubygems Sbt Swift Terraform Vagrant Vscode WasmOci Yarn} lit:{alpine ansible bazel
+                bower buildx cargo chef chocolatey cocoapods composer conan conda cran debian docker
+                generic gitlfs go gradle helm helm_oci hex huggingface incus jetbrains lxc maven
+                mlmodel npm nuget oci opentofu opkg oras p2 pnpm podman poetry powershell protobuf
+                pub puppet pypi rpm rubygems sbt swift terraform vagrant vscode wasm_oci yarn}
             RepositoryFormat::fmt: RepositoryFormat::{Alpine Ansible Bazel Bower Buildx Cargo Chef
-                Chocolatey Cocoapods Composer Conan Conda CondaNative Cran Debian Docker Generic
-                Gitlfs Go Gradle Helm HelmOci Hex Huggingface Incus Jetbrains Lxc Maven Mlmodel Npm
-                Nuget Oci Opentofu Opkg Oras Other P2 Pnpm Podman Poetry Powershell Protobuf Pub
-                Puppet Pypi Rpm Rubygems Sbt Swift Terraform Vagrant Vscode WasmOci Yarn}
-                lit:{alpine ansible bazel bower buildx cargo chef chocolatey cocoapods composer
-                conan conda conda_native cran debian docker gitlfs go gradle helm helm_oci
-                huggingface incus jetbrains lxc maven mlmodel npm nuget oci opentofu opkg oras p2
-                pnpm podman poetry powershell protobuf pub puppet pypi rpm rubygems sbt swift
-                terraform vagrant vscode wasm_oci yarn}
-            RepositoryFormat::from_str: RepositoryFormat::Other
+                Chocolatey Cocoapods Composer Conan Conda Cran Debian Docker Generic Gitlfs Go
+                Gradle Helm HelmOci Hex Huggingface Incus Jetbrains Lxc Maven Mlmodel Npm Nuget Oci
+                Opentofu Opkg Oras Other P2 Pnpm Podman Poetry Powershell Protobuf Pub Puppet Pypi
+                Rpm Rubygems Sbt Swift Terraform Vagrant Vscode WasmOci Yarn} lit:{alpine ansible
+                bazel bower buildx cargo chef chocolatey cocoapods composer conan conda cran debian
+                docker gitlfs go gradle helm helm_oci huggingface incus jetbrains lxc maven mlmodel
+                npm nuget oci opentofu opkg oras p2 pnpm podman poetry powershell protobuf pub
+                puppet pypi rpm rubygems sbt swift terraform vagrant vscode wasm_oci yarn}
+            RepositoryFormat::from_str: RepositoryFormat::Other const:KNOWN_FORMATS
         "#,
     },
     Decision {
@@ -1241,7 +1237,8 @@ const INVENTORY: &[Decision] = &[
         sites: r#"
         hort-domain/src/ports/format_handler.rs
             CompositeFormat: member:composition_kind member:is_constituent_kind
-            FormatHandler: member:build_artifact_logical_path member:classify_group_member
+            FormatHandler: member:alias_formats member:build_artifact_logical_path
+                member:classify_group_member
                 member:collision_key member:composite_format member:extract_metadata_summary
                 member:extract_sbom
                 member:format_key member:is_provenance_constituent

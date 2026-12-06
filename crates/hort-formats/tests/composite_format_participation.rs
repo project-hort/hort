@@ -84,7 +84,6 @@ fn composes(format: &RepositoryFormat) -> bool {
         | RepositoryFormat::Terraform
         | RepositoryFormat::Opentofu
         | RepositoryFormat::Alpine
-        | RepositoryFormat::CondaNative
         | RepositoryFormat::Composer
         | RepositoryFormat::Hex
         | RepositoryFormat::Cocoapods
@@ -147,7 +146,6 @@ fn named_formats() -> Vec<RepositoryFormat> {
         RepositoryFormat::Terraform,
         RepositoryFormat::Opentofu,
         RepositoryFormat::Alpine,
-        RepositoryFormat::CondaNative,
         RepositoryFormat::Composer,
         RepositoryFormat::Hex,
         RepositoryFormat::Cocoapods,

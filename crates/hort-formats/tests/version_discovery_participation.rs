@@ -26,20 +26,26 @@
 //!    (npm, cargo, pypi, oci, maven), the pure classification is
 //!    cross-checked against that handler's actual
 //!    `version_discovery().is_some()` — so the exhaustive match and the
-//!    real implementations cannot drift apart silently.
-//! 3. **Count.** Exactly 4 participating (npm, cargo, pypi, maven) out of
-//!    the full `RepositoryFormat` domain, so a silent reclassification is
-//!    caught.
+//!    real implementations cannot drift apart silently. Every named
+//!    format is also resolved through `compiled_in_format_handlers()`,
+//!    the lookup gitops apply's row 6b and the prefetch tick both depend
+//!    on, so an alias participates exactly when the handler registered
+//!    under it does.
+//! 3. **Count.** Exactly 8 participating declared formats — the four
+//!    protocols (npm, cargo, pypi, maven) and the four aliases their
+//!    handlers list (gradle, yarn, pnpm, poetry) — out of the full
+//!    `RepositoryFormat` domain, so a silent reclassification is caught.
 //! 4. **Participation implies a version ordering.** For every variant,
-//!    `version_discovery().is_some()` iff
-//!    `hort_app::use_cases::index_serve_filter::ordering_for_format(..)
-//!    .is_some()`. Declaring the capability group is what opens the
-//!    apply-time gate for `prefetchPolicy.triggers: [scheduled]`, and
-//!    the runtime consumers cannot plan a single version without a
-//!    comparator — so a format on one side of that pairing alone is a
-//!    policy accepted at apply and inert at runtime (the ADR 0015 hard
-//!    block). Asserting the iff here is what turns "remember to change
-//!    both" into a sub-second, DB-free test failure.
+//!    the handler the registry resolves declares the group iff
+//!    `hort_app::use_cases::index_serve_filter::ordering_for_handler(..)`
+//!    resolves for it — the comparator the scheduled tick plans with.
+//!    Declaring the capability group is what opens the apply-time gate
+//!    for `prefetchPolicy.triggers: [scheduled]`, and the runtime
+//!    consumers cannot plan a single version without a comparator — so a
+//!    format on one side of that pairing alone is a policy accepted at
+//!    apply and inert at runtime (the ADR 0015 hard block). Asserting the
+//!    iff here is what turns "remember to change both" into a sub-second,
+//!    DB-free test failure.
 //! 5. **Every participant's dependency-document predicate is
 //!    two-sided.** `path_carries_dependency_specs` gates the
 //!    transitive-prefetch cascade's root enqueue, and a predicate
@@ -49,7 +55,7 @@
 
 #![allow(clippy::expect_used)]
 
-use hort_app::use_cases::index_serve_filter::ordering_for_format;
+use hort_app::use_cases::index_serve_filter::{ordering_for_format, ordering_for_handler};
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_formats::cargo::CargoFormatHandler;
@@ -61,24 +67,26 @@ use hort_formats::pypi::PyPiFormatHandler;
 /// Classify a [`RepositoryFormat`] for `VersionDiscovery` participation.
 ///
 /// Exhaustive on purpose — **no `_` wildcard arm** (see module doc). npm /
-/// cargo / pypi / maven participate today; every other format (including
-/// every OCI-family alias, every not-yet-implemented format, and the
-/// WASM-plugin `Other(String)` escape hatch) does not.
+/// cargo / pypi / maven participate, and so do the aliases their handlers
+/// list (gradle, yarn, pnpm, poetry); every other format (every OCI-family
+/// name, every not-yet-implemented format, and the WASM-plugin
+/// `Other(String)` escape hatch) does not.
 ///
 /// Deliberately narrow: this function answers "does the format declared
 /// by an `ArtifactRepository` participate", NOT "would the underlying
 /// protocol support it". Two consequences worth stating:
 ///
-/// - **Gradle does not participate even though `MavenFormatHandler` serves
-///   it.** The compiled-in handler registry (`hort-worker`'s composition,
-///   `hort-server::format_capabilities`) registers that handler under the
-///   `"maven"` key only, so a `gradle` repository resolves no handler at
-///   all and never reaches the capability group. Registering it under
-///   `"gradle"` is what would change this answer.
+/// - **An alias participates through the handler that lists it.** The
+///   registry registers `MavenFormatHandler` under `gradle` as well as
+///   `maven` (`FormatHandler::alias_formats`), so a `gradle` repository
+///   resolves it and reaches its capability group. `conda` does not: it
+///   is the native conda format, which no shipped handler speaks, and
+///   `bower`'s registry is not npm's.
 /// - **Participation implies a version ordering, and vice versa.** The
-///   prefetch consumers resolve a comparator through
-///   `index_serve_filter::ordering_for_format`; a participant with no
-///   comparator cannot plan a version, so the two sets must be equal.
+///   scheduled tick plans with the comparator of the protocol the
+///   resolved handler speaks (`index_serve_filter::ordering_for_handler`);
+///   a participant with no comparator cannot plan a version, so the two
+///   sets must be equal.
 ///   `version_discovery_implies_a_canonical_version_ordering` below is
 ///   the assertion that keeps them so.
 fn version_discovery_participates(format: &RepositoryFormat) -> bool {
@@ -86,9 +94,12 @@ fn version_discovery_participates(format: &RepositoryFormat) -> bool {
         RepositoryFormat::Npm
         | RepositoryFormat::Cargo
         | RepositoryFormat::Pypi
-        | RepositoryFormat::Maven => true,
-        RepositoryFormat::Gradle
-        | RepositoryFormat::Nuget
+        | RepositoryFormat::Maven
+        | RepositoryFormat::Gradle
+        | RepositoryFormat::Yarn
+        | RepositoryFormat::Pnpm
+        | RepositoryFormat::Poetry => true,
+        RepositoryFormat::Nuget
         | RepositoryFormat::Go
         | RepositoryFormat::Rubygems
         | RepositoryFormat::Docker
@@ -103,17 +114,13 @@ fn version_discovery_participates(format: &RepositoryFormat) -> bool {
         | RepositoryFormat::Oras
         | RepositoryFormat::WasmOci
         | RepositoryFormat::HelmOci
-        | RepositoryFormat::Poetry
         | RepositoryFormat::Conda
-        | RepositoryFormat::Yarn
         | RepositoryFormat::Bower
-        | RepositoryFormat::Pnpm
         | RepositoryFormat::Chocolatey
         | RepositoryFormat::Powershell
         | RepositoryFormat::Terraform
         | RepositoryFormat::Opentofu
         | RepositoryFormat::Alpine
-        | RepositoryFormat::CondaNative
         | RepositoryFormat::Composer
         | RepositoryFormat::Hex
         | RepositoryFormat::Cocoapods
@@ -168,18 +175,68 @@ fn npm_cargo_pypi_maven_participate() {
 }
 
 #[test]
-fn oci_gradle_helm_do_not_participate() {
+fn oci_and_helm_do_not_participate() {
     assert!(!version_discovery_participates(&RepositoryFormat::Oci));
     assert!(!version_discovery_participates(&RepositoryFormat::Helm));
     assert!(OciFormatHandler.version_discovery().is_none());
-    // Gradle is served BY `MavenFormatHandler` at the protocol level but
-    // is not registered under the `"gradle"` key in either composition
-    // root, so a gradle repository resolves no handler and the capability
-    // never applies to it. See `version_discovery_participates`' doc.
-    assert!(!version_discovery_participates(&RepositoryFormat::Gradle));
     // Helm has no dedicated `FormatHandler` struct in this crate yet
     // (helm/helm_oci repos are served through the OCI handler) — the
     // pure classification above is the only assertion available for it.
+}
+
+/// A `gradle` repository resolves the Maven handler, and `yarn` / `pnpm`
+/// / `poetry` their protocol's, so each reaches that handler's capability
+/// group. `conda` resolves none — it is not PyPI, and no native conda
+/// handler ships — and neither does `bower`, whose registry is not npm's.
+#[test]
+fn aliases_participate_through_the_handler_that_lists_them() {
+    let registry = hort_formats::compiled_in_format_handlers();
+    for alias in [
+        RepositoryFormat::Gradle,
+        RepositoryFormat::Yarn,
+        RepositoryFormat::Pnpm,
+        RepositoryFormat::Poetry,
+    ] {
+        assert!(version_discovery_participates(&alias), "{alias}");
+        let handler = registry
+            .get(&alias.to_string())
+            .expect("alias is registered");
+        assert!(handler.version_discovery().is_some(), "{alias}");
+    }
+    for format in [RepositoryFormat::Conda, RepositoryFormat::Bower] {
+        assert!(!version_discovery_participates(&format), "{format}");
+        assert!(!registry.contains_key(&format.to_string()), "{format}");
+    }
+}
+
+/// The registry row 6b and the scheduled tick both resolve a declared
+/// format through: every named format either has no handler there and
+/// does not participate, or has one whose declaration matches the
+/// classification. A key no named format renders to would escape the
+/// sweep, so that is asserted too.
+#[test]
+fn the_compiled_in_registry_agrees_with_the_classification() {
+    let registry = hort_formats::compiled_in_format_handlers();
+    let mut seen = 0;
+    for format in named_formats() {
+        let declared = match registry.get(&format.to_string()) {
+            Some(handler) => {
+                seen += 1;
+                handler.version_discovery().is_some()
+            }
+            None => false,
+        };
+        assert_eq!(
+            declared,
+            version_discovery_participates(&format),
+            "{format}: the registered handler and the classification disagree",
+        );
+    }
+    assert_eq!(
+        seen,
+        registry.len(),
+        "every registry key must be a named format's rendering"
+    );
 }
 
 #[test]
@@ -240,7 +297,6 @@ fn named_formats() -> Vec<RepositoryFormat> {
         RepositoryFormat::Terraform,
         RepositoryFormat::Opentofu,
         RepositoryFormat::Alpine,
-        RepositoryFormat::CondaNative,
         RepositoryFormat::Composer,
         RepositoryFormat::Hex,
         RepositoryFormat::Cocoapods,
@@ -267,16 +323,16 @@ fn named_formats() -> Vec<RepositoryFormat> {
 }
 
 #[test]
-fn exactly_four_formats_participate() {
+fn exactly_eight_formats_participate() {
     let participating = named_formats()
         .iter()
         .filter(|f| version_discovery_participates(f))
         .count();
     assert_eq!(
-        participating, 4,
-        "expected exactly 4 participating formats (npm, cargo, pypi, maven); got \
-         {participating}. If this changed deliberately, update this count AND the ADR 0005 \
-         amendment's VersionDiscovery participation table.",
+        participating, 8,
+        "expected exactly 8 participating formats (npm, cargo, pypi, maven, and the aliases \
+         gradle, yarn, pnpm, poetry); got {participating}. If this changed deliberately, update \
+         this count AND the ADR 0005 amendment's VersionDiscovery participation table.",
     );
     assert!(!version_discovery_participates(&RepositoryFormat::Other(
         "some-wasm-plugin-format".to_string()
@@ -285,7 +341,9 @@ fn exactly_four_formats_participate() {
 
 /// The structural close: `VersionDiscovery` participation and a
 /// resolvable `VersionOrdering` are the same set, across every named
-/// variant plus the `Other(String)` escape hatch.
+/// variant plus the `Other(String)` escape hatch — both read through the
+/// handler the registry resolves for the declared format, which is how
+/// the scheduled tick reads them.
 ///
 /// Changing either side alone fails here. That matters because the two
 /// sides sit at opposite ends of the same operator promise: declaring
@@ -297,12 +355,17 @@ fn exactly_four_formats_participate() {
 /// accepted, and Hort then silently ignores.
 #[test]
 fn version_discovery_implies_a_canonical_version_ordering() {
+    let registry = hort_formats::compiled_in_format_handlers();
     for format in named_formats() {
+        let ordered = registry
+            .get(&format.to_string())
+            .and_then(|handler| ordering_for_handler(handler.as_ref()))
+            .is_some();
         assert_eq!(
             version_discovery_participates(&format),
-            ordering_for_format(&format).is_some(),
+            ordered,
             "{format:?}: VersionDiscovery participation and \
-             index_serve_filter::ordering_for_format disagree. A format must declare both or \
+             index_serve_filter::ordering_for_handler disagree. A format must declare both or \
              neither — declaring the capability group opens the apply-time gate for \
              `prefetchPolicy.triggers: [scheduled]`, and without a comparator the prefetch \
              consumers cannot plan a single version, so the accepted policy would be inert at \
@@ -328,9 +391,14 @@ fn every_instantiable_handler_agrees_with_the_canonical_ordering() {
     for (format, _, handler) in handlers_with_expected_participation() {
         assert_eq!(
             handler.version_discovery().is_some(),
-            ordering_for_format(&format).is_some(),
+            ordering_for_handler(handler.as_ref()).is_some(),
             "{format:?}'s FormatHandler::version_discovery() and \
-             index_serve_filter::ordering_for_format disagree",
+             index_serve_filter::ordering_for_handler disagree",
+        );
+        assert_eq!(
+            ordering_for_handler(handler.as_ref()).is_some(),
+            ordering_for_format(&format).is_some(),
+            "{format:?} is its handler's own protocol, so both lookups must agree",
         );
     }
 }
@@ -388,13 +456,16 @@ fn every_participant_admits_its_own_document_and_refuses_another_format_s() {
         ),
     ];
 
+    // One row per participating handler, not per declared format: an
+    // alias reaches the predicate of the handler it resolves, which its
+    // protocol's row already pins.
     assert_eq!(
         table.len(),
-        named_formats()
+        handlers_with_expected_participation()
             .iter()
-            .filter(|f| version_discovery_participates(f))
+            .filter(|(_, participates, _)| *participates)
             .count(),
-        "the table must cover every participating format — a new participant with no row \
+        "the table must cover every participating handler — a new participant with no row \
          here is a format whose dependency-document predicate nothing pins",
     );
 

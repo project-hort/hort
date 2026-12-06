@@ -93,7 +93,7 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::{
-    require_https_metadata_url, split_metadata_files_per_version, FormatHandler,
+    protocol_format, require_https_metadata_url, split_metadata_files_per_version, FormatHandler,
     MetadataUrlSubject, MAX_METADATA_FILES_PER_VERSION,
 };
 use hort_domain::ports::jobs_repository::TriggerSource;
@@ -342,7 +342,13 @@ impl TaskHandler for PrefetchIngestHandler {
             // `urls[]`; cargo composes from the index `config.json`
             // `dl` field; npm reads the packument's `dist.tarball`.
             // Formats with no prefetch-URL concept short-circuit.
-            match repo.format {
+            //
+            // Dispatched by the protocol the handler speaks, not by the
+            // repository's declared format: a repository declared with an
+            // alias (`gradle`, `yarn`, …) resolved its protocol's handler
+            // and is fetched as that protocol is. Each arm still stamps
+            // the declared format on what it ingests.
+            match protocol_format(handler.as_ref()) {
                 RepositoryFormat::Pypi => {
                     pypi_per_distribution_fanout(
                         self,
@@ -399,7 +405,8 @@ impl TaskHandler for PrefetchIngestHandler {
                 other => {
                     tracing::debug!(
                         repository = %repo.key,
-                        format = ?other,
+                        format = ?repo.format,
+                        protocol = ?other,
                         package = %parsed.package,
                         "prefetch: format has no compose-style download URL — short-circuit",
                     );
@@ -1439,12 +1446,15 @@ async fn pypi_per_distribution_fanout(
                 continue;
             }
         };
+        // The repository's declared format, as every other arm stamps it:
+        // ingest refuses coords whose format is not the repository's, so a
+        // `poetry` repository's distributions must carry `poetry`.
         let coords = ArtifactCoords {
             name: parsed.package.clone(),
             name_as_published: parsed.package.clone(),
             version: Some(parsed.version.clone()),
             path,
-            format: RepositoryFormat::Pypi,
+            format: repo.format.clone(),
             metadata: serde_json::Value::Null,
         };
 
@@ -2952,6 +2962,112 @@ mod tests {
         assert_eq!(summary["short_circuited"], false, "{summary}");
     }
 
+    // -- a repository declared with an alias -----------------------------
+    //
+    // The registry registers a protocol's handler under each alias it
+    // lists, mirrored here by registering the stub under the alias key.
+    // The leaf must fetch as the protocol fetches and ingest under the
+    // repository's own declared format: ingest refuses coords whose format
+    // is not the repository's, so `urls_succeeded` is what proves both.
+
+    /// Run one leaf for a repository declared `format`, whose handler is
+    /// registered under that format's key, after `seed` has populated the
+    /// upstream.
+    async fn alias_leaf_summary(
+        format: RepositoryFormat,
+        handler: Arc<dyn FormatHandler>,
+        seed: impl FnOnce(&MockUpstreamProxy),
+        package: &str,
+        version: &str,
+    ) -> serde_json::Value {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+        let repo = dispatch_repo(format);
+        repos.insert(repo.clone());
+        seed_catchall(&mappings, repo.id).await;
+        seed(&proxy);
+        let key = repo.format.to_string();
+        let leaf = build_dispatch_handler(repos, proxy, mappings, &key, handler);
+        match leaf
+            .run(&leaf_params(repo.id, package, version), make_context())
+            .await
+            .expect("Ok")
+        {
+            TaskOutcome::Completed { result_summary } => result_summary,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gradle_repository_is_fetched_through_the_maven_arm() {
+        let summary = alias_leaf_summary(
+            RepositoryFormat::Gradle,
+            Arc::new(MavenDispatchStub),
+            |proxy| seed_maven_pom_and_jar(proxy, b"<project/>", b"jar-bytes"),
+            "com.example:foo",
+            "1.0",
+        )
+        .await;
+        assert_eq!(summary["urls_succeeded"], 2, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_yarn_repository_is_fetched_through_the_npm_arm() {
+        let body = b"tarball-bytes".to_vec();
+        let tarball = "https://cdn.example.com/registry/express-4.18.2.tgz".to_string();
+        let stub = NpmDispatchStub {
+            cksum_hex: sha256_hex(&body),
+            tarball: tarball.clone(),
+            fail_resolve: false,
+        };
+        let summary = alias_leaf_summary(
+            RepositoryFormat::Yarn,
+            Arc::new(stub),
+            |proxy| {
+                proxy.insert_metadata("", "/express", b"packument-unused-by-stub".to_vec());
+                proxy.insert_artifact("", &tarball, body);
+            },
+            "express",
+            "4.18.2",
+        )
+        .await;
+        assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+    }
+
+    /// The PyPI arm built its ingest coords with a hard-coded `pypi`, so a
+    /// `poetry` repository's every distribution was refused at ingest.
+    #[tokio::test]
+    async fn a_poetry_repository_is_fetched_through_the_pypi_arm_and_ingested_as_poetry() {
+        let body = b"wheel-bytes".to_vec();
+        let filename = "flask-2.0.0-py3-none-any.whl";
+        let dist_url = format!("https://files.pythonhosted.org/packages/ab/cd/{filename}");
+        let manifest = json!({
+            "urls": [{
+                "filename": filename,
+                "url": dist_url,
+                "digests": { "sha256": sha256_hex(&body) },
+            }],
+        });
+        let summary = alias_leaf_summary(
+            RepositoryFormat::Poetry,
+            Arc::new(PypiDispatchStub),
+            |proxy| {
+                proxy.insert_metadata(
+                    "",
+                    "/pypi/flask/2.0.0/json",
+                    manifest.to_string().into_bytes(),
+                );
+                proxy.insert_artifact("", &dist_url, body);
+            },
+            "flask",
+            "2.0.0",
+        )
+        .await;
+        assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+        assert_eq!(summary["urls_failed"], 0, "{summary}");
+    }
+
     /// BOM/parent-POM packagings publish a POM but no jar (and therefore no
     /// jar checksum sidecar). The leaf must still complete, with the POM
     /// counted as succeeded — a missing jar is never a job-level failure.
@@ -3926,6 +4042,49 @@ mod tests {
             level,
             tracing::Level::ERROR,
             "an all-404 outcome (no hard failure) must not escalate"
+        );
+    }
+
+    /// A handler whose protocol has no download-URL arm short-circuits
+    /// before any fetch, and a short-circuit is not a failure: run under
+    /// a subscriber that records every level, so the fallback arm's own
+    /// line is emitted rather than filtered out.
+    #[test]
+    fn completion_line_stays_non_error_on_a_protocol_with_no_download_url_arm() {
+        let level = completion_level_for(async {
+            let repos = Arc::new(MockRepositoryRepository::new());
+            let proxy = Arc::new(MockUpstreamProxy::new());
+            let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+
+            let repo = dispatch_repo(RepositoryFormat::Oci);
+            repos.insert(repo.clone());
+            seed_catchall(&mappings, repo.id).await;
+
+            let handler = build_dispatch_handler(
+                repos,
+                proxy,
+                mappings,
+                "oci",
+                Arc::new(StubLeafHandler { key: "oci" }),
+            );
+            let outcome = handler
+                .run(
+                    &leaf_params(repo.id, "library/nginx", "1.0.0"),
+                    make_context(),
+                )
+                .await
+                .expect("Ok");
+            let TaskOutcome::Completed { result_summary } = outcome else {
+                panic!("expected Completed, got {outcome:?}");
+            };
+            assert_eq!(result_summary["short_circuited"], true, "{result_summary}");
+            assert_eq!(result_summary["urls_attempted"], 0, "{result_summary}");
+        });
+
+        assert_ne!(
+            level,
+            tracing::Level::ERROR,
+            "a short-circuit is not a failure"
         );
     }
 }

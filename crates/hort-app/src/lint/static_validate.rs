@@ -1429,14 +1429,12 @@ fn collect_scan_backend_capability(
     }
     let policy_name = env.metadata.name.as_str();
     // The repository's declared `format:` IS the format-handler registry
-    // key: both composition roots register handlers under the literal
-    // format string (`hort_worker::composition::compiled_in_format_handlers`),
-    // and the capability map answers in those same keys. A format with no
-    // handler registered under its own name — `gradle`, served by the
-    // Maven handler at the protocol level but registered only under
-    // `maven` — resolves no handler and so falls into shape 2, which is
-    // the honest answer: its artifacts are kind `Other` and no backend
-    // can assess them.
+    // key: the registry holds each handler under its own format string and
+    // under every alias it lists (`hort_formats::registry_of`), and the
+    // capability map answers in those same keys. An alias — `gradle`,
+    // which resolves the Maven handler — is a key no backend's reach
+    // names, so it falls into shape 2, which is the honest answer: the
+    // worker dispatches on the same map, so every backend abstains on it.
     for (repo, format) in
         effective_repositories_for(&env.spec.scope, repos_with_scoped_policy, declared_repos)
     {
@@ -2787,11 +2785,11 @@ mod tests {
         );
     }
 
-    /// Shape 2: `gradle` is served by the Maven handler at the protocol
-    /// level but no handler is registered under that key, so no backend
-    /// can assess its artifacts. Choosing a different backend cannot
-    /// help, so the message offers the waiver instead — and says it once
-    /// per repository, not once per backend.
+    /// Shape 2: `gradle` resolves the Maven handler, but no backend's
+    /// reach names the `gradle` key, so no backend assesses its
+    /// artifacts. Choosing a different backend cannot help, so the
+    /// message offers the waiver instead — and says it once per
+    /// repository, not once per backend.
     #[test]
     fn a_format_no_backend_covers_is_reported_once_with_the_waiver_remedy() {
         let desired = DesiredState {

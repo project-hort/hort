@@ -1863,7 +1863,7 @@ mod tests {
         }
         // No compiled-in handler serves these, so every artifact under
         // them is kind `Other` and no materialisation applies.
-        for format in ["gradle", "generic", "nuget", "", "OCI"] {
+        for format in ["conda", "generic", "nuget", "", "OCI"] {
             assert!(
                 !format_is_analysable(format),
                 "{format} has no materialisable kind"

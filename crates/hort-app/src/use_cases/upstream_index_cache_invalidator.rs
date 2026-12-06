@@ -225,8 +225,10 @@ fn derive_cache_keys(
     package_raw_name: &str,
 ) -> Vec<String> {
     match format {
-        // npm and aliased npm-based families share the packument
-        // cache. `hort-http-npm` is the sole writer; the Redis entry is
+        // npm, its aliases `yarn` and `pnpm`, and `bower` — no alias, but
+        // the npm serving route answers for its repositories too, having
+        // no format gate — share the packument cache. `hort-http-npm` is
+        // the sole writer; the Redis entry is
         // the small projection (`npm_packument_proj:`), not the raw body
         // (`npm_packument_raw:`) — the
         // invalidator deletes the projection cache. The raw body lives in
@@ -240,8 +242,11 @@ fn derive_cache_keys(
             let encoded = url_encode_npm_name(package_raw_name);
             vec![format!("npm_packument_proj:{mapping_id}:{encoded}")]
         }
-        // PyPI and aliased PyPI-based families share the simple-index
-        // cache. The cache is
+        // PyPI, its alias `poetry`, and `conda` — the native conda format,
+        // not PyPI, but the PyPI serving route answers for its repositories
+        // too, having no format gate — share the simple-index cache. This
+        // arm follows the route that writes the key, not the format's
+        // handler. The cache is
         // ONE format-INDEPENDENT projection row (`pypi_simple_proj:{...}`),
         // not two per-format raw-body rows;
         // both serve arms project to the SAME `PypiSimpleIndexProjection`,
@@ -816,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_cache_keys_pypi_aliases_route_to_pypi() {
+    fn derive_cache_keys_poetry_and_conda_route_to_the_pypi_key() {
         let mapping_id = Uuid::new_v4();
         for fmt in [RepositoryFormat::Poetry, RepositoryFormat::Conda] {
             let keys = derive_cache_keys(&fmt, mapping_id, "requests");

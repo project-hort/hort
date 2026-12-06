@@ -215,7 +215,7 @@ mod tests {
     /// any SBOM to read.
     #[test]
     fn a_format_no_handler_serves_is_covered_by_nobody() {
-        for format in ["gradle", "generic", "nuget", "", "OCI"] {
+        for format in ["conda", "generic", "nuget", "", "OCI"] {
             assert!(!any_scan_backend_applies_to(format), "{format}");
             for backend in KNOWN_SCAN_BACKENDS {
                 assert!(!scan_backend_applies_to(backend, format));
@@ -251,7 +251,7 @@ mod tests {
     /// different operator problem from a mis-paired backend.
     #[test]
     fn a_format_nobody_covers_offers_no_alternatives() {
-        for format in ["gradle", "generic", "nuget", "", "OCI"] {
+        for format in ["conda", "generic", "nuget", "", "OCI"] {
             assert!(scan_backends_covering(format).is_empty(), "{format}");
             assert!(!any_scan_backend_applies_to(format), "{format}");
         }
