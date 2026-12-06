@@ -74,7 +74,8 @@ pub mod metrics;
 pub mod ports;
 // Two-layer pull-through request coalescing. Concrete service (no new
 // outbound port); consumes `Arc<dyn EphemeralStore>` and exposes
-// `coalesce_metadata` / `coalesce_blob` for format-handler call sites.
+// `coalesce_metadata` / `coalesce_blob` / `coalesce_to_hash` for
+// format-handler call sites, each taking the leg's not-found TTL.
 pub mod pull_dedup;
 // OCI Distribution-Spec `/v2/auth` JWT signing + verification
 // primitives. See module-level doc for the rationale of a dedicated

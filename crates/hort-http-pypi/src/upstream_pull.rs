@@ -264,9 +264,10 @@ pub(crate) async fn try_upstream_file_pull(
     let json_mapping = mapping.clone();
     let json_path_for_closure = metadata_path.clone();
     let json_cap = ctx.upstream_projector_version_object_max_bytes;
+    let not_found_ttl = mapping.not_found_ttl();
     let projection: PypiVersionJsonProjection = match ctx
         .pull_dedup
-        .coalesce_metadata(json_dedup_key, move || async move {
+        .coalesce_metadata(json_dedup_key, not_found_ttl, move || async move {
             let outcome = json_proxy
                 .fetch_metadata(
                     json_mapping,
@@ -422,9 +423,10 @@ pub(crate) async fn try_upstream_file_pull(
     let follower_upstream_url = blob_upstream_url.clone();
     let blob_upstream_checksum = upstream_checksum;
     let blob_handler = pypi_handler;
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_blob_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             // `fetch_artifact` returns an `ArtifactFetch` envelope;
             // extract `stream`. The per-file `upload_time_iso_8601` drives
             // `upstream_published_at`; the response header's
@@ -839,7 +841,7 @@ mod tests {
     use hort_domain::ports::repository_upstream_mapping_repository::{
         RepositoryUpstreamMapping, UpstreamAuth,
     };
-    use hort_http_core::test_support::{build_mock_ctx, MockPorts};
+    use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs, MockPorts};
 
     use super::*;
 
@@ -897,6 +899,15 @@ mod tests {
     /// Seed an upstream mapping with the given `path_prefix` (use `""`
     /// for the single-upstream catch-all PyPI uses).
     fn seed_mapping(mocks: &MockPorts, repo_id: Uuid, path_prefix: &str) -> Uuid {
+        seed_mapping_with_not_found_ttl(mocks, repo_id, path_prefix, None)
+    }
+
+    fn seed_mapping_with_not_found_ttl(
+        mocks: &MockPorts,
+        repo_id: Uuid,
+        path_prefix: &str,
+        not_found_cache_seconds: Option<u32>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let now = Utc::now();
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
@@ -916,7 +927,7 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
         });
@@ -1335,6 +1346,54 @@ mod tests {
     }
 
     // ---- Branch 7: checksum mismatch ----------------------------------------
+
+    /// A PyPI mapping's `notFoundCacheSeconds` reaches both legs of the
+    /// file pull: the per-version JSON fetch (a metadata key per
+    /// repository and version) and the file fetch (keyed by the JSON's
+    /// declared sha256). The window is read back out of the store, so a
+    /// leg that dropped the override reports the 30 s deployment default
+    /// here instead.
+    #[tokio::test]
+    async fn per_upstream_not_found_ttl_reaches_the_version_json_and_file_legs() {
+        for (declared, expected_secs, label) in [
+            (Some(3600u32), 3600u64, "per-upstream hour"),
+            (None, 30u64, "deployment default"),
+        ] {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = pypi_repo("pypi-mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping_with_not_found_ttl(&mocks, repo.id, "", declared);
+
+            // Version-JSON leg: the upstream has no 2.30.0 at all.
+            try_upstream_file_pull(&ctx, &repo, "requests", "requests-2.30.0.tar.gz")
+                .await
+                .expect_err("an absent version is a miss");
+            let json_key = DedupKey::metadata("pypi", repo.id, "/pypi/requests/2.30.0/json");
+            let window = not_found_window_secs(&mocks, &json_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the version-JSON leg's window must be ~{expected_secs}s, got {window}s"
+            );
+
+            // File leg: the JSON lists 2.31.0's sdist, the file is gone.
+            let sha = sha256_hex(b"bytes the upstream no longer serves");
+            let url = "https://files.pythonhosted.org/packages/abc/requests-2.31.0.tar.gz";
+            mocks.upstream_proxy.insert_metadata(
+                "",
+                "/pypi/requests/2.31.0/json",
+                pypi_json("requests-2.31.0.tar.gz", &sha, url),
+            );
+            try_upstream_file_pull(&ctx, &repo, "requests", "requests-2.31.0.tar.gz")
+                .await
+                .expect_err("an absent file is a miss");
+            let file_key = DedupKey::blob_by_hash("sha256", &sha);
+            let window = not_found_window_secs(&mocks, &file_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the file leg's window must be ~{expected_secs}s, got {window}s"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn ingest_verified_returns_conflict_returns_checksum_mismatch() {

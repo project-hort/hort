@@ -1078,9 +1078,10 @@ pub(crate) async fn try_upstream_blob_pull(
     // can gate the publish-anchored quarantine resolution on it
     // (ADR 0007).
     let blob_trust_publish_time = mapping.trust_upstream_publish_time;
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             let fetch = blob_proxy
                 .fetch_blob(blob_mapping, blob_upstream_name.clone(), blob_digest_str)
                 .await
@@ -5907,6 +5908,14 @@ mod tests {
     }
 
     fn seed_dockerhub_mapping(mocks: &hort_http_core::test_support::MockPorts, repo_id: Uuid) {
+        seed_dockerhub_mapping_with_not_found_ttl(mocks, repo_id, None);
+    }
+
+    fn seed_dockerhub_mapping_with_not_found_ttl(
+        mocks: &hort_http_core::test_support::MockPorts,
+        repo_id: Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) {
         use hort_domain::entities::managed_by::ManagedBy;
         use hort_domain::ports::repository_upstream_mapping_repository::{
             RepositoryUpstreamMapping, UpstreamAuth,
@@ -5929,9 +5938,46 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
+        });
+    }
+
+    /// An OCI mapping's `notFoundCacheSeconds` reaches the blob leg's
+    /// negative-cache window, keyed by the digest. Nothing is seeded
+    /// upstream, so the fetch 404s; the window is read back out of the
+    /// store, so a leg that dropped the override reports the 30 s
+    /// deployment default here instead.
+    #[test]
+    fn per_upstream_not_found_ttl_reaches_the_blob_leg() {
+        let hex = "b".repeat(64);
+        let hash: ContentHash = hex.parse().unwrap();
+        run(async {
+            for (declared, expected_secs, label) in [
+                (Some(3600u32), 3600u64, "per-upstream hour"),
+                (None, 30u64, "deployment default"),
+            ] {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let repo = oci_repo("oci-mirror");
+                mocks.repositories.insert(repo.clone());
+                seed_dockerhub_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+
+                let outcome =
+                    try_upstream_blob_pull(&ctx, &repo, "dockerhub/library/nginx", &hash).await;
+                assert!(
+                    matches!(outcome, UpstreamPullOutcome::UpstreamNotFound),
+                    "{label}: an absent blob is a miss, got {}",
+                    outcome_variant_name(&outcome)
+                );
+                let key = DedupKey::blob_by_hash("sha256", &hex);
+                let window =
+                    hort_http_core::test_support::not_found_window_secs(&mocks, &key).await;
+                assert!(
+                    window.abs_diff(expected_secs) <= 5,
+                    "{label}: the blob leg's window must be ~{expected_secs}s, got {window}s"
+                );
+            }
         });
     }
 

@@ -522,7 +522,7 @@ pub async fn fetch_raw_with_cache(
         Arc::new(std::sync::Mutex::new(None));
     let json_cap_flag_cell_for_closure = Arc::clone(&json_cap_flag_cell);
     let coalesce_result = pull_dedup
-        .coalesce_metadata(dedup_key, move || async move {
+        .coalesce_metadata(dedup_key, mapping.not_found_ttl(), move || async move {
             let outcome = upstream_proxy
                 .fetch_metadata(
                     mapping_for_closure,
@@ -1053,7 +1053,7 @@ async fn prefetch_pypi_version(
     // passes no mirror (`project_cached`).
     let projection = match ctx
         .pull_dedup
-        .coalesce_metadata(dedup_key, move || async move {
+        .coalesce_metadata(dedup_key, mapping.not_found_ttl(), move || async move {
             let outcome = upstream_proxy
                 .fetch_metadata(
                     mapping_for_closure,
@@ -1279,7 +1279,9 @@ mod tests {
     // `read_mirror` is the shared helper hoisted to
     // `hort_http_core::test_support` (the npm / cargo / pypi copies were
     // byte-identical).
-    use hort_http_core::test_support::{build_mock_ctx, read_mirror, MockPorts};
+    use hort_http_core::test_support::{
+        build_mock_ctx, not_found_window_secs, read_mirror, MockPorts,
+    };
 
     use hort_app::use_cases::test_support::sample_repository;
 
@@ -1302,6 +1304,14 @@ mod tests {
     }
 
     fn seed_mapping(mocks: &MockPorts, repo_id: uuid::Uuid) -> uuid::Uuid {
+        seed_mapping_with_not_found_ttl(mocks, repo_id, None)
+    }
+
+    fn seed_mapping_with_not_found_ttl(
+        mocks: &MockPorts,
+        repo_id: uuid::Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let now = Utc::now();
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
@@ -1321,7 +1331,7 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
         });
@@ -1573,6 +1583,54 @@ mod tests {
         .await
         .expect("valid project name must pass the validation gate");
         assert_eq!(projection.files.len(), 2);
+    }
+
+    /// A PyPI mapping's `notFoundCacheSeconds` reaches the two legs this
+    /// module coalesces: the simple-index fetch and the hot-path
+    /// prefetch's per-version JSON fetch. Nothing is seeded upstream, so
+    /// each 404s; the window is read back out of the store, so a leg
+    /// that dropped the override reports the 30 s deployment default
+    /// here instead.
+    #[tokio::test]
+    async fn per_upstream_not_found_ttl_reaches_the_index_and_prefetch_json_legs() {
+        for (declared, expected_secs, label) in [
+            (Some(3600u32), 3600u64, "per-upstream hour"),
+            (None, 30u64, "deployment default"),
+        ] {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = proxy_pypi_repo("pypi-mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+
+            fetch_raw_with_cache(
+                ctx.upstream_resolver.as_ref(),
+                ctx.ephemeral_evictable.as_ref(),
+                ctx.upstream_proxy
+                    .for_format(&crate::UPSTREAM_PROXY_FORMAT)
+                    .as_ref(),
+                ctx.pull_dedup.as_ref(),
+                None,
+                cap(),
+                &repo,
+                "flask",
+            )
+            .await
+            .expect_err("an absent project is a miss");
+            let index_key = DedupKey::metadata("pypi", repo.id, "/simple/flask/");
+            let window = not_found_window_secs(&mocks, &index_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the simple-index leg's window must be ~{expected_secs}s, got {window}s"
+            );
+
+            prefetch_pypi_version(&ctx, &repo, "requests", "9.9.9", "on_dist_tag_move").await;
+            let json_key = DedupKey::metadata("pypi", repo.id, "/pypi/requests/9.9.9/json");
+            let window = not_found_window_secs(&mocks, &json_key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the prefetch JSON leg's window must be ~{expected_secs}s, got {window}s"
+            );
+        }
     }
 
     /// A malformed JSON upstream body fails closed: rejects with

@@ -611,20 +611,6 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "not-found-ttl",
-        fact: "That only Maven's pull-through legs honour a per-mapping not-found cache TTL.",
-        owner: "Each format's pull-through leg.",
-        disposition: Remedy(
-            "The not-found TTL becomes format-agnostic and the Maven-only \
-                             rejection is deleted.",
-        ),
-        sites: r#"
-        hort-config/src/desired.rs
-            NOT_FOUND_TTL: const:NOT_FOUND_TTL
-            push_upstream_mapping_format_compatibility_errors: const:NOT_FOUND_TTL
-        "#,
-    },
-    Decision {
         id: "identity",
         fact: "Which format names a repository or a curation rule may declare.",
         owner: "The handler registry: a name is valid exactly when a handler is registered under \

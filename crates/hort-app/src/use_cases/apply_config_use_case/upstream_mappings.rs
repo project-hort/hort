@@ -1375,18 +1375,17 @@ mod tests {
     /// row. This is the half that makes the field non-inert — the
     /// pull-through caller reads exactly this value off exactly this
     /// row and hands it to `PullDedup` (ADR 0015).
+    ///
+    /// Declared against an npm repository: the field is format-agnostic,
+    /// so the apply carries it whatever the repository's format.
     #[tokio::test]
     async fn apply_upstream_mapping_threads_not_found_cache_seconds_to_persisted_row() {
         let h = build_harness();
-        let mut mapping_env = upstream_mapping_env(
-            "maven-central",
-            "maven-central-proxy",
-            "",
-            "https://repo1.maven.org/maven2",
-        );
+        let mut mapping_env =
+            upstream_mapping_env("npmjs", "npm-proxy", "", "https://registry.npmjs.org");
         mapping_env.spec.not_found_cache_seconds = Some(3600);
         let desired = DesiredState {
-            repositories: vec![maven_repo_env("maven-central-proxy")],
+            repositories: vec![repo_env("npm-proxy", "proxy")],
             upstream_mappings: vec![mapping_env],
             ..Default::default()
         };
@@ -1410,12 +1409,12 @@ mod tests {
     async fn apply_upstream_mapping_defaults_not_found_cache_seconds_to_none() {
         let h = build_harness();
         let desired = DesiredState {
-            repositories: vec![maven_repo_env("maven-central-proxy")],
+            repositories: vec![repo_env("npm-proxy", "proxy")],
             upstream_mappings: vec![upstream_mapping_env(
-                "maven-central",
-                "maven-central-proxy",
+                "npmjs",
+                "npm-proxy",
                 "",
-                "https://repo1.maven.org/maven2",
+                "https://registry.npmjs.org",
             )],
             ..Default::default()
         };
@@ -1441,12 +1440,8 @@ mod tests {
     #[tokio::test]
     async fn changing_not_found_cache_seconds_rewrites_the_row_rather_than_no_op() {
         let h = build_harness();
-        let mut before = upstream_mapping_env(
-            "maven-central",
-            "maven-central-proxy",
-            "",
-            "https://repo1.maven.org/maven2",
-        );
+        let mut before =
+            upstream_mapping_env("npmjs", "npm-proxy", "", "https://registry.npmjs.org");
         before.spec.not_found_cache_seconds = Some(600);
         let mut after = before.clone();
         after.spec.not_found_cache_seconds = Some(3600);
@@ -1461,7 +1456,7 @@ mod tests {
 
         h.uc.apply(
             DesiredState {
-                repositories: vec![maven_repo_env("maven-central-proxy")],
+                repositories: vec![repo_env("npm-proxy", "proxy")],
                 upstream_mappings: vec![before],
                 ..Default::default()
             },
@@ -1476,7 +1471,7 @@ mod tests {
         let report =
             h.uc.apply(
                 DesiredState {
-                    repositories: vec![maven_repo_env("maven-central-proxy")],
+                    repositories: vec![repo_env("npm-proxy", "proxy")],
                     upstream_mappings: vec![after],
                     ..Default::default()
                 },

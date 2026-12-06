@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   yet: re-declare such a repository as `format: pypi` if it held PyPI packages
   (#469).
 
+- `notFoundCacheSeconds` now takes effect on every format, not only Maven: a
+  mapping declaring it on an npm, PyPI, cargo or OCI repository now applies (#469).
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed

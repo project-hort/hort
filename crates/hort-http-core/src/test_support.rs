@@ -876,6 +876,42 @@ pub async fn read_mirror(mocks: &MockPorts, key: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Seconds from now that the `NotFound` negative-cache record a pull-through
+/// leg left under `key` expires, **read back out of the evictable store**
+/// rather than inferred from the mapping the test seeded.
+///
+/// This is how a test shows a leg honours an upstream mapping's
+/// `notFoundCacheSeconds`: a leg that dropped the override still writes a
+/// record, and that record carries the deployment default instead. Panics
+/// when there is no record, or when it is anything other than a `NotFound`
+/// failure, so a test reading a window cannot be satisfied by the wrong
+/// outcome.
+pub async fn not_found_window_secs(mocks: &MockPorts, key: &hort_app::pull_dedup::DedupKey) -> u64 {
+    use hort_domain::ports::ephemeral_store::EphemeralStore;
+    let stored = mocks
+        .ephemeral_evictable
+        .get(key.serialised_for_test())
+        .await
+        .expect("the negative-cache read must succeed");
+    assert!(
+        stored.is_some(),
+        "a miss must leave a negative-cache record under {key:?}"
+    );
+    let bytes = stored.expect("presence asserted above");
+    let record: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("the stored record is JSON");
+    assert_eq!(record["kind"], "failed", "got {record}");
+    assert_eq!(record["upstream_kind"], "not_found", "got {record}");
+    let expires_at = record["expires_at"].as_u64();
+    assert!(expires_at.is_some(), "no numeric expires_at in {record}");
+    let expires_at = expires_at.expect("presence asserted above");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock is after the epoch")
+        .as_secs();
+    expires_at.saturating_sub(now)
+}
+
 impl MetadataMirrorStore for MockMetadataMirror {
     fn put(
         &self,

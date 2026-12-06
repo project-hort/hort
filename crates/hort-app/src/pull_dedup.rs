@@ -239,9 +239,9 @@ fn ttl_for(kind: UpstreamErrorKind, cfg: &PullDedupConfig) -> Duration {
 /// applied.
 ///
 /// `not_found_override` is `Some(_)` only for a caller that holds an
-/// upstream mapping declaring `not_found_cache_seconds`; `None`
-/// reproduces [`ttl_for`] exactly, which is what every non-overriding
-/// entry point passes.
+/// upstream mapping declaring `not_found_cache_seconds`; `None` — a
+/// mapping that declares nothing, or a caller with no mapping in hand —
+/// reproduces [`ttl_for`] exactly.
 ///
 /// # Why only `NotFound`
 ///
@@ -791,30 +791,26 @@ impl PullDedup {
     /// `UpstreamProxy::fetch_metadata(...) -> DomainResult<Vec<u8>>`
     /// call as `... .await.map(Bytes::from).map_err(AppError::from)`
     /// inside the closure.
-    pub async fn coalesce_metadata<F, Fut>(
-        &self,
-        key: DedupKey,
-        fetch_fn: F,
-    ) -> Result<Bytes, AppError>
-    where
-        F: FnOnce() -> Fut + Send,
-        Fut: std::future::Future<Output = Result<Bytes, AppError>> + Send,
-    {
-        self.coalesce_metadata_with_not_found_ttl(key, None, fetch_fn)
-            .await
-    }
-
-    /// [`Self::coalesce_metadata`] with a per-upstream not-found
-    /// negative-cache TTL.
     ///
-    /// `not_found_ttl` is the value the caller read off the upstream
-    /// mapping it already resolved (`not_found_cache_seconds`);
-    /// `None` — what [`Self::coalesce_metadata`] passes — means the
-    /// deployment-wide `ttl_not_found`. Nothing else about the
-    /// coalescing window changes: the override is not part of
-    /// [`DedupKey`], because the key is identity and two callers
-    /// declaring different TTLs for one artifact must still join one
-    /// window rather than open two.
+    /// # `not_found_ttl` is mandatory
+    ///
+    /// It is the per-upstream not-found negative-cache TTL the caller
+    /// read off the upstream mapping it already resolved
+    /// (`RepositoryUpstreamMapping::not_found_ttl`); `None` means the
+    /// deployment-wide `ttl_not_found`. Every entry point takes it, and
+    /// none has a shorter form that defaults it: a caller holding a
+    /// mapping that declares a TTL must not be able to drop it by
+    /// reaching for a convenience overload, because the operator then
+    /// gets the deployment default while their gitops tree declares
+    /// another window.
+    /// A caller with no mapping in hand writes `None` where a reviewer
+    /// can see it.
+    ///
+    /// Nothing else about the coalescing window changes: the override is
+    /// not part of [`DedupKey`], because the key is identity and two
+    /// callers declaring different TTLs for one artifact must still join
+    /// one window rather than open two. The leader's override is the one
+    /// the window records.
     ///
     /// The override reaches **both** expiry calculations for a miss —
     /// the cluster negative-cache entry and the in-process broadcast to
@@ -829,7 +825,7 @@ impl PullDedup {
             key_hash = tracing::field::Empty,
         ),
     )]
-    pub async fn coalesce_metadata_with_not_found_ttl<F, Fut>(
+    pub async fn coalesce_metadata<F, Fut>(
         &self,
         key: DedupKey,
         not_found_ttl: Option<Duration>,
@@ -865,24 +861,9 @@ impl PullDedup {
     ///
     /// Thin wrapper over [`Self::coalesce_to_hash`] — the only
     /// difference is the typical key shape (`DedupKey::blob_by_*`).
-    /// Blob callers are byte-for-byte unchanged.
+    /// `not_found_ttl` is mandatory for the reason
+    /// [`Self::coalesce_metadata`] gives.
     pub async fn coalesce_blob<F, Fut>(
-        &self,
-        key: DedupKey,
-        fetch_fn: F,
-    ) -> Result<ContentHash, AppError>
-    where
-        F: FnOnce() -> Fut + Send,
-        Fut: std::future::Future<Output = Result<ContentHash, AppError>> + Send,
-    {
-        self.coalesce_to_hash(key, fetch_fn).await
-    }
-
-    /// [`Self::coalesce_blob`] with a per-upstream not-found
-    /// negative-cache TTL. See
-    /// [`Self::coalesce_metadata_with_not_found_ttl`] for what
-    /// `not_found_ttl` means and what it leaves unchanged.
-    pub async fn coalesce_blob_with_not_found_ttl<F, Fut>(
         &self,
         key: DedupKey,
         not_found_ttl: Option<Duration>,
@@ -892,8 +873,7 @@ impl PullDedup {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = Result<ContentHash, AppError>> + Send,
     {
-        self.coalesce_to_hash_inner(key, not_found_ttl, fetch_fn)
-            .await
+        self.coalesce_to_hash(key, not_found_ttl, fetch_fn).await
     }
 
     /// Metadata- or blob-keyed, hash-broadcasting single-flight; use
@@ -910,28 +890,11 @@ impl PullDedup {
     /// metadata-keyed callers (e.g. the OCI manifest tag-pull leg)
     /// whose result is a hash in CAS rather than inline manifest
     /// bytes. No bytes transit the ephemeral store.
-    pub async fn coalesce_to_hash<F, Fut>(
-        &self,
-        key: DedupKey,
-        fetch_fn: F,
-    ) -> Result<ContentHash, AppError>
-    where
-        F: FnOnce() -> Fut + Send,
-        Fut: std::future::Future<Output = Result<ContentHash, AppError>> + Send,
-    {
-        self.coalesce_to_hash_inner(key, None, fetch_fn).await
-    }
-
-    /// The hash-broadcasting single-flight both
-    /// [`Self::coalesce_to_hash`] and
-    /// [`Self::coalesce_blob_with_not_found_ttl`] run, carrying the
-    /// per-upstream not-found override.
     ///
-    /// Private: the override belongs on the entry points a
-    /// pull-through caller holding a mapping actually uses, and the
-    /// OCI tag-pull leg — the only other `coalesce_to_hash` caller —
-    /// passes `None`. A fourth public method taking an override no
-    /// caller supplies would be surface with no consumer.
+    /// A miss here negative-caches exactly as it does on the other two
+    /// entry points, so `not_found_ttl` is mandatory for the reason
+    /// [`Self::coalesce_metadata`] gives: the OCI tag pull is a leg an
+    /// operator declaring a TTL on an OCI mapping expects honoured.
     #[instrument(
         skip(self, fetch_fn),
         fields(
@@ -942,7 +905,7 @@ impl PullDedup {
             key_hash = tracing::field::Empty,
         ),
     )]
-    async fn coalesce_to_hash_inner<F, Fut>(
+    pub async fn coalesce_to_hash<F, Fut>(
         &self,
         key: DedupKey,
         not_found_ttl: Option<Duration>,
@@ -964,7 +927,7 @@ impl PullDedup {
         }
     }
 
-    /// Inner dispatch shared by both public methods. The closure
+    /// Inner dispatch shared by every public entry point. The closure
     /// returns `BlobOrMetadataOk` for both flows — the public
     /// methods adapt their typed closure into this shape so the long
     /// election + heartbeat machinery exists exactly once.
@@ -2356,38 +2319,79 @@ mod tests {
         AppError::External("upstream:not_found: no such coordinate".into())
     }
 
+    /// The three public entry points, by name, so a test can drive each
+    /// one through its own signature.
+    #[derive(Debug, Clone, Copy)]
+    enum EntryPoint {
+        Metadata,
+        Blob,
+        ToHash,
+    }
+
+    /// Drive `entry` to a `NotFound` miss under `key` with
+    /// `override_ttl`. Each arm calls its entry point directly, so the
+    /// override is proven to reach the window through that entry point's
+    /// own signature rather than through a shared inner call a test
+    /// could not tell apart.
+    async fn miss_through(
+        dd: &PullDedup,
+        entry: EntryPoint,
+        key: DedupKey,
+        override_ttl: Option<Duration>,
+    ) {
+        let failed = match entry {
+            EntryPoint::Metadata => dd
+                .coalesce_metadata(key, override_ttl, || async { Err(not_found_err()) })
+                .await
+                .is_err(),
+            EntryPoint::Blob => dd
+                .coalesce_blob(key, override_ttl, || async { Err(not_found_err()) })
+                .await
+                .is_err(),
+            EntryPoint::ToHash => dd
+                .coalesce_to_hash(key, override_ttl, || async { Err(not_found_err()) })
+                .await
+                .is_err(),
+        };
+        assert!(failed, "{entry:?}: the leader's fetch failed");
+    }
+
     /// Cluster negative-cache entry (the healthy-Layer-B leader's
-    /// terminal record): a mapping declaring an hour really caches the
-    /// miss for an hour, and one declaring nothing really falls back to
-    /// the deployment default. Both numbers are read out of the store.
+    /// terminal record), through **every** public entry point: a
+    /// mapping declaring an hour really caches the miss for an hour, and
+    /// one declaring nothing really falls back to the deployment
+    /// default. Both numbers are read out of the store.
+    ///
+    /// `coalesce_to_hash` is in the set on purpose: it negative-caches
+    /// exactly as the other two do, and it is the OCI manifest tag pull,
+    /// so an entry point that dropped the override there would leave the
+    /// field accepted for an OCI mapping and inert on that leg.
     #[test]
     fn per_upstream_override_sets_the_cluster_negative_cache_window() {
         capture(|| async {
-            for (override_ttl, expected_secs, label) in [
-                (
-                    Some(Duration::from_secs(3600)),
-                    3600u64,
-                    "per-upstream hour",
-                ),
-                (None, 30u64, "deployment default"),
-            ] {
-                let inner = Arc::new(InMemoryEphemeralStore::new());
-                let store: Arc<dyn EphemeralStore> = inner.clone();
-                let dd = PullDedup::new(store, fast_cfg());
-                let key = DedupKey::blob_by_url("maven", uuid::Uuid::nil(), "u-ttl-cluster");
+            for entry in [EntryPoint::Metadata, EntryPoint::Blob, EntryPoint::ToHash] {
+                for (override_ttl, expected_secs, label) in [
+                    (
+                        Some(Duration::from_secs(3600)),
+                        3600u64,
+                        "per-upstream hour",
+                    ),
+                    (None, 30u64, "deployment default"),
+                ] {
+                    let inner = Arc::new(InMemoryEphemeralStore::new());
+                    let store: Arc<dyn EphemeralStore> = inner.clone();
+                    let dd = PullDedup::new(store, fast_cfg());
+                    let key = DedupKey::metadata("oci", uuid::Uuid::nil(), "u-ttl-cluster");
 
-                let res = dd
-                    .coalesce_blob_with_not_found_ttl(key.clone(), override_ttl, || async {
-                        Err(not_found_err())
-                    })
-                    .await;
-                assert!(res.is_err(), "the leader's fetch failed");
+                    miss_through(&dd, entry, key.clone(), override_ttl).await;
 
-                let window = stored_negative_cache_window(&inner, &key);
-                assert!(
-                    window.abs_diff(expected_secs) <= 2,
-                    "{label}: the stored record must expire ~{expected_secs}s out, got {window}s"
-                );
+                    let window = stored_negative_cache_window(&inner, &key);
+                    assert!(
+                        window.abs_diff(expected_secs) <= 2,
+                        "{entry:?}, {label}: the stored record must expire ~{expected_secs}s \
+                         out, got {window}s"
+                    );
+                }
             }
         });
     }
@@ -2408,7 +2412,7 @@ mod tests {
                 let key = DedupKey::blob_by_url("maven", uuid::Uuid::nil(), "u-ttl-other");
 
                 let _ = dd
-                    .coalesce_blob_with_not_found_ttl(
+                    .coalesce_blob(
                         key.clone(),
                         Some(Duration::from_secs(3600)),
                         || async move { Err(AppError::External(msg.into())) },
@@ -2458,7 +2462,7 @@ mod tests {
                 let key_leader = key.clone();
                 let leader = tokio::spawn(async move {
                     let _ = dd_leader
-                        .coalesce_blob_with_not_found_ttl(key_leader, override_ttl, || async move {
+                        .coalesce_blob(key_leader, override_ttl, || async move {
                             let _ = release_rx.await;
                             Err(not_found_err())
                         })
@@ -2501,46 +2505,6 @@ mod tests {
                     other => panic!("expected a Failed broadcast, got {other:?}"),
                 }
             }
-        });
-    }
-
-    /// The two entry points that take no override must behave exactly
-    /// as they did: `None` all the way down. Pins the delegation rather
-    /// than trusting it, because a wrapper passing a stray value would
-    /// change every non-Maven caller's negative-cache window.
-    #[test]
-    fn the_overrideless_entry_points_use_the_deployment_knob() {
-        capture(|| async {
-            let inner = Arc::new(InMemoryEphemeralStore::new());
-            let store: Arc<dyn EphemeralStore> = inner.clone();
-            let dd = PullDedup::new(store, fast_cfg());
-
-            let meta_key = DedupKey::metadata("npm", uuid::Uuid::nil(), "u-ttl-plain-meta");
-            let _ = dd
-                .coalesce_metadata(meta_key.clone(), || async { Err(not_found_err()) })
-                .await;
-            assert!(
-                stored_negative_cache_window(&inner, &meta_key).abs_diff(30) <= 2,
-                "coalesce_metadata must keep the deployment knob"
-            );
-
-            let blob_key = DedupKey::blob_by_url("npm", uuid::Uuid::nil(), "u-ttl-plain-blob");
-            let _ = dd
-                .coalesce_blob(blob_key.clone(), || async { Err(not_found_err()) })
-                .await;
-            assert!(
-                stored_negative_cache_window(&inner, &blob_key).abs_diff(30) <= 2,
-                "coalesce_blob must keep the deployment knob"
-            );
-
-            let hash_key = DedupKey::metadata("oci", uuid::Uuid::nil(), "u-ttl-plain-hash");
-            let _ = dd
-                .coalesce_to_hash(hash_key.clone(), || async { Err(not_found_err()) })
-                .await;
-            assert!(
-                stored_negative_cache_window(&inner, &hash_key).abs_diff(30) <= 2,
-                "coalesce_to_hash must keep the deployment knob"
-            );
         });
     }
 
@@ -2672,7 +2636,7 @@ mod tests {
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u1");
 
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"X")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"X")) })
                 .await
                 .unwrap();
             assert_eq!(res, Bytes::from_static(b"X"));
@@ -2709,7 +2673,7 @@ mod tests {
             let dd1 = dd.clone();
             let key1 = key.clone();
             let h1 = tokio::spawn(async move {
-                dd1.coalesce_metadata(key1, || async move {
+                dd1.coalesce_metadata(key1, None, || async move {
                     c1.fetch_add(1, Ordering::SeqCst);
                     // Hold the leader's fetch slightly so the second
                     // caller arrives during the in-flight window.
@@ -2725,7 +2689,7 @@ mod tests {
             let key2 = key.clone();
             let c2 = calls.clone();
             let r2 = dd2
-                .coalesce_metadata(key2, || async move {
+                .coalesce_metadata(key2, None, || async move {
                     c2.fetch_add(1, Ordering::SeqCst);
                     Ok(Bytes::from_static(b"should-not-run"))
                 })
@@ -2774,7 +2738,7 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let cc = calls.clone();
             let res = dd
-                .coalesce_metadata(key, move || {
+                .coalesce_metadata(key, None, move || {
                     let cc = cc.clone();
                     async move {
                         cc.fetch_add(1, Ordering::SeqCst);
@@ -2814,7 +2778,10 @@ mod tests {
             }
         };
 
-        let first = dd.coalesce_metadata(key.clone(), || run(1)).await.unwrap();
+        let first = dd
+            .coalesce_metadata(key.clone(), None, || run(1))
+            .await
+            .unwrap();
         assert_eq!(first, Bytes::from(vec![1u8]));
         assert!(
             store
@@ -2827,7 +2794,10 @@ mod tests {
 
         // Control: without a `forget` the next caller is served the
         // leader's answer and the closure does not run.
-        let cached = dd.coalesce_metadata(key.clone(), || run(2)).await.unwrap();
+        let cached = dd
+            .coalesce_metadata(key.clone(), None, || run(2))
+            .await
+            .unwrap();
         assert_eq!(cached, Bytes::from(vec![1u8]), "follower hit on the record");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "closure ran once so far");
 
@@ -2841,7 +2811,10 @@ mod tests {
             "forget must remove the Layer-B record"
         );
 
-        let refetched = dd.coalesce_metadata(key.clone(), || run(3)).await.unwrap();
+        let refetched = dd
+            .coalesce_metadata(key.clone(), None, || run(3))
+            .await
+            .unwrap();
         assert_eq!(refetched, Bytes::from(vec![3u8]), "re-ran the fetch");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -2879,7 +2852,7 @@ mod tests {
                 .unwrap();
 
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"fresh")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"fresh")) })
                 .await
                 .unwrap();
             assert_eq!(res, Bytes::from_static(b"fresh"));
@@ -2915,7 +2888,7 @@ mod tests {
                 .unwrap();
 
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"unused")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"unused")) })
                 .await;
             assert!(res.is_err());
         });
@@ -2958,7 +2931,7 @@ mod tests {
             // and the poll. Easier: pre-seed `InFlight` with a longer
             // TTL than the first read but shorter than the poll.
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"never")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"never")) })
                 .await;
             // Either the leader-elected path returned success, or
             // the follower poll observed the expiry and emitted
@@ -2987,7 +2960,7 @@ mod tests {
             let dd = PullDedup::new(store, PullDedupConfig::defaults());
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-noredis");
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"open")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"open")) })
                 .await
                 .unwrap();
             assert_eq!(res, Bytes::from_static(b"open"));
@@ -3005,7 +2978,7 @@ mod tests {
             let dd = PullDedup::new(store.clone(), PullDedupConfig::defaults());
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-fail");
             let r1 = dd
-                .coalesce_metadata(key.clone(), || async {
+                .coalesce_metadata(key.clone(), None, || async {
                     Err(AppError::External("upstream 404 not_found".into()))
                 })
                 .await;
@@ -3093,7 +3066,7 @@ mod tests {
             let hex = "1".repeat(64);
             let hash: ContentHash = hex.parse().unwrap();
             let res = dd
-                .coalesce_blob(key, || async { Ok(hash.clone()) })
+                .coalesce_blob(key, None, || async { Ok(hash.clone()) })
                 .await
                 .unwrap();
             assert_eq!(res, hash);
@@ -3113,7 +3086,7 @@ mod tests {
             let hex = "2".repeat(64);
             let hash: ContentHash = hex.parse().unwrap();
             let res = dd
-                .coalesce_to_hash(key.clone(), || async { Ok(hash.clone()) })
+                .coalesce_to_hash(key.clone(), None, || async { Ok(hash.clone()) })
                 .await
                 .unwrap();
             assert_eq!(res, hash);
@@ -3151,7 +3124,7 @@ mod tests {
             let key1 = key.clone();
             let hash1 = hash.clone();
             let h1 = tokio::spawn(async move {
-                dd1.coalesce_to_hash(key1, || async move {
+                dd1.coalesce_to_hash(key1, None, || async move {
                     c1.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     Ok(hash1)
@@ -3164,7 +3137,7 @@ mod tests {
             let key2 = key.clone();
             let c2 = calls.clone();
             let r2 = dd2
-                .coalesce_to_hash(key2, || async move {
+                .coalesce_to_hash(key2, None, || async move {
                     c2.fetch_add(1, Ordering::SeqCst);
                     let other_hex = "f".repeat(64);
                     Ok(other_hex.parse().unwrap())
@@ -3197,7 +3170,7 @@ mod tests {
             let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
             let dd = PullDedup::new(store, PullDedupConfig::defaults());
             let key = DedupKey::metadata("npm", uuid::Uuid::nil(), "u-hist");
-            dd.coalesce_metadata(key, || async { Ok(Bytes::from_static(b"x")) })
+            dd.coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"x")) })
                 .await
                 .unwrap();
         });
@@ -3239,7 +3212,7 @@ mod tests {
             let store: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
             let dd = PullDedup::new(store, PullDedupConfig::defaults());
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-no-adapter-emit");
-            dd.coalesce_metadata(key, || async { Ok(Bytes::from_static(b"x")) })
+            dd.coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"x")) })
                 .await
                 .unwrap();
         });
@@ -3409,7 +3382,7 @@ mod tests {
             let key_serialised = key.serialised_for_test().to_owned();
             let store_c = store.clone();
             let res = dd
-                .coalesce_metadata(key, move || {
+                .coalesce_metadata(key, None, move || {
                     let store_c = store_c.clone();
                     async move {
                         // Lock must exist at fetch entry — the
@@ -3442,7 +3415,9 @@ mod tests {
             let dd = PullDedup::new(store.clone(), PullDedupConfig::defaults());
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-cas-late");
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"leader-fetched")) })
+                .coalesce_metadata(key, None, || async {
+                    Ok(Bytes::from_static(b"leader-fetched"))
+                })
                 .await
                 .unwrap();
             assert_eq!(res, Bytes::from_static(b"leader-fetched"));
@@ -3460,7 +3435,7 @@ mod tests {
             let dd = PullDedup::new(store, PullDedupConfig::defaults());
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-no-rx");
             let res = dd
-                .coalesce_metadata(key, || async { Ok(Bytes::from_static(b"alone")) })
+                .coalesce_metadata(key, None, || async { Ok(Bytes::from_static(b"alone")) })
                 .await
                 .unwrap();
             assert_eq!(res, Bytes::from_static(b"alone"));
@@ -3494,7 +3469,7 @@ mod tests {
             let key1 = key.clone();
             let _leader = tokio::spawn(async move {
                 let _ = dd1
-                    .coalesce_metadata(key1, std::future::pending::<Result<Bytes, AppError>>)
+                    .coalesce_metadata(key1, None, std::future::pending::<Result<Bytes, AppError>>)
                     .await;
             });
             // Let the leader actually elect (Layer-A insert +
@@ -3507,7 +3482,7 @@ mod tests {
 
             let follower_res = tokio::time::timeout(
                 Duration::from_secs(2),
-                dd.coalesce_metadata(key.clone(), || async { Ok(Bytes::from_static(b"unused")) }),
+                dd.coalesce_metadata(key.clone(), None, std::future::pending),
             )
             .await
             .expect(
@@ -3552,7 +3527,7 @@ mod tests {
 
             let c1 = calls.clone();
             let res1 = dd
-                .coalesce_metadata(key.clone(), move || {
+                .coalesce_metadata(key.clone(), None, move || {
                     let c1 = c1.clone();
                     async move {
                         c1.fetch_add(1, Ordering::SeqCst);
@@ -3571,7 +3546,7 @@ mod tests {
 
             let c2 = calls.clone();
             let res2 = dd
-                .coalesce_metadata(key, move || {
+                .coalesce_metadata(key, None, move || {
                     let c2 = c2.clone();
                     async move {
                         c2.fetch_add(1, Ordering::SeqCst);
@@ -3608,7 +3583,7 @@ mod tests {
             let dd = PullDedup::new(store, cfg);
             let key = DedupKey::metadata("pypi", uuid::Uuid::nil(), "u-evict");
             let res = dd
-                .coalesce_metadata(key.clone(), || {
+                .coalesce_metadata(key.clone(), None, || {
                     std::future::pending::<Result<Bytes, AppError>>()
                 })
                 .await;
@@ -3674,7 +3649,7 @@ mod tests {
             let dd1 = dd.clone();
             let key1 = key.clone();
             let handle = tokio::spawn(async move {
-                dd1.coalesce_metadata(key1, std::future::pending::<Result<Bytes, AppError>>)
+                dd1.coalesce_metadata(key1, None, std::future::pending::<Result<Bytes, AppError>>)
                     .await
             });
             // Let the leader actually elect + spawn its heartbeat

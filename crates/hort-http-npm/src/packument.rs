@@ -474,7 +474,7 @@ pub async fn fetch_raw_with_cache(
     let projector = NpmPackumentProjector::new(per_version_object_max_bytes);
     let cap_flag = projector.cap_trip_flag();
     let coalesce_result = pull_dedup
-        .coalesce_metadata(dedup_key, move || async move {
+        .coalesce_metadata(dedup_key, mapping.not_found_ttl(), move || async move {
             let outcome = upstream_proxy
                 .fetch_metadata(mapping_for_closure, upstream_path_for_closure, vec![])
                 .await

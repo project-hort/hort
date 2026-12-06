@@ -232,9 +232,10 @@ pub(crate) async fn try_upstream_crate_pull(
         .clone();
     let ndjson_mapping = index_mapping.clone();
     let ndjson_path_for_closure = ndjson_path.clone();
+    let not_found_ttl = index_mapping.not_found_ttl();
     let ndjson_coalesce = ctx
         .pull_dedup
-        .coalesce_metadata(ndjson_dedup_key, move || async move {
+        .coalesce_metadata(ndjson_dedup_key, not_found_ttl, move || async move {
             let outcome = ndjson_proxy
                 .fetch_metadata(ndjson_mapping, ndjson_path_for_closure, Vec::new())
                 .await
@@ -373,9 +374,10 @@ pub(crate) async fn try_upstream_crate_pull(
     let blob_upstream_url = mapping.upstream_url.clone();
     let follower_upstream_url = blob_upstream_url.clone();
     let blob_upstream_checksum = upstream_checksum;
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_blob_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             let fetch = blob_proxy
                 .fetch_artifact(blob_mapping, blob_download_url)
                 .await
@@ -613,9 +615,10 @@ async fn resolve_registry_config(
         .clone();
     let config_mapping = mapping.clone();
     let config_path_for_closure = config_path.clone();
+    let not_found_ttl = mapping.not_found_ttl();
     let body = ctx
         .pull_dedup
-        .coalesce_metadata(config_dedup_key, move || async move {
+        .coalesce_metadata(config_dedup_key, not_found_ttl, move || async move {
             let outcome = config_proxy
                 .fetch_metadata(config_mapping, config_path_for_closure, Vec::new())
                 .await
@@ -779,7 +782,7 @@ mod tests {
     use hort_domain::ports::repository_upstream_mapping_repository::{
         RepositoryUpstreamMapping, UpstreamAuth,
     };
-    use hort_http_core::test_support::{build_mock_ctx, MockPorts};
+    use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs, MockPorts};
 
     use super::*;
 
@@ -822,6 +825,15 @@ mod tests {
     /// Seed an upstream mapping with the given `path_prefix` (use `""`
     /// for the single-upstream catch-all).
     fn seed_mapping(mocks: &MockPorts, repo_id: Uuid, path_prefix: &str) -> Uuid {
+        seed_mapping_with_not_found_ttl(mocks, repo_id, path_prefix, None)
+    }
+
+    fn seed_mapping_with_not_found_ttl(
+        mocks: &MockPorts,
+        repo_id: Uuid,
+        path_prefix: &str,
+        not_found_cache_seconds: Option<u32>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let now = Utc::now();
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
@@ -841,7 +853,7 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
         });
@@ -850,6 +862,60 @@ mod tests {
 
     fn handle() -> metrics_exporter_prometheus::PrometheusHandle {
         PrometheusBuilder::new().build_recorder().handle()
+    }
+
+    // ---- The per-upstream not-found TTL reaches all three crate-pull legs --
+
+    /// A cargo mapping's `notFoundCacheSeconds` reaches every leg of the
+    /// crate pull: `config.json`, the NDJSON index entry, and the
+    /// `.crate` download. Each stage gets a fresh context, because the
+    /// leg before it must succeed for it to be reached and a miss on the
+    /// earlier leg is itself negative-cached. The window is read back out
+    /// of the store, so a leg that dropped the override reports the 30 s
+    /// deployment default here instead.
+    #[tokio::test]
+    async fn per_upstream_not_found_ttl_reaches_the_config_index_and_crate_legs() {
+        let cksum = sha256_hex(b"bytes the upstream no longer serves");
+        for (declared, expected_secs, label) in [
+            (Some(3600u32), 3600u64, "per-upstream hour"),
+            (None, 30u64, "deployment default"),
+        ] {
+            // Each stage seeds every leg before the one that misses.
+            for (stage, seeded_legs) in [("config.json", 0usize), ("index", 1), ("crate", 2)] {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let repo = cargo_repo("crates-mirror");
+                mocks.repositories.insert(repo.clone());
+                seed_mapping_with_not_found_ttl(&mocks, repo.id, "", declared);
+                if seeded_legs >= 1 {
+                    mocks.upstream_proxy.insert_metadata(
+                        "",
+                        "/config.json",
+                        CRATES_IO_CONFIG.to_vec(),
+                    );
+                }
+                if seeded_legs >= 2 {
+                    mocks.upstream_proxy.insert_metadata(
+                        "",
+                        "/se/rd/serde",
+                        ndjson_entry("serde", "1.0.0", &cksum),
+                    );
+                }
+
+                try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.0")
+                    .await
+                    .expect_err("the stage's leg is absent upstream");
+                let key = match seeded_legs {
+                    0 => DedupKey::metadata("cargo", repo.id, "/config.json"),
+                    1 => DedupKey::metadata("cargo", repo.id, "/se/rd/serde"),
+                    _ => DedupKey::blob_by_hash("sha256", &cksum),
+                };
+                let window = not_found_window_secs(&mocks, &key).await;
+                assert!(
+                    window.abs_diff(expected_secs) <= 5,
+                    "{label}: the {stage} leg's window must be ~{expected_secs}s, got {window}s"
+                );
+            }
+        }
     }
 
     // ---- Branch 1: no mapping -----------------------------------------------

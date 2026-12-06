@@ -2684,29 +2684,8 @@ mod proxy_pull_through {
                 repo.id,
                 &format!("{REL}.sha512"),
             );
-            let bytes = ctx
-                .ephemeral_evictable
-                .get(dedup_key.serialised_for_test())
-                .await
-                .expect("the negative-cache read must succeed")
-                .unwrap_or_else(|| {
-                    panic!("{label}: the sidecar miss must leave a negative-cache record")
-                });
-            let record: serde_json::Value =
-                serde_json::from_slice(&bytes).expect("the stored record is JSON");
-            assert_eq!(record["kind"], "failed", "{label}: got {record}");
-            assert_eq!(
-                record["upstream_kind"], "not_found",
-                "{label}: got {record}"
-            );
-            let expires_at = record["expires_at"]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{label}: no expires_at in {record}"));
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock is after the epoch")
-                .as_secs();
-            let window = expires_at.saturating_sub(now);
+            let window =
+                hort_http_core::test_support::not_found_window_secs(&mocks, &dedup_key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,
                 "{label}: the served window must be ~{expected_secs}s, got {window}s"

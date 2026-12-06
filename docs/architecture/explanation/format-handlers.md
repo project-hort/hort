@@ -225,7 +225,11 @@ failure for a separate per-failure TTL: `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`
 `HORT_PULL_DEDUP_TTL_TIMEOUT_SECS` (10s),
 `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (60s). A single 429 burst
 against the upstream registry produces one upstream request and N
-short-cached `502 Bad Gateway` responses, not N retries.
+short-cached `502 Bad Gateway` responses, not N retries. The `404`
+window alone can also be set per upstream: every format's pull-through
+legs hand the resolved mapping's `spec.notFoundCacheSeconds` to
+`PullDedup` as a mandatory parameter, so a mapping declaring it overrides
+the deployment default whatever its format.
 
 Single-replica deployments get coalescing for free: the in-memory
 `EphemeralStore` adapter is functionally identical to Redis at this

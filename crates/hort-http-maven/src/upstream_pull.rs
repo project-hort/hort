@@ -286,9 +286,9 @@ pub(crate) async fn try_upstream_maven_pull(
     let blob_upstream_checksum = upstream_checksum;
     let coalesce_blob_result = ctx
         .pull_dedup
-        .coalesce_blob_with_not_found_ttl(
+        .coalesce_blob(
             blob_dedup_key,
-            not_found_ttl(&mapping),
+            mapping.not_found_ttl(),
             move || async move {
                 let fetch = blob_proxy
                     .fetch_artifact(blob_mapping, blob_path)
@@ -627,41 +627,37 @@ async fn fetch_sidecar_body(
         .clone();
     // Read the override off the resolved mapping BEFORE the clone the
     // closure consumes.
-    let sidecar_not_found_ttl = not_found_ttl(mapping);
+    let sidecar_not_found_ttl = mapping.not_found_ttl();
     let mapping = mapping.clone();
     let path = sidecar_path.to_string();
     let bytes = ctx
         .pull_dedup
-        .coalesce_metadata_with_not_found_ttl(
-            dedup_key,
-            sidecar_not_found_ttl,
-            move || async move {
-                let outcome = proxy
-                    .fetch_metadata(mapping, path, Vec::new())
-                    .await
-                    .map_err(AppError::from)?;
-                let handle = outcome.cache_handle.as_ref().ok_or_else(|| {
-                    AppError::from(DomainError::Invariant(
-                        "maven sidecar fetch_metadata returned no cache_handle".to_string(),
-                    ))
-                })?;
-                // A sidecar is a bare digest line — no per-format projection.
-                let body = hort_app::project::project_cached(
-                    handle,
-                    hort_domain::ports::upstream_proxy::IdentityProjector,
-                )
+        .coalesce_metadata(dedup_key, sidecar_not_found_ttl, move || async move {
+            let outcome = proxy
+                .fetch_metadata(mapping, path, Vec::new())
                 .await
                 .map_err(AppError::from)?;
-                if let Err(e) = tokio::fs::remove_file(&handle.path).await {
-                    tracing::debug!(
-                        path = %handle.path.display(),
-                        error = %e,
-                        "maven sidecar tempfile cleanup failed (non-fatal)"
-                    );
-                }
-                Ok(Bytes::from(body))
-            },
-        )
+            let handle = outcome.cache_handle.as_ref().ok_or_else(|| {
+                AppError::from(DomainError::Invariant(
+                    "maven sidecar fetch_metadata returned no cache_handle".to_string(),
+                ))
+            })?;
+            // A sidecar is a bare digest line — no per-format projection.
+            let body = hort_app::project::project_cached(
+                handle,
+                hort_domain::ports::upstream_proxy::IdentityProjector,
+            )
+            .await
+            .map_err(AppError::from)?;
+            if let Err(e) = tokio::fs::remove_file(&handle.path).await {
+                tracing::debug!(
+                    path = %handle.path.display(),
+                    error = %e,
+                    "maven sidecar tempfile cleanup failed (non-fatal)"
+                );
+            }
+            Ok(Bytes::from(body))
+        })
         .await
         .map_err(|e| SidecarFetchError::Unavailable(e.to_string()))?;
 
@@ -669,29 +665,6 @@ async fn fetch_sidecar_body(
     // a non-UTF-8 sidecar parses to no valid hex token and fails downstream
     // as a ParseError, never a silent skip.
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// The negative-cache TTL this upstream declares for a `404`, as the
-/// `Option<Duration>` override `PullDedup`'s coalesce entry points
-/// take. `None` — the mapping omitting `not_found_cache_seconds` — is
-/// the deployment-wide `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`.
-///
-/// Read here rather than inside `PullDedup` because the Maven pull has
-/// already resolved the mapping before it fetches anything, so the
-/// caller holds the value: giving `PullDedup` a port to look mappings
-/// up itself would add a dependency plus an invalidation problem on
-/// gitops apply for a value that is already in hand.
-///
-/// Both of the Maven pull's coalesce legs pass it — the sidecar
-/// metadata fetch and the artifact body — because a coordinate this
-/// upstream does not carry 404s on both, and a sidecar miss is the
-/// usual shape of that (`classify_sidecar_exhaustion`).
-fn not_found_ttl(
-    mapping: &hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
-) -> Option<std::time::Duration> {
-    mapping
-        .not_found_cache_seconds
-        .map(|secs| std::time::Duration::from_secs(u64::from(secs)))
 }
 
 /// Choose the coalescing key for the artifact-body leg, from the algorithm
@@ -836,7 +809,7 @@ mod tests {
     use hort_domain::ports::repository_upstream_mapping_repository::{
         RepositoryUpstreamMapping, UpstreamAuth,
     };
-    use hort_http_core::test_support::{build_mock_ctx, MockPorts};
+    use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs, MockPorts};
 
     use super::*;
 
@@ -1789,28 +1762,6 @@ mod tests {
     // than inferred from the mapping, so a leg that dropped the
     // override reports the 30 s deployment default here.
 
-    /// Seconds from now that the negative-cache record at `key` expires.
-    async fn negative_cache_window(ctx: &Arc<AppContext>, key: &DedupKey) -> u64 {
-        let bytes = ctx
-            .ephemeral_evictable
-            .get(key.serialised_for_test())
-            .await
-            .expect("the negative-cache read must succeed")
-            .expect("a miss must leave a negative-cache record");
-        let record: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("the stored record is JSON");
-        assert_eq!(record["kind"], "failed", "got {record}");
-        assert_eq!(record["upstream_kind"], "not_found", "got {record}");
-        let expires_at = record["expires_at"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("no expires_at in {record}"));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock is after the epoch")
-            .as_secs();
-        expires_at.saturating_sub(now)
-    }
-
     /// The artifact-body leg: the sidecar resolves, the body 404s, and
     /// the blob window must carry the declared hour. Contrasted against
     /// the same pull on a mapping that declares nothing, which must
@@ -1847,7 +1798,7 @@ mod tests {
             let checksum =
                 UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, declared_hex).unwrap();
             let key = blob_dedup_key(HashAlgorithm::Sha256, &checksum, repo.id, ARTIFACT_PATH);
-            let window = negative_cache_window(&ctx, &key).await;
+            let window = not_found_window_secs(&mocks, &key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,
                 "{label}: the artifact leg's window must be ~{expected_secs}s, got {window}s"
@@ -1878,7 +1829,7 @@ mod tests {
             );
 
             let key = DedupKey::metadata("maven", repo.id, &format!("{ARTIFACT_PATH}.sha512"));
-            let window = negative_cache_window(&ctx, &key).await;
+            let window = not_found_window_secs(&mocks, &key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,
                 "{label}: the sidecar leg's window must be ~{expected_secs}s, got {window}s"
