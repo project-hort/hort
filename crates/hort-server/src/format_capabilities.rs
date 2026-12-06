@@ -15,8 +15,15 @@
 //! of the same linter needs: the formats whose artifacts are composed
 //! before they are assessed, so a scan waiver over one of them removes
 //! the assessment of the artifact itself.
+//!
+//! [`scan_coverage`] is the scanner capability map row 7c reads: each
+//! compiled-in scanner backend's own claim ([`scan_backend_claims`])
+//! joined with the shapes each registered format can store.
 
 use std::collections::HashSet;
+
+use hort_app::scanning::ScanCoverage;
+use hort_domain::ports::scanner::ScanBackendClaim;
 
 /// The registry key of every compiled-in `FormatHandler` whose
 /// `version_discovery()` declares the group — today `npm`, `cargo`,
@@ -58,6 +65,35 @@ pub fn composite_capable_formats() -> HashSet<String> {
         .filter(|(_, h)| h.composite_format().is_some())
         .map(|(key, _)| key)
         .collect()
+}
+
+/// Every scanner backend compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes, so
+/// the server states a backend's reach without linking the adapter.
+///
+/// In `hort_app::scanning::KNOWN_SCAN_BACKENDS` order; a test pins the
+/// names equal, so a backend wired in one place and not the other fails
+/// the build rather than reading as covering nothing.
+pub fn scan_backend_claims() -> [ScanBackendClaim; 2] {
+    [
+        hort_scanner_claim_trivy::CLAIM,
+        hort_scanner_claim_osv::CLAIM,
+    ]
+}
+
+/// The scanner capability map row 7c reads: [`scan_backend_claims`]
+/// joined with the formats [`hort_formats::compiled_in_format_handlers`]
+/// registers, every alias under the handler it resolves.
+///
+/// A pure function of values compiled into the binary — `const` claims
+/// and the handler registry — with no port through which the live
+/// `scanner_registry` could be read. That is what keeps the gitops boot's
+/// apply independent of whether any worker has registered yet (H20).
+pub fn scan_coverage() -> ScanCoverage {
+    ScanCoverage::join(
+        &scan_backend_claims(),
+        &hort_formats::compiled_in_format_handlers(),
+    )
 }
 
 #[cfg(test)]
@@ -135,6 +171,34 @@ mod tests {
     #[test]
     fn set_has_exactly_the_four_protocols_and_their_four_aliases() {
         assert_eq!(version_discovery_capable_formats().len(), 8);
+    }
+
+    /// The claims are the build's backends, by name and in order — the set
+    /// `scanBackends` entries are validated against.
+    #[test]
+    fn the_claims_are_the_known_scan_backends() {
+        let names: Vec<&str> = scan_backend_claims().iter().map(|c| c.name).collect();
+        assert_eq!(names, hort_app::scanning::KNOWN_SCAN_BACKENDS);
+        assert!(scan_coverage().backends().eq(names));
+    }
+
+    /// The map the apply path reads, over the real claims and handlers:
+    /// Trivy covers every registered format, OSV every one whose handler
+    /// exposes an SBOM — every one but `oci` — and each alias is covered
+    /// where its protocol is. A format no handler serves is covered by
+    /// nobody.
+    #[test]
+    fn the_map_covers_every_registered_format_and_every_alias_where_its_protocol_is() {
+        let map = scan_coverage();
+        assert_eq!(map.covering("oci"), ["trivy"]);
+        for format in [
+            "maven", "gradle", "npm", "yarn", "pnpm", "pypi", "poetry", "cargo",
+        ] {
+            assert_eq!(map.covering(format), ["trivy", "osv"], "{format}");
+        }
+        for format in ["conda", "generic", "bower"] {
+            assert!(!map.any_covers(format), "{format}");
+        }
     }
 
     #[test]

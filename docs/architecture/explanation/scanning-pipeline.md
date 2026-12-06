@@ -851,12 +851,22 @@ produces a verdict for (`ScannerPort::produces_verdict_for`, declared in
 the leaf crate its adapter consumes — `hort-scanner-claim-trivy`,
 `hort-scanner-claim-osv`), and a format is covered when a row its handler
 stores is one of them — for `osv`, whose only input is the supplied SBOM,
-when the handler also exposes one. `hort_app::scanning` records that per
-format for the apply path, which constructs no adapters, and for the scan
-run's pairing; and the `hort-worker` parity guard asserts the record is
-that join.
+when the handler also exposes one. Nothing records that per format: each
+composition root joins the backends' claims with the row shapes each
+registered format can store — derived from the format's own capabilities
+with no row in hand (`RowShape::range_of`) — into one map
+(`hort_app::scanning::ScanCoverage`), and hands it to the apply path,
+which constructs no adapters, and to the scan run's pairing. The join
+reads only values compiled into the binary, never the live
+`scanner_registry`, so the gitops boot can answer it before any worker
+has registered.
 
-| backend | `oci` | `maven` | `pypi` | `npm` | `cargo` | any other format |
+A format here is the repository's declared `format:` — the key its
+handler is registered under — so an alias is covered exactly where the
+protocol whose handler it resolves is: a `gradle` repository stores the
+rows a `maven` repository stores, and both backends read them.
+
+| backend | `oci` | `maven`, `gradle` | `pypi`, `poetry` | `npm`, `yarn`, `pnpm` | `cargo` | any other format |
 |---|---|---|---|---|---|---|
 | `trivy` | **yes** | **yes** | **yes** | **yes** | **yes** | no |
 | `osv` | no | **yes** | **yes** | **yes** | **yes** | no |
@@ -878,6 +888,7 @@ What each "yes" actually covers, and what proves it:
 | `trivy` × `cargo` | **a shipped `Cargo.lock` only** — i.e. published *binary* crates. A library crate (`Cargo.toml` alone, the common case on crates.io) still yields nothing attributable under Trivy; `osv` × `cargo` is the cell that covers it | `a_binary_crate_with_a_lockfile_yields_a_dependency_advisory` (`smallvec 1.6.0`); `a_cargo_crate_is_analysed_with_nothing_to_attribute` pins the ceiling |
 | `osv` × `npm` / `pypi` / `cargo` / `maven` | the payload SBOM the format handler extracts, subject **and** components ([ADR 0056](../../adr/0056-payload-sbom-extraction.md)) — which is what covers a library crate's declared dependency set where Trivy cannot | `a_known_vulnerable_{npm,pypi,cargo,maven}_sbom_yields_a_finding`; the compose e2e `maven-osv-e2e` scenario; the dogfood `hort-crates` / `npm-proxy` policies in production |
 | `osv` × `oci` | — **no cell.** OCI exposes no SBOM source, so this backend has nothing to read. The parity guard asserts the OCI handler is not SBOM-capable, so the "no" cannot rot into a "yes" by accident | `oci_is_covered_by_trivy_alone_and_the_handler_confirms_it_has_no_sbom` |
+| either backend × `gradle` / `poetry` / `yarn` / `pnpm` | exactly what the protocol's cell covers: the alias resolves the protocol's handler, so its rows have the same shapes, the same layouts and the same SBOM | the protocol's evidence above; `every_alias_is_covered_where_its_protocol_is_and_was_covered_by_nobody` pins the alias to its protocol, and `an_alias_formats_artifact_is_scanned_by_the_backends_that_cover_its_protocol` the run |
 
 Both new Trivy cells (`npm`, `cargo`) were proven against **Trivy
 0.70.0**, the version `docker/Dockerfile.worker` pins, and neither rests
@@ -892,7 +903,7 @@ column above), but a third "partial" state would attach a caveat to
 nearly every non-OCI cell, which is noise rather than signal. The nuance
 belongs here, in prose, not in the type.
 
-**Two consumers, one record.**
+**Two consumers, one map.**
 
 - **At apply time**, the `StaticConfigValidator`'s row 7c rejects a
   `ScanPolicy.scanBackends` entry paired with a repository format it
@@ -914,7 +925,11 @@ belongs here, in prose, not in the type.
   never invoked; the abstention it records instead is
   `no_analyzer_matched` when another backend covers the format (the
   pairing is wrong, so the surface stays unassessed and the artifact
-  holds — see [*"Nothing analysable" is not "clean"*](#nothing-analysable-is-not-clean)),
+  holds — see [*"Nothing analysable" is not "clean"*](#nothing-analysable-is-not-clean)
+  — unless the row is a composition **constituent**, whose obligation
+  is its composition's: `osv` × an OCI layer blob is inert and does
+  **not** hold the blob, while `osv` × the image manifest the layers
+  compose into does hold),
   ticking `hort_scan_record_outcome_failures_total{result="inert_pairing"}`,
   and `not_applicable` when nobody covers it (there is no surface to
   assess, so a hold would have nothing to wait on).

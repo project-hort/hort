@@ -10,7 +10,7 @@ use hort_domain::ports::format_handler::{
     CompositeFormat, FormatHandler, GroupMembership, PayloadMaterialisation,
 };
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, EvidenceClass, EvidenceClasses, PayloadLayout, PayloadShape,
+    ArtifactCoords, ArtifactKind, EvidenceClass, EvidenceClasses, LayoutRule, ShapeRule,
 };
 
 /// Upper bound on the manifest bytes [`OciFormatHandler::extract_oci_manifest_blob_refs`]
@@ -265,10 +265,10 @@ impl PayloadMaterialisation for OciFormatHandler {
     /// default is a row no scanner reads, and the abstention that follows
     /// does not hold it — so a new shape has to say here, where its format
     /// decides, whether it has one.
-    fn layout(&self, kind: ArtifactKind, _artifact: &Artifact) -> Option<PayloadLayout> {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
         match kind {
-            ArtifactKind::OciBlob => Some(PayloadLayout::new(
-                PayloadShape::Opaque,
+            ArtifactKind::OciBlob => Some(LayoutRule::new(
+                ShapeRule::Opaque,
                 EvidenceClasses::only(EvidenceClass::Installed),
             )),
             ArtifactKind::OciManifest
@@ -286,7 +286,8 @@ impl PayloadMaterialisation for OciFormatHandler {
 #[cfg(test)]
 mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
-    use hort_domain::types::CompositionRole;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{CompositionRole, PayloadLayout, PayloadShape};
 
     use super::*;
 
@@ -573,7 +574,7 @@ mod tests {
         let h = handler();
         let row = artifact_at("blobs/sha256:abc");
         assert_eq!(
-            h.layout(ArtifactKind::OciBlob, &row),
+            payload_layout_of(&h, ArtifactKind::OciBlob, &row),
             Some(PayloadLayout::new(
                 PayloadShape::Opaque,
                 EvidenceClasses::only(EvidenceClass::Installed)
@@ -590,7 +591,7 @@ mod tests {
             ArtifactKind::PySdist,
             ArtifactKind::Other,
         ] {
-            assert_eq!(h.layout(kind, &row), None, "{kind}");
+            assert_eq!(payload_layout_of(&h, kind, &row), None, "{kind}");
         }
     }
 

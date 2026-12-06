@@ -744,6 +744,36 @@ pub enum EvidenceBasis {
     SuppliedSbom,
 }
 
+/// A scanner backend's statement of its own reach, made without its
+/// adapter: the backend's name, what it reads, and which rows it produces a
+/// verdict for — the three answers its [`ScannerPort`] gives, as values.
+///
+/// It exists because "which backends cover this repository format?" is
+/// asked where no adapter is constructed — the apply path runs in the
+/// server, which links no scanner adapter — and where one is constructed
+/// only if an operator enabled it, while coverage is a property of the
+/// build. So each backend states its claim in a leaf crate that depends on
+/// this one alone, and its adapter **returns that same claim** from
+/// [`ScannerPort::name`], [`ScannerPort::evidence_basis`] and
+/// [`ScannerPort::produces_verdict_for`]: one statement with two readers,
+/// which therefore cannot disagree about what the backend reads.
+///
+/// Compile-time values only — a name, a basis and a function — so a
+/// consumer reading one opens no connection and waits on no process: what
+/// a backend *can* read is knowable before any worker is running.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanBackendClaim {
+    /// The backend's name — a `ScanPolicy.scanBackends` entry, and its
+    /// adapter's [`ScannerPort::name`].
+    pub name: &'static str,
+    /// What the backend reads — its adapter's
+    /// [`ScannerPort::evidence_basis`].
+    pub evidence_basis: EvidenceBasis,
+    /// Which rows the backend produces a verdict for — its adapter's
+    /// [`ScannerPort::produces_verdict_for`].
+    pub produces_verdict_for: fn(&RowShape) -> bool,
+}
+
 // ---------------------------------------------------------------------------
 // ScannerPort
 // ---------------------------------------------------------------------------
@@ -794,9 +824,10 @@ pub trait ScannerPort: Send + Sync {
     /// composition, by role, before spending an invocation there. Which
     /// backends cover a repository *format* — read by the apply path and
     /// by the scan run's pairing, neither of which holds an adapter — is
-    /// built from it: a format is covered when a row its handler stores is
-    /// one the backend claims and, for a supplied-BOM backend, the handler
-    /// exposes a BOM. The scan run's per-row gate does **not** ask it: a
+    /// built from the same claim, stated as the backend's
+    /// [`ScanBackendClaim`]: a format is covered when a row its handler
+    /// stores is one the backend claims and, for a supplied-BOM backend,
+    /// the handler exposes a BOM. The scan run's per-row gate does **not** ask it: a
     /// row of a covered format is the backend's to answer in
     /// [`scan`](Self::scan). The split is not a convenience. A
     /// supplied-BOM backend's capability is "this format's handler exposes

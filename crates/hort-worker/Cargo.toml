@@ -37,6 +37,11 @@ hort-adapters-ephemeral-memory = { workspace = true }
 hort-adapters-ephemeral-redis  = { workspace = true }
 hort-adapters-scanner-trivy    = { workspace = true }
 hort-adapters-scanner-osv      = { workspace = true }
+# Every compiled-in backend's claim, as the adapter returns it, so the scan
+# run's capability map is joined over the build's backends rather than over
+# the subset this worker's operator enabled.
+hort-scanner-claim-trivy       = { workspace = true }
+hort-scanner-claim-osv         = { workspace = true }
 hort-adapters-advisory-osv     = { workspace = true }
 # The cosign/Sigstore ProvenancePort adapter is wired into hort-worker
 # ONLY (NOT hort-server). hort-server activates the `{"oci"}`
@@ -130,8 +135,5 @@ temp-env     = "0.3"
 # exporter on the receive side.
 metrics-util = { workspace = true, features = ["debugging"] }
 # The scanner capability guards resolve each table row through the real
-# handlers (`artifact_row_at` builds the stored row a path names), and read
-# each backend's claim from the leaf crate its adapter consumes — the
-# declaration a consumer without the adapter reads.
+# handlers (`artifact_row_at` builds the stored row a path names).
 hort-formats             = { path = "../hort-formats", features = ["test-support"] }
-hort-scanner-claim-trivy = { path = "../hort-scanner-claim-trivy" }

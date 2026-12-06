@@ -4,6 +4,7 @@ use crate::entities::artifact::Artifact;
 use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
 use crate::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
+use crate::types::payload_layout::LayoutRule;
 use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, PayloadLayout, Sbom};
 
 /// How a format handler wants ingest to persist its payload metadata.
@@ -1041,14 +1042,24 @@ pub trait CompositeFormat: Send + Sync {
 /// beside the bounded one; one that named a destination would hand a
 /// traversal surface to repository data.
 ///
-/// # Keyed by the row's shape
+/// # Keyed by the row's shape, and stated with no row in hand
 ///
-/// The input is the [`ArtifactKind`] this format's own
-/// [`FormatHandler::scan_kind`] gave the row, plus the row for the values a
-/// layout carries (a file name, a package directory). The shape is the
-/// one key the format's capabilities answer by — the composition role
+/// The input is an [`ArtifactKind`] — for a row being scanned, the one this
+/// format's own [`FormatHandler::scan_kind`] gave it. The shape is the one
+/// key the format's capabilities answer by — the composition role
 /// ([`CompositeFormat`]) is read off the same value — so a row's layout and
 /// its role cannot be answered for two different shapes.
+///
+/// The answer is a [`LayoutRule`], not a layout: everything about how rows
+/// of that shape are laid out, with each name it carries (a file name, a
+/// package directory) still to be read off a row. That is what lets one
+/// declaration answer two readers. The scan run resolves the rule for the
+/// row it is scanning ([`payload_layout_of`]); the questions asked **per
+/// format**, with no row at all — which shapes this format's rows can have
+/// ([`RowShape::range_of`](crate::types::RowShape::range_of)), and so which
+/// scanner backends can read any of them — read the rule's name-free key.
+/// Both read this one method, so what a scanner is claimed to cover and
+/// what it is handed are the same statement.
 ///
 /// # What a declaration claims
 ///
@@ -1063,35 +1074,44 @@ pub trait CompositeFormat: Send + Sync {
 /// takes each layout from the registered handler rather than writing it
 /// down a second time — and a contributed format adds its case there.
 pub trait PayloadMaterialisation: Send + Sync {
-    /// How a row of shape `kind` is materialised, with `artifact` supplying
-    /// the values the layout names; `None` when that shape carries nothing
-    /// a scanner reads (a descriptor document, a sidecar, a row the format
-    /// does not classify).
+    /// How every row of shape `kind` is materialised, with the names the
+    /// layout carries still to be read off the row; `None` when that shape
+    /// carries nothing a scanner reads (a descriptor document, a sidecar, a
+    /// row the format does not classify).
     ///
-    /// `kind` is the answer this format's own
-    /// [`FormatHandler::scan_kind`] gave `artifact`. A shape this format
-    /// never gives a row has no layout here.
-    fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout>;
+    /// A shape this format never gives a row has no layout here: answering
+    /// one would put a scanner's coverage of this format on rows it never
+    /// stores.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule>;
+}
+
+/// The layout rule `handler` states for rows of shape `kind` — the single
+/// place a layout is read off a format, with or without a row in hand.
+///
+/// `None` both when the format declares no [`PayloadMaterialisation`] and
+/// when it declares one that gives this shape no layout: either way nothing
+/// about such a row is a scanner's to read.
+#[must_use]
+pub fn layout_rule_of(handler: &dyn FormatHandler, kind: ArtifactKind) -> Option<LayoutRule> {
+    handler
+        .payload_materialisation()
+        .and_then(|materialisation| materialisation.layout(kind))
 }
 
 /// The layout `artifact`'s bytes are materialised as, per `handler` — the
 /// single place a row's layout is resolved.
 ///
 /// `kind` is what `handler`'s own [`FormatHandler::scan_kind`] said about
-/// the row. `None` both when the format declares no
-/// [`PayloadMaterialisation`] and when it declares one that gives this
-/// shape no layout: either way nothing about these bytes is a scanner's
-/// to read, and a consumer handed `None` reports that rather than an empty
-/// finding list.
+/// the row. `None` exactly when [`layout_rule_of`] is: nothing about these
+/// bytes is a scanner's to read, and a consumer handed `None` reports that
+/// rather than an empty finding list.
 #[must_use]
 pub fn payload_layout_of(
     handler: &dyn FormatHandler,
     kind: ArtifactKind,
     artifact: &Artifact,
 ) -> Option<PayloadLayout> {
-    handler
-        .payload_materialisation()
-        .and_then(|materialisation| materialisation.layout(kind, artifact))
+    layout_rule_of(handler, kind).map(|rule| rule.resolve(artifact))
 }
 
 /// The repository format whose protocol `handler` speaks: its own
@@ -2229,37 +2249,7 @@ mod tests {
         assert!(DefaultsOnlyHandler.payload_contains_components());
     }
 
-    /// Build an artifact row good enough to classify. Only `path` and
-    /// `content_type` carry any signal for `scan_kind`; the rest exists
-    /// to satisfy the struct.
-    fn scan_kind_artifact(path: &str) -> Artifact {
-        use crate::entities::artifact::{Artifact, QuarantineStatus};
-        Artifact {
-            id: uuid::Uuid::nil(),
-            repository_id: uuid::Uuid::nil(),
-            name: "x".into(),
-            name_as_published: "x".into(),
-            version: Some("1.0.0".into()),
-            path: path.into(),
-            size_bytes: 1,
-            sha256_checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                .parse()
-                .unwrap(),
-            sha1_checksum: None,
-            md5_checksum: None,
-            content_type: "application/octet-stream".into(),
-            quarantine_status: QuarantineStatus::None,
-            rejection_reason: None,
-            quarantine_window_start: None,
-            quarantine_deadline: None,
-            provenance_hold_indefinite: false,
-            deleted_at: None,
-            upstream_published_at: None,
-            uploaded_by: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        }
-    }
+    use crate::types::composition_role::doubles::artifact_at as scan_kind_artifact;
 
     /// A format that declares no materialisation gives no row a layout,
     /// whatever shape the row has: a scanner that reads the payload has
@@ -2269,7 +2259,7 @@ mod tests {
     fn a_format_without_the_capability_gives_no_row_a_layout() {
         assert!(DefaultsOnlyHandler.payload_materialisation().is_none());
         let row = scan_kind_artifact("whatever/1.0.0/thing.jar");
-        for kind in crate::types::composition_role::doubles::every_kind() {
+        for kind in ArtifactKind::ALL {
             assert_eq!(
                 payload_layout_of(&DefaultsOnlyHandler, kind, &row),
                 None,
@@ -2283,7 +2273,14 @@ mod tests {
     /// a shape that carries nothing to read — is what the resolver returns.
     #[test]
     fn the_layout_resolver_returns_the_formats_answer_for_the_rows_shape() {
-        use crate::types::{EvidenceClass, EvidenceClasses, PathSegment, PayloadShape};
+        use crate::types::{
+            EvidenceClass, EvidenceClasses, LayoutKey, LayoutRule, PathSegment, PayloadShape,
+            ShapeKey, ShapeRule,
+        };
+
+        fn named_after(artifact: &Artifact) -> PathSegment {
+            PathSegment::new(&artifact.name).expect("a contained name")
+        }
 
         struct NamesItsLeaf;
         impl FormatHandler for NamesItsLeaf {
@@ -2301,12 +2298,10 @@ mod tests {
             }
         }
         impl PayloadMaterialisation for NamesItsLeaf {
-            fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout> {
+            fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
                 (kind == ArtifactKind::MavenPom).then(|| {
-                    PayloadLayout::new(
-                        PayloadShape::SingleFile {
-                            leaf: PathSegment::new(&artifact.name).expect("a contained name"),
-                        },
+                    LayoutRule::new(
+                        ShapeRule::SingleFile { leaf: named_after },
                         EvidenceClasses::only(EvidenceClass::Declaration),
                     )
                 })
@@ -2328,10 +2323,90 @@ mod tests {
             "the leaf comes from the row the format was handed"
         );
         assert_eq!(
+            layout_rule_of(&NamesItsLeaf, ArtifactKind::MavenPom).map(|rule| rule.key()),
+            Some(LayoutKey {
+                shape: ShapeKey::SingleFile,
+                evidence: EvidenceClasses::only(EvidenceClass::Declaration),
+            }),
+            "and the same declaration answers with no row at all"
+        );
+        assert_eq!(
             payload_layout_of(&NamesItsLeaf, ArtifactKind::Other, &row),
             None,
             "a shape the format gives no layout has none"
         );
+        assert!(layout_rule_of(&NamesItsLeaf, ArtifactKind::Other).is_none());
+        assert!(layout_rule_of(&DefaultsOnlyHandler, ArtifactKind::MavenPom).is_none());
+    }
+
+    /// **A rule's key is what any row resolved under it is**, for every
+    /// arm and whatever the row is called — the property that lets the
+    /// per-format coverage question read the key while the scan run reads
+    /// the resolved layout, without the two being able to disagree.
+    #[test]
+    fn a_layout_rules_key_is_the_key_of_every_layout_it_resolves_to() {
+        use crate::types::{
+            ArchiveContainer, EvidenceClass, EvidenceClasses, LayoutKey, LayoutRule, PathSegment,
+            PayloadShape, Placement, PlacementRule, RelativePath, ShapeRule,
+        };
+
+        fn leaf(artifact: &Artifact) -> PathSegment {
+            PathSegment::new(&artifact.name).unwrap_or(PathSegment::literal("unnamed"))
+        }
+        fn directory(artifact: &Artifact) -> RelativePath {
+            RelativePath::new(vec![PathSegment::literal("under"), leaf(artifact)]).expect("two")
+        }
+
+        let installed = EvidenceClasses::only(EvidenceClass::Installed);
+        let rules = [
+            LayoutRule::new(ShapeRule::SingleFile { leaf }, installed),
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: PlacementRule::AtRoot,
+                },
+                installed,
+            ),
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::Zip,
+                    placement: PlacementRule::Under(directory),
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration),
+            ),
+            LayoutRule::new(ShapeRule::Opaque, installed),
+        ];
+        let mut named = scan_kind_artifact("a/1.0.0/a-1.0.0.jar");
+        named.name = "a".into();
+        let mut unnamable = scan_kind_artifact("b/1.0.0/b-1.0.0.jar");
+        unnamable.name = "../b".into();
+        for rule in rules {
+            for row in [&named, &unnamable] {
+                assert_eq!(LayoutKey::of(&rule.resolve(row)), rule.key(), "{rule:?}");
+            }
+        }
+
+        // And each name is the row's own, read through the arm that needs it.
+        assert_eq!(
+            rules[0].resolve(&named).shape(),
+            &PayloadShape::SingleFile {
+                leaf: PathSegment::literal("a")
+            }
+        );
+        assert_eq!(
+            rules[2].resolve(&unnamable).shape(),
+            &PayloadShape::Tree {
+                container: ArchiveContainer::Zip,
+                placement: Placement::Under(
+                    RelativePath::new(vec![
+                        PathSegment::literal("under"),
+                        PathSegment::literal("unnamed"),
+                    ])
+                    .expect("two")
+                ),
+            }
+        );
+        assert_eq!(rules[3].resolve(&named).evidence(), installed);
     }
 
     /// A handler that does not classify its payload inherits `Other` —
@@ -2792,7 +2867,7 @@ mod tests {
     fn default_composite_format_is_none_and_leaves_no_role() {
         use crate::types::CompositionRole;
         assert!(DefaultsOnlyHandler.composite_format().is_none());
-        for kind in crate::types::composition_role::doubles::every_kind() {
+        for kind in ArtifactKind::ALL {
             assert_eq!(
                 CompositionRole::of(&DefaultsOnlyHandler, kind),
                 CompositionRole::Neither

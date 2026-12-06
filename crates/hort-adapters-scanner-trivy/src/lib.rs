@@ -553,8 +553,10 @@ fn stderr_tail(stderr: &[u8]) -> String {
 }
 
 impl ScannerPort for TrivyAdapter {
+    /// [`hort_scanner_claim_trivy::CLAIM`]'s name — the one a consumer that
+    /// holds no adapter joins coverage under.
     fn name(&self) -> &str {
-        "trivy"
+        hort_scanner_claim_trivy::CLAIM.name
     }
 
     /// Trivy's claim, stated in its own leaf crate and returned here
@@ -571,7 +573,7 @@ impl ScannerPort for TrivyAdapter {
     /// alone only proves bytes reach the scanner, not that an analyzer
     /// claims them.
     fn produces_verdict_for(&self, shape: &RowShape) -> bool {
-        hort_scanner_claim_trivy::produces_verdict_for(shape)
+        (hort_scanner_claim_trivy::CLAIM.produces_verdict_for)(shape)
     }
 
     /// This adapter pulls the artifact's bytes out of `StoragePort`,
@@ -579,7 +581,7 @@ impl ScannerPort for TrivyAdapter {
     /// so the packages it names are the ones it found in the artifact,
     /// whether or not the SBOM happens to list them.
     fn evidence_basis(&self) -> EvidenceBasis {
-        hort_scanner_claim_trivy::EVIDENCE_BASIS
+        hort_scanner_claim_trivy::CLAIM.evidence_basis
     }
 
     fn scan<'a>(

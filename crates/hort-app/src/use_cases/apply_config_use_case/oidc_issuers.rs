@@ -426,6 +426,8 @@ mod tests {
             // The composing set the shipped registry derives (see
             // `build_harness_with_lint_config`).
             Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's (same harness posture).
+            crate::scanning::doubles::coverage(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the

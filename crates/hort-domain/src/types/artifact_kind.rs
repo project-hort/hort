@@ -78,6 +78,30 @@ pub enum ArtifactKind {
 }
 
 impl ArtifactKind {
+    /// Every shape, in declaration order — what lets a question asked
+    /// **per shape** be answered for a whole format with no row in hand.
+    ///
+    /// The shapes a format's rows can have are not a list the format keeps:
+    /// they are whatever its capabilities answer for each of these
+    /// ([`RowShape::range_of`](crate::types::RowShape::range_of)). A shape
+    /// a format never gives a row has no layout and no role there, so it
+    /// reads as that format's unclassified shape and adds nothing.
+    ///
+    /// [`Self::Other`] stays the last variant, so a new one is inserted
+    /// before it and the length check beside this list fails to compile
+    /// until the new shape is listed here.
+    pub const ALL: [Self; 9] = [
+        Self::MavenJar,
+        Self::MavenPom,
+        Self::NpmTarball,
+        Self::CargoCrate,
+        Self::PyWheel,
+        Self::PySdist,
+        Self::OciBlob,
+        Self::OciManifest,
+        Self::Other,
+    ];
+
     /// Stable lowercase identifier for logs and metric labels.
     ///
     /// Not a wire format: nothing persists an `ArtifactKind`, so these
@@ -98,6 +122,10 @@ impl ArtifactKind {
         }
     }
 }
+
+// A variant inserted before `Other` moves its discriminant past the end of
+// `ALL`, so this stops compiling until the new shape is listed there.
+const _: () = assert!(ArtifactKind::Other as usize + 1 == ArtifactKind::ALL.len());
 
 impl fmt::Display for ArtifactKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -150,6 +178,16 @@ mod tests {
                 "{s} must be lowercase snake_case"
             );
         }
+    }
+
+    /// `ALL` lists every variant once, in declaration order — so a shape
+    /// is never enumerated twice and the order is the type's own.
+    #[test]
+    fn all_lists_every_variant_once_in_declaration_order() {
+        for (position, kind) in ArtifactKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, position, "{kind}");
+        }
+        assert_eq!(ArtifactKind::ALL.last(), Some(&ArtifactKind::Other));
     }
 
     #[test]

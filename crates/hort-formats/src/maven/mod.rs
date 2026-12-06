@@ -49,8 +49,8 @@ use hort_domain::ports::format_handler::{
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses, PathSegment,
-    PayloadAccess, PayloadLayout, PayloadShape, Sbom, SbomComponent,
+    ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses, LayoutRule,
+    PathSegment, PayloadAccess, Sbom, SbomComponent, ShapeRule,
 };
 
 use crate::publish_identity::IdentityCheck;
@@ -745,22 +745,16 @@ impl PayloadMaterialisation for MavenFormatHandler {
     /// default is a row no scanner reads, and the abstention that follows
     /// does not hold it — so a new shape has to say here, where its format
     /// decides, whether it has one.
-    fn layout(
-        &self,
-        kind: ArtifactKind,
-        artifact: &hort_domain::entities::artifact::Artifact,
-    ) -> Option<PayloadLayout> {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
         match kind {
-            ArtifactKind::MavenJar => Some(PayloadLayout::new(
-                PayloadShape::SingleFile {
-                    leaf: java_archive_leaf(artifact),
+            ArtifactKind::MavenJar => Some(LayoutRule::new(
+                ShapeRule::SingleFile {
+                    leaf: java_archive_leaf,
                 },
                 EvidenceClasses::only(EvidenceClass::Installed),
             )),
-            ArtifactKind::MavenPom => Some(PayloadLayout::new(
-                PayloadShape::SingleFile {
-                    leaf: PathSegment::literal("pom.xml"),
-                },
+            ArtifactKind::MavenPom => Some(LayoutRule::new(
+                ShapeRule::SingleFile { leaf: pom_leaf },
                 EvidenceClasses::only(EvidenceClass::Declaration),
             )),
             ArtifactKind::NpmTarball
@@ -772,6 +766,12 @@ impl PayloadMaterialisation for MavenFormatHandler {
             | ArtifactKind::Other => None,
         }
     }
+}
+
+/// The file name a POM row is put on disk under, whatever the row is
+/// called: `pom.xml`, the name a Maven project's declaration goes under.
+fn pom_leaf(_artifact: &hort_domain::entities::artifact::Artifact) -> PathSegment {
+    PathSegment::literal("pom.xml")
 }
 
 /// The file name a Java archive row is put on disk under.
@@ -1321,6 +1321,8 @@ mod tests {
     use crate::test_support::legs_of;
     use hort_domain::entities::repository::RepositoryFormat;
     use hort_domain::error::DomainError;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape};
 
     fn handler() -> MavenFormatHandler {
         MavenFormatHandler
@@ -3323,7 +3325,7 @@ mod tests {
     fn a_java_archive_and_a_pom_are_each_one_file_read_for_their_own_class() {
         let jar = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
         assert_eq!(
-            MavenFormatHandler.layout(ArtifactKind::MavenJar, &jar),
+            payload_layout_of(&MavenFormatHandler, ArtifactKind::MavenJar, &jar),
             Some(PayloadLayout::new(
                 PayloadShape::SingleFile {
                     leaf: PathSegment::literal("a-1.0.jar")
@@ -3333,7 +3335,7 @@ mod tests {
         );
         let pom = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom");
         assert_eq!(
-            MavenFormatHandler.layout(ArtifactKind::MavenPom, &pom),
+            payload_layout_of(&MavenFormatHandler, ArtifactKind::MavenPom, &pom),
             Some(PayloadLayout::new(
                 PayloadShape::SingleFile {
                     leaf: PathSegment::literal("pom.xml")
@@ -3358,7 +3360,11 @@ mod tests {
             ArtifactKind::OciManifest,
             ArtifactKind::Other,
         ] {
-            assert_eq!(MavenFormatHandler.layout(kind, &row), None, "{kind}");
+            assert_eq!(
+                payload_layout_of(&MavenFormatHandler, kind, &row),
+                None,
+                "{kind}"
+            );
         }
     }
 }

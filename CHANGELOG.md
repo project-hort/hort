@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#468).
 
 - Repositories declared `gradle`, `yarn`, `pnpm` or `poetry` are handled as
-  Maven, npm and PyPI: prefetch triggers on them now run, and an artifact whose
-  dependencies carry an advisory is held instead of released (#469).
+  Maven, npm and PyPI: prefetch triggers on them now run, their artifacts are
+  scanned by `trivy` and `osv` instead of being released unscanned, and a
+  `ScanPolicy` naming those backends for them now applies — remove any
+  `scanBackends: []` waiver added only because that policy was rejected (#469).
 
 - `format: conda` now names the native conda format, which hort does not serve
   yet: re-declare such a repository as `format: pypi` if it held PyPI packages

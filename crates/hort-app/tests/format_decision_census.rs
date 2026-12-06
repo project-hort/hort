@@ -520,22 +520,6 @@ use Disposition::{Exclusion, NotAGate, Remedy, Unresolved};
 /// remedy takes yet, the exclusion, and what is not a gate.
 const INVENTORY: &[Decision] = &[
     Decision {
-        id: "scanner-reach",
-        fact: "Which formats each scanner backend can return a verdict for.",
-        owner: "Each scanner adapter (Trivy, OSV): only a change to the adapter changes what it \
-                can decode.",
-        disposition: Remedy(
-            "Each scanner adapter declares its own reach and the apply path joins \
-                             the declarations; these lists are deleted.",
-        ),
-        sites: r#"
-        hort-app/src/scanning.rs
-            OSV_FORMATS: lit:{cargo maven npm pypi}
-            TRIVY_FORMATS: lit:{cargo maven npm oci pypi}
-            scan_backend_applies_to: const:{OSV_FORMATS TRIVY_FORMATS} lit:{osv trivy}
-        "#,
-    },
-    Decision {
         id: "provenance-capable",
         fact: "Which formats carry provenance a verifier can check.",
         owner: "The provenance verifier adapters, which each already answer it for themselves.",
@@ -1175,6 +1159,23 @@ const INVENTORY: &[Decision] = &[
         hort-domain/src/ports/upstream_proxy.rs
             ManifestFetch: type
             ManifestFetchOutcome: type
+        "#,
+    },
+    Decision {
+        id: "artifact-kind-enumeration",
+        fact: "Every shape a stored row can have, in declaration order.",
+        owner: "The artifact kind itself.",
+        disposition: NotAGate(
+            "Enumerates the type's own variants, so a question asked per shape \
+                               can be answered for a whole format with no row in hand. What a \
+                               shape is to a format is that format's capabilities' answer, and \
+                               a variant the list omits fails to compile.",
+        ),
+        sites: r#"
+        hort-domain/src/types/artifact_kind.rs
+            ArtifactKind::ALL: ArtifactKind::{CargoCrate MavenJar MavenPom NpmTarball OciBlob
+                OciManifest Other PySdist PyWheel}
+            _: ArtifactKind::Other
         "#,
     },
     Decision {
@@ -2136,18 +2137,6 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
     let known: &[(Axis, &str, &str, &str)] = &[
         (
             Axis::StringKeyed,
-            "hort-app/src/scanning.rs",
-            "TRIVY_FORMATS",
-            "lit:oci",
-        ),
-        (
-            Axis::StringKeyed,
-            "hort-app/src/scanning.rs",
-            "OSV_FORMATS",
-            "lit:pypi",
-        ),
-        (
-            Axis::StringKeyed,
             "hort-app/src/provenance.rs",
             "TIER1_PROVENANCE_CAPABLE_FORMATS",
             "lit:oci",
@@ -2420,7 +2409,7 @@ fn an_added_decision_turns_the_census_red() {
         hold(&scan(&files), INVENTORY)
     };
 
-    let anchor = "pub fn scan_backend_applies_to(backend: &str, format: &str) -> bool {";
+    let anchor = "pub fn covers(&self, backend: &str, format: &str) -> bool {";
     assert!(
         original.contains(anchor),
         "the mutation anchor moved in {target}"
@@ -2437,11 +2426,11 @@ fn an_added_decision_turns_the_census_red() {
     ) + "\nconst CONDA_SUBDIRS: &[&str] = &[\"noarch\"];\n";
     let verdict = rerun(added);
     for expected in [
-        "scan_backend_applies_to  lit:conda  (StringKeyed, compare)",
-        "scan_backend_applies_to  RepositoryFormat::Conda  (Variant, use)",
-        "scan_backend_applies_to  const:CONDA_SUBDIRS  (StringKeyed, member-of)",
+        "ScanCoverage::covers  lit:conda  (StringKeyed, compare)",
+        "ScanCoverage::covers  RepositoryFormat::Conda  (Variant, use)",
+        "ScanCoverage::covers  const:CONDA_SUBDIRS  (StringKeyed, member-of)",
         "CONDA_SUBDIRS  lit:noarch  (StringKeyed, member)",
-        "scan_backend_applies_to  lit:conda_channel  (StringKeyed, format-key)",
+        "ScanCoverage::covers  lit:conda_channel  (StringKeyed, format-key)",
     ] {
         assert!(
             verdict.unclassified.iter().any(|u| u.ends_with(expected)),
@@ -2450,18 +2439,18 @@ fn an_added_decision_turns_the_census_red() {
         );
     }
 
-    let trivy = "const TRIVY_FORMATS: &[&str] = &[\"oci\", ";
+    let known = "pub const KNOWN_SCAN_BACKENDS: &[&str] = &[\"trivy\", ";
     assert!(
-        original.contains(trivy),
+        original.contains(known),
         "the deletion anchor moved in {target}"
     );
-    let deleted = original.replacen(trivy, "const TRIVY_FORMATS: &[&str] = &[", 1);
+    let deleted = original.replacen(known, "pub const KNOWN_SCAN_BACKENDS: &[&str] = &[", 1);
     let verdict = rerun(deleted);
     assert!(
         verdict
             .stale
             .iter()
-            .any(|s| s.contains("TRIVY_FORMATS") && s.contains("lit:oci")),
+            .any(|s| s.contains("KNOWN_SCAN_BACKENDS") && s.contains("lit:trivy")),
         "deleting a classified site did not turn its entry stale: {:?}",
         verdict.stale
     );

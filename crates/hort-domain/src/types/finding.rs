@@ -2352,14 +2352,15 @@ mod tests {
     /// that shed, or it proved nothing.
     #[test]
     fn a_filesystem_obligation_moves_only_to_a_composition_of_the_same_format() {
-        use crate::types::composition_role::doubles::{every_double, every_kind};
+        use crate::types::composition_role::doubles::every_double;
+        use crate::types::ArtifactKind;
 
         let mut f = valid_finding();
         f.statement = FindingStatement::Filesystem;
 
         let mut shed = 0;
         for format in every_double() {
-            let roles: Vec<CompositionRole> = every_kind()
+            let roles: Vec<CompositionRole> = ArtifactKind::ALL
                 .into_iter()
                 .map(|kind| CompositionRole::of(format, kind))
                 .collect();

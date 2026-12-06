@@ -771,16 +771,27 @@ new multi-file format means adding it to the overrides guard.
 | `scan_kind(&self, artifact) -> ArtifactKind` | `Other` | the format distinguishes its stored rows for scanning — a Maven path's extension, an OCI row's path prefix. The answer is the **shape key** the format's own capabilities below answer by; it carries no answer itself. A format that distinguishes none of its rows keeps `Other` and answers for it. |
 | `payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation>` | `None` | a content scanner can read the format's bytes. Return `Some(self)` after a separate `impl PayloadMaterialisation for …FormatHandler` block **beside the handler**. |
 
-`PayloadMaterialisation::layout(&self, kind, artifact) -> Option<PayloadLayout>`
+`PayloadMaterialisation::layout(&self, kind) -> Option<LayoutRule>`
 **declares** how a row's bytes are laid out for a scanner and what they are
 read for. It performs no I/O and names no destination path: the scanner
 adapter executes the declaration with its own bounded extraction.
 
-- **Shape** — `SingleFile { leaf }` (written unopened under one name),
-  `Tree { container: GzipTar | Zip, placement }` (unpacked, at the root or
-  under a directory with the archive's single root stripped), or `Opaque`
-  (the consumer recognises the container from the bytes). Names are
-  `PathSegment`s, which cannot hold a separator or a relative-path token.
+It is answered **per shape, with no row in hand**, because "which formats
+can this backend scan?" is asked at apply time, where there is no row: the
+shapes a format can store are derived from these answers
+(`RowShape::range_of`) and joined with each scan backend's claim. Where a
+layout needs a name the row supplies, the rule carries a function that
+reads it from the row (`RowName`), and the scan path resolves it per row
+(`payload_layout_of`) — so a shape cannot be declared without the name its
+layout needs.
+
+- **Shape** — `ShapeRule::SingleFile { leaf }` (written unopened under one
+  name), `ShapeRule::Tree { container: GzipTar | Zip, placement }`
+  (unpacked, at the root — `PlacementRule::AtRoot` — or under a directory,
+  `PlacementRule::Under(..)`, with the archive's single root stripped), or
+  `ShapeRule::Opaque` (the consumer recognises the container from the
+  bytes). Names are `PathSegment`s, which cannot hold a separator or a
+  relative-path token.
 - **Evidence classes** — a set over `{ Declaration, Installed }`:
   pre-build manifests and lockfiles, or post-build package metadata and
   archives. Which scanner target reads each class is the **adapter's**
@@ -788,7 +799,11 @@ adapter executes the declaration with its own bounded extraction.
 
 Match on `kind` with **no wildcard arm**: a layout answered `None` by
 default is a row no scanner reads, and the abstention that follows does not
-hold it. The capability also decides whether Trivy covers the format — a
+hold it. Declare a layout only for a shape your `scan_kind` gives a real
+row: a layout for a shape the format never stores would add it to the
+format's derived range, and a backend could then read as covering a format
+it never scans (`hort-formats`' derived-range guard fails on it). The
+capability also decides whether Trivy covers the format — a
 row whose layout one Trivy target reads is a row it produces a verdict for
 (`ScannerPort::produces_verdict_for`) — so a "yes" needs evidence: add a
 known-vulnerable fixture of the format, materialised through your handler's

@@ -76,7 +76,7 @@ use crate::metrics::{
 // those waits are spent against has its default in the same module, for
 // the same reason.
 use crate::retry_backoff::{compute_backoff, DEFAULT_MAX_ATTEMPTS};
-use crate::scanning::{scan_pairing, ScanPairing};
+use crate::scanning::{ScanCoverage, ScanPairing};
 use crate::use_cases::artifact_use_case::load_full_metadata;
 use crate::use_cases::composite_scan::{
     CompositeDisposition, CompositeScan, CompositeVerdict, ShadowObservationSink,
@@ -541,6 +541,18 @@ pub struct ScanOrchestrationUseCase {
     content_references: Arc<dyn ContentReferenceIndex>,
     scanners: HashMap<String, Arc<dyn ScannerPort>>,
     handlers: HashMap<String, Arc<dyn FormatHandler>>,
+    /// The scanner capability map each configured backend is paired with a
+    /// row's format through, before an invocation is spent — the same map
+    /// the apply path validates a policy against.
+    ///
+    /// Joined over **every** backend the build compiles in, not over
+    /// [`Self::scanners`]: that map holds only the backends this worker's
+    /// operator enabled and whose health probe passed, and coverage is a
+    /// property of the build. Joined over the enabled subset, a policy
+    /// naming `osv` for an OCI repository on a worker running Trivy alone
+    /// would read as "nobody covers this format" rather than "the wrong
+    /// backend", and release a manifest the inert pairing holds.
+    scan_coverage: Arc<ScanCoverage>,
     quarantine: Arc<QuarantineUseCase>,
     /// Where the composite path's shadow assessment leaves its durable
     /// evidence (ADR 0064 D6). A sink and not the projection's
@@ -566,6 +578,7 @@ impl ScanOrchestrationUseCase {
         content_references: Arc<dyn ContentReferenceIndex>,
         scanners: HashMap<String, Arc<dyn ScannerPort>>,
         handlers: HashMap<String, Arc<dyn FormatHandler>>,
+        scan_coverage: Arc<ScanCoverage>,
         quarantine: Arc<QuarantineUseCase>,
         observations: Arc<ShadowObservationSink>,
         config: ScanOrchestrationConfig,
@@ -583,6 +596,7 @@ impl ScanOrchestrationUseCase {
             content_references,
             scanners,
             handlers,
+            scan_coverage,
             quarantine,
             observations,
             config,
@@ -842,8 +856,8 @@ impl ScanOrchestrationUseCase {
             // surface", losing the one fact an operator needs: the
             // *pairing* is wrong.
             //
-            // Both questions are asked per **format**, of the record the
-            // apply path validates a policy against (`scan_pairing`); the
+            // Both questions are asked per **format**, of the map the
+            // apply path validates a policy against (`ScanCoverage`); the
             // row's own shape is the backend's to answer, in `scan`, and
             // its row claim (`ScannerPort::produces_verdict_for`) is not
             // asked here. A supplied-BOM backend covers "the formats whose
@@ -860,7 +874,7 @@ impl ScanOrchestrationUseCase {
             // fail-closed (ADR 0007). Nobody covers it ⇒ there is no
             // surface any scanner could assess, so a hold would have
             // nothing to wait on.
-            let pairing = scan_pairing(backend, &job.format);
+            let pairing = self.scan_coverage.pairing(backend, &job.format);
             if let Some(abstention) = pairing.abstention() {
                 if pairing == ScanPairing::Inert {
                     tracing::warn!(
