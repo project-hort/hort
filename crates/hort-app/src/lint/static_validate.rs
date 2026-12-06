@@ -57,6 +57,7 @@ use crate::lint::{LintConfig, RuleAction};
 // The ScanPolicy wire->domain provenance mappers are shared
 // with apply via `hort_app::provenance` (single source, no duplication).
 use crate::provenance::{provenance_identities_from_spec, provenance_mode_from_spec};
+use crate::scanning::ScanCoverage;
 use crate::storage_backend::EffectiveStorageBackend;
 
 /// `rule` label value for
@@ -361,10 +362,12 @@ pub enum LinterRule {
     /// Row 7c — a `ScanPolicy.scanBackends` entry paired with a
     /// repository whose format that backend cannot analyse, or a
     /// repository whose format no compiled-in backend covers at all.
-    /// Reject + metric. The record is the compiled-in scanner capability
-    /// map ([`hort_app::scanning::scan_backend_applies_to`](crate::scanning::scan_backend_applies_to)),
-    /// read directly like `KNOWN_SCAN_BACKENDS` is — no injected set, so
-    /// the row always runs wherever the validator does.
+    /// Reject + metric. The answer is the scanner capability map
+    /// ([`ScanCoverage`](crate::scanning::ScanCoverage)) — the join of
+    /// each compiled-in backend's own claim with the shapes each registered
+    /// format can store — handed in as a **required**
+    /// [`StaticConfigValidator::new`] parameter, so the row always runs
+    /// wherever the validator does.
     ScanBackendCapability,
     /// Row 8 — the permission-grant linter
     /// ([`crate::lint::lint_permission_grants`]) run **offline** for the
@@ -653,6 +656,22 @@ pub struct StaticConfigValidator {
     /// format that gains or loses the capability changes row 18's verdict
     /// with no edit here.
     composite_capable_formats: Arc<HashSet<String>>,
+    /// Row 7c — the scanner capability map: which compiled-in backend can
+    /// produce a verdict for which repository format, joined from each
+    /// backend's own claim and the shapes each registered format can store
+    /// ([`ScanCoverage::join`]).
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 7c correctly. An empty map would reject every
+    /// non-empty `scanBackends` as covering nothing, and a written-out
+    /// format list here would be a second statement of what the backends
+    /// and the formats already declare — the statement that, keyed by
+    /// format name, named no alias and so rejected a backend on a `gradle`
+    /// repository that reads the same jars it reads under `maven`.
+    /// Production (`gitops_boot` / the offline `validate-config` CLI)
+    /// passes the map joined from the build's compiled-in claims and
+    /// handler registry.
+    scan_coverage: Arc<ScanCoverage>,
     /// Row 7b — the deployment's effective global storage backend kind.
     /// `None` ⇒ row 7b is skipped (the apply harness / a composition that
     /// did not opt in); the CLI always supplies `Some`.
@@ -692,12 +711,14 @@ impl StaticConfigValidator {
         provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
+        scan_coverage: Arc<ScanCoverage>,
         effective_storage_backend: Option<EffectiveStorageBackend>,
     ) -> Self {
         Self {
             provenance_capable_formats,
             version_discovery_capable_formats,
             composite_capable_formats,
+            scan_coverage,
             effective_storage_backend,
             grant_lint_base: None,
         }
@@ -1185,6 +1206,7 @@ impl StaticConfigValidator {
             self.collect_provenance_config(env, &repo_format_by_name, report);
             collect_scan_backend_capability(
                 env,
+                &self.scan_coverage,
                 &repos_with_scoped_policy,
                 &declared_repos,
                 report,
@@ -1370,15 +1392,18 @@ impl StaticConfigValidator {
 /// Row 7c — reject a `ScanPolicy.scanBackends` entry that cannot
 /// produce a verdict for a repository the policy actually governs.
 ///
-/// The record is the compiled-in **scanner capability map**
-/// ([`crate::scanning::scan_backend_applies_to`] /
-/// [`crate::scanning::any_scan_backend_applies_to`]), read directly the
-/// way `KNOWN_SCAN_BACKENDS` is — not an injected set. That is
-/// deliberate: the offline `validate-config` CLI, `gitops_boot` and the
-/// apply-test harness all reach this row through the same call, so the
-/// row always runs and cannot silently skip on a caller that forgot to
-/// supply a capability set. The map is a permanent property of the
-/// build, so there is no boot-ordering hazard in reading it here.
+/// The answer is the **scanner capability map** (`coverage`,
+/// [`ScanCoverage`]), injected through the validator's required
+/// constructor parameter. It used to be read directly, as a record kept
+/// in `hort-app`, so that no caller could forget to supply it; a required
+/// parameter gives the same guarantee — a caller that forgets it does not
+/// compile — and is what lets the map be the **join** of each backend's
+/// own claim with the shapes each registered format can store, which
+/// `hort-app` cannot compute itself because it links neither the
+/// backends' claim crates nor the format handlers. The join is a pure
+/// function of values compiled into the binary and reads no
+/// `scanner_registry`, so there is no boot-ordering hazard in answering
+/// from it here (H20, see [`crate::scanning`]).
 ///
 /// This is ADR 0015's accepted-but-inert rejection on the scan axis: a
 /// `scanBackends` entry that produces no verdict for a repository's
@@ -1420,6 +1445,7 @@ impl StaticConfigValidator {
 ///    twice.
 fn collect_scan_backend_capability(
     env: &Envelope<ScanPolicySpec>,
+    coverage: &ScanCoverage,
     repos_with_scoped_policy: &HashSet<&str>,
     declared_repos: &[(&str, &str)],
     report: &mut StaticLintReport,
@@ -1431,14 +1457,16 @@ fn collect_scan_backend_capability(
     // The repository's declared `format:` IS the format-handler registry
     // key: the registry holds each handler under its own format string and
     // under every alias it lists (`hort_formats::registry_of`), and the
-    // capability map answers in those same keys. An alias — `gradle`,
-    // which resolves the Maven handler — is a key no backend's reach
-    // names, so it falls into shape 2, which is the honest answer: the
-    // worker dispatches on the same map, so every backend abstains on it.
+    // capability map is joined over those same keys. An alias — `gradle`,
+    // which resolves the Maven handler — stores the rows its protocol
+    // stores, so it is covered exactly where its protocol is; shape 2 is
+    // left to a format no registered handler serves, whose rows have no
+    // shape any backend reads. The worker pairs on the same map, so what
+    // this row accepts is what the scan run invokes.
     for (repo, format) in
         effective_repositories_for(&env.spec.scope, repos_with_scoped_policy, declared_repos)
     {
-        let covering = crate::scanning::scan_backends_covering(format);
+        let covering = coverage.covering(format);
         if covering.is_empty() {
             report.errors.push(LintFinding::error(
                 LinterRule::ScanBackendCapability,
@@ -1458,7 +1486,7 @@ fn collect_scan_backend_capability(
             .collect::<Vec<_>>()
             .join(", ");
         for backend in &env.spec.scan_backends {
-            if crate::scanning::scan_backend_applies_to(backend, format) {
+            if coverage.covers(backend, format) {
                 continue;
             }
             report.errors.push(LintFinding::error(
@@ -1795,7 +1823,13 @@ mod tests {
         // No test in this module exercises row 6b. Row 18's composing set
         // is the one the shipped registry derives (`oci`), so the row-18
         // tests below read the verdict a deployment reads.
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["oci"]), None)
+        StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            None,
+        )
     }
 
     // ---- envelope builders (mirror the apply test-module shapes) ------
@@ -2446,6 +2480,7 @@ mod tests {
             formats(&["oci"]),
             formats(&[]),
             formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2470,6 +2505,7 @@ mod tests {
             formats(&["oci"]),
             formats(&[]),
             formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2513,6 +2549,7 @@ mod tests {
             formats(&["oci"]),
             formats(&[]),
             formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
             Some(EffectiveStorageBackend::S3),
         );
         let report = v.validate(&desired);
@@ -2785,18 +2822,17 @@ mod tests {
         );
     }
 
-    /// Shape 2: `gradle` resolves the Maven handler, but no backend's
-    /// reach names the `gradle` key, so no backend assesses its
-    /// artifacts. Choosing a different backend cannot help, so the
-    /// message offers the waiver instead — and says it once per
-    /// repository, not once per backend.
+    /// Shape 2: `conda` resolves no handler, so its rows have no shape any
+    /// backend reads and no backend assesses its artifacts. Choosing a
+    /// different backend cannot help, so the message offers the waiver
+    /// instead — and says it once per repository, not once per backend.
     #[test]
     fn a_format_no_backend_covers_is_reported_once_with_the_waiver_remedy() {
         let desired = DesiredState {
-            repositories: vec![repo_env("gradle-hosted", "gradle")],
+            repositories: vec![repo_env("conda-hosted", "conda")],
             scan_policies: vec![scan_policy_scoped(
-                "p-gradle",
-                "gradle-hosted",
+                "p-conda",
+                "conda-hosted",
                 vec!["trivy", "osv"],
             )],
             ..Default::default()
@@ -2806,12 +2842,72 @@ mod tests {
         assert_eq!(hits.len(), 1, "{:?}", report.errors);
         assert_eq!(
             hits[0].message,
-            "ScanPolicy `p-gradle`: repository `gradle-hosted` (format `gradle`) has no \
-             compiled-in scanner coverage — every gradle artifact would record a \
+            "ScanPolicy `p-conda`: repository `conda-hosted` (format `conda`) has no \
+             compiled-in scanner coverage — every conda artifact would record a \
              not-applicable assessment, never a scan. Waive scanning explicitly for it \
-             (`scanBackends: []` in a policy scoped to `gradle-hosted`) or exclude it from \
+             (`scanBackends: []` in a policy scoped to `conda-hosted`) or exclude it from \
              this policy's scope."
         );
+    }
+
+    /// **The four aliases are accepted where their protocol is.** `gradle`,
+    /// `poetry`, `yarn` and `pnpm` each resolve their protocol's handler,
+    /// so the map joined over the registry covers them with the backends
+    /// that cover the protocol — and a policy naming both backends on one
+    /// of them applies clean, where it was rejected as shape 2, with the
+    /// scanning waiver as the only remedy offered.
+    ///
+    /// The other direction, from the same validator shape: a map joined
+    /// over the protocols' keys alone — the keys a written-out format list
+    /// named — still rejects every alias as covered by nobody. What moved
+    /// the verdict is that the join reads the registry key.
+    #[test]
+    fn an_alias_is_accepted_by_the_join_and_rejected_by_a_map_that_names_no_alias() {
+        use crate::scanning::doubles::{handlers, PAYLOAD, SUPPLIED_BOM};
+        use crate::scanning::ScanCoverage;
+
+        let protocols_only: HashMap<_, _> = handlers()
+            .into_iter()
+            .filter(|(key, handler)| key.as_str() == handler.format_key())
+            .collect();
+        let names_no_alias = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            Arc::new(ScanCoverage::join(
+                &[PAYLOAD, SUPPLIED_BOM],
+                &protocols_only,
+            )),
+            None,
+        );
+        for alias in ["gradle", "poetry", "yarn", "pnpm"] {
+            let desired = DesiredState {
+                repositories: vec![repo_env("aliased", alias)],
+                scan_policies: vec![scan_policy_scoped(
+                    "p-aliased",
+                    "aliased",
+                    vec!["trivy", "osv"],
+                )],
+                ..Default::default()
+            };
+
+            let report = oci_validator().validate(&desired);
+            assert!(
+                capability_errors(&report).is_empty(),
+                "`{alias}` is covered by both backends: {:?}",
+                report.errors
+            );
+
+            let report = names_no_alias.validate(&desired);
+            let hits = capability_errors(&report);
+            assert_eq!(hits.len(), 1, "{alias}: {:?}", report.errors);
+            assert!(
+                hits[0].message.contains("no compiled-in scanner coverage")
+                    && hits[0].message.contains(&format!("(format `{alias}`)")),
+                "{}",
+                hits[0].message
+            );
+        }
     }
 
     /// Shape 2 reaches a global policy the same way shape 1 does.
@@ -2998,6 +3094,7 @@ mod tests {
             formats(&["oci"]),
             formats(&[]),
             formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -3158,8 +3255,14 @@ mod tests {
 
     /// A validator with row 8 ENABLED at the secure-default base config.
     fn grant_lint_validator() -> StaticConfigValidator {
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["oci"]), None)
-            .with_grant_lint_base(LintConfig::default())
+        StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            None,
+        )
+        .with_grant_lint_base(LintConfig::default())
     }
 
     fn claims_grant_env(
@@ -3586,13 +3689,13 @@ mod tests {
 
     /// **The counter-assertion this row exists around.** `scanBackends:
     /// []` is a supported, documented operator waiver for every non-OCI
-    /// format, and a blanket ban would delete that surface. Four formats
+    /// format, and a blanket ban would delete that surface. Five formats
     /// whose artifacts hort assesses as the artifact it stores — one of
-    /// them (`gradle`) with no scanner coverage at all, so it waives for
+    /// them (`conda`) with no scanner coverage at all, so it waives for
     /// the strongest available reason — all apply clean.
     #[test]
     fn row18_a_non_oci_scan_waiver_is_still_accepted() {
-        for format in ["npm", "pypi", "maven", "gradle"] {
+        for format in ["npm", "pypi", "maven", "gradle", "conda"] {
             let desired = DesiredState {
                 repositories: vec![repo_env("not-oci", format)],
                 scan_policies: vec![scan_policy_scoped("p-waived", "not-oci", vec![])],
@@ -3623,9 +3726,14 @@ mod tests {
             scan_policies: vec![scan_policy_scoped("p-oci-waived", "oci-proxy", vec![])],
             ..Default::default()
         };
-        let report =
-            StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&[]), None)
-                .validate(&desired);
+        let report = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&[]),
+            crate::scanning::doubles::coverage(),
+            None,
+        )
+        .validate(&desired);
         assert!(
             oci_waiver_findings(&report).is_empty(),
             "{:?}",
@@ -3643,9 +3751,14 @@ mod tests {
             scan_policies: vec![scan_policy_scoped("p-waived", "layered", vec![])],
             ..Default::default()
         };
-        let report =
-            StaticConfigValidator::new(formats(&["oci"]), formats(&[]), formats(&["npm"]), None)
-                .validate(&desired);
+        let report = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["npm"]),
+            crate::scanning::doubles::coverage(),
+            None,
+        )
+        .validate(&desired);
         let findings = oci_waiver_findings(&report);
         assert_eq!(findings.len(), 1, "{:?}", report.errors);
         assert!(

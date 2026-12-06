@@ -11,11 +11,11 @@
 //! scanner runs at all. Neither question has any
 //! business depending on an adapter that unpacks archives and spawns
 //! processes, so the claim lives here, stated in the domain's vocabulary
-//! and nothing else, and the adapter **consumes** it:
-//! [`produces_verdict_for`] is what the adapter's `ScannerPort` member
-//! returns, and [`targets_of`] is the map its materialisation plans with.
-//! One definition with two readers, so the claim and the execution cannot
-//! disagree about which rows Trivy reads.
+//! and nothing else, and the adapter **consumes** it: [`CLAIM`] is what the
+//! adapter's `ScannerPort` name, evidence basis and row claim return, and
+//! [`targets_of`] is the map its materialisation plans with. One definition
+//! with two readers, so the claim and the execution cannot disagree about
+//! which rows Trivy reads.
 //!
 //! # The claim
 //!
@@ -40,15 +40,27 @@
 //! layout that needs several targets. What a "no" decides is coverage: a
 //! format none of whose rows a target reads is not Trivy's to cover.
 
-use hort_domain::ports::scanner::EvidenceBasis;
+use hort_domain::ports::scanner::{EvidenceBasis, ScanBackendClaim};
 use hort_domain::types::{
     ArchiveContainer, CompositionRole, EvidenceClass, EvidenceClasses, LayoutKey, RowShape,
     ShapeKey,
 };
 
+/// The backend's name — the `ScanPolicy.scanBackends` entry that selects
+/// it. The adapter's `ScannerPort::name` answers this.
+pub const NAME: &str = "trivy";
+
 /// What Trivy reads to produce its findings: the artifact's own bytes,
 /// materialised. The adapter's `ScannerPort::evidence_basis` answers this.
 pub const EVIDENCE_BASIS: EvidenceBasis = EvidenceBasis::MaterialisedPayload;
+
+/// Trivy's whole claim, as the one value a consumer that holds no adapter
+/// reads — which backends cover a format is joined from it.
+pub const CLAIM: ScanBackendClaim = ScanBackendClaim {
+    name: NAME,
+    evidence_basis: EVIDENCE_BASIS,
+    produces_verdict_for,
+};
 
 /// Which Trivy target — and so which subcommand — a materialised
 /// workspace is meant for.
@@ -264,5 +276,24 @@ mod tests {
     #[test]
     fn trivy_reads_the_materialised_payload() {
         assert_eq!(EVIDENCE_BASIS, EvidenceBasis::MaterialisedPayload);
+    }
+
+    /// The claim a consumer without the adapter reads is this crate's own
+    /// three answers, not a restatement of them.
+    #[test]
+    fn the_claim_is_the_name_the_basis_and_the_row_claim() {
+        assert_eq!(CLAIM.name, "trivy");
+        assert_eq!(CLAIM.evidence_basis, EVIDENCE_BASIS);
+        let composition = RowShape {
+            role: CompositionRole::Composition,
+            layout: None,
+        };
+        let unlaid_out = RowShape {
+            role: CompositionRole::Neither,
+            layout: None,
+        };
+        assert!((CLAIM.produces_verdict_for)(&composition));
+        assert!(!(CLAIM.produces_verdict_for)(&unlaid_out));
+        assert!(format!("{CLAIM:?}").contains("trivy"));
     }
 }

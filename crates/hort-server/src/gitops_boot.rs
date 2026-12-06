@@ -431,6 +431,13 @@ async fn apply_inner(
         // compiled-in registry the scan path resolves a row's role
         // through (`crate::format_capabilities`).
         Arc::new(crate::format_capabilities::composite_capable_formats()),
+        // Row 7c — the scanner capability map: each compiled-in scanner
+        // backend's own claim joined with the shapes each registered
+        // format can store. Required for the same reason, and computed
+        // from compile-time declarations only — never the live
+        // `scanner_registry`, which is empty on a fresh deployment until
+        // the first worker registers, while this apply is already running.
+        Arc::new(crate::format_capabilities::scan_coverage()),
         // The event-sourced retention apply slot. A required argument,
         // not an opt-in builder, for the same reason as the capability
         // set above: this composition root inherited its way past the

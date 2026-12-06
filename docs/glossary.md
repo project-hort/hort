@@ -365,13 +365,18 @@ stated per row shape (`ScannerPort::produces_verdict_for` — `trivy`
 claims a row whose declared payload layout one Trivy target reads, and
 the composition by its role; `osv`, which reads only the supplied SBOM,
 every row but the composition, so its format half is the formats whose
-handler exposes an SBOM);
-`hort_app::scanning::scan_backend_applies_to` is the per-format record
-the apply path and the scan run's pairing read, because the server
-constructs no scanner adapters and so has nobody to ask, and a parity
-guard in `hort-worker` — the one crate holding both the real adapters
-and the handler registry — asserts the record is the join of those
-claims over each handler's rows.
+handler exposes an SBOM). Nothing records the map per format: each
+composition root joins those claims — read from the leaf crate each
+adapter consumes, so the server states them without linking an adapter —
+with the row shapes each registered format can store, into one
+`hort_app::scanning::ScanCoverage` the apply path and the scan run's
+pairing are both handed. The join reads compile-time declarations only,
+never the live `scanner_registry`. A format is the repository's declared
+`format:`, so an alias (`gradle`, `poetry`, `yarn`, `pnpm`) is covered
+exactly where the protocol whose handler it resolves is. A parity guard
+in `hort-worker` — the one crate holding both the real adapters and the
+handler registry — asserts the claims are the adapters' answers and the
+join over each format's declared shapes is the join over its real rows.
 
 The map is **binary**, and a cell is "yes" only where a test exists in
 which a known-vulnerable fixture of that format, materialised by that
@@ -386,7 +391,7 @@ warning on nearly every non-OCI cell would be noise. The canonical "no"
 is `osv` × `oci`: an OCI blob has no SBOM source, so that pairing
 analyses nothing while reading, in a policy, as a second scan authority.
 
-Two consumers read the record. **Apply-time**, the linter rejects a
+Two consumers read the map. **Apply-time**, the linter rejects a
 `ScanPolicy.scanBackends` entry paired with a repository format it
 cannot analyse — evaluated on the *effective* pairing, since a
 repo-scoped policy wins over a global one, so a global policy is never

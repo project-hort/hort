@@ -51,8 +51,33 @@
 //! values of the type. A format whose own repository data does not yield a
 //! safe name chooses its own replacement for it, because only the format
 //! knows which part of the name the scanner keys on.
+//!
+//! # Stated before a row is in hand
+//!
+//! A format states its layouts per **shape** of row, as a [`LayoutRule`],
+//! and a rule holds everything a [`PayloadLayout`] says except the names —
+//! in their place, the function that reads each name off a row. That split
+//! is the whole reason the type exists: the shape is a function of the
+//! row's [`ArtifactKind`](crate::types::ArtifactKind) alone, and a row
+//! enters only to supply a name inside it.
+//!
+//! So the same declaration answers two readers that cannot both hold a
+//! row. The scan run resolves it for the row it is scanning
+//! ([`LayoutRule::resolve`]); a question asked per format, with no row at
+//! all — which shapes this format's rows can have, and so which scanner can
+//! read any of them — reads its name-free key ([`LayoutRule::key`]). One
+//! statement with two readers, and a key that cannot disagree with what the
+//! scan executes: each name sits inside the arm of the shape that needs it,
+//! so a shape with a name missing, or a name with no shape to put it in, is
+//! not a value. Stating the key and the names as two answers beside each
+//! other would make that disagreement expressible, and the run's only
+//! answers to it would be to refuse a good row or to invent a name no
+//! analyzer reads — a row released as not applicable.
 
 use std::borrow::Cow;
+
+use crate::entities::artifact::Artifact;
+use crate::types::row_shape::{LayoutKey, PlacementKey, ShapeKey};
 
 /// One component of a relative path a layout names: a single file or
 /// directory name that stays inside whatever directory it is joined onto.
@@ -318,6 +343,106 @@ impl PayloadLayout {
     #[must_use]
     pub fn evidence(&self) -> EvidenceClasses {
         self.evidence
+    }
+}
+
+/// How a name a layout carries is read off the row the layout is resolved
+/// for — a function, never a value, because what a row is called is the
+/// row's, and a rule is stated before any row is in hand.
+pub type RowName<T> = fn(&Artifact) -> T;
+
+/// Where an unpacked tree is planted, with the directory still to be read
+/// off the row — the [`Placement`] of a [`LayoutRule`].
+#[derive(Debug, Clone, Copy)]
+pub enum PlacementRule {
+    /// [`Placement::AtRoot`]: there is no name to read.
+    AtRoot,
+    /// [`Placement::Under`] the directory this reads off the row.
+    Under(RowName<RelativePath>),
+}
+
+/// How the bytes unpack, with every name still to be read off the row —
+/// the [`PayloadShape`] of a [`LayoutRule`], arm for arm.
+#[derive(Debug, Clone, Copy)]
+pub enum ShapeRule {
+    /// [`PayloadShape::SingleFile`], under the leaf this reads off the row.
+    SingleFile {
+        /// Reads the file name the bytes are written under.
+        leaf: RowName<PathSegment>,
+    },
+    /// [`PayloadShape::Tree`].
+    Tree {
+        /// What the bytes are packed in.
+        container: ArchiveContainer,
+        /// Where the unpacked tree goes.
+        placement: PlacementRule,
+    },
+    /// [`PayloadShape::Opaque`]: there is no name to read.
+    Opaque,
+}
+
+/// A format's layout for every row of one shape — a [`PayloadLayout`] with
+/// its names still to be read off a row. See the module docs, *Stated
+/// before a row is in hand*.
+#[derive(Debug, Clone, Copy)]
+pub struct LayoutRule {
+    shape: ShapeRule,
+    evidence: EvidenceClasses,
+}
+
+impl LayoutRule {
+    /// A rule of `shape`, read for `evidence`.
+    #[must_use]
+    pub const fn new(shape: ShapeRule, evidence: EvidenceClasses) -> Self {
+        Self { shape, evidence }
+    }
+
+    /// What every row of this shape is, as a scanner backend's claim sees
+    /// it: the layout with its names erased. Answered with no row in hand.
+    #[must_use]
+    pub fn key(&self) -> LayoutKey {
+        let shape = match self.shape {
+            ShapeRule::SingleFile { .. } => ShapeKey::SingleFile,
+            ShapeRule::Tree {
+                container,
+                placement,
+            } => ShapeKey::Tree {
+                container,
+                placement: match placement {
+                    PlacementRule::AtRoot => PlacementKey::AtRoot,
+                    PlacementRule::Under(_) => PlacementKey::Under,
+                },
+            },
+            ShapeRule::Opaque => ShapeKey::Opaque,
+        };
+        LayoutKey {
+            shape,
+            evidence: self.evidence,
+        }
+    }
+
+    /// The layout `artifact`'s bytes are materialised as: this rule with
+    /// each name read off the row. Its key is [`Self::key`], whatever the
+    /// row is called.
+    #[must_use]
+    pub fn resolve(&self, artifact: &Artifact) -> PayloadLayout {
+        let shape = match self.shape {
+            ShapeRule::SingleFile { leaf } => PayloadShape::SingleFile {
+                leaf: leaf(artifact),
+            },
+            ShapeRule::Tree {
+                container,
+                placement,
+            } => PayloadShape::Tree {
+                container,
+                placement: match placement {
+                    PlacementRule::AtRoot => Placement::AtRoot,
+                    PlacementRule::Under(directory) => Placement::Under(directory(artifact)),
+                },
+            },
+            ShapeRule::Opaque => PayloadShape::Opaque,
+        };
+        PayloadLayout::new(shape, self.evidence)
     }
 }
 

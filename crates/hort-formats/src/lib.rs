@@ -365,7 +365,7 @@ mod scan_kind_classification_tests {
     use hort_domain::ports::scanner::NotAnalysable;
     use hort_domain::types::{
         ArchiveContainer, ArtifactKind, CompositionRole, EvidenceClass, EvidenceClasses, Finding,
-        PathSegment, PayloadLayout, PayloadShape, Placement, RelativePath,
+        PathSegment, PayloadLayout, PayloadShape, Placement, RelativePath, RowShape,
     };
 
     fn handler(key: &str) -> Box<dyn FormatHandler> {
@@ -412,20 +412,10 @@ mod scan_kind_classification_tests {
         }
     }
 
-    /// Every [`ArtifactKind`], for iteration. Kept next to
-    /// [`representative_row`] so the two are edited together; the match there
-    /// is what makes forgetting one a compile error.
-    const ALL_KINDS: &[ArtifactKind] = &[
-        ArtifactKind::MavenJar,
-        ArtifactKind::MavenPom,
-        ArtifactKind::NpmTarball,
-        ArtifactKind::CargoCrate,
-        ArtifactKind::PyWheel,
-        ArtifactKind::PySdist,
-        ArtifactKind::OciBlob,
-        ArtifactKind::OciManifest,
-        ArtifactKind::Other,
-    ];
+    /// Every [`ArtifactKind`], for iteration — the domain's own list, so
+    /// the shapes swept here are the shapes a format's range is derived
+    /// over ([`RowShape::range_of`]).
+    const ALL_KINDS: &[ArtifactKind] = &ArtifactKind::ALL;
 
     #[test]
     fn every_artifact_kind_has_a_shipped_handler_that_produces_it() {
@@ -701,6 +691,66 @@ mod scan_kind_classification_tests {
             assert!(laid_out > 0, "{key} declares the capability and no layout");
         }
         assert_eq!(materialising, 5);
+    }
+
+    /// **The range a coverage join reads is the range the format stores.**
+    /// A format's row shapes are derived from its capabilities over every
+    /// [`ArtifactKind`], with no row in hand ([`RowShape::range_of`]), and a
+    /// scan backend is joined to a format over that range. A handler that
+    /// declared a layout or a role for a shape none of its own rows is given
+    /// would put a shape in its range it never stores — and a backend that
+    /// claimed only that shape would read as covering a format it never
+    /// scans, which is the reach that admits a release behind no verdict.
+    ///
+    /// So, for every registered key (aliases included, under the handler
+    /// they resolve), the derived range is exactly the shapes the handler's
+    /// own representative rows have plus the unclassified shape — the
+    /// shape of the rows every format stores and gives no finer one
+    /// (metadata documents, sidecars, the long-tail containers above).
+    /// Counter-asserted on the total, so a range that collapsed to the
+    /// unclassified shape everywhere cannot make the sweep vacuously green.
+    #[test]
+    fn every_registered_handler_s_derived_range_is_the_shapes_its_own_rows_have() {
+        let mut classified = 0;
+        for (key, h) in crate::compiled_in_format_handlers() {
+            let own = h.format_key().to_owned();
+            let mut stored = vec![RowShape::new(CompositionRole::Neither, None)];
+            for kind in ALL_KINDS {
+                let (row_key, path) = representative_row(*kind);
+                if row_key != own {
+                    continue;
+                }
+                let row = artifact_row_at(path);
+                let kind = h.scan_kind(&row);
+                let shape = RowShape::new(
+                    CompositionRole::of(h.as_ref(), kind),
+                    payload_layout_of(h.as_ref(), kind, &row).as_ref(),
+                );
+                if !stored.contains(&shape) {
+                    stored.push(shape);
+                }
+            }
+            let derived = RowShape::range_of(h.as_ref());
+            for shape in &derived {
+                assert!(
+                    stored.contains(shape),
+                    "{key} declares {shape:?}, which none of its own rows has"
+                );
+            }
+            for shape in &stored {
+                assert!(
+                    derived.contains(shape),
+                    "{key} stores {shape:?}, which its derived range omits"
+                );
+            }
+            if h.format_key() == key {
+                classified += derived.len() - 1;
+            }
+        }
+        assert_eq!(
+            classified, 8,
+            "the eight classified shapes the five formats store, one each"
+        );
     }
 
     /// A filesystem-scoped finding — the one statement whose authority the

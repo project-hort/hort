@@ -25,7 +25,7 @@ use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
     ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
-    PayloadAccess, PayloadLayout, PayloadShape, Placement, Sbom, SbomComponent,
+    LayoutRule, PayloadAccess, PlacementRule, Sbom, SbomComponent, ShapeRule,
 };
 
 use crate::npm::NpmSemverOrdering;
@@ -685,16 +685,12 @@ impl PayloadMaterialisation for CargoFormatHandler {
     /// default is a row no scanner reads, and the abstention that follows
     /// does not hold it — so a new shape has to say here, where its format
     /// decides, whether it has one.
-    fn layout(
-        &self,
-        kind: ArtifactKind,
-        _artifact: &hort_domain::entities::artifact::Artifact,
-    ) -> Option<PayloadLayout> {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
         match kind {
-            ArtifactKind::CargoCrate => Some(PayloadLayout::new(
-                PayloadShape::Tree {
+            ArtifactKind::CargoCrate => Some(LayoutRule::new(
+                ShapeRule::Tree {
                     container: ArchiveContainer::GzipTar,
-                    placement: Placement::AtRoot,
+                    placement: PlacementRule::AtRoot,
                 },
                 EvidenceClasses::only(EvidenceClass::Declaration),
             )),
@@ -1593,6 +1589,8 @@ pub fn index_path_for(crate_name: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_support::legs_of;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape, Placement};
 
     fn handler() -> CargoFormatHandler {
         CargoFormatHandler
@@ -3851,7 +3849,7 @@ dependencies = [
     fn a_crate_is_a_gzip_tree_at_the_root_read_as_a_declaration() {
         let row = crate::test_support::artifact_row_at("crates/c/1.0.0/c-1.0.0.crate");
         assert_eq!(
-            CargoFormatHandler.layout(ArtifactKind::CargoCrate, &row),
+            payload_layout_of(&CargoFormatHandler, ArtifactKind::CargoCrate, &row),
             Some(PayloadLayout::new(
                 PayloadShape::Tree {
                     container: ArchiveContainer::GzipTar,
@@ -3871,7 +3869,11 @@ dependencies = [
             ArtifactKind::OciManifest,
             ArtifactKind::Other,
         ] {
-            assert_eq!(CargoFormatHandler.layout(kind, &row), None, "{kind}");
+            assert_eq!(
+                payload_layout_of(&CargoFormatHandler, kind, &row),
+                None,
+                "{kind}"
+            );
         }
     }
 }

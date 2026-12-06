@@ -52,7 +52,7 @@ use hort_domain::ports::scanner::{
     SCAN_REPORT_TOO_LARGE_MARKER,
 };
 use hort_domain::ports::BoxFuture;
-use hort_domain::types::{CompositionRole, Finding, RowShape, Sbom};
+use hort_domain::types::{Finding, RowShape, Sbom};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
@@ -411,24 +411,27 @@ impl OsvScannerAdapter {
 }
 
 impl ScannerPort for OsvScannerAdapter {
+    /// [`hort_scanner_claim_osv::CLAIM`]'s name — the one a consumer that
+    /// holds no adapter joins coverage under.
     fn name(&self) -> &str {
-        "osv"
+        hort_scanner_claim_osv::CLAIM.name
     }
 
-    /// Every row but the composition — the consequence of this backend's
-    /// evidence basis ([`hort_scanner_claim_osv::EVIDENCE_BASIS`]): it
-    /// reads the BOM a row's handler extracted, and the composite path
-    /// hands its backends the assembled filesystem and no BOM.
+    /// Every row but the composition — the leaf's claim
+    /// ([`hort_scanner_claim_osv::produces_verdict_for`]), returned
+    /// unchanged: this backend reads the BOM a row's handler extracted, and
+    /// the composite path hands its backends the assembled filesystem and
+    /// no BOM.
     ///
     /// Which **formats** it covers is not a row shape's to say. It is "the
     /// format's handler exposes a BOM" — a fact about the format, which
-    /// the consumer's capability map holds per format, with the evidence
-    /// test behind each cell, and asks before this member. A row of a
-    /// covered format that has no BOM of its own still reaches
-    /// [`scan`](ScannerPort::scan) and comes back as the absence of a
-    /// verdict, never a clean one.
+    /// the consumer's capability join reads per format beside this claim,
+    /// with the evidence test behind each cell, and asks before this
+    /// member. A row of a covered format that has no BOM of its own still
+    /// reaches [`scan`](ScannerPort::scan) and comes back as the absence of
+    /// a verdict, never a clean one.
     fn produces_verdict_for(&self, shape: &RowShape) -> bool {
-        shape.role != CompositionRole::Composition
+        (hort_scanner_claim_osv::CLAIM.produces_verdict_for)(shape)
     }
 
     /// The supplied SBOM is this backend's entire input — it opens no
@@ -436,7 +439,7 @@ impl ScannerPort for OsvScannerAdapter {
     /// workspace module docs). Every package it can possibly name came
     /// out of the BOM it was handed.
     fn evidence_basis(&self) -> EvidenceBasis {
-        hort_scanner_claim_osv::EVIDENCE_BASIS
+        hort_scanner_claim_osv::CLAIM.evidence_basis
     }
 
     /// OSV-scanner adjudicates the **SBOM**, not the payload, so the
@@ -801,6 +804,8 @@ mod tests {
     /// nothing to it, and the composition is the one row handed no BOM.
     #[test]
     fn produces_verdict_for_every_row_but_the_composition() {
+        use hort_domain::types::CompositionRole;
+
         let a = OsvScannerAdapter::new(cfg());
         let layout = PayloadLayout::new(
             PayloadShape::Opaque,

@@ -585,6 +585,14 @@ pub struct ApplyConfigUseCase {
     /// composing format. The composition root passes the set derived from
     /// the compiled-in handler registry's own capability.
     composite_capable_formats: Arc<HashSet<String>>,
+    /// Row 7c — the scanner capability map, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for the same
+    /// reason: no default map answers row 7c correctly. The composition
+    /// root passes the map joined from the build's compiled-in backend
+    /// claims and handler registry
+    /// ([`ScanCoverage::join`](crate::scanning::ScanCoverage::join)).
+    scan_coverage: Arc<crate::scanning::ScanCoverage>,
 }
 
 /// The retention-policy apply dependencies, installed as
@@ -823,6 +831,7 @@ impl ApplyConfigUseCase {
         users: Arc<dyn UserRepository>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
+        scan_coverage: Arc<crate::scanning::ScanCoverage>,
         retention: Option<RetentionApply>,
     ) -> Self {
         Self {
@@ -875,6 +884,7 @@ impl ApplyConfigUseCase {
             provenance_capable_formats: Arc::new(HashSet::new()),
             version_discovery_capable_formats,
             composite_capable_formats,
+            scan_coverage,
         }
     }
 
@@ -1213,6 +1223,7 @@ impl ApplyConfigUseCase {
             self.provenance_capable_formats.clone(),
             self.version_discovery_capable_formats.clone(),
             self.composite_capable_formats.clone(),
+            self.scan_coverage.clone(),
             self.effective_storage_backend,
         )
         .with_grant_lint_base(self.lint_config.clone());
@@ -3332,6 +3343,8 @@ mod tests {
             // The composing set the shipped registry derives, so row 18
             // judges a harness config as it judges a deployment's.
             Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -3434,6 +3447,8 @@ mod tests {
             // The composing set the shipped registry derives, so row 18
             // judges a harness config as it judges a deployment's.
             Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -6587,6 +6602,8 @@ mod tests {
             // The composing set the shipped registry derives, so row 18
             // judges a harness config as it judges a deployment's.
             Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -8179,6 +8196,7 @@ mod tests {
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
                 Arc::new(["oci".to_string()].into_iter().collect()),
+                crate::scanning::doubles::coverage(),
                 case.effective_backend,
             );
             let report = validator.validate(&case.desired);
@@ -8332,6 +8350,7 @@ mod tests {
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
                 Arc::new(["oci".to_string()].into_iter().collect()),
+                crate::scanning::doubles::coverage(),
                 None,
             )
             .with_grant_lint_base(crate::lint::LintConfig::default());

@@ -770,8 +770,10 @@ only so this message replaces an `unknown field` parse error.
 A backend's coverage is a compiled-in fact of the build, not an operator
 choice: `trivy` reads the payload and covers every format whose artifacts
 it can materialise; `osv` reads only the payload SBOM, so it covers every
-format whose handler exposes one — `oci` exposes none. The full table
-with per-cell evidence is
+format whose handler exposes one — `oci` exposes none. A repository's
+`format:` is covered wherever the protocol whose handler it resolves is,
+so `gradle` is covered like `maven`, `poetry` like `pypi`, and `yarn` and
+`pnpm` like `npm`. The full table with per-cell evidence is
 [*The scanner capability map*](../explanation/scanning-pipeline.md#the-scanner-capability-map).
 
 Apply-time validation (`scan_backend_capability`) rejects a pairing that
@@ -792,10 +794,10 @@ docs/architecture/explanation/scanning-pipeline.md.
 ```
 
 ```text
-ScanPolicy `p-gradle`: repository `gradle-hosted` (format `gradle`) has no
-compiled-in scanner coverage — every gradle artifact would record a
+ScanPolicy `p-conda`: repository `conda-hosted` (format `conda`) has no
+compiled-in scanner coverage — every conda artifact would record a
 not-applicable assessment, never a scan. Waive scanning explicitly for it
-(`scanBackends: []` in a policy scoped to `gradle-hosted`) or exclude it from
+(`scanBackends: []` in a policy scoped to `conda-hosted`) or exclude it from
 this policy's scope.
 ```
 

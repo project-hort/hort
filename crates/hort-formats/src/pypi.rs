@@ -14,7 +14,7 @@ use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
     ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
-    PayloadAccess, PayloadLayout, PayloadShape, Placement, Sbom, SbomComponent,
+    LayoutRule, PayloadAccess, PlacementRule, Sbom, SbomComponent, ShapeRule,
 };
 
 use crate::range_resolvers::resolve_pep440_range_max;
@@ -1122,21 +1122,17 @@ impl PayloadMaterialisation for PyPiFormatHandler {
     /// default is a row no scanner reads, and the abstention that follows
     /// does not hold it — so a new shape has to say here, where its format
     /// decides, whether it has one.
-    fn layout(
-        &self,
-        kind: ArtifactKind,
-        _artifact: &hort_domain::entities::artifact::Artifact,
-    ) -> Option<PayloadLayout> {
-        let tree = |container| PayloadShape::Tree {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        let tree = |container| ShapeRule::Tree {
             container,
-            placement: Placement::AtRoot,
+            placement: PlacementRule::AtRoot,
         };
         match kind {
-            ArtifactKind::PyWheel => Some(PayloadLayout::new(
+            ArtifactKind::PyWheel => Some(LayoutRule::new(
                 tree(ArchiveContainer::Zip),
                 EvidenceClasses::only(EvidenceClass::Installed),
             )),
-            ArtifactKind::PySdist => Some(PayloadLayout::new(
+            ArtifactKind::PySdist => Some(LayoutRule::new(
                 tree(ArchiveContainer::GzipTar),
                 EvidenceClasses::only(EvidenceClass::Installed),
             )),
@@ -3176,6 +3172,8 @@ pub fn extract_upstream_file_url(
 mod tests {
     use super::*;
     use crate::test_support::legs_of;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape, Placement};
 
     fn handler() -> PyPiFormatHandler {
         PyPiFormatHandler
@@ -7740,7 +7738,7 @@ Long description body.\n" as &[u8];
     fn a_wheel_is_a_zip_tree_read_as_installed_metadata() {
         let row = crate::test_support::artifact_row_at("simple/p/p-1.0-py3-none-any.whl");
         assert_eq!(
-            PyPiFormatHandler.layout(ArtifactKind::PyWheel, &row),
+            payload_layout_of(&PyPiFormatHandler, ArtifactKind::PyWheel, &row),
             Some(PayloadLayout::new(
                 PayloadShape::Tree {
                     container: ArchiveContainer::Zip,
@@ -7762,8 +7760,7 @@ Long description body.\n" as &[u8];
     #[test]
     fn a_gzip_sdist_declares_only_installed_evidence_which_is_todays_incomplete_claim() {
         let row = crate::test_support::artifact_row_at("simple/p/p-1.0.tar.gz");
-        let layout = PyPiFormatHandler
-            .layout(ArtifactKind::PySdist, &row)
+        let layout = payload_layout_of(&PyPiFormatHandler, ArtifactKind::PySdist, &row)
             .expect("a gzip sdist has a layout");
         assert_eq!(
             layout.shape(),
@@ -7791,7 +7788,11 @@ Long description body.\n" as &[u8];
             ArtifactKind::OciManifest,
             ArtifactKind::Other,
         ] {
-            assert_eq!(PyPiFormatHandler.layout(kind, &row), None, "{kind}");
+            assert_eq!(
+                payload_layout_of(&PyPiFormatHandler, kind, &row),
+                None,
+                "{kind}"
+            );
         }
     }
 }

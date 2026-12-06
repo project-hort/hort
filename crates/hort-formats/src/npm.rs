@@ -10,8 +10,8 @@ use hort_domain::ports::format_handler::{
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
     ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
-    PathSegment, PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, Sbom,
-    SbomComponent,
+    LayoutRule, PathSegment, PayloadAccess, PlacementRule, RelativePath, Sbom, SbomComponent,
+    ShapeRule,
 };
 
 use hort_domain::ports::upstream_proxy::MetadataProjector;
@@ -933,16 +933,12 @@ impl PayloadMaterialisation for NpmFormatHandler {
     /// default is a row no scanner reads, and the abstention that follows
     /// does not hold it — so a new shape has to say here, where its format
     /// decides, whether it has one.
-    fn layout(
-        &self,
-        kind: ArtifactKind,
-        artifact: &hort_domain::entities::artifact::Artifact,
-    ) -> Option<PayloadLayout> {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
         match kind {
-            ArtifactKind::NpmTarball => Some(PayloadLayout::new(
-                PayloadShape::Tree {
+            ArtifactKind::NpmTarball => Some(LayoutRule::new(
+                ShapeRule::Tree {
                     container: ArchiveContainer::GzipTar,
-                    placement: Placement::Under(installed_package_dir(&artifact.name)),
+                    placement: PlacementRule::Under(installed_dir_of),
                 },
                 EvidenceClasses::only(EvidenceClass::Installed),
             )),
@@ -956,6 +952,12 @@ impl PayloadMaterialisation for NpmFormatHandler {
             | ArtifactKind::Other => None,
         }
     }
+}
+
+/// Where a package tarball row is installed: [`installed_package_dir`] of
+/// the row's registry name.
+fn installed_dir_of(artifact: &hort_domain::entities::artifact::Artifact) -> RelativePath {
+    installed_package_dir(&artifact.name)
 }
 
 /// `node_modules/<name>` for a registry name — `node_modules/@scope/pkg`
@@ -1907,6 +1909,8 @@ fn invalid_path(path: &str) -> DomainError {
 mod tests {
     use super::*;
     use crate::test_support::legs_of;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape, Placement};
 
     fn handler() -> NpmFormatHandler {
         NpmFormatHandler
@@ -4532,7 +4536,7 @@ mod tests {
         let mut row = crate::test_support::artifact_row_at("lodash/-/lodash-4.17.21.tgz");
         row.name = "lodash".to_string();
         assert_eq!(
-            NpmFormatHandler.layout(ArtifactKind::NpmTarball, &row),
+            payload_layout_of(&NpmFormatHandler, ArtifactKind::NpmTarball, &row),
             Some(PayloadLayout::new(
                 PayloadShape::Tree {
                     container: ArchiveContainer::GzipTar,
@@ -4552,7 +4556,11 @@ mod tests {
             ArtifactKind::OciManifest,
             ArtifactKind::Other,
         ] {
-            assert_eq!(NpmFormatHandler.layout(kind, &row), None, "{kind}");
+            assert_eq!(
+                payload_layout_of(&NpmFormatHandler, kind, &row),
+                None,
+                "{kind}"
+            );
         }
     }
 }

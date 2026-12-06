@@ -30,8 +30,8 @@ pub use finding::{
 };
 pub use idempotency_key::IdempotencyKey;
 pub use payload_layout::{
-    ArchiveContainer, EvidenceClass, EvidenceClasses, PathSegment, PayloadLayout, PayloadShape,
-    Placement, RelativePath,
+    ArchiveContainer, EvidenceClass, EvidenceClasses, LayoutRule, PathSegment, PayloadLayout,
+    PayloadShape, Placement, PlacementRule, RelativePath, RowName, ShapeRule,
 };
 pub use row_shape::{LayoutKey, PlacementKey, RowShape, ShapeKey};
 pub use sbom::{Ecosystem, PayloadAccess, Sbom, SbomComponent, SeekableRead};

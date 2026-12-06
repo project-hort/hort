@@ -124,38 +124,41 @@ impl CompositionRole {
 /// fail-open case ran through in `types::finding`.
 #[cfg(test)]
 pub(crate) mod doubles {
+    use crate::entities::artifact::{Artifact, QuarantineStatus};
     use crate::entities::repository::RepositoryFormat;
     use crate::error::DomainResult;
     use crate::ports::format_handler::{CompositeFormat, FormatHandler};
     use crate::types::{ArtifactCoords, ArtifactKind};
 
-    /// Every [`ArtifactKind`]. Built through an exhaustive `match`, so a new
-    /// variant is a compile error here rather than a shape the role sweeps
-    /// below silently never visit.
-    pub(crate) fn every_kind() -> [ArtifactKind; 9] {
-        let all = [
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PyWheel,
-            ArtifactKind::PySdist,
-            ArtifactKind::OciBlob,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
-        ];
-        assert!(all.iter().all(|kind| match kind {
-            ArtifactKind::MavenJar
-            | ArtifactKind::MavenPom
-            | ArtifactKind::NpmTarball
-            | ArtifactKind::CargoCrate
-            | ArtifactKind::PyWheel
-            | ArtifactKind::PySdist
-            | ArtifactKind::OciBlob
-            | ArtifactKind::OciManifest
-            | ArtifactKind::Other => true,
-        }));
-        all
+    /// An artifact row good enough to classify and to name a layout after.
+    /// Only `path`, `name` and `content_type` carry any signal; the rest
+    /// exists to satisfy the struct.
+    pub(crate) fn artifact_at(path: &str) -> Artifact {
+        Artifact {
+            id: uuid::Uuid::nil(),
+            repository_id: uuid::Uuid::nil(),
+            name: "x".into(),
+            name_as_published: "x".into(),
+            version: Some("1.0.0".into()),
+            path: path.into(),
+            size_bytes: 1,
+            sha256_checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .parse()
+                .unwrap(),
+            sha1_checksum: None,
+            md5_checksum: None,
+            content_type: "application/octet-stream".into(),
+            quarantine_status: QuarantineStatus::None,
+            rejection_reason: None,
+            quarantine_window_start: None,
+            quarantine_deadline: None,
+            provenance_hold_indefinite: false,
+            deleted_at: None,
+            upstream_published_at: None,
+            uploaded_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
     }
 
     fn coords() -> ArtifactCoords {
@@ -255,14 +258,14 @@ pub(crate) mod doubles {
 
 #[cfg(test)]
 mod tests {
-    use super::doubles::{every_double, every_kind, ClaimsEveryShape, LayeredImage, NoCapability};
+    use super::doubles::{every_double, ClaimsEveryShape, LayeredImage, NoCapability};
     use super::*;
 
     /// `None` means no composition roles at all — not "declared neither",
     /// but nothing to declare — for every shape there is.
     #[test]
     fn a_format_without_the_capability_has_no_role_for_any_shape() {
-        for kind in every_kind() {
+        for kind in ArtifactKind::ALL {
             assert_eq!(
                 CompositionRole::of(&NoCapability, kind),
                 CompositionRole::Neither,
@@ -275,7 +278,7 @@ mod tests {
     /// answer, and every shape it names as neither stays neither.
     #[test]
     fn a_composing_format_answers_constituent_composition_and_neither() {
-        for kind in every_kind() {
+        for kind in ArtifactKind::ALL {
             let expected = match kind {
                 ArtifactKind::OciBlob => CompositionRole::Constituent,
                 ArtifactKind::OciManifest => CompositionRole::Composition,
@@ -311,7 +314,7 @@ mod tests {
     fn a_constituent_is_reachable_only_beside_a_composition() {
         let mut constituents = 0;
         for double in every_double() {
-            let roles: Vec<CompositionRole> = every_kind()
+            let roles: Vec<CompositionRole> = ArtifactKind::ALL
                 .into_iter()
                 .map(|kind| CompositionRole::of(double, kind))
                 .collect();

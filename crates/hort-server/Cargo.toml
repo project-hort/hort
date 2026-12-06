@@ -136,6 +136,12 @@ hort-adapters-upstream-http = { workspace = true }
 # the reconciliation sweep's handler registry. No other hort-server
 # subcommand constructs format handlers today.
 hort-formats           = { workspace = true }
+# The scanner backends' own claims — which rows each produces a verdict
+# for — so the apply path's scanner capability map is joined from what the
+# backends declare. Leaf crates over `hort-domain` alone: the server still
+# links no scanner adapter.
+hort-scanner-claim-trivy = { workspace = true }
+hort-scanner-claim-osv   = { workspace = true }
 
 anyhow                       = { workspace = true }
 axum                         = { workspace = true }

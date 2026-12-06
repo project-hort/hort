@@ -57,9 +57,9 @@ use hort_domain::ports::scanner::{
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::{
     ArchiveContainer, ArtifactCoords, ArtifactKind, ComponentRelation, CompositionRole,
-    ContentHash, Ecosystem, EvidenceClass, EvidenceClasses, Finding, FindingStatement, PathSegment,
-    PayloadAccess, PayloadLayout, PayloadShape, Placement, RelativePath, RowShape, Sbom,
-    SbomComponent, SeverityBasis,
+    ContentHash, Ecosystem, EvidenceClass, EvidenceClasses, Finding, FindingStatement, LayoutRule,
+    PathSegment, PayloadAccess, PayloadLayout, PayloadShape, Placement, PlacementRule,
+    RelativePath, RowShape, Sbom, SbomComponent, SeverityBasis, ShapeRule,
 };
 
 use super::*;
@@ -849,6 +849,10 @@ fn make_uc_with_refs(
         content_refs.clone(),
         scanners,
         handlers,
+        // The map shaped like the build's, independent of the handlers a
+        // test registers — as production's is of the worker's enabled
+        // scanners.
+        crate::scanning::doubles::coverage(),
         quarantine,
         Arc::new(ShadowObservationSink::new(observations.clone())),
         config,
@@ -2630,6 +2634,7 @@ fn make_uc_with_lifecycle(
         content_refs.clone(),
         HashMap::new(),
         HashMap::new(),
+        crate::scanning::doubles::coverage(),
         quarantine,
         Arc::new(ShadowObservationSink::new(Arc::new(
             MockCompositeScanObservationRepository::new(),
@@ -5338,9 +5343,17 @@ mod metrics_emission_tests {
                     handler_map("maven", ArtifactKind::MavenJar),
                 );
                 let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-                let job = scan_job_for_format(artifact_id, "gradle");
+                // No handler is registered under `conda`, and no backend
+                // covers it: the arm this test is about.
+                let job = scan_job_for_format(artifact_id, "conda");
                 let outcome = uc.run_scan(&job).await.expect("run_scan");
-                assert!(matches!(outcome, ScanRunOutcome::Completed { .. }));
+                assert!(matches!(
+                    outcome,
+                    ScanRunOutcome::Completed {
+                        assessment: ScanAssessment::NotApplicable,
+                        ..
+                    }
+                ));
             })
         });
         let any = find_counter(&snap, "hort_scan_record_outcome_failures_total", |_| true);
@@ -5450,6 +5463,7 @@ mod metrics_emission_tests {
             content_refs.clone(),
             HashMap::new(),
             HashMap::new(),
+            crate::scanning::doubles::coverage(),
             quarantine,
             Arc::new(ShadowObservationSink::new(Arc::new(
                 MockCompositeScanObservationRepository::new(),
@@ -6034,9 +6048,25 @@ impl FormatHandler for FixedKindHandler {
 struct InstalledUnderOwnName;
 
 impl PayloadMaterialisation for InstalledUnderOwnName {
-    fn layout(&self, kind: ArtifactKind, artifact: &Artifact) -> Option<PayloadLayout> {
-        (kind == ArtifactKind::NpmTarball).then(|| installed_under(&artifact.name))
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        (kind == ArtifactKind::NpmTarball).then(|| {
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: PlacementRule::Under(own_name_dir),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )
+        })
     }
+}
+
+/// The row's own name, as the one directory it is installed under.
+fn own_name_dir(artifact: &Artifact) -> RelativePath {
+    RelativePath::new(vec![
+        PathSegment::new(&artifact.name).expect("a contained name")
+    ])
+    .expect("one segment")
 }
 
 fn installed_under(name: &str) -> PayloadLayout {
@@ -7247,6 +7277,67 @@ async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
     assert!(findings.is_empty());
     assert_eq!(trivy.calls(), 0);
     assert_eq!(osv.calls(), 0);
+}
+
+/// **The four aliases get a real scan.** `gradle`, `poetry`, `yarn` and
+/// `pnpm` each resolve their protocol's handler — the registry holds it
+/// under the alias key — and the map the run pairs through is joined over
+/// those keys, so it covers each alias exactly where it covers the
+/// protocol. Both backends are invoked and the run completes on their
+/// verdict. A map keyed by a written-out list of protocol names covered no
+/// alias: both backends abstained as not applicable, and the artifact was
+/// released with nothing having read it.
+#[tokio::test]
+async fn an_alias_formats_artifact_is_scanned_by_the_backends_that_cover_its_protocol() {
+    for (alias, kind) in [
+        ("gradle", ArtifactKind::MavenJar),
+        ("poetry", ArtifactKind::PyWheel),
+        ("yarn", ArtifactKind::NpmTarball),
+        ("pnpm", ArtifactKind::NpmTarball),
+    ] {
+        let trivy = Arc::new(MockScanner::new(
+            "trivy",
+            Ok(vec![finding(
+                "pkg:generic/aliased@1.0.0",
+                "CVE-2021-44228",
+                SeverityThreshold::Critical,
+            )]),
+        ));
+        let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
+        let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
+        scanners.insert("trivy".into(), trivy.clone());
+        scanners.insert("osv".into(), osv.clone());
+
+        let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+            vec!["trivy".into(), "osv".into()],
+            scanners,
+            handler_map(alias, kind),
+        );
+        let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+        let job = scan_job_for_format(artifact_id, alias);
+
+        let outcome = uc.run_scan(&job).await.expect("run_scan");
+        let ScanRunOutcome::Completed {
+            findings,
+            assessment,
+            ..
+        } = outcome
+        else {
+            panic!("{alias}: a covered format's scan must complete, got {outcome:?}");
+        };
+        assert_eq!(assessment, ScanAssessment::Analysed, "{alias}");
+        assert_eq!(
+            findings.len(),
+            1,
+            "{alias}: the payload backend's finding stands"
+        );
+        assert_eq!(trivy.calls(), 1, "{alias}: the payload backend is invoked");
+        assert_eq!(
+            osv.calls(),
+            1,
+            "{alias}: the supplied-BOM backend is invoked"
+        );
+    }
 }
 
 // ===========================================================================

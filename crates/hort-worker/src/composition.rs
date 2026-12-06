@@ -78,6 +78,7 @@ use hort_app::destructive_task_reauthorization::DestructiveTaskReauthorizer;
 use hort_app::event_chain_anchoring as anchoring;
 use hort_app::event_store_publisher::EventStorePublisher;
 use hort_app::rbac::RbacEvaluator;
+use hort_app::scanning::ScanCoverage;
 use hort_app::task_dispatcher::TaskDispatcher;
 use hort_app::task_handlers::eventstore_checkpoint::BackfillBaselineConfig;
 use hort_app::task_handlers::{
@@ -142,7 +143,7 @@ use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstre
 use hort_domain::ports::rescan_candidates::RescanCandidatesRepository;
 use hort_domain::ports::sbom_component_repository::SbomComponentRepository;
 use hort_domain::ports::scan_findings_repository::ScanFindingsRepository;
-use hort_domain::ports::scanner::ScannerPort;
+use hort_domain::ports::scanner::{ScanBackendClaim, ScannerPort};
 use hort_domain::ports::scanner_registry_repository::ScannerRegistryRepository;
 use hort_domain::ports::secret_port::SecretPort;
 use hort_domain::ports::service_account_repository::ServiceAccountRepository;
@@ -208,6 +209,34 @@ pub struct BuildOutput {
 #[must_use]
 pub fn compiled_in_format_handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
     hort_formats::compiled_in_format_handlers()
+}
+
+/// Every scanner backend compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes.
+///
+/// The scan run's capability map is joined over **these**, not over the
+/// adapters this worker constructs: an operator enables a subset per
+/// worker, and coverage is a property of the build. A backend missing from
+/// the join reads as covering nothing, which turns a policy's inert
+/// pairing with it into "no backend covers this format" and releases what
+/// the pairing should hold. In `hort_app::scanning::KNOWN_SCAN_BACKENDS`
+/// order; the parity guard pins each claim equal to its adapter's answers.
+#[must_use]
+pub fn scan_backend_claims() -> [ScanBackendClaim; 2] {
+    [
+        hort_scanner_claim_trivy::CLAIM,
+        hort_scanner_claim_osv::CLAIM,
+    ]
+}
+
+/// The scanner capability map the scan run pairs through:
+/// [`scan_backend_claims`] joined with `handlers`, every alias under the
+/// handler it resolves. A pure function of compiled-in values — the
+/// worker's own registry is not read, so the map is the same whether or
+/// not any worker has registered.
+#[must_use]
+pub fn scan_coverage(handlers: &HashMap<String, Arc<dyn FormatHandler>>) -> ScanCoverage {
+    ScanCoverage::join(&scan_backend_claims(), handlers)
 }
 
 /// Build the full worker context. Steps mirror `hort-server`'s
@@ -644,6 +673,11 @@ pub async fn build_app_context(
         // (`FormatHandler::format_key()` + handler lookup), so sharing
         // is safe.
         handlers.clone(),
+        // The scanner capability map each configured backend is paired
+        // with a row's format through — the map the server's apply path
+        // validates a policy against, joined here over the build's
+        // backend claims and the same handler registry.
+        Arc::new(scan_coverage(&handlers)),
         // `quarantine` is also consumed by the
         // QuarantineReleaseSweepHandler registration below (Arc clone
         // preserves single-instance semantics).
@@ -3020,6 +3054,29 @@ BBBB
                 hort_scanner_claim_trivy::produces_verdict_for(&shape),
                 expected
             );
+        }
+    }
+
+    /// The claims the scan run's map is joined over are every compiled-in
+    /// backend, in `KNOWN_SCAN_BACKENDS` order — whatever subset an
+    /// operator enables on this worker — and the map joined from them over
+    /// the registry covers each alias where it covers its protocol.
+    #[test]
+    fn the_scan_coverage_is_joined_over_every_compiled_in_backend() {
+        let names: Vec<&str> = scan_backend_claims().iter().map(|c| c.name).collect();
+        assert_eq!(names, hort_app::scanning::KNOWN_SCAN_BACKENDS);
+
+        let map = scan_coverage(&compiled_in_format_handlers());
+        assert!(map.backends().eq(names));
+        assert_eq!(map.covering("oci"), ["trivy"]);
+        for (alias, protocol) in [
+            ("gradle", "maven"),
+            ("yarn", "npm"),
+            ("pnpm", "npm"),
+            ("poetry", "pypi"),
+        ] {
+            assert_eq!(map.covering(alias), map.covering(protocol), "{alias}");
+            assert_eq!(map.covering(alias), ["trivy", "osv"], "{alias}");
         }
     }
 
