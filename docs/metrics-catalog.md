@@ -2423,27 +2423,27 @@ the one this reader answers.
 
 | Metric | Type | Labels | Unit | Label values |
 |--------|------|--------|------|--------------|
-| `hort_discovery_list_versions_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `oci_unsupported` |
-| `hort_prefetch_self_service_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `oci_unsupported`, `rejected_version`, `internal`, `no_upstream_mapping` |
+| `hort_discovery_list_versions_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `format_unsupported` |
+| `hort_prefetch_self_service_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `format_unsupported`, `rejected_version`, `internal`, `no_upstream_mapping` |
 
 `hort_discovery_list_versions_total {format, repository, result}`
 — counter. One tick per discovery-endpoint HTTP call.
 `result ∈ {success, not_found, unauthorized, rate_limited,
 upstream_4xx, upstream_5xx, network_error, timeout,
 parse_error, permission_denied, token_kind_denied,
-oci_unsupported}`. Emitted exclusively from
+format_unsupported}`. Emitted exclusively from
 `hort_app::use_cases::discovery_use_case::DiscoveryUseCase::list_versions`
 (architect-doc *"Emission by layer"* — business metrics emit at
 the hort-app use-case layer, never at the inbound handler).
 
 `hort_prefetch_self_service_total {format, repository, result}`
 — counter. Per-call ticks for short-circuit gates
-(`permission_denied`, `token_kind_denied`, `oci_unsupported`);
+(`permission_denied`, `token_kind_denied`, `format_unsupported`);
 per-item ticks for everything else.
 `result ∈ {success, not_found, unauthorized, rate_limited,
 upstream_4xx, upstream_5xx, network_error, timeout,
 parse_error, permission_denied, token_kind_denied,
-oci_unsupported, rejected_version, internal, no_upstream_mapping}`.
+format_unsupported, rejected_version, internal, no_upstream_mapping}`.
 Emitted exclusively from
 `hort_app::use_cases::self_service_prefetch_use_case::SelfServicePrefetchUseCase::enqueue_self_service`.
 
@@ -2494,12 +2494,17 @@ fetch port is called:
   caller of both). PATs are rejected by both endpoints. The two labels are
   therefore the operator's only way to tell a caller refused for its KIND
   from one refused for its AUTHORITY: both return `403`.
-- `oci_unsupported` — caller asked for discovery / self-service
-  prefetch against an OCI-format repo. The
-  [`UpstreamMetadataPort::list_versions`](../crates/hort-app/src/ports/upstream_metadata.rs)
-  dispatch table returns `UpstreamFetchError::UnsupportedFormat`; the
-  use case maps to this label and returns
-  `DomainError::Validation`. Per-call tick.
+- `format_unsupported` — caller asked for discovery / self-service
+  prefetch against a repository whose format's handler declares no
+  version discovery (OCI among the compiled-in formats), or whose
+  format has no handler. Both use cases derive this from the handler
+  registry through
+  [`version_discovery_of`](../crates/hort-app/src/ports/upstream_metadata.rs)
+  before either half of a listing is read, and return
+  `DomainError::Validation` (`400`) naming the format and, where the
+  handler declares one, the request its own protocol answers (OCI:
+  `GET /v2/{repo}/{name}/tags/list`). Per-call tick. Replaces
+  `oci_unsupported`, which was emitted on the same condition.
 - `rejected_version` (`hort_prefetch_self_service_total` ONLY) — Hort
   already holds the requested version in a terminal-non-installable
   state (`Rejected` or `ScanIndeterminate`); re-prefetch is refused
@@ -2528,7 +2533,7 @@ fetch port is called:
 
 All ticks emit from inside the use case (single-layer rule —
 architect-doc *"Emission by layer"*). Per-call short-circuit denials
-(`permission_denied`, `token_kind_denied`, `oci_unsupported`) tick
+(`permission_denied`, `token_kind_denied`, `format_unsupported`) tick
 once per HTTP call from the gate block, then return `Err` before any
 item iteration. All other `result` values tick **once per item**
 processed: a prefetch batch of 100 items with 80 successes + 15
@@ -2560,7 +2565,7 @@ One of the registered format-handler keys (`"npm"`, `"pypi"`,
 `Repository::format.to_string()`. For pre-repo-resolution gate ticks
 (`token_kind_denied`) the format is unknown, so the label collapses
 to the `unknown` sentinel (see *Sentinel label values* near the top of
-this file). The `oci_unsupported` arm resolves the repo first so it
+this file). The `format_unsupported` arm resolves the repo first so it
 emits the real format key.
 
 #### `repository` label

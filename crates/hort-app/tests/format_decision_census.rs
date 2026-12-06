@@ -351,16 +351,6 @@ const CORRELATED: &[Correlated] = &[
     },
     // A variant named for a format in an otherwise neutral enum.
     Correlated {
-        enumeration: "DiscoveryResult",
-        variants: &["OciUnsupported"],
-        why: "names OCI",
-    },
-    Correlated {
-        enumeration: "PrefetchSelfServiceResult",
-        variants: &["OciUnsupported"],
-        why: "names OCI",
-    },
-    Correlated {
         enumeration: "IngestResult",
         variants: &["WheelMetadataExtractFailed"],
         why: "names PyPI's wheel",
@@ -471,9 +461,10 @@ const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/hort-formats-upstream/src/lib.rs",
-        "upstream_proxy.assert_wired(format);",
-        "Relocated: the upstream-metadata adapter's four dispatch branches each need an \
-         upstream-proxy instance, asserted by its constructor.",
+        "upstream_proxy.assert_wired(&protocol_format(handler.as_ref()));",
+        "Relocated: the upstream-metadata adapter needs an upstream-proxy instance for the \
+         protocol of every handler that declares version discovery, asserted by its \
+         constructor.",
     ),
 ];
 
@@ -614,20 +605,6 @@ const INVENTORY: &[Decision] = &[
         hort-config/src/repository.rs
             VIRTUAL_SERVE_SUPPORTED_FORMATS: RepositoryFormat::{Cargo Gradle Maven Npm Pypi}
             validate_virtual_type_shape: RepositoryFormat::Other
-        "#,
-    },
-    Decision {
-        id: "prefetch-refusal",
-        fact: "Which formats self-service prefetch refuses.",
-        owner: "The format handler, through whether it offers version discovery.",
-        disposition: Remedy(
-            "The refusal is derived from the handler's version discovery instead \
-                             of a comparison with OCI.",
-        ),
-        sites: r#"
-        hort-app/src/use_cases/self_service_prefetch_use_case.rs
-            SelfServicePrefetchUseCase::enqueue_self_service:
-                PrefetchSelfServiceResult::OciUnsupported RepositoryFormat::Oci
         "#,
     },
     Decision {
@@ -820,28 +797,6 @@ const INVENTORY: &[Decision] = &[
         hort-domain/src/types/task_tier.rs
             TaskTier::classify: const:{KIND_PREFETCH_DEPENDENCIES KIND_QUARANTINE_RELEASE_SWEEP}
             low_volume_offset: const:{KIND_PROVENANCE_VERIFY KIND_SCAN KIND_SEED_IMPORT}
-        "#,
-    },
-    Decision {
-        id: "refusal-reported-as-oci",
-        fact: "How a format without version discovery is reported to the client and in the \
-               metrics.",
-        owner: "The refusal derivation that replaces the comparison with OCI.",
-        disposition: Unresolved(
-            "Every such refusal is reported as OCI, in the message and in the \
-                                 metric label. Does the change that derives the refusal also \
-                                 rename what it reports?",
-        ),
-        sites: r#"
-        hort-app/src/metrics.rs
-            DiscoveryResult::as_str: DiscoveryResult::OciUnsupported lit:oci_unsupported
-            PrefetchSelfServiceResult::as_str: PrefetchSelfServiceResult::OciUnsupported
-                lit:oci_unsupported
-        hort-app/src/use_cases/discovery_use_case.rs
-            DiscoveryUseCase::list_versions: DiscoveryResult::OciUnsupported
-            OCI_UNSUPPORTED_MESSAGE: const:OCI_UNSUPPORTED_MESSAGE
-        hort-app/src/use_cases/self_service_prefetch_use_case.rs
-            OCI_UNSUPPORTED_MESSAGE: const:OCI_UNSUPPORTED_MESSAGE
         "#,
     },
     Decision {
@@ -1131,7 +1086,8 @@ const INVENTORY: &[Decision] = &[
                 member:collision_key member:composite_format member:extract_metadata_summary
                 member:extract_sbom
                 member:format_key member:is_provenance_constituent
-                member:metadata_expected_max_bytes member:metadata_strategy member:normalize_name
+                member:metadata_expected_max_bytes member:metadata_strategy
+                member:native_version_listing member:normalize_name
                 member:parse_download_path member:parse_upstream_checksum
                 member:payload_contains_components member:payload_materialisation
                 member:payload_sbom member:protocol_native_integrity
@@ -2203,9 +2159,9 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
         ),
         (
             Axis::Variant,
-            "hort-app/src/use_cases/self_service_prefetch_use_case.rs",
-            "SelfServicePrefetchUseCase::enqueue_self_service",
-            "RepositoryFormat::Oci",
+            "hort-app/src/task_handlers/prefetch_ingest.rs",
+            "content_type_for",
+            "RepositoryFormat::Npm",
         ),
         (
             Axis::Variant,

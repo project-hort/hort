@@ -1955,10 +1955,15 @@ pub fn build_mock_ctx_with_label_flag(
     // tests that exercise the token-kind / permission-denied gates
     // either flip `AuthContext::Disabled → Enabled` via `with_auth` and
     // supply grants, or pre-seed the underlying repositories.
+    //
+    // Both are built over one handler registry, as in production, so the
+    // formats discovery admits are the formats self-service prefetch
+    // admits.
     let upstream_metadata = Arc::new(MockUpstreamMetadataPort::new());
     let discovery_rbac = Arc::new(arc_swap::ArcSwap::from_pointee(
         hort_app::rbac::RbacEvaluator::new(Vec::new()),
     ));
+    let format_handlers = hort_app::use_cases::test_support::participating_stub_registry();
     let discovery_use_case = Arc::new(DiscoveryUseCase::new(
         repositories.clone(),
         artifacts.clone(),
@@ -1966,6 +1971,7 @@ pub fn build_mock_ctx_with_label_flag(
         upstream_metadata.clone(),
         discovery_rbac.clone(),
         policy_projections.clone(),
+        format_handlers.clone(),
     ));
     let virtual_resolution_use_case = Arc::new(VirtualResolutionUseCase::new(
         repositories.clone(),
@@ -1980,7 +1986,7 @@ pub fn build_mock_ctx_with_label_flag(
         jobs.clone(),
         discovery_rbac.clone(),
         virtual_resolution_use_case.clone(),
-        hort_app::use_cases::test_support::participating_stub_registry(),
+        format_handlers,
     ));
 
     let mut ctx_inner = AppContext {

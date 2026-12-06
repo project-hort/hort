@@ -5706,6 +5706,11 @@ pub struct StubFormatHandler {
     /// as the protocol carries it. `None` (default) is the trait default:
     /// no cache, no key.
     projection_key_prefix: Option<&'static str>,
+    /// When `Some(root)` the stub names the request its own protocol
+    /// answers with a package's versions, as
+    /// `GET {root}/{repository_key}/{package}` — the request a refusal
+    /// points at. `None` (default) is the trait default: it names none.
+    native_version_listing_root: Option<&'static str>,
 }
 
 /// Which [`PayloadAccess`](hort_domain::types::PayloadAccess) variant a
@@ -5785,7 +5790,15 @@ impl StubFormatHandler {
             dependency_document_suffixes: Some(Vec::new()),
             wheel_payload_shapes: Arc::new(Mutex::new(Vec::new())),
             projection_key_prefix: None,
+            native_version_listing_root: None,
         }
+    }
+
+    /// Make this stub name the request its own protocol answers with a
+    /// package's versions, `GET {root}/{repository_key}/{package}`.
+    pub fn with_native_version_listing(mut self, root: &'static str) -> Self {
+        self.native_version_listing_root = Some(root);
+        self
     }
 
     /// Make this stub a format with an upstream-index cache, keyed
@@ -5914,6 +5927,10 @@ impl FormatHandler for StubFormatHandler {
     ) -> Option<String> {
         self.projection_key_prefix
             .map(|prefix| format!("{prefix}:{mapping_id}:{package_raw_name}"))
+    }
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        self.native_version_listing_root
+            .map(|root| format!("GET {root}/{repository_key}/{package}"))
     }
     fn collision_key(&self, name: &str) -> Option<String> {
         // Spec 075 — opt into the cargo-style fold only when flagged.
@@ -8558,8 +8575,8 @@ impl UpstreamProxy for MockUpstreamProxy {
 /// via [`Self::insert_versions`]; `list_versions` returns the seeded
 /// `Vec<String>` on a hit or the seeded [`UpstreamFetchError`] on a
 /// configured error. Any call with an unseeded key collapses to
-/// [`UpstreamFetchError::UnsupportedFormat`] — that matches the production
-/// dispatch table's "format not in {npm, pypi, cargo}" path.
+/// [`UpstreamFetchError::UnsupportedFormat`] — what the production adapter
+/// answers for a format whose handler declares no version discovery.
 ///
 /// Mirrors the shape of every other test-support mock in this module:
 /// state is held in `Mutex<HashMap<_, _>>`, the `new()`/`Default` impls

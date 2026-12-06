@@ -137,6 +137,7 @@ fn build_router_with_rbac(
         mocks.upstream_metadata.clone(),
         rbac_arc.clone(),
         mocks.policy_projections.clone(),
+        hort_formats::compiled_in_format_handlers(),
     ));
     let self_service = Arc::new(SelfServicePrefetchUseCase::new(
         mocks.repositories.clone(),

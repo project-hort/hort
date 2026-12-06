@@ -1,19 +1,11 @@
 //! `UpstreamMetadataPort` composition adapter.
 //!
 //! This is the ONLY production crate other than `hort-server` that imports
-//! multiple `hort-http-<format>` inbound crates as a normal dep. The
-//! dispatch table on `format` ("npm" / "pypi" / "cargo" / "maven") is
-//! the composition seam — the npm / pypi / cargo branches each call the
-//! per-format `fetch_raw_with_cache` helper (in `hort-http-<format>`),
-//! which owns the cache + dedup + upstream proxy fetch + URL composition
-//! for that format's wire shape AND returns a typed per-format
-//! projection each dispatcher reads its version list off directly. Those
-//! three branches do not call into `hort-formats`'s `VersionDiscovery`
-//! capability group — see the note on `map_parse_result`'s retirement
-//! below for why the two-step "helper, then re-parse via
-//! `FormatHandler`" composition this crate-doc historically described no
-//! longer exists. The Maven branch is the deliberate exception, for the
-//! reason given under the dispatch table.
+//! multiple `hort-http-<format>` inbound crates as a normal dep. Its
+//! dispatch is the composition seam: which formats take part is derived
+//! from the handler registry, and for the formats whose inbound serve path
+//! already caches the document their versions are listed in, the version
+//! list is read off that cache (see *Dispatch* below).
 //!
 //! See `docs/architecture/explanation/format-handlers.md` and
 //! `docs/architecture/explanation/prefetch-pipeline.md` for the design
@@ -29,27 +21,33 @@
 //! root passes the same `Arc`s to both this adapter's constructor and
 //! into `AppContext::builder()` — "shared dependency, two consumers".
 //!
-//! # Dispatch table
+//! # Dispatch
 //!
-//! | `format` | fetch (also the version-list source — a typed per-format projection, not a re-parse) |
-//! |----------|-----------------------------------------------------------------------------------------|
-//! | `"npm"`  | [`hort_http_npm::packument::fetch_raw_with_cache`]                                       |
-//! | `"pypi"` | [`hort_http_pypi::simple_index::fetch_raw_with_cache`]                                   |
-//! | `"cargo"`| [`hort_http_cargo::index_cache::fetch_raw_with_cache`]                                   |
-//! | `"maven"`| the `VersionDiscovery` capability group over the A-level `maven-metadata.xml` (see below)|
-//! | `"oci"`  | rejected → [`UpstreamFetchError::UnsupportedFormat`]                                     |
-//! | other    | rejected → [`UpstreamFetchError::UnsupportedFormat`]                                     |
+//! **Which formats take part is derived, never listed.** A format takes
+//! part exactly when the handler the registry resolves for it declares the
+//! `VersionDiscovery` capability group —
+//! [`version_discovery_of`], the derivation both consumers of this port
+//! refuse through before they call, so they never admit a format this
+//! adapter then turns away. Any other format, whether its handler declares
+//! no group or it has no handler, is answered
+//! [`UpstreamFetchError::UnsupportedFormat`]. An alias resolves its
+//! protocol's handler and takes part with it.
 //!
-//! Maven is the one branch that does NOT go through a per-format
-//! `fetch_raw_with_cache` helper: its version list lives in the A-level
-//! `maven-metadata.xml`, which no inbound serve path caches, so there is
-//! no typed projection to read versions off. That branch drives the
-//! `VersionDiscovery` capability group directly — the same three calls
+//! **Where a participant's versions are read from** is the one per-format
+//! choice left here, and it is a choice of cache, not of participation.
+//! Where a format's inbound serve path already caches a typed projection
+//! of the document its versions are listed in, the version list is read
+//! off that projection through the inbound crate's `fetch_raw_with_cache`
+//! helper, which shares the serve path's cache and pull-dedup and applies
+//! its name validation — npm's packument, PyPI's simple index and cargo's
+//! sparse-index entry. Every other participant is read through the
+//! capability group it declares — the same three calls
 //! (`upstream_metadata_path` → `UpstreamProxy::fetch_metadata` →
 //! `extract_upstream_versions`) the scheduled `prefetch-tick` handler
-//! makes — so both prefetch surfaces resolve a Maven repository's
-//! version set from the same document under the same policy gate. See
-//! [`UpstreamMetadataAdapter::dispatch_maven`].
+//! makes, so both prefetch surfaces resolve its version set from the same
+//! document. Maven is read that way, because no serve path caches its
+//! A-level `maven-metadata.xml`, and so is a format added later, with no
+//! edit here. See [`UpstreamMetadataAdapter::dispatch_declared`].
 //!
 //! # Error mapping
 //!
@@ -88,26 +86,27 @@
 //!
 //! `mapping.upstream_name_prefix` is OCI-effective-only per the
 //! `RepositoryUpstreamMapping` doc (see
-//! `docs/architecture/how-to/declare-gitops-config.md`). The npm /
-//! pypi / cargo / maven branches MUST NOT consume the field. The OCI
-//! branch never reaches URL composition — the dispatch table rejects OCI
-//! upstream of any composer. A unit test
-//! (`upstream_name_prefix_is_inert_*`) asserts that for each non-OCI
-//! branch, `mapping.upstream_name_prefix = Some("foo")` produces
-//! byte-identical version output as `None`.
+//! `docs/architecture/how-to/declare-gitops-config.md`). No branch here
+//! consumes the field: OCI declares no version discovery, so it is
+//! refused before any URL is composed. A unit test
+//! (`upstream_name_prefix_is_inert_*`) asserts that for each
+//! participating format, `mapping.upstream_name_prefix = Some("foo")`
+//! produces byte-identical version output as `None`.
 //!
 //! [`UpstreamErrorKind`]: hort_app::metrics::UpstreamErrorKind
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hort_app::metrics::UpstreamFetchError;
-use hort_app::ports::upstream_metadata::UpstreamMetadataPort;
+use hort_app::ports::upstream_metadata::{version_discovery_of, UpstreamMetadataPort};
 use hort_app::pull_dedup::PullDedup;
 use hort_domain::entities::repository::Repository;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::entities::repository::RepositoryType;
+use hort_domain::error::DomainError;
 use hort_domain::ports::ephemeral_store::EphemeralStore;
-use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::ports::format_handler::{protocol_format, FormatHandler, VersionDiscovery};
 use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
@@ -116,39 +115,10 @@ use hort_domain::ports::BoxFuture;
 // the typed projection their per-format helper returns (npm/cargo via the
 // typed `version` field, pypi via `pypi_extract_version_from_filename`
 // over the projection's `files[]`) — none of them re-parses through a
-// capability-group method. `FormatHandler` is in scope for the Maven
-// dispatcher, which has no such helper and reaches the `VersionDiscovery`
-// group through this accessor; `PyPiFormatHandler` is referenced only
-// from the test module, so its import lives there.
+// capability-group method.
 use hort_http_cargo::index_cache as cargo_helpers;
 use hort_http_npm::packument as npm_helpers;
 use hort_http_pypi::simple_index as pypi_helpers;
-
-/// Wire format key for npm.
-const FORMAT_NPM: &str = "npm";
-/// Wire format key for PyPI.
-const FORMAT_PYPI: &str = "pypi";
-/// Wire format key for Cargo.
-const FORMAT_CARGO: &str = "cargo";
-/// Wire format key for Maven.
-const FORMAT_MAVEN: &str = "maven";
-/// Wire format key for OCI (upstream metadata not supported).
-const FORMAT_OCI: &str = "oci";
-
-/// Every format a `dispatch_*` branch looks up in the upstream-proxy
-/// registry. [`UpstreamMetadataAdapter::new`] asserts each is wired: this
-/// adapter is a party that calls `UpstreamProxyByFormat::for_format`, so it
-/// states which keys it will ask for, and a composition that hands it a
-/// registry missing one fails when the adapter is built rather than on the
-/// first discovery request for that format. The tests build the adapter
-/// over a registry holding exactly this set, so a branch that looks up a
-/// format missing here fails its own test.
-const UPSTREAM_PROXY_FORMATS: [RepositoryFormat; 4] = [
-    RepositoryFormat::Npm,
-    RepositoryFormat::Pypi,
-    RepositoryFormat::Cargo,
-    RepositoryFormat::Maven,
-];
 
 /// Default per-version-object projector cap
 /// (`HORT_UPSTREAM_PROJECTOR_VERSION_OBJECT_MAX_SIZE` default 2 MiB). The
@@ -161,18 +131,22 @@ const UPSTREAM_PROJECTOR_VERSION_OBJECT_DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024
 
 /// Composition adapter implementing [`UpstreamMetadataPort`].
 ///
-/// See the crate-level docs for the dispatch table, error mapping,
-/// and cycle-avoidance discipline.
+/// See the crate-level docs for the dispatch, error mapping, and
+/// cycle-avoidance discipline.
 #[derive(Clone)]
 pub struct UpstreamMetadataAdapter {
     resolver: Arc<dyn UpstreamResolver>,
     cache: Arc<dyn EphemeralStore>,
-    /// The per-format proxy registry, NOT a single instance: this
-    /// adapter fans out across npm / pypi / cargo, so each `dispatch_*`
-    /// branch selects the instance whose `format` metric label matches
-    /// the branch it is on.
+    /// The per-format proxy registry, NOT a single instance: each branch
+    /// selects the instance of the protocol it reads, whose `format`
+    /// metric label is that protocol's.
     upstream_proxy: UpstreamProxyByFormat,
     pull_dedup: Arc<PullDedup>,
+    /// The format-handler registry, keyed by `RepositoryFormat`'s
+    /// `Display` output with alias keys included — the one the discovery
+    /// and self-service prefetch use cases are built over. Which formats
+    /// this adapter answers for is derived from it.
+    handlers: Arc<HashMap<String, Arc<dyn FormatHandler>>>,
 }
 
 impl UpstreamMetadataAdapter {
@@ -182,26 +156,36 @@ impl UpstreamMetadataAdapter {
     /// The composition root passes the same `Arc`s — by `Arc::clone` —
     /// to BOTH this constructor AND `AppContext::builder()`, so the adapter
     /// does not reach into a constructed `AppContext` (no construction
-    /// cycle). See the crate-level docs for the rationale.
+    /// cycle). See the crate-level docs for the rationale. `handlers` is
+    /// the registry the discovery and self-service prefetch use cases
+    /// refuse through, so the formats they admit are the formats this
+    /// adapter answers for.
     ///
     /// # Panics
     ///
-    /// When `upstream_proxy` has no instance for one of the formats this
-    /// adapter dispatches to, naming the format.
+    /// When `upstream_proxy` has no instance for the protocol of a handler
+    /// in `handlers` that declares version discovery, naming the format:
+    /// every such protocol is one a branch here looks up, so a composition
+    /// missing one fails when the adapter is built rather than on the
+    /// first discovery request for that format.
     pub fn new(
         resolver: Arc<dyn UpstreamResolver>,
         cache: Arc<dyn EphemeralStore>,
         upstream_proxy: UpstreamProxyByFormat,
         pull_dedup: Arc<PullDedup>,
+        handlers: HashMap<String, Arc<dyn FormatHandler>>,
     ) -> Self {
-        for format in &UPSTREAM_PROXY_FORMATS {
-            upstream_proxy.assert_wired(format);
+        for handler in handlers.values() {
+            if handler.version_discovery().is_some() {
+                upstream_proxy.assert_wired(&protocol_format(handler.as_ref()));
+            }
         }
         Self {
             resolver,
             cache,
             upstream_proxy,
             pull_dedup,
+            handlers: Arc::new(handlers),
         }
     }
 
@@ -243,36 +227,35 @@ impl UpstreamMetadataAdapter {
         }
     }
 
-    /// Dispatch a single format string to the appropriate
-    /// fetch + parse pair. Extracted from [`Self::list_versions`] so the
-    /// dispatch can be unit-tested in isolation. Returns the typed
-    /// [`UpstreamFetchError`] for any branch — the consuming use case
-    /// classifies once at the metric site.
+    /// Dispatch a format to the fetch + parse that reads its versions.
+    /// Extracted from [`Self::list_versions`] so the dispatch can be
+    /// unit-tested in isolation. Returns the typed [`UpstreamFetchError`]
+    /// for any branch — the consuming use case classifies once at the
+    /// metric site.
+    ///
+    /// The branch is chosen by the protocol of the handler the registry
+    /// resolves, so an alias reads through its protocol's branch. The
+    /// three named branches are the serve-path caches (see the crate
+    /// doc); every other participant falls through to
+    /// [`Self::dispatch_declared`], which needs nothing from this crate
+    /// but the handler's own declaration.
     async fn dispatch(
         &self,
         format: &str,
         mapping: &RepositoryUpstreamMapping,
         package: &str,
     ) -> Result<Vec<String>, UpstreamFetchError> {
-        match format {
-            FORMAT_NPM => self.dispatch_npm(mapping, package).await,
-            FORMAT_PYPI => self.dispatch_pypi(mapping, package).await,
-            FORMAT_CARGO => self.dispatch_cargo(mapping, package).await,
-            FORMAT_MAVEN => self.dispatch_maven(mapping, package).await,
-            FORMAT_OCI => {
-                // Discovery + prefetch are not supported for OCI.
-                tracing::debug!(
-                    format = %format,
-                    "upstream metadata: OCI is rejected upstream of URL composition",
-                );
-                Err(UpstreamFetchError::UnsupportedFormat)
-            }
-            _ => {
-                tracing::debug!(
-                    format = %format,
-                    "upstream metadata: unrecognised format",
-                );
-                Err(UpstreamFetchError::UnsupportedFormat)
+        let Some((handler, discovery)) = version_discovery_of(&self.handlers, format) else {
+            tracing::debug!(%format, "upstream metadata: the format declares no version discovery");
+            return Err(UpstreamFetchError::UnsupportedFormat);
+        };
+        match protocol_format(handler.as_ref()) {
+            RepositoryFormat::Npm => self.dispatch_npm(mapping, package).await,
+            RepositoryFormat::Pypi => self.dispatch_pypi(mapping, package).await,
+            RepositoryFormat::Cargo => self.dispatch_cargo(mapping, package).await,
+            protocol => {
+                self.dispatch_declared(&protocol, handler, discovery, mapping, package)
+                    .await
             }
         }
     }
@@ -410,89 +393,91 @@ impl UpstreamMetadataAdapter {
         }
     }
 
-    /// Maven has no `fetch_raw_with_cache` helper to dispatch to: its
-    /// upstream version list lives in the A-level `maven-metadata.xml`,
-    /// which is not a serve-path document the inbound crate caches, so
-    /// there is no per-format projection to read a version list off.
+    /// The branch for every participant whose serve path caches no
+    /// projection to read a version list off — Maven today, whose version
+    /// list lives in the A-level `maven-metadata.xml`, and any format added
+    /// later. It needs nothing from this crate but the handler's own
+    /// declaration.
     ///
-    /// Instead this branch walks the `VersionDiscovery` capability group
-    /// directly — `upstream_metadata_path` for the URL convention,
-    /// `fetch_metadata` for the body, `extract_upstream_versions` for
-    /// the projection — which is exactly the sequence the scheduled
-    /// `prefetch-tick` handler runs. Same document, same upstream
-    /// mapping, same policy gate; the two prefetch surfaces therefore
-    /// resolve the same version set for a Maven repository.
+    /// It walks the `VersionDiscovery` capability group directly —
+    /// `upstream_metadata_path` for the URL convention, `fetch_metadata`
+    /// for the body, `extract_upstream_versions` for the projection —
+    /// which is exactly the sequence the scheduled `prefetch-tick` handler
+    /// runs. Same document, same upstream mapping, same policy gate; the
+    /// two prefetch surfaces therefore resolve the same version set.
     ///
     /// The body is streamed off the cache tempfile on a blocking thread
     /// and never buffered whole in this crate (ADR 0026); the tempfile
     /// is removed once the version list is projected, since this seam
     /// does not serve and holds no mirror.
-    async fn dispatch_maven(
+    async fn dispatch_declared(
         &self,
+        protocol: &RepositoryFormat,
+        handler: &Arc<dyn FormatHandler>,
+        discovery: &dyn VersionDiscovery,
         mapping: &RepositoryUpstreamMapping,
         package: &str,
     ) -> Result<Vec<String>, UpstreamFetchError> {
-        let vd = hort_formats::maven::MavenFormatHandler
-            .version_discovery()
-            .ok_or(UpstreamFetchError::UnsupportedFormat)?;
-        // `None` here means the package is not a well-formed
-        // `groupId:artifactId` coordinate — a validation-class failure,
-        // sanitised to a constant (no coordinate fragments). Mirrors the
-        // `InvalidName` arms of the npm / pypi helper error maps.
-        let Some(path) = vd.upstream_metadata_path(package) else {
-            return Err(UpstreamFetchError::ParseError(
-                "maven package coordinate invalid".into(),
-            ));
+        // `None` here means the package is not a coordinate the format can
+        // name upstream — a validation-class failure, sanitised to a
+        // constant (no coordinate fragments). Mirrors the `InvalidName`
+        // arms of the npm / pypi helper error maps.
+        let Some(path) = discovery.upstream_metadata_path(package) else {
+            return Err(UpstreamFetchError::ParseError(format!(
+                "{protocol} package coordinate invalid"
+            )));
         };
-        let accept = vd.upstream_metadata_accept();
+        let accept = discovery.upstream_metadata_accept();
         let outcome = self
             .upstream_proxy
-            .for_format(&RepositoryFormat::Maven)
+            .for_format(protocol)
             .fetch_metadata(mapping.clone(), path, accept)
             .await
-            .map_err(|e| map_maven_proxy_error(&e))?;
+            .map_err(|e| map_proxy_error(&e))?;
         let Some(handle) = outcome.cache_handle else {
-            return Err(UpstreamFetchError::ParseError(
-                "maven upstream metadata produced no cached body".into(),
-            ));
+            return Err(UpstreamFetchError::ParseError(format!(
+                "{protocol} upstream metadata produced no cached body"
+            )));
         };
+        // The closure must be `'static`, so it holds its own `Arc` of the
+        // handler and re-reads the capability group off it rather than
+        // capturing the borrowed `discovery`: same handler, same answer as
+        // the derivation `dispatch` admitted the format through.
+        let handler = Arc::clone(handler);
         let versions = hort_app::project::run_handler_body(&handle, move |reader| {
-            // The closure must be `'static`, so it re-derives the
-            // capability group off a fresh unit-struct handler rather
-            // than capturing the borrowed `vd`. `version_discovery()` is
-            // a pure dispatch on the concrete type — same handler, same
-            // answer as the check above.
-            hort_formats::maven::MavenFormatHandler
+            handler
                 .version_discovery()
-                .ok_or_else(|| {
-                    hort_domain::error::DomainError::Invariant(
-                        "maven handler participates in VersionDiscovery".into(),
-                    )
-                })?
+                .ok_or(DomainError::Invariant(DECLARED_DISCOVERY.into()))?
                 .extract_upstream_versions(reader)
         })
         .await;
         hort_app::project::remove_cached_body(&handle).await;
-        // A malformed / oversized `maven-metadata.xml` is a parse-class
+        // A malformed / oversized metadata document is a parse-class
         // failure; sanitised constant, no body or URL fragments.
-        versions
-            .map_err(|_| UpstreamFetchError::ParseError("maven upstream metadata malformed".into()))
+        versions.map_err(|_| {
+            UpstreamFetchError::ParseError(format!("{protocol} upstream metadata malformed"))
+        })
     }
 }
+
+/// The invariant `dispatch_declared` re-reads inside its blocking closure:
+/// it is only reached for a handler `dispatch` admitted because it declares
+/// the group, and a handler's declaration does not change between calls.
+const DECLARED_DISCOVERY: &str = "a dispatched handler declares VersionDiscovery";
 
 /// Map an upstream-proxy [`DomainError`] to the typed
 /// [`UpstreamFetchError`] taxonomy.
 ///
 /// The proxy port is format-agnostic and returns `DomainError`, not the
-/// coarse per-format helper enums the other three branches map — so this
-/// branch classifies the one distinction the consuming use case acts on:
+/// coarse per-format helper enums the npm / pypi / cargo branches map — so
+/// this classifies the one distinction the consuming use case acts on:
 /// "the upstream does not publish this artifact" (a real 404, which the
 /// upstream adapter encodes as an `upstream:not_found:…` sentinel and
 /// error `Display` chains preserve) versus everything else. Everything
 /// else collapses to a sanitised `NetworkError` constant, matching the
 /// `UpstreamUnavailable` arm the npm / pypi / cargo maps already fold
 /// their upstream-side failures into.
-fn map_maven_proxy_error(e: &hort_domain::error::DomainError) -> UpstreamFetchError {
+fn map_proxy_error(e: &DomainError) -> UpstreamFetchError {
     let rendered = e.to_string().to_ascii_lowercase();
     if rendered.contains("not_found") || rendered.contains("not found") || rendered.contains("404")
     {
@@ -656,11 +641,12 @@ fn map_cargo_helper_error(e: &cargo_helpers::IndexFetchError) -> UpstreamFetchEr
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests for the dispatch table + error mapping.
+    //! Unit tests for the dispatch + error mapping.
     //!
     //! Coverage spans:
-    //! - The dispatch table on `format`: happy path for each of npm /
-    //!   pypi / cargo; OCI rejection; unknown-format rejection.
+    //! - The dispatch: what every key of the compiled-in handler registry
+    //!   is answered with, stated per key; happy path for each branch;
+    //!   unknown-format rejection.
     //! - The error mapping: `NoUpstream` → `NotFound`,
     //!   `UpstreamUnavailable` → `NetworkError`, `Internal` →
     //!   `ParseError`. Each mapping has a dedicated unit test against
@@ -672,7 +658,7 @@ mod tests {
     //!   an error; the adapter maps it to `ParseError`.
     //! - The `upstream_name_prefix` invariant: `mapping.upstream_name_prefix
     //!   = Some("foo")` produces byte-identical version output as `None`
-    //!   for each of the three non-OCI branches.
+    //!   for each participating branch.
 
     use super::*;
     use chrono::Utc;
@@ -725,6 +711,16 @@ mod tests {
         }
     }
 
+    /// The protocols whose handler declares version discovery among the
+    /// compiled-in handlers — stated rather than derived, so the tests
+    /// check the derivation instead of repeating it.
+    const PARTICIPATING_PROTOCOLS: [RepositoryFormat; 4] = [
+        RepositoryFormat::Npm,
+        RepositoryFormat::Pypi,
+        RepositoryFormat::Cargo,
+        RepositoryFormat::Maven,
+    ];
+
     /// Build an adapter wired to the same in-memory ports the
     /// `build_mock_ctx` harness uses. We don't actually need the
     /// constructed `AppContext` (the adapter never holds it) — we just
@@ -745,15 +741,22 @@ mod tests {
         // reading from the test ctx.
         let resolver: Arc<dyn UpstreamResolver> = ctx.upstream_resolver.clone();
         let cache: Arc<dyn EphemeralStore> = ctx.ephemeral_evictable.clone();
-        // Exactly the set the adapter declares, not the harness's wider
-        // one: a dispatch branch that looks up a format the adapter did not
-        // declare then panics in its own test instead of passing on the
-        // harness's coverage.
+        // Exactly the protocols that take part, stated, not the harness's
+        // wider set: a branch that looks up a protocol not stated here
+        // panics in its own test instead of passing on the harness's
+        // coverage, and a handler that starts declaring version discovery
+        // fails the constructor's assertion here until it is stated.
         let proxy: Arc<dyn UpstreamProxy> = mocks.upstream_proxy.clone();
-        let upstream_proxy = UpstreamProxyByFormat::uniform(UPSTREAM_PROXY_FORMATS, &proxy);
+        let upstream_proxy = UpstreamProxyByFormat::uniform(PARTICIPATING_PROTOCOLS, &proxy);
         let pull_dedup: Arc<PullDedup> = ctx.pull_dedup.clone();
 
-        let adapter = UpstreamMetadataAdapter::new(resolver, cache, upstream_proxy, pull_dedup);
+        let adapter = UpstreamMetadataAdapter::new(
+            resolver,
+            cache,
+            upstream_proxy,
+            pull_dedup,
+            hort_formats::compiled_in_format_handlers(),
+        );
         // We also need typed handles to the mocks for seeding — the
         // `MockPorts` fields carry the concrete mock type already.
         (
@@ -896,9 +899,8 @@ mod tests {
         .into_bytes()
     }
 
-    /// The fourth site of the prefetch coupling: a Maven repository
-    /// resolves its upstream version set here instead of being turned
-    /// away with `UnsupportedFormat`, so the self-service prefetch
+    /// A Maven repository resolves its upstream version set through the
+    /// capability group its handler declares, so the self-service prefetch
     /// endpoint can pick a latest for `version: None`.
     #[tokio::test]
     async fn dispatch_maven_returns_parsed_version_set() {
@@ -951,43 +953,153 @@ mod tests {
         assert_eq!(got, Err(UpstreamFetchError::NotFound));
     }
 
+    /// A proxy answer that carries no cached body has nothing to project;
+    /// sanitised `ParseError` naming the protocol, never a panic.
+    #[tokio::test]
+    async fn dispatch_declared_without_a_cached_body_is_a_parse_error() {
+        let (adapter, _, proxy) = build_adapter();
+        let mapping = make_mapping(Uuid::new_v4(), None);
+        seed_maven(&proxy, "com.example:lib", maven_metadata_xml(&["1.0.0"]));
+        proxy.next_metadata_yields_no_cache_handle();
+
+        let got = adapter
+            .list_versions("maven", &mapping, "com.example:lib")
+            .await;
+        assert_eq!(
+            got,
+            Err(UpstreamFetchError::ParseError(
+                "maven upstream metadata produced no cached body".into()
+            ))
+        );
+    }
+
+    /// A cached body the handler cannot project is a parse-class failure,
+    /// sanitised to a constant naming the protocol. Maven's projection is
+    /// lenient over the XML itself, so the failure is driven at the read.
+    #[tokio::test]
+    async fn dispatch_declared_when_the_body_cannot_be_projected_is_a_parse_error() {
+        let (adapter, _, proxy) = build_adapter();
+        let mapping = make_mapping(Uuid::new_v4(), None);
+        seed_maven(&proxy, "com.example:lib", maven_metadata_xml(&["1.0.0"]));
+        proxy.next_metadata_yields_unreadable_cache_handle();
+
+        let got = adapter
+            .list_versions("maven", &mapping, "com.example:lib")
+            .await;
+        assert_eq!(
+            got,
+            Err(UpstreamFetchError::ParseError(
+                "maven upstream metadata malformed".into()
+            ))
+        );
+    }
+
     #[test]
-    fn map_maven_proxy_error_classifies_not_found_and_folds_the_rest() {
-        use hort_domain::error::DomainError;
+    fn map_proxy_error_classifies_not_found_and_folds_the_rest() {
         // The sentinel the upstream adapter encodes a real 404 as; the
         // `Display` chain preserves the substring.
         assert_eq!(
-            map_maven_proxy_error(&DomainError::Invariant(
+            map_proxy_error(&DomainError::Invariant(
                 "upstream:not_found:maven-metadata.xml".into()
             )),
             UpstreamFetchError::NotFound
         );
         assert_eq!(
-            map_maven_proxy_error(&DomainError::NotFound {
+            map_proxy_error(&DomainError::NotFound {
                 entity: "artifact",
                 id: "com.example:lib".into(),
             }),
             UpstreamFetchError::NotFound
         );
         assert_eq!(
-            map_maven_proxy_error(&DomainError::Invariant("connection refused".into())),
+            map_proxy_error(&DomainError::Invariant("connection refused".into())),
             UpstreamFetchError::NetworkError("upstream fetch failed".into())
         );
     }
 
     // -----------------------------------------------------------------
-    // Dispatch table — rejection paths (OCI + unknown format)
+    // Dispatch — every registry key, and the rejection paths
     // -----------------------------------------------------------------
 
-    #[tokio::test]
-    async fn dispatch_oci_returns_unsupported_format() {
-        let (adapter, _, _) = build_adapter();
-        let mapping = make_mapping(Uuid::new_v4(), None);
+    /// Which branch answers a format, as observed from outside: the
+    /// branch is told apart by which seeded document it reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Answer {
+        /// The npm packument, through the npm serve path's cache.
+        NpmCache,
+        /// The PyPI simple index, through the PyPI serve path's cache.
+        PypiCache,
+        /// The cargo sparse-index entry, through the cargo serve path's cache.
+        CargoCache,
+        /// The document the handler's declared capability group names.
+        Declared,
+        /// Refused: the handler declares no version discovery.
+        Refused,
+    }
 
-        let got = adapter
-            .list_versions("oci", &mapping, "library/alpine")
-            .await;
-        assert_eq!(got, Err(UpstreamFetchError::UnsupportedFormat));
+    /// Every key of the compiled-in handler registry with the answer it
+    /// gets, stated per key so an alias is checked rather than assumed.
+    const ANSWERS: [(&str, Answer); 9] = [
+        ("npm", Answer::NpmCache),
+        ("yarn", Answer::NpmCache),
+        ("pnpm", Answer::NpmCache),
+        ("pypi", Answer::PypiCache),
+        ("poetry", Answer::PypiCache),
+        ("cargo", Answer::CargoCache),
+        ("maven", Answer::Declared),
+        ("gradle", Answer::Declared),
+        ("oci", Answer::Refused),
+    ];
+
+    #[test]
+    fn the_answer_table_covers_exactly_the_compiled_in_registry() {
+        let mut registry: Vec<String> = hort_formats::compiled_in_format_handlers()
+            .into_keys()
+            .collect();
+        registry.sort();
+        let mut stated: Vec<String> = ANSWERS.iter().map(|(key, _)| (*key).to_string()).collect();
+        stated.sort();
+        assert_eq!(registry, stated);
+    }
+
+    /// Each key is seeded with all four documents, each listing a
+    /// different version, so the version a key answers names the branch
+    /// that read it — an alias proves it resolved its protocol's branch,
+    /// and a refused key proves no document was read.
+    #[tokio::test]
+    async fn every_registry_key_gets_its_stated_answer() {
+        for (key, answer) in ANSWERS {
+            let (adapter, resolver, proxy) = build_adapter();
+            let mapping = make_mapping(Uuid::new_v4(), None);
+            let npm = br#"{"name":"pkg","versions":{"1.0.0-npm":{}}}"#.to_vec();
+            seed_npm(&resolver, &proxy, &mapping, "pkg", npm);
+            let pypi =
+                br#"<a href="https://f.example/pkg-2.0.0.tar.gz#sha256=aa">pkg-2.0.0.tar.gz</a>"#;
+            seed_pypi(&resolver, &proxy, &mapping, "pkg", pypi.to_vec());
+            seed_cargo(
+                &resolver,
+                &proxy,
+                &mapping,
+                "pkg",
+                b"{\"vers\":\"3.0.0\"}\n".to_vec(),
+            );
+            seed_maven(&proxy, "com.example:pkg", maven_metadata_xml(&["4.0.0"]));
+
+            let package = if answer == Answer::Declared {
+                "com.example:pkg"
+            } else {
+                "pkg"
+            };
+            let got = adapter.list_versions(key, &mapping, package).await;
+            let expected = match answer {
+                Answer::NpmCache => Ok(vec!["1.0.0-npm".to_string()]),
+                Answer::PypiCache => Ok(vec!["2.0.0".to_string()]),
+                Answer::CargoCache => Ok(vec!["3.0.0".to_string()]),
+                Answer::Declared => Ok(vec!["4.0.0".to_string()]),
+                Answer::Refused => Err(UpstreamFetchError::UnsupportedFormat),
+            };
+            assert_eq!(got, expected, "format key {key}");
+        }
     }
 
     #[tokio::test]
@@ -1102,7 +1214,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // End-to-end error mapping through the dispatch table (one per
+    // End-to-end error mapping through the dispatch (one per
     // format to pin the dispatch → mapping wiring)
     // -----------------------------------------------------------------
 
@@ -1143,7 +1255,7 @@ mod tests {
         // No seeded metadata for `/express` AND a failure injected →
         // upstream-proxy mock returns DomainError → helper's
         // UpstreamUnavailable → adapter's NetworkError.
-        proxy.fail_next_metadata_with(hort_domain::error::DomainError::Invariant(
+        proxy.fail_next_metadata_with(DomainError::Invariant(
             "upstream:upstream_5xx:simulated".into(),
         ));
 
@@ -1344,15 +1456,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Adapter constructor — pins that the four `Arc<_>` fields are
-    // accepted in the expected order. A future shuffle of the field
-    // order is a compile-time break here.
+    // Adapter constructor — pins that the parameters are accepted in the
+    // expected order. A future shuffle of the field order is a
+    // compile-time break here.
     // -----------------------------------------------------------------
 
     #[tokio::test]
-    async fn adapter_new_accepts_four_arcs_in_expected_order() {
+    async fn adapter_new_accepts_its_parameters_in_expected_order() {
         // We don't need the adapter to do anything — we just need it to
-        // construct, holding the four Arcs the adapter expects.
+        // construct, holding the ports and registry the adapter expects.
         let metrics = PrometheusBuilder::new().build_recorder().handle();
         let (ctx, _mocks) = build_mock_ctx(metrics);
         let resolver: Arc<dyn UpstreamResolver> = ctx.upstream_resolver.clone();
@@ -1360,17 +1472,25 @@ mod tests {
         let upstream_proxy: UpstreamProxyByFormat = ctx.upstream_proxy.clone();
         let pull_dedup: Arc<PullDedup> = ctx.pull_dedup.clone();
 
-        let adapter = UpstreamMetadataAdapter::new(resolver, cache, upstream_proxy, pull_dedup);
+        let adapter = UpstreamMetadataAdapter::new(
+            resolver,
+            cache,
+            upstream_proxy,
+            pull_dedup,
+            hort_formats::compiled_in_format_handlers(),
+        );
 
         // `Clone` is part of the public surface — the composition root
         // hands out `Arc<dyn UpstreamMetadataPort>` clones.
         let _cloned = adapter.clone();
     }
 
-    /// The adapter refuses to be built over a registry missing a format it
-    /// dispatches to, naming the format — the build-time half of the
-    /// lookup its Maven branch would otherwise make on the first discovery
-    /// request for a Maven repository.
+    /// The adapter refuses to be built over a proxy registry missing the
+    /// protocol of a handler that declares version discovery, naming the
+    /// format — the build-time half of the lookup its declared branch would
+    /// otherwise make on the first discovery request for a Maven
+    /// repository. A handler declaring none asks for no proxy:
+    /// [`build_adapter`] wires no OCI instance beside the OCI handler.
     #[tokio::test]
     #[should_panic(expected = "read path for format maven built with no upstream proxy wired")]
     async fn adapter_new_refuses_a_registry_missing_a_dispatched_format() {
@@ -1378,7 +1498,7 @@ mod tests {
         let (ctx, mocks) = build_mock_ctx(metrics);
         let proxy: Arc<dyn UpstreamProxy> = mocks.upstream_proxy.clone();
         let without_maven = UpstreamProxyByFormat::uniform(
-            UPSTREAM_PROXY_FORMATS
+            PARTICIPATING_PROTOCOLS
                 .into_iter()
                 .filter(|format| *format != RepositoryFormat::Maven),
             &proxy,
@@ -1388,6 +1508,7 @@ mod tests {
             ctx.ephemeral_evictable.clone(),
             without_maven,
             ctx.pull_dedup.clone(),
+            hort_formats::compiled_in_format_handlers(),
         );
     }
 

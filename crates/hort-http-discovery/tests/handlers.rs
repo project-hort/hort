@@ -55,6 +55,7 @@ fn ctx_with_rbac(rbac: RbacEvaluator) -> (Arc<AppContext>, MockPorts) {
     let handle = PrometheusBuilder::new().build_recorder().handle();
     let (base_ctx, mocks) = build_mock_ctx(handle);
     let rbac_arc = Arc::new(ArcSwap::from_pointee(rbac));
+    let format_handlers = hort_app::use_cases::test_support::participating_stub_registry();
 
     let discovery = Arc::new(DiscoveryUseCase::new(
         mocks.repositories.clone(),
@@ -63,6 +64,7 @@ fn ctx_with_rbac(rbac: RbacEvaluator) -> (Arc<AppContext>, MockPorts) {
         mocks.upstream_metadata.clone(),
         rbac_arc.clone(),
         mocks.policy_projections.clone(),
+        format_handlers.clone(),
     ));
     let self_service = Arc::new(SelfServicePrefetchUseCase::new(
         mocks.repositories.clone(),
@@ -72,7 +74,7 @@ fn ctx_with_rbac(rbac: RbacEvaluator) -> (Arc<AppContext>, MockPorts) {
         mocks.jobs.clone(),
         rbac_arc.clone(),
         base_ctx.virtual_resolution_use_case.clone(),
-        hort_app::use_cases::test_support::participating_stub_registry(),
+        format_handlers,
     ));
     let ctx = with_discovery_use_cases(&base_ctx, discovery, self_service);
     (ctx, mocks)
@@ -265,8 +267,8 @@ async fn list_versions_oci_returns_400_with_validation_message() {
     let key = repo.key.clone();
     let (ctx, mocks) = ctx_with_rbac(evaluator_with_read_and_prefetch("dev", repo_id));
     mocks.repositories.insert(repo);
-    // Seed catch-all mapping so the dispatch reaches the upstream port
-    // and surfaces `UnsupportedFormat`.
+    // A catch-all mapping does not change the answer: the format is
+    // refused before the upstream port or the held versions are read.
     mocks
         .repository_upstream_mappings
         .upsert(mapping(repo_id))
@@ -289,7 +291,14 @@ async fn list_versions_oci_returns_400_with_validation_message() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
     let msg = body["error"].as_str().unwrap_or("");
-    assert!(msg.contains("OCI"), "envelope: {body}");
+    assert!(
+        msg.contains("is format oci, which does not list versions"),
+        "envelope: {body}"
+    );
+    assert!(
+        mocks.upstream_metadata.calls().is_empty(),
+        "refused before the port"
+    );
 }
 
 #[tokio::test]
