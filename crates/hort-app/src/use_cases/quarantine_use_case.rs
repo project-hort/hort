@@ -996,11 +996,16 @@ impl QuarantineUseCase {
             &ctx.scan_findings_rows,
             ctx.now,
             ctx.stream_len,
-            // Mirror the reject branch: no score re-count on an
-            // already-terminal re-scan — the status is unchanged and
-            // the original reject already counted it.
+            // A terminal rescan advances time without counting the same
+            // status or findings again.
             if already_terminal {
-                None
+                Some((
+                    ctx.repository_id,
+                    ScoreDelta {
+                        last_scan_at: Some(ctx.now),
+                        ..ScoreDelta::default()
+                    },
+                ))
             } else {
                 Some((ctx.repository_id, score_delta))
             },
@@ -1186,10 +1191,16 @@ impl QuarantineUseCase {
             )));
         }
 
-        // No score re-count on an already-terminal re-scan: the status
-        // is unchanged and the original reject already counted it.
+        // A terminal rescan advances time without counting the same
+        // status or findings again.
         let score_update = if already_terminal {
-            None
+            Some((
+                ctx.repository_id,
+                ScoreDelta {
+                    last_scan_at: Some(ctx.now),
+                    ..ScoreDelta::default()
+                },
+            ))
         } else {
             Some((
                 ctx.repository_id,
@@ -12218,9 +12229,24 @@ spec:
                 .any(|e| matches!(&e.event, DomainEvent::ArtifactRejected(_))),
             "no duplicate ArtifactRejected on an already-rejected artifact"
         );
-        assert!(
-            lifecycle.score_deltas().is_empty(),
-            "no score re-count on a terminal re-scan"
+        let deltas = lifecycle.score_deltas();
+        assert_eq!(deltas.len(), 1);
+        let delta = deltas[0].1;
+        assert_eq!(
+            delta.last_scan_at,
+            lifecycle.last_scan_at_writes().first().map(|(_, at)| *at)
+        );
+        assert_eq!(delta.quarantined_delta, 0);
+        assert_eq!(delta.rejected_delta, 0);
+        assert_eq!(delta.released_delta, 0);
+        assert_eq!(
+            (
+                delta.critical_delta,
+                delta.high_delta,
+                delta.medium_delta,
+                delta.low_delta
+            ),
+            (0, 0, 0, 0)
         );
     }
 
@@ -12282,9 +12308,24 @@ spec:
                 .any(|e| matches!(&e.event, DomainEvent::ArtifactReleased(_))),
             "no release on a clean re-scan of a terminal artifact"
         );
-        assert!(
-            lifecycle.score_deltas().is_empty(),
-            "no score re-count on a terminal re-scan"
+        let deltas = lifecycle.score_deltas();
+        assert_eq!(deltas.len(), 1);
+        let delta = deltas[0].1;
+        assert_eq!(
+            delta.last_scan_at,
+            lifecycle.last_scan_at_writes().first().map(|(_, at)| *at)
+        );
+        assert_eq!(delta.quarantined_delta, 0);
+        assert_eq!(delta.rejected_delta, 0);
+        assert_eq!(delta.released_delta, 0);
+        assert_eq!(
+            (
+                delta.critical_delta,
+                delta.high_delta,
+                delta.medium_delta,
+                delta.low_delta
+            ),
+            (0, 0, 0, 0)
         );
     }
 

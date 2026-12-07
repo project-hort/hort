@@ -85,9 +85,8 @@ pub async fn apply_delta_in_tx(
     let now = Utc::now();
     // The INSERT branch seeds the row from zero, then the
     // ON CONFLICT clause clamps each count at zero via GREATEST.
-    // `last_scan_at` uses COALESCE on the new value so a pure
-    // status-transition delta (where `delta.last_scan_at` is None)
-    // preserves the existing value.
+    // PostgreSQL's GREATEST ignores NULL arguments, so a status-only
+    // delta preserves the stored scan time and two NULLs stay NULL.
     sqlx::query(
         r#"
         INSERT INTO repo_security_scores (
@@ -114,7 +113,7 @@ pub async fn apply_delta_in_tx(
             high_count        = GREATEST(0, repo_security_scores.high_count        + $6),
             medium_count      = GREATEST(0, repo_security_scores.medium_count      + $7),
             low_count         = GREATEST(0, repo_security_scores.low_count         + $8),
-            last_scan_at      = COALESCE($9, repo_security_scores.last_scan_at),
+            last_scan_at      = GREATEST($9, repo_security_scores.last_scan_at),
             updated_at        = $10
         "#,
     )
