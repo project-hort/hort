@@ -340,7 +340,9 @@ pub fn build_router_with_oci_config(
             publish_limit,
         ));
 
-    let wrapped = wrap_with_middleware(ctx.clone(), inner);
+    // The OCI crate authenticates its own `/v2` surface and declares so;
+    // the shared auth dispatch passes that space through untouched.
+    let wrapped = wrap_with_middleware(ctx.clone(), inner, hort_http_oci::AUTH_CARVE_OUT);
 
     // `/healthz` + `/readyz` kubelet probes.
     //
@@ -409,9 +411,17 @@ pub fn build_admin_router(ctx: Arc<AppContext>) -> Router {
     // anonymous-pass-through behaviour intact (under `Disabled`, every
     // extractor — including `MetricsReaderPrincipal` — grants
     // unconditionally once a principal is present in extensions).
+    //
+    // The layer also answers every unmatched path on this listener, so it
+    // is handed the OCI crate's carve-out: an unmatched `/v2` path is
+    // challenged with the lone `Basic` scheme there, as on any router that
+    // attaches `require_principal` directly.
     if ctx.auth.has_auth() {
         router = router.layer(axum::middleware::from_fn_with_state(
-            ctx.clone(),
+            middleware::auth::RequirePrincipalState::new(
+                ctx.clone(),
+                hort_http_oci::AUTH_CARVE_OUT,
+            ),
             middleware::auth::require_principal,
         ));
     }
@@ -479,7 +489,10 @@ pub fn build_control_router(ctx: Arc<AppContext>) -> Router {
     let control = control_plane_routes().layer(middleware::request_timeout::request_timeout_layer(
         ctx.http_timeout_config.request_timeout,
     ));
-    wrap_with_middleware(ctx, control)
+    // No OCI route is mounted here, but the dispatch still passes the OCI
+    // crate's declared space through to the unmatched-route `404` exactly
+    // as the main listener's dispatch does.
+    wrap_with_middleware(ctx, control, hort_http_oci::AUTH_CARVE_OUT)
 }
 
 #[cfg(test)]
@@ -1761,6 +1774,353 @@ mod tests {
                 message.contains(&format!("read path for format {missing} built")),
                 "the refusal must name the missing format {missing}: {message}"
             );
+        }
+    }
+
+    /// Per-route-class posture of the OCI auth carve-out on the routers
+    /// this module builds.
+    ///
+    /// `hort-http-oci` declares the path space it authenticates itself
+    /// (`AUTH_CARVE_OUT`) and this composition root hands it to the core
+    /// router builder and to the metrics listener's `require_principal`.
+    /// Each test below pins one route class's answer to an anonymous
+    /// request under `AuthContext::Enabled`: the status, the
+    /// `WWW-Authenticate` fields in order, the body, and whether the shared
+    /// hosted-format auth pipeline ran on it at all. The last is what
+    /// separates "passed through" from "challenged by the core" on a read,
+    /// where both can answer alike: that pipeline counts every request it
+    /// sees on `hort_auth_attempts_total`, and the OCI crate's own
+    /// middleware does not.
+    mod oci_auth_carve_out {
+        use super::*;
+
+        use axum::http::{header, Method};
+
+        use hort_app::rbac::RbacEvaluator;
+        use hort_app::use_cases::authenticate_use_case::AuthenticateUseCase;
+        use hort_app::use_cases::test_support::MockIdentityProvider;
+        use hort_domain::ports::identity_provider::IdentityProvider;
+        use hort_domain::ports::user_repository::UserRepository;
+
+        const IDP_REALM: &str = "https://idp.example/realms/hort";
+
+        /// The pair the shared write path answers a missing credential
+        /// with outside the carve-out, one challenge per field.
+        fn bearer_then_basic() -> Vec<String> {
+            vec![
+                format!(r#"Bearer realm="{IDP_REALM}""#),
+                r#"Basic realm="hort""#.to_string(),
+            ]
+        }
+
+        /// The lone challenge a carved-out path gets, from either side.
+        fn basic_alone() -> Vec<String> {
+            vec![r#"Basic realm="hort""#.to_string()]
+        }
+
+        /// The shared write path's missing-credential body.
+        const HOSTED_MISSING_HEADER: &str = r#"{"error":"missing Authorization header"}"#;
+
+        /// The OCI crate's own anonymous challenge body (Distribution Spec
+        /// envelope; no OCI signing key is wired in the mock context).
+        const OCI_CHALLENGE: &str =
+            r#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#;
+
+        #[derive(Clone, Copy)]
+        enum Listener {
+            Public,
+            Control,
+            Metrics,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Answer {
+            status: StatusCode,
+            challenges: Vec<String>,
+            body: String,
+            shared_auth_ran: bool,
+        }
+
+        fn answer(listener: Listener, method: Method, path: &str) -> Answer {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let (status, challenges, body) = metrics::with_local_recorder(&recorder, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let base = build_mock_ctx(handle.clone());
+                        let authenticate = Arc::new(AuthenticateUseCase::new(
+                            Arc::new(MockIdentityProvider::new()) as Arc<dyn IdentityProvider>,
+                            Arc::new(MockUserRepository::new()) as Arc<dyn UserRepository>,
+                            Vec::new(),
+                        ));
+                        let rbac =
+                            Arc::new(arc_swap::ArcSwap::from_pointee(RbacEvaluator::new(vec![])));
+                        let ctx = with_auth(
+                            &base,
+                            AuthContext::Enabled {
+                                authenticate,
+                                rbac,
+                                issuer_url: Some(IDP_REALM.to_string()),
+                            },
+                        );
+                        let router = match listener {
+                            Listener::Public => build_router(ctx),
+                            Listener::Control => build_control_router(ctx),
+                            Listener::Metrics => build_admin_router(ctx),
+                        };
+                        let request = Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                                [10, 0, 0, 7],
+                                40000,
+                            ))))
+                            .body(Body::empty())
+                            .unwrap();
+                        let response = router.oneshot(request).await.unwrap();
+                        let status = response.status();
+                        let challenges = response
+                            .headers()
+                            .get_all(header::WWW_AUTHENTICATE)
+                            .iter()
+                            .map(|value| value.to_str().unwrap().to_string())
+                            .collect::<Vec<_>>();
+                        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                        (
+                            status,
+                            challenges,
+                            String::from_utf8(body.to_vec()).unwrap(),
+                        )
+                    })
+            });
+            Answer {
+                status,
+                challenges,
+                body,
+                shared_auth_ran: handle.render().contains("hort_auth_attempts_total"),
+            }
+        }
+
+        fn expect(
+            status: StatusCode,
+            challenges: Vec<String>,
+            body: &str,
+            shared_auth_ran: bool,
+        ) -> Answer {
+            Answer {
+                status,
+                challenges,
+                body: body.to_string(),
+                shared_auth_ran,
+            }
+        }
+
+        /// A consume path and a push path under `/v2/`: the shared
+        /// dispatch passes both through, and the OCI crate's own
+        /// middleware answers with its Distribution-Spec challenge.
+        #[test]
+        fn an_oci_consume_path_is_answered_by_the_oci_crate_alone() {
+            assert_eq!(
+                answer(
+                    Listener::Public,
+                    Method::GET,
+                    "/v2/r/library/nginx/manifests/latest"
+                ),
+                expect(
+                    StatusCode::UNAUTHORIZED,
+                    basic_alone(),
+                    OCI_CHALLENGE,
+                    false
+                ),
+            );
+            assert_eq!(
+                answer(
+                    Listener::Public,
+                    Method::POST,
+                    "/v2/r/library/nginx/blobs/uploads/"
+                ),
+                expect(
+                    StatusCode::UNAUTHORIZED,
+                    basic_alone(),
+                    OCI_CHALLENGE,
+                    false
+                ),
+            );
+        }
+
+        /// The token endpoint validates its own credential: the shared
+        /// dispatch never runs on it, whatever the method.
+        #[test]
+        fn the_oci_token_endpoint_is_answered_by_the_oci_crate_alone() {
+            let get = answer(
+                Listener::Public,
+                Method::GET,
+                "/v2/auth?service=hort&scope=repository:r/library/nginx:pull",
+            );
+            assert_eq!(get.status, StatusCode::NOT_FOUND);
+            assert!(get.challenges.is_empty(), "{get:?}");
+            assert!(
+                get.body.starts_with(r#"{"errors":[{"code":"NAME_UNKNOWN""#),
+                "{get:?}"
+            );
+            assert!(!get.shared_auth_ran, "{get:?}");
+            assert_eq!(
+                answer(Listener::Public, Method::POST, "/v2/auth"),
+                expect(StatusCode::METHOD_NOT_ALLOWED, vec![], "", false),
+            );
+        }
+
+        /// npm, PyPI and cargo stay behind the shared dispatch: a read
+        /// passes through it, a write is challenged by it with the
+        /// Bearer + Basic pair.
+        #[test]
+        fn hosted_format_paths_stay_behind_the_shared_dispatch() {
+            for (method, path) in [
+                (Method::POST, "/npm/r/pkg"),
+                (Method::POST, "/pypi/pypi-test/"),
+                (Method::PUT, "/cargo/r/api/v1/crates/new"),
+            ] {
+                assert_eq!(
+                    answer(Listener::Public, method.clone(), path),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        bearer_then_basic(),
+                        HOSTED_MISSING_HEADER,
+                        true
+                    ),
+                    "{method} {path}"
+                );
+            }
+            let read = answer(Listener::Public, Method::GET, "/npm/r/pkg");
+            assert_eq!(read.status, StatusCode::NOT_FOUND);
+            assert!(read.shared_auth_ran, "{read:?}");
+        }
+
+        /// The admin surface stays behind the shared dispatch.
+        #[test]
+        fn admin_paths_stay_behind_the_shared_dispatch() {
+            for path in ["/admin/repositories", "/api/v1/admin/users"] {
+                assert_eq!(
+                    answer(Listener::Public, Method::POST, path),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        bearer_then_basic(),
+                        HOSTED_MISSING_HEADER,
+                        true
+                    ),
+                    "POST {path}"
+                );
+                let read = answer(Listener::Public, Method::GET, path);
+                assert_eq!(read.status, StatusCode::NOT_FOUND, "GET {path}");
+                assert!(read.shared_auth_ran, "GET {path}: {read:?}");
+            }
+        }
+
+        /// `/v2` with no trailing slash is carved out although no route is
+        /// registered there: it falls through to the unmatched-route `404`
+        /// unchallenged, where a hosted-format path would be challenged.
+        #[test]
+        fn the_bare_v2_edge_is_carved_out() {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    answer(Listener::Public, method.clone(), "/v2"),
+                    expect(StatusCode::NOT_FOUND, vec![], "", false),
+                    "{method} /v2"
+                );
+            }
+        }
+
+        /// `/v2/` — the version probe — is carved out: the OCI crate's
+        /// middleware challenges it, the shared dispatch never sees it.
+        #[test]
+        fn the_v2_slash_edge_is_carved_out() {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    answer(Listener::Public, method.clone(), "/v2/"),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        basic_alone(),
+                        OCI_CHALLENGE,
+                        false
+                    ),
+                    "{method} /v2/"
+                );
+            }
+        }
+
+        /// A path sharing only the characters of the prefix is not in the
+        /// carve-out, and is challenged by the shared dispatch.
+        #[test]
+        fn a_path_that_only_shares_the_prefix_is_not_carved_out() {
+            for path in ["/v2x", "/v20/", "/api/v2/auth/exchange"] {
+                assert_eq!(
+                    answer(Listener::Public, Method::POST, path),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        bearer_then_basic(),
+                        HOSTED_MISSING_HEADER,
+                        true
+                    ),
+                    "POST {path}"
+                );
+            }
+        }
+
+        /// The control listener mounts no OCI route, yet its dispatch
+        /// passes the declared space through to the `404` just as the
+        /// main listener's does.
+        #[test]
+        fn the_control_listener_passes_the_carve_out_through_to_404() {
+            for path in ["/v2", "/v2/", "/v2/r/library/nginx/blobs/uploads/"] {
+                assert_eq!(
+                    answer(Listener::Control, Method::POST, path),
+                    expect(StatusCode::NOT_FOUND, vec![], "", false),
+                    "POST {path}"
+                );
+            }
+            assert_eq!(
+                answer(Listener::Control, Method::POST, "/v2x"),
+                expect(
+                    StatusCode::UNAUTHORIZED,
+                    bearer_then_basic(),
+                    HOSTED_MISSING_HEADER,
+                    true
+                ),
+            );
+        }
+
+        /// The metrics listener attaches `require_principal` directly, so
+        /// every unmatched path reaches it: a carved-out one is challenged
+        /// with `Basic` alone, any other with the Bearer + Basic pair.
+        #[test]
+        fn the_metrics_listener_challenges_the_carve_out_with_basic_alone() {
+            for path in ["/v2", "/v2/", "/v2/r/library/nginx/manifests/latest"] {
+                assert_eq!(
+                    answer(Listener::Metrics, Method::GET, path),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        basic_alone(),
+                        HOSTED_MISSING_HEADER,
+                        true
+                    ),
+                    "GET {path}"
+                );
+            }
+            for path in ["/v2x", "/metrics"] {
+                assert_eq!(
+                    answer(Listener::Metrics, Method::GET, path),
+                    expect(
+                        StatusCode::UNAUTHORIZED,
+                        bearer_then_basic(),
+                        HOSTED_MISSING_HEADER,
+                        true
+                    ),
+                    "GET {path}"
+                );
+            }
         }
     }
 }

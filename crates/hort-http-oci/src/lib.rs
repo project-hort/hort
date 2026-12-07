@@ -24,6 +24,7 @@ use axum::Router;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_http_core::context::AppContext;
 use hort_http_core::limits::BoundedPath;
+use hort_http_core::middleware::auth::AuthCarveOut;
 
 use hort_domain::entities::repository::RepositoryFormat;
 
@@ -41,6 +42,31 @@ use hort_domain::entities::repository::RepositoryFormat;
 /// registry while the routes are built: this crate is the party that
 /// looks it up, so it is the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Oci;
+
+/// The request-path space this crate authenticates itself: the OCI
+/// Distribution surface, `/v2` and everything under `/v2/`.
+///
+/// This crate owns the auth story there — `oci_bearer_auth` is the only
+/// gate on the routes [`oci_routes_with_publish_limit`] registers, and the
+/// `/v2/auth` token endpoint validates its own credential — so the fact
+/// "these paths are authenticated by the OCI crate" is this crate's to
+/// state. The composition root hands it to
+/// `hort_http_core::router::wrap_with_middleware`, whose auth dispatch then
+/// passes these paths through untouched, and to
+/// `hort_http_core::middleware::auth::require_principal` wherever that
+/// layer is attached directly, which answers these paths' `401` with the
+/// lone `Basic` challenge Distribution clients can follow.
+pub const AUTH_CARVE_OUT: AuthCarveOut = AuthCarveOut::new(is_oci_path);
+
+/// Whether a request path lies in the OCI Distribution surface — the one
+/// definition [`AUTH_CARVE_OUT`] declares.
+///
+/// `/v2` itself is in it although no route is registered there: the
+/// shared auth dispatch passes it through to the unmatched-route `404`
+/// rather than challenging it.
+fn is_oci_path(path: &str) -> bool {
+    path == "/v2" || path == "/v2/" || path.starts_with("/v2/")
+}
 
 pub mod blobs;
 pub mod catalog;
@@ -731,6 +757,53 @@ mod tests {
             hort_domain::entities::repository::RepositoryFormat::Oci
         );
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "oci");
+    }
+
+    /// The path space this crate declares it authenticates: `/v2` exactly,
+    /// and everything under `/v2/`. Each row decides whether the shared
+    /// hosted-format auth layer runs on that path and which challenge a
+    /// directly attached write layer answers it with, so a changed row is
+    /// a changed auth posture for that path, not a refactor.
+    #[test]
+    fn the_auth_carve_out_is_the_distribution_surface_and_nothing_beside_it() {
+        let cases: &[(&str, bool)] = &[
+            // The exact-match edges.
+            ("/v2", true),
+            ("/v2/", true),
+            // A consume path, a push path, the token endpoint, the catalog.
+            ("/v2/foo", true),
+            ("/v2/r/library/nginx/manifests/latest", true),
+            ("/v2/foo/blobs/uploads/", true),
+            ("/v2/auth", true),
+            ("/v2/_catalog", true),
+            ("/v2//", true),
+            // Neighbours that share a prefix or a segment and are not it.
+            ("/v2x", false),
+            ("/v20/", false),
+            ("/V2/", false),
+            ("//v2/", false),
+            ("/api/v2/auth/exchange", false),
+            ("/v1/", false),
+            // Every other mounted surface.
+            ("/admin", false),
+            ("/admin/repositories", false),
+            ("/api/v1/admin/users", false),
+            ("/api/v1/auth/exchange", false),
+            ("/pypi/test/simple/", false),
+            ("/npm/r/pkg", false),
+            ("/cargo/r/api/v1/crates/new", false),
+            ("/maven/r/a/b/1/b-1.jar", false),
+            ("/metrics", false),
+            ("/", false),
+            ("", false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                AUTH_CARVE_OUT.covers(path),
+                *expected,
+                "AUTH_CARVE_OUT.covers({path:?})"
+            );
+        }
     }
 
     /// The route tree refuses to be built over a context whose registry
