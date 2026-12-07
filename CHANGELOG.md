@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Both are
+  reachable wherever hort parses JSON it did not author — upstream registry
+  metadata and client request bodies — so operators on 0.19.0 should upgrade.
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed
