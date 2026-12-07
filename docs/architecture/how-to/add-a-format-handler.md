@@ -497,7 +497,25 @@ The global auth layer (`hort-http-core/src/router.rs`, the
 **by HTTP method**: every `GET`/`HEAD`/`OPTIONS` goes through
 `extract_optional_principal` (anonymous is *allowed* — the principal is
 `Option`), and only non-safe methods (`POST`/`PUT`/`DELETE`/…) go
-through `require_principal`. There is **no middleware-layer
+through `require_principal`.
+
+**Two path spaces are carved out of that dispatch entirely**, so "every
+`GET` goes through `extract_optional_principal`" is true of everything your
+crate will mount and not of the whole server: `/api/v1/auth/exchange`, and
+the OCI Distribution surface (`/v2` and `/v2/*`), which authenticates itself
+in `hort-http-oci`'s own middleware. If your crate needs that — a protocol
+whose spec mandates its own challenge flow — the carve-out is **declared by
+your crate** and supplied to the shared layer by the composition root
+(`hort_http_oci::AUTH_CARVE_OUT` is the one example;
+`hort_http_core::middleware::auth::AuthCarveOut` is the parameter type).
+`hort-http-core` holds no path literal for it, and that is load-bearing:
+the shared layer must not learn any format's paths. Widening that space is
+an inbound-auth change and carries the obligations in
+`docs/auth-catalog.md` — read its Entry 7 before you reach for this. The
+supply happens at **three** sites in `hort-server/src/http.rs` (main,
+control and metrics listeners), because the metrics listener attaches
+`require_principal` directly and axum's `Router::layer` also wraps the
+fallback; supplying only the main router silently changes the other two. There is **no middleware-layer
 defense-in-depth for reads** — read authorization is delegated
 *entirely* to each use case's per-resource visibility filter. That
 filter is the **only** authz gate on a read path.

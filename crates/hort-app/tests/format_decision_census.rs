@@ -393,7 +393,15 @@ const CORRELATED: &[Correlated] = &[
 /// panic, so deleting one has to turn something red. A statement that reached
 /// its owner and is held by the **type system** — a trait member with no
 /// default, which the compiler demands of every implementor — does not belong
-/// here. `VersionDiscovery::version_ordering` is the worked example: it left
+/// here. **The exclusion is for facts the *compiler* holds, not facts a test
+/// holds.** A value the compiler cannot compel — a `const` some composition
+/// root supplies, a required parameter whose *value* is free — earns an entry
+/// even when a test asserts it today, because the entry's job is to survive
+/// that test being deleted. `hort_http_oci::AUTH_CARVE_OUT` and its supply are
+/// the worked example of the admitted side: the parameter is required, so the
+/// compiler demands *a* carve-out, and `AuthCarveOut::new(|_| false)` compiles.
+/// `VersionDiscovery::version_ordering` is the worked example of the excluded
+/// side: it left
 /// the core as a format-keyed mapping and arrived as a member each handler
 /// must answer, with a participation guard asserting each answer is its own
 /// protocol's. Listing it would put four entries in front of a reader who
