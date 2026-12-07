@@ -5865,6 +5865,7 @@ mod tests {
     #[test]
     fn end_to_end_pypi_metrics_verification() {
         use hort_adapters_storage::FilesystemStorage;
+        use hort_http_core::middleware::auth::AuthCarveOut;
         use hort_http_core::router::wrap_with_middleware;
         use hort_http_core::test_support::{build_mock_ctx, with_storage};
         use metrics_exporter_prometheus::PrometheusBuilder;
@@ -5915,7 +5916,10 @@ mod tests {
                             DEFAULT_PUBLISH_BODY_LIMIT,
                         ),
                     );
-                    let router = wrap_with_middleware(ctx.clone(), inner);
+                    // This tree mounts no crate that authenticates its own
+                    // paths, so nothing is carved out of the shared dispatch.
+                    let router =
+                        wrap_with_middleware(ctx.clone(), inner, AuthCarveOut::new(|_| false));
 
                     // --- 1. Upload via multipart POST -----------------------
                     let boundary = "----hortboundary9x7";

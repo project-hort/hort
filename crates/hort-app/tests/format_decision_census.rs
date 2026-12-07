@@ -419,16 +419,23 @@ const KNOWN_OUT_OF_SCOPE: &[(&str, &str, &str)] = &[
         "Whether OSV can verdict a format depends on the ecosystem its SBOM components carry. \
          Split owner: the format declares its ecosystem, OSV owns which ecosystems it matches.",
     ),
+    // Which request paths the OCI crate authenticates itself. Relocated:
+    // the shared inbound layer spelled the `/v2` prefix twice, once in the
+    // router's auth dispatch and once in the write path's challenge
+    // selection. The OCI crate now defines it once and declares it, and the
+    // composition root hands the declaration to both; the shared layer
+    // holds a parameter and no path.
     (
-        "crates/hort-http-core/src/middleware/auth.rs",
+        "crates/hort-http-oci/src/lib.rs",
         "fn is_oci_path",
-        "OCI's inbound auth posture, spelled as a path prefix a second time beside the \
-         router's own `/v2/` carve-out.",
+        "Relocated: OCI's inbound auth carve-out, the `/v2` path space, defined once by the \
+         OCI crate and declared as `AUTH_CARVE_OUT`.",
     ),
     (
-        "crates/hort-http-core/src/router.rs",
-        "path.starts_with(\"/v2/\")",
-        "OCI's inbound auth carve-out: the `/v2/` prefix the router exempts.",
+        "crates/hort-server/src/http.rs",
+        "wrap_with_middleware(ctx.clone(), inner, hort_http_oci::AUTH_CARVE_OUT)",
+        "Relocated: the composition root supplies the OCI crate's carve-out to the shared \
+         auth dispatch, which passes that space through to the OCI crate's own middleware.",
     ),
     // Which formats have a read-path upstream proxy. Relocated: no list in
     // the core states it any more. Each party that looks its format up in
