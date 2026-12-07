@@ -2643,8 +2643,8 @@ pub fn emit_scan_jobs(result: ScanJobsResult) {
 /// `docs/metrics-catalog.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanTerminalResult {
-    /// The scanner decided: clean. Emitted on the
-    /// `Completed{[], assessment: Analysed}` and `SkippedNoBackends`
+    /// A non-rejecting scan decision. Emitted on the
+    /// `Completed{assessment: Analysed}` and `SkippedNoBackends`
     /// (operator waiver) arms of `record_outcome`.
     Completed,
     /// There was nothing to decide: the artifact carries no package
@@ -2656,13 +2656,15 @@ pub enum ScanTerminalResult {
     /// (which would claim an examination that never happened) nor into
     /// `indeterminate` (which would claim a hold that does not exist).
     NotApplicable,
-    /// No verdict exists for the artifact, and one is not coming from
-    /// this job. Emitted on the two arms that drive the artifact to
-    /// `scan_indeterminate`: the retry-exhausted `Failed` arm (for a
+    /// This scan reached no verdict; an earlier verdict may still exist.
+    /// Emitted on the two arms that drive an
+    /// `scan_indeterminate` decision: the retry-exhausted `Failed` arm (for a
     /// prior status other than `Quarantined` — see the
     /// `hort_scan_terminal_total` section of
     /// `docs/metrics-catalog.md`) and the `NothingAnalysable` arm,
     /// where every backend ran and none examined the artifact.
+    /// An already-terminal artifact can receive another decision without
+    /// a new state transition.
     ///
     /// Both sites are listed because the job-level labels differ while
     /// this one does not: the first ticks
@@ -2671,9 +2673,9 @@ pub enum ScanTerminalResult {
     /// retry-exhausted arm alone would conclude the no-verdict arm
     /// emits no artifact-terminal tick at all.
     Indeterminate,
-    /// The scanner decided: bad content. Emitted on the
-    /// `Completed{findings}` arm — the artifact transitioned to
-    /// `rejected`.
+    /// The scan's policy verdict decided rejection. Emitted on the
+    /// `Completed` arm after the consumer commits, including a rejecting
+    /// re-decision that leaves an already-rejected artifact unchanged.
     Rejected,
 }
 

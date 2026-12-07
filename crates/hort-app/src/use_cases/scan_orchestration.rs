@@ -1497,24 +1497,9 @@ impl ScanOrchestrationUseCase {
                 assessment,
                 sbom,
             } => {
-                // Classify the artifact-terminal
-                // decision BEFORE the consumer moves `findings`: a
-                // non-empty finding set rejects the artifact; an empty
-                // one is a clean completion, unless there was nothing to
-                // assess in the first place — which is a completed
-                // assessment of its own and gets its own label rather
-                // than borrowing `completed`'s claim of an examination.
-                // (The consumer owns the actual reject transition; this
-                // only labels the terminal-outcome counter — one metric,
-                // one layer.)
-                let terminal = match (findings.is_empty(), assessment.is_not_applicable()) {
-                    (true, true) => ScanTerminalResult::NotApplicable,
-                    (true, false) => ScanTerminalResult::Completed,
-                    // `NotApplicable` with findings is rejected by
-                    // `ScanCompleted::validate` before it can commit;
-                    // the verdict still governs the label.
-                    (false, _) => ScanTerminalResult::Rejected,
-                };
+                // The consumer resolves policy and returns whether this scan's
+                // verdict rejects. Findings alone cannot answer that question.
+                let not_applicable = assessment.is_not_applicable();
                 // Pass the full findings vec to the consumer; it owns
                 // the per-scan path (CAS write + scan_findings projection
                 // + atomic event batch + last_scan_at).
@@ -1525,7 +1510,8 @@ impl ScanOrchestrationUseCase {
                 // `None` (handler returned no SBOM, or no handler
                 // registered) signals "skip the projection write,
                 // existing rows preserved" per the design contract.
-                self.quarantine
+                let verdict_rejects = self
+                    .quarantine
                     .record_scan_result(
                         job.artifact_id,
                         scanner,
@@ -1535,6 +1521,13 @@ impl ScanOrchestrationUseCase {
                         sbom.as_ref(),
                     )
                     .await?;
+                let terminal = if verdict_rejects {
+                    ScanTerminalResult::Rejected
+                } else if not_applicable {
+                    ScanTerminalResult::NotApplicable
+                } else {
+                    ScanTerminalResult::Completed
+                };
                 emit_scan_jobs(ScanJobsResult::Completed);
                 emit_scan_terminal(terminal);
                 Ok(ScanRowDisposition::Completed)

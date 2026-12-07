@@ -1361,6 +1361,9 @@ impl QuarantineUseCase {
     /// [`ScanAssessment::Analysed`]. A `NotApplicable` paired with a
     /// non-empty `findings` fails `ScanCompleted::validate` before
     /// anything is persisted.
+    /// Returns whether the committed scan verdict chose rejection, even when
+    /// an already-terminal state or explicit operator release prevents a new
+    /// `ArtifactRejected` transition.
     #[tracing::instrument(skip(self, findings, sbom))]
     pub async fn record_scan_result(
         &self,
@@ -1370,7 +1373,7 @@ impl QuarantineUseCase {
         assessment: ScanAssessment,
         role: CompositionRole,
         sbom: Option<&Sbom>,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let stream_id = StreamId::artifact(artifact_id);
         let correlation_id = Uuid::new_v4();
         let actor = system_actor();
@@ -1676,7 +1679,7 @@ impl QuarantineUseCase {
             emit_artifact_became_vulnerable(repo_label, severity_lbl, ingest_lbl);
         }
 
-        Ok(())
+        Ok(verdict_rejects)
     }
 
     /// The most recent prior `ScanCompleted` on an artifact's stream —
@@ -4144,16 +4147,22 @@ mod tests {
             ReleaseReason::Admin,
         );
 
-        uc.record_scan_result(
-            artifact_id,
-            "trivy".into(),
-            one_critical_finding(),
-            ScanAssessment::Analysed,
-            TEST_SCAN_ROLE,
-            None,
-        )
-        .await
-        .unwrap();
+        let rejects = uc
+            .record_scan_result(
+                artifact_id,
+                "trivy".into(),
+                one_critical_finding(),
+                ScanAssessment::Analysed,
+                TEST_SCAN_ROLE,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            rejects,
+            "the blocking verdict remains a rejecting scan decision"
+        );
 
         let transitions = lifecycle.committed_transitions();
         assert_eq!(transitions.len(), 1);

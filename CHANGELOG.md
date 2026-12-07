@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `hort_scan_terminal_total{result="rejected"}` now counts rejecting scan
+  decisions rather than scans with findings. Dashboards and queries spanning
+  the upgrade will show a step in this series (#477).
+
 - Outbound TLS — including the NATS leg, now on the same crypto provider as
   every other TLS surface — offers a post-quantum hybrid key exchange first and
   prefers P-384 over X25519 and P-256; an operator enforcing a curve policy or

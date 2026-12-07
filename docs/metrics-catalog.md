@@ -3573,14 +3573,16 @@ same change.
 **`hort_scan_terminal_total.result` semantics** — emitted at exactly
 **one layer**:
 [`ScanOrchestrationUseCase::record_outcome`](../crates/hort-app/src/use_cases/scan_orchestration.rs).
-One increment per **artifact-terminal scan decision**. Distinct from
+One increment per **artifact-terminal scan decision**, including a later
+re-decision on an already-terminal artifact. Distinct from
 `hort_scan_jobs_total` (per-job-attempt state) — this counts
 artifact-terminal outcomes, never job attempts, and must NOT
 double-count (architect "one metric, one layer"). Closed taxonomy of
 4:
 
-- `completed` — the scanner decided: clean. Ticks on the
-  `Completed{findings: [], assessment: analysed}` arm and the
+- `completed` — a non-rejecting scan decision. Ticks on the
+  non-rejecting `Completed{assessment: analysed}` arm (including findings
+  retained under record enforcement) and the
   `SkippedNoBackends` arm (the operator `scan_backends: []` waiver — a
   decision, not a failure).
 - `not_applicable` — there was nothing to decide. The artifact carries
@@ -3594,17 +3596,19 @@ double-count (architect "one metric, one layer"). Closed taxonomy of
   a hold that does not exist — scan authority *is* recorded and the
   release gate opens on the time gate alone). A steady stream of these
   from an OCI repository is the expected shape, not an alert.
-- `indeterminate` — no verdict exists for the artifact and none is
-  coming from this job. Ticks on the **two** arms that transition the
-  artifact to `scan_indeterminate` (fail-closed — ADR 0007), which are
+- `indeterminate` — this scan reached no verdict; an earlier verdict may
+  still exist. Ticks on the **two** arms that transition the
+  artifact to `scan_indeterminate`, or re-decide that status for an
+  already-terminal artifact (fail-closed — ADR 0007), which are
   distinguishable on the per-job counter even though they share this
   value:
   - the retry-exhausted `Failed` arm — the scanner could not decide,
     for a prior status OTHER than `Quarantined` (issue #6 narrowed
     this — see below). A `None`-status artifact (permissive default, no
     quarantine window to fall back into) still hard-blocks here, and an
-    already-terminal artifact hits the idempotent skip (no
-    double-tick). Pairs with `hort_scan_jobs_total{result=failed}`.
+    already-terminal artifact hits the idempotent state-transition skip,
+    while this decision still receives one tick. Pairs with
+    `hort_scan_jobs_total{result=failed}`.
   - the `NothingAnalysable` arm — every configured backend ran and none
     examined the artifact, so there was no verdict to record. Pairs
     with `hort_scan_jobs_total{result=nothing_analysable}`, and its
@@ -3615,9 +3619,15 @@ double-count (architect "one metric, one layer"). Closed taxonomy of
   artifact shows up here, distinctly from a clean rejection — a
   required audit signal; the per-job label is what separates that case
   from a backend that merely has no analyzer for the format.
-- `rejected` — the scanner decided: bad content. Ticks on the
-  `Completed{findings: [..]}` arm; the artifact transitioned to
-  `rejected`.
+- `rejected` — the policy verdict decided rejection. Ticks after the
+  consumer commits the rejecting `Completed` arm, including a re-decision
+  on an already-rejected artifact; findings alone do not select this label.
+  An explicit operator release that outranks a blocking scan verdict keeps
+  the current decision label even though no rejection transition occurs.
+
+The `rejected` label previously counted every scan with findings. Queries and
+dashboards spanning this change will show a step in that series; compare rates
+within a single semantics period.
 
 **Issue #6 refinement — retry exhaustion while `Quarantined` does NOT
 tick this metric at all.** When the artifact's prior status is
