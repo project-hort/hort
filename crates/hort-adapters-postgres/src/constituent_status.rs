@@ -104,7 +104,9 @@ use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::constituent_status::{ConstituentStatusReader, TerminalConstituent};
 use hort_domain::types::ContentHash;
 
-use crate::quarantine_status_sql::{quarantine_status_from_sql, terminal_status_binding};
+use crate::quarantine_status_sql::{
+    content_verdict_binding, quarantine_status_from_sql, terminal_status_binding,
+};
 use crate::{map_sqlx_error, BoxFuture};
 
 /// The single-answer statement, for
@@ -127,6 +129,9 @@ pub const STRONGEST_TERMINAL_CONSTITUENT_SQL: &str = r#"
     terminal AS (
         SELECT status, precedence
           FROM unnest($3::text[]) WITH ORDINALITY AS t(status, precedence)
+    ),
+    verdict AS (
+        SELECT status FROM unnest($4::text[]) AS v(status)
     )
     SELECT a.checksum_sha256 AS content_hash,
            a.quarantine_status AS quarantine_status
@@ -135,6 +140,14 @@ pub const STRONGEST_TERMINAL_CONSTITUENT_SQL: &str = r#"
       JOIN terminal t ON t.status = a.quarantine_status
      WHERE a.repository_id = $1
        AND a.deleted_at IS NULL
+       AND (EXISTS (SELECT 1 FROM verdict v WHERE v.status = a.quarantine_status)
+            OR NOT EXISTS (
+                SELECT 1 FROM artifacts sibling
+                JOIN verdict v ON v.status = sibling.quarantine_status
+                WHERE sibling.repository_id = a.repository_id
+                  AND sibling.checksum_sha256 = a.checksum_sha256
+                  AND sibling.deleted_at IS NULL
+            ))
      ORDER BY t.precedence, w.position
      LIMIT 1
 "#;
@@ -165,6 +178,9 @@ const TERMINAL_CONSTITUENTS_SQL: &str = r#"
         SELECT status, precedence
           FROM unnest($3::text[]) WITH ORDINALITY AS t(status, precedence)
     ),
+    verdict AS (
+        SELECT status FROM unnest($4::text[]) AS v(status)
+    ),
     ranked AS (
         SELECT a.checksum_sha256 AS content_hash,
                a.quarantine_status AS quarantine_status,
@@ -179,6 +195,14 @@ const TERMINAL_CONSTITUENTS_SQL: &str = r#"
           JOIN terminal t ON t.status = a.quarantine_status
          WHERE a.repository_id = $1
            AND a.deleted_at IS NULL
+           AND (EXISTS (SELECT 1 FROM verdict v WHERE v.status = a.quarantine_status)
+                OR NOT EXISTS (
+                    SELECT 1 FROM artifacts sibling
+                    JOIN verdict v ON v.status = sibling.quarantine_status
+                    WHERE sibling.repository_id = a.repository_id
+                      AND sibling.checksum_sha256 = a.checksum_sha256
+                      AND sibling.deleted_at IS NULL
+                ))
     )
     SELECT content_hash, quarantine_status
       FROM ranked
@@ -243,6 +267,7 @@ impl ConstituentStatusReader for PgConstituentStatusReader {
                 .bind(repository_id)
                 .bind(&hashes)
                 .bind(Self::terminal_status_binding())
+                .bind(content_verdict_binding())
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| map_sqlx_error(&e, "constituent_status", "strongest_terminal"))?;
@@ -277,6 +302,7 @@ impl ConstituentStatusReader for PgConstituentStatusReader {
                 .bind(repository_id)
                 .bind(&hashes)
                 .bind(Self::terminal_status_binding())
+                .bind(content_verdict_binding())
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|e| map_sqlx_error(&e, "constituent_status", "terminal_constituents"))?;
@@ -657,6 +683,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn a_released_verdict_displaces_only_an_abstention() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let reader = PgConstituentStatusReader::new(pool.clone());
+        for (first, second, expected) in [
+            (
+                QuarantineStatus::Released,
+                QuarantineStatus::ScanIndeterminate,
+                None,
+            ),
+            (
+                QuarantineStatus::ScanIndeterminate,
+                QuarantineStatus::Released,
+                None,
+            ),
+            (
+                QuarantineStatus::Released,
+                QuarantineStatus::Rejected,
+                Some(QuarantineStatus::Rejected),
+            ),
+            (
+                QuarantineStatus::ScanIndeterminate,
+                QuarantineStatus::ScanIndeterminate,
+                Some(QuarantineStatus::ScanIndeterminate),
+            ),
+        ] {
+            let repo = seed_repo(&pool).await;
+            let hash = seed_artifact(&pool, repo, 'a', first, false).await;
+            seed_artifact(&pool, repo, 'a', second, false).await;
+            assert_eq!(live_row_count(&pool, repo, &hash).await, 2);
+            let answer = reader
+                .strongest_terminal_constituent(repo, std::slice::from_ref(&hash))
+                .await
+                .unwrap();
+            assert_eq!(answer.as_ref().map(|row| row.status), expected);
+            assert_eq!(
+                reader.terminal_constituents(repo, &[hash]).await.unwrap(),
+                answer.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
     /// The per-hash answer: **one entry per hash** that carries a
     /// terminal verdict, strongest first, with nothing for a hash that is
     /// absent or deliverable — and its first entry is what the `LIMIT 1`
@@ -756,5 +827,22 @@ mod tests {
             Vec::new(),
             "the per-hash statement owes an empty ask no round trip either"
         );
+    }
+
+    #[tokio::test]
+    async fn a_nonempty_ask_uses_both_bindings_before_a_connection_error() {
+        let pool = PgPool::connect_lazy("postgres://localhost/hort_unreachable")
+            .expect("a syntactically valid connection URL");
+        pool.close().await;
+        let reader = PgConstituentStatusReader::new(pool);
+        let hash: ContentHash = "a".repeat(64).parse().unwrap();
+        assert!(reader
+            .strongest_terminal_constituent(Uuid::new_v4(), std::slice::from_ref(&hash))
+            .await
+            .is_err());
+        assert!(reader
+            .terminal_constituents(Uuid::new_v4(), std::slice::from_ref(&hash))
+            .await
+            .is_err());
     }
 }

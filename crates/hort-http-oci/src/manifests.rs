@@ -5095,10 +5095,10 @@ mod tests {
         );
     }
 
-    /// The other terminal verdict over the document's own bytes answers
-    /// in the other envelope — `503`, no `Retry-After`.
+    /// An abstention under another name cannot displace a released
+    /// document's own verdict.
     #[test]
-    fn a_manifest_left_indeterminate_under_another_name_is_withheld_without_a_deadline() {
+    fn a_manifest_released_under_one_name_survives_an_indeterminate_sibling() {
         let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
         let hex = sha256_hex(&body);
         let (get, head) = serve_both_methods(
@@ -5121,8 +5121,8 @@ mod tests {
             &head,
             "a manifest left indeterminate under another name",
         );
-        assert_eq!(get.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(get.retry_after, None, "this verdict advertises no deadline");
+        assert_eq!(get.status, StatusCode::OK);
+        assert_eq!(get.retry_after, None);
     }
 
     /// The positive control: a servable second name leaves the manifest

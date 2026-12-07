@@ -202,6 +202,15 @@ impl QuarantineStatus {
         }
     }
 
+    /// Whether this state contains a completed judgment about the bytes.
+    /// An indeterminate scan is terminal for its own row, but records no judgment.
+    pub fn carries_content_verdict(self) -> bool {
+        match self {
+            Self::Released | Self::Rejected => true,
+            Self::None | Self::Quarantined | Self::ScanIndeterminate => false,
+        }
+    }
+
     /// Every variant, so a caller that must reason about the **whole**
     /// vocabulary derives its set from one place instead of re-typing a
     /// list that a sixth variant would silently leave short.

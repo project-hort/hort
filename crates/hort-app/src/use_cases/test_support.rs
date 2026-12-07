@@ -6745,10 +6745,13 @@ impl MockConstituentStatusReader {
             if ranked.iter().any(|(_, _, held, _)| held == hash) {
                 continue;
             }
-            let strongest = self
-                .artifacts
-                .live_statuses_in_repo(repository_id, hash)
+            let statuses = self.artifacts.live_statuses_in_repo(repository_id, hash);
+            let has_verdict = statuses
+                .iter()
+                .any(|status| status.carries_content_verdict());
+            let strongest = statuses
                 .into_iter()
+                .filter(|status| !has_verdict || status.carries_content_verdict())
                 .filter_map(|status| {
                     // `position` in the derived set is the rank; a status
                     // the predicate does not call terminal is not in it,
