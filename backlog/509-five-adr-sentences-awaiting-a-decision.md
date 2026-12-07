@@ -266,3 +266,54 @@ nothing.
 Each verifier now carries a claim with a `name`, so the missing apply-time check
 has a natural source for the first time. **Whether this becomes a ticket is
 yours** — I am recording it rather than opening one.
+
+---
+
+# Updated 2026-12-07 after Item 16 landed
+
+## Entry 6, revised — ADR 0069 line 62 is now one instance from fully tensable
+
+Item 16 landed, so the sentence's *"at the OCI auth carve-out spelled twice as
+a path prefix"* clause is falsified as a description of today's tree. Its
+closing clause, from Item 16's unit:
+
+> *"the OCI auth carve-out is now defined once, by `hort-http-oci` as
+> `AUTH_CARVE_OUT`, and supplied by the composition root to the shared auth
+> layer, which holds a parameter and no path."*
+
+**Still open, and the reason the sentence is not yet tensed whole:** the three
+per-format field-effectivity tuples (**Item 11**) and
+`layer_media_type_is_openable` (**Item 15** — its acceptance is precisely that
+the function leaves `hort-domain` for the Trivy leaf crate). Two of the four
+instances are closed, and both remaining ones have an item, so the sentence can
+be tensed in one edit once they land.
+
+Measured on `origin/develop` while writing this, so the next reader gets the
+shape rather than a guess: `layer_media_type_is_openable` is **private**, with
+**one** production caller (`oci.rs:1603`, inside
+`ManifestNomination::complete_with_config`) and three `hort-app` call sites of
+that method.
+
+## Two questions Item 16 raised and I have closed — recorded so they are not re-asked
+
+**The metrics listener's `Basic realm="hort"` answer on unmatched `/v2…` paths:
+leave it.** The unit measured that `build_admin_router`'s directly-attached
+`require_principal` sees those paths through axum's fallback wrapping, preserved
+the behaviour exactly, and asked whether that listener should answer that way at
+all. **It should not be changed.** The difference is which challenge header
+accompanies a 401 on an unmatched path on the metrics listener: no credential is
+accepted either way, nothing is enumerable through it, and no client consumes
+it. Changing it would be an operator-observable change bought for nothing. The
+honest long-term shape is that a listener mounting no OCI route should not
+consult the carve-out at all — but that is Item 14's composition-root question,
+not a posture fix.
+
+**The census admission rule and the two re-aimed entries: they earn their
+place.** The rule says a relocated statement earns an entry "only when nothing
+else holds its invariant", and the unit flagged that tests now hold both. The
+rule's exclusion is for facts the **compiler** holds — its own worked example is
+a trait member with no default. `AUTH_CARVE_OUT`'s *value* is not compiler-held:
+the parameter is required, so the compiler demands *a* carve-out, and
+`AuthCarveOut::new(|_| false)` compiles. **Clarified in the rule itself** rather
+than answered only here, because an ambiguity one unit read is one the next will
+read too.
