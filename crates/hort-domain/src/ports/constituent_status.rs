@@ -231,6 +231,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn content_verdict_is_independent_of_terminality() {
+        for status in QuarantineStatus::ALL {
+            assert_eq!(
+                status.carries_content_verdict(),
+                matches!(
+                    status,
+                    QuarantineStatus::Released | QuarantineStatus::Rejected
+                )
+            );
+        }
+        assert!(QuarantineStatus::ScanIndeterminate.is_terminal());
+        assert!(!QuarantineStatus::ScanIndeterminate.carries_content_verdict());
+    }
+
     /// A no-op implementation proves the trait can be `dyn`-cast and
     /// documents the contract: an implementation that knows nothing
     /// answers [`None`] — "nothing terminal here" — rather than

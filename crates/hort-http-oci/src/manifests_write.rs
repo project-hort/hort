@@ -6889,19 +6889,18 @@ mod tests {
     /// of them, so an axis assertion here would be asserting the plan's
     /// choice. The subject, the status and the envelope are what this
     /// constellation decides, and they are what is asserted.
-    fn push_with_twinned_reference(role: SeededRole, blob_status: QuarantineStatus) -> PushOutcome {
+    fn push_with_twinned_reference(
+        role: SeededRole,
+        blob_status: QuarantineStatus,
+        manifest_status: QuarantineStatus,
+    ) -> PushOutcome {
         run(async {
             let h = harness();
             let repo = oci_repo("myrepo");
             let repo_id = repo.id;
             h.repositories.insert(repo);
-            let twinned = seed_twinned_rows(
-                &h,
-                repo_id,
-                b"twinned-bytes",
-                blob_status,
-                QuarantineStatus::Released,
-            );
+            let twinned =
+                seed_twinned_rows(&h, repo_id, b"twinned-bytes", blob_status, manifest_status);
             let plain = seed_blob(&h.artifacts, &h.storage, repo_id, b"plain-bytes");
             // Two roles, so an `if`: `SeededRole::IndexChild` has its own
             // fixture (a child is a document and resolved as one), and a
@@ -6961,7 +6960,11 @@ mod tests {
     #[test]
     fn put_naming_a_digest_whose_rejected_row_has_a_released_twin_is_refused() {
         for role in [SeededRole::Config, SeededRole::Layer] {
-            let out = push_with_twinned_reference(role, QuarantineStatus::Rejected);
+            let out = push_with_twinned_reference(
+                role,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Released,
+            );
             assert_rejected_constituent_refusal(&out, None, &format!("twinned {role:?}"));
         }
     }
@@ -6971,10 +6974,15 @@ mod tests {
     /// reading the `Released` twin, so the answer came from the verdict
     /// over both rows.
     #[test]
-    fn put_naming_a_digest_whose_indeterminate_row_has_a_released_twin_is_refused() {
+    fn put_naming_a_digest_whose_indeterminate_row_has_a_released_twin_succeeds() {
         for role in [SeededRole::Config, SeededRole::Layer] {
-            let out = push_with_twinned_reference(role, QuarantineStatus::ScanIndeterminate);
-            assert_indeterminate_constituent_refusal(&out, &format!("twinned {role:?}"));
+            let out = push_with_twinned_reference(
+                role,
+                QuarantineStatus::Released,
+                QuarantineStatus::ScanIndeterminate,
+            );
+            assert_eq!(out.status, StatusCode::CREATED, "twinned {role:?}");
+            assert!(out.document_committed, "twinned {role:?}");
         }
     }
 
@@ -7141,6 +7149,49 @@ mod tests {
             envelope["errors"][0]["detail"]["subject"], constituent,
             "the subject is the constituent carrying the verdict, not the document pushed"
         );
+    }
+
+    #[test]
+    fn a_released_constituent_with_an_indeterminate_twin_is_served() {
+        let (status, body) = run(async {
+            let h = harness();
+            let repo = oci_repo("myrepo");
+            let repo_id = repo.id;
+            h.repositories.insert(repo);
+            let twinned = seed_twinned_rows(
+                &h,
+                repo_id,
+                b"twinned-bytes",
+                QuarantineStatus::Released,
+                QuarantineStatus::ScanIndeterminate,
+            );
+            let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"plain-config");
+            let body = build_manifest_json(&config, std::slice::from_ref(&twinned));
+            let document = seed_child_manifest(
+                &h.artifacts,
+                &h.storage,
+                repo_id,
+                &body,
+                QuarantineStatus::Released,
+            );
+            let ctx = hort_http_core::test_support::with_provenance_hold_hydration(&h.ctx);
+            let reference = format!("sha256:{}", document.hash.as_ref());
+            let read = crate::manifests::serve(
+                ctx,
+                "myrepo",
+                "library/nginx",
+                &reference,
+                &HeaderMap::new(),
+                false,
+                None,
+            )
+            .await;
+            let status = read.status();
+            let bytes = to_bytes(read.into_body(), 4 * 1024).await.unwrap().to_vec();
+            (status, bytes)
+        });
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
     }
 
     /// A document naming **both** an absent and a terminal constituent

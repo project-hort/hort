@@ -3290,12 +3290,10 @@ mod tests {
         );
     }
 
-    /// The other terminal verdict, which answers in the other envelope:
-    /// `503 UNAVAILABLE` and no `Retry-After`, because that hold has no
-    /// self-resolving deadline. Asserted on both shapes so the two cannot
-    /// drift apart.
+    /// An abstention under another name cannot displace the released
+    /// verdict on the asked bytes, on either read shape.
     #[test]
-    fn an_indeterminate_verdict_on_the_bytes_answers_503_without_a_deadline() {
+    fn an_indeterminate_sibling_does_not_withhold_released_bytes() {
         for head in [true, false] {
             let resp = sibling_verdict_response(
                 QuarantineStatus::Released,
@@ -3304,13 +3302,13 @@ mod tests {
                 head,
                 None,
             );
-            assert!(
-                resp.headers().get("Retry-After").is_none(),
-                "this hold has no deadline to advertise (head={head})"
-            );
-            let (status, parsed) = run(refusal_parts(resp));
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "head={head}");
-            assert_eq!(parsed["errors"][0]["code"], "UNAVAILABLE", "head={head}");
+            assert_eq!(resp.status(), StatusCode::OK, "head={head}");
+            let body = run(to_bytes(resp.into_body(), 4 * 1024)).unwrap();
+            if head {
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(body.as_ref(), TERMINAL_BLOB_CONTENT);
+            }
         }
     }
 

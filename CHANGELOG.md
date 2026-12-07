@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OCI manifest pushes and pulls now accept released content when another name for
+  the same bytes has an indeterminate scan; rejected content remains withheld (#473).
+
 - `hort-server reconcile-groups` now heals Maven and Gradle artifacts left out of
   their group; pass `--since` to reach links lost more than seven days ago (#469).
 - A cached upstream `404` now answers only the request that received it, so it no

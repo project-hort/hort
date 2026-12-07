@@ -112,6 +112,16 @@ pub(crate) fn terminal_status_binding() -> Vec<String> {
         .collect()
 }
 
+/// Stored states that carry a completed judgment about content, derived
+/// independently of whether that state is terminal for its own row.
+pub(crate) fn content_verdict_binding() -> Vec<String> {
+    QuarantineStatus::ALL
+        .into_iter()
+        .filter(|status| status.carries_content_verdict())
+        .filter_map(quarantine_status_to_sql)
+        .collect()
+}
+
 /// Decode a stored `artifacts.quarantine_status` into the domain state,
 /// failing closed on anything the domain cannot classify.
 ///
@@ -154,6 +164,18 @@ pub(crate) fn quarantine_status_from_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_verdict_binding_matches_the_domain_axis() {
+        let bound = content_verdict_binding();
+        for status in QuarantineStatus::ALL {
+            assert_eq!(
+                bound.contains(&status.to_string()),
+                status.carries_content_verdict(),
+                "{status} must be bound exactly when it carries a verdict"
+            );
+        }
+    }
 
     /// Every variant survives encode → decode unchanged. This is the
     /// property the two functions exist to hold; a divergence here is

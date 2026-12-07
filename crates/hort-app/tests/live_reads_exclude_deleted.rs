@@ -440,12 +440,13 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
     ),
     // The admission/delivery derivation, in two statements: the single
     // strongest constituent for the manifest read, and the per-hash set the
-    // per-reference log is rendered from. Both filter — a soft-deleted
-    // constituent is no longer a reference anything is delivering.
+    // per-reference log is rendered from. Each also reads a sibling verdict.
+    // Both legs filter — a soft-deleted row contributes neither a hold nor
+    // a verdict about the bytes.
     (
         "crates/hort-adapters-postgres/src/constituent_status.rs",
         2,
-        2,
+        4,
         2,
         0,
     ),
