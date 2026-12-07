@@ -1125,9 +1125,11 @@ mod tests {
     // -- `upstreamNamePrefix` ------------------------------------------
     //
     // Optional outbound OCI path-prefix injection. The field is
-    // OCI-effective only; cross-format rejection (non-OCI repository
-    // with the field set) lives in `desired::validate()` because it
-    // needs the parent repository's `format` in scope.
+    // OCI-effective only; cross-format rejection (a repository whose
+    // format no fetch splices the prefix into) is the apply-time linter
+    // `desired::validate_upstream_name_prefix_requires_consumer`, because
+    // it needs the parent repository's `format` and the proxy adapter's
+    // declaration in scope.
 
     #[test]
     fn parse_round_trips_upstream_name_prefix_some() {

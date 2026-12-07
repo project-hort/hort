@@ -143,6 +143,35 @@ use tls_config::{
 };
 
 // ---------------------------------------------------------------------------
+// What this adapter does with `upstream_name_prefix`
+// ---------------------------------------------------------------------------
+
+/// The protocol whose request URLs this adapter composes itself — and so
+/// the one protocol whose upstream fetches
+/// [`RepositoryUpstreamMapping::upstream_name_prefix`] reaches.
+///
+/// The prefix is spliced in exactly one place,
+/// [`HttpUpstreamProxy::build_url`], between `/v2/` and `<name>` of the
+/// registry-API grammar `<base>/v2/<name>/<kind>/<reference>`. Only the
+/// fetches that name content by repository name compose through it —
+/// [`UpstreamProxy::fetch_blob`], [`UpstreamProxy::fetch_manifest`] and
+/// [`UpstreamProxy::fetch_referrers`], including the cosign tag-scheme
+/// fallback. [`UpstreamProxy::fetch_artifact`],
+/// [`UpstreamProxy::fetch_metadata`] and [`UpstreamProxy::probe_artifact`]
+/// take a path their caller composed, and the adapter splices nothing into
+/// it. That grammar is the OCI Distribution Specification's, so the field
+/// is effective for exactly the repositories whose clients speak it.
+///
+/// This names the protocol, not the formats: which declared repository
+/// formats speak it is the format registry's answer — a handler's own key
+/// and every alias it lists — and the composition root asks the registry,
+/// so a format that comes to resolve this protocol's handler is admitted
+/// with no edit here. Gitops apply refuses the field on every other format
+/// (ADR 0015), because no fetch of theirs would ever read it.
+pub const NAME_PREFIXED_PROTOCOL: hort_domain::entities::repository::RepositoryFormat =
+    hort_domain::entities::repository::RepositoryFormat::Oci;
+
+// ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
@@ -11549,6 +11578,83 @@ mod tests {
         assert_eq!(
             url_some,
             "https://zot.example.com/v2/docker.io/name/blobs/v"
+        );
+    }
+
+    /// What `NAME_PREFIXED_PROTOCOL` states, observed on the wire: with a
+    /// prefix on the mapping, the three registry-API fetches carry it and
+    /// the three caller-composed fetches do not. Gitops apply admits the
+    /// field exactly where the declared protocol is spoken, so a fourth
+    /// fetch that spliced the prefix — or one of these three that stopped —
+    /// would make that admission wrong without failing anything else.
+    #[tokio::test]
+    async fn the_name_prefix_reaches_the_registry_api_fetches_and_no_other() {
+        assert_eq!(
+            NAME_PREFIXED_PROTOCOL,
+            hort_domain::entities::repository::RepositoryFormat::Oci
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(CONTENT_TYPE, "application/vnd.oci.image.index.v1+json")
+                    .insert_header("docker-content-digest", "sha256:abc")
+                    .set_body_bytes(br#"{"schemaVersion":2,"manifests":[]}"#.as_slice()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let proxy = proxy_for(&server);
+        let mut m = mapping(&server.uri(), "", UpstreamAuth::Anonymous);
+        m.upstream_name_prefix = Some("docker.io".into());
+        let name = || "library/nginx".to_string();
+
+        proxy
+            .fetch_blob(m.clone(), name(), "sha256:abc".into())
+            .await
+            .expect("fetch_blob");
+        let manifest = proxy
+            .fetch_manifest(m.clone(), name(), "latest".into(), Vec::new())
+            .await
+            .expect("fetch_manifest");
+        let _ = body_of_manifest(&manifest);
+        proxy
+            .fetch_referrers(m.clone(), name(), REFERRERS_SUBJECT_DIGEST.into())
+            .await
+            .expect("fetch_referrers");
+        let metadata = proxy
+            .fetch_metadata(m.clone(), "/pypi/foo/1.0/json".into(), Vec::new())
+            .await
+            .expect("fetch_metadata");
+        let _ = body_of_metadata(&metadata);
+        proxy
+            .fetch_artifact(m.clone(), "/serde-1.0.214.crate".into())
+            .await
+            .expect("fetch_artifact");
+        proxy.probe_artifact(m, "/serde-1.0.214.crate".into()).await;
+
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "GET /v2/docker.io/library/nginx/blobs/sha256:abc".to_string(),
+                "GET /v2/docker.io/library/nginx/manifests/latest".to_string(),
+                format!("GET /v2/docker.io/library/nginx/referrers/{REFERRERS_SUBJECT_DIGEST}"),
+                "GET /pypi/foo/1.0/json".to_string(),
+                "GET /serde-1.0.214.crate".to_string(),
+                "HEAD /serde-1.0.214.crate".to_string(),
+            ]
         );
     }
 

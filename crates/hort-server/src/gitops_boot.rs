@@ -462,6 +462,16 @@ async fn apply_inner(
         // rather than the handler registry, because serving a virtual is
         // the inbound crate's capability, not the handler's.
         Arc::new(crate::format_capabilities::virtual_serve_capable_formats()),
+        // Rows 20 and 21 — the formats a per-format field is read for:
+        // `proxy.indexUpstreamUrl` by the cargo serving crate's
+        // pull-through, `upstreamNamePrefix` by the upstream proxy
+        // adapter's registry-API fetches. Each consumer declares the
+        // protocol it reads its field for and `crate::format_capabilities`
+        // expands it over the handler registry, so a field no fetch would
+        // read is refused before it is persisted (ADR 0015). Required for
+        // the capability set's reason above.
+        Arc::new(crate::format_capabilities::index_upstream_url_formats()),
+        Arc::new(crate::format_capabilities::upstream_name_prefix_formats()),
         // The event-sourced retention apply slot. A required argument,
         // not an opt-in builder, for the same reason as the capability
         // set above: this composition root inherited its way past the

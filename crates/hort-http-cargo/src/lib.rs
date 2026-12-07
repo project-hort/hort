@@ -69,6 +69,24 @@ pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Car
 /// declares no other.
 pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
 
+/// The protocol whose pull-through reads a proxy repository's
+/// `index_upstream_url` — the fact gitops apply checks a repository
+/// declaring `proxy.indexUpstreamUrl` against, through the formats the
+/// composition root resolves to this protocol's handler.
+///
+/// The protocol this crate serves (`UPSTREAM_PROXY_FORMAT`): a cargo
+/// registry may host its index apart from its downloads, so this crate's
+/// proxy read path fetches `config.json` and the sparse-index entry from
+/// the override and leaves the `.crate` itself to wherever `config.json`'s
+/// `dl` points (`upstream_pull::try_upstream_crate_pull`). The one other
+/// reader is the prefetch download leg, which applies the field to the
+/// documents this protocol's handler addresses to the index host — and it
+/// reaches that handler through the same registry lookup the composition
+/// root's expansion makes. Gitops apply refuses the field on every format
+/// that does not resolve this protocol's handler (ADR 0015), because no
+/// fetch of theirs would ever read it.
+pub const INDEX_UPSTREAM_URL_PROTOCOL: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+
 // Upstream pull-through orchestrator. Wired to the route layer in the
 // download handler; declared here so the module + its tests are
 // reachable under `cargo test -p hort-http-cargo`.

@@ -1175,12 +1175,17 @@ With this mapping, an outbound pull for `library/alpine:3.19` hits
 `/v2/library/alpine/manifests/3.19`. Inbound (downstream-client)
 shape is unchanged; this knob is outbound-only.
 
-**Format-effective for OCI only.** The cross-spec validator
-(`push_upstream_mapping_format_compatibility_errors`) rejects this
-field on non-OCI repositories at apply-config parse time. Other
-format adapters (npm, PyPI, Cargo, Maven, …) compose outbound URLs
-with no fixed root segment, so an operator who needs the same shape
-on those formats can include the prefix in `upstreamUrl` directly.
+**Format-effective for OCI only.** The upstream proxy adapter splices
+the prefix only into the registry-API URLs it composes for OCI fetches,
+so the apply-time linter (row 21,
+`upstream_name_prefix_requires_consumer`, in
+[the linter rows reference](../reference/apply-time-linter-rows.md))
+rejects this field on a mapping whose repository's format no fetch
+splices it into — before anything is written, and in `validate-config`
+too — naming the formats that do carry it. Other format adapters (npm,
+PyPI, Cargo, Maven, …) compose outbound URLs with no fixed root
+segment, so an operator who needs the same shape on those formats can
+include the prefix in `upstreamUrl` directly.
 
 **Validation.** The constructor regex
 `^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$` plus two extra guards (no
