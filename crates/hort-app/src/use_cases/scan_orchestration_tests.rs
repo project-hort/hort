@@ -4768,36 +4768,127 @@ mod metrics_emission_tests {
     }
 
     #[test]
-    fn hort_scan_terminal_total_rejected_on_completed_with_findings() {
+    fn hort_scan_terminal_total_distinguishes_recorded_findings_from_rejection() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let (uc, _jobs, _events, _storage, artifacts, repositories, _policy) = make_uc(
-                    vec!["trivy".into()],
-                    HashMap::new(),
-                    Arc::new(MockAdvisory::ok(vec![])),
-                );
-                let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-                let job = sample_scan_job(artifact_id, 1);
-                let outcome = ScanRunOutcome::Completed {
-                    role: TEST_SCAN_ROLE,
-                    assessment: ScanAssessment::Analysed,
-                    scanner: "trivy".into(),
-                    findings: vec![finding(
-                        "pkg:npm/foo@1",
-                        "CVE-1",
-                        SeverityThreshold::Critical,
-                    )],
-                    sbom: None,
-                };
-                uc.record_outcome(&job, outcome)
+                for (enforcement, rejected) in [
+                    (ScanEnforcement::Record, false),
+                    (ScanEnforcement::Reject, true),
+                ] {
+                    let policy = Arc::new(MockPolicyProjectionRepository::new());
+                    policy.insert(ScanPolicyProjection {
+                        enforcement,
+                        ..seed_global_policy(vec!["trivy".into()])
+                    });
+                    let (uc, _jobs, events, _storage, artifacts, repositories, _policy) =
+                        make_uc_with_policy_repo(
+                            HashMap::new(),
+                            Arc::new(MockAdvisory::ok(vec![])),
+                            policy,
+                        );
+                    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+                    let job = sample_scan_job(artifact_id, 1);
+                    uc.record_outcome(
+                        &job,
+                        ScanRunOutcome::Completed {
+                            role: TEST_SCAN_ROLE,
+                            assessment: ScanAssessment::Analysed,
+                            scanner: "trivy".into(),
+                            findings: vec![finding(
+                                "pkg:npm/foo@1",
+                                "CVE-1",
+                                SeverityThreshold::Critical,
+                            )],
+                            sbom: None,
+                        },
+                    )
                     .await
                     .expect("record_outcome");
+                    let committed: Vec<_> = events
+                        .appended_batches()
+                        .into_iter()
+                        .flat_map(|batch| batch.events.into_iter().map(|event| event.event))
+                        .collect();
+                    assert!(committed.iter().any(|event| matches!(
+                        event,
+                        DomainEvent::ScanCompleted(scan)
+                            if scan.finding_count == 1 && scan.severity_summary.critical == 1
+                    )));
+                    assert_eq!(
+                        committed
+                            .iter()
+                            .any(|event| matches!(event, DomainEvent::ArtifactRejected(_))),
+                        rejected
+                    );
+                    assert_eq!(
+                        artifacts.get(artifact_id).unwrap().quarantine_status
+                            == QuarantineStatus::Rejected,
+                        rejected
+                    );
+                }
             })
         });
         assert_eq!(
             find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
                 == Some(&"rejected")),
             Some(1)
+        );
+        assert_eq!(
+            find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
+                == Some(&"completed")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn hort_scan_terminal_total_counts_a_rejecting_redecision() {
+        let snap = capture_async_metrics(|| {
+            Box::pin(async move {
+                let (uc, _jobs, events, _storage, artifacts, repositories, _policy) = make_uc(
+                    vec!["trivy".into()],
+                    HashMap::new(),
+                    Arc::new(MockAdvisory::ok(vec![])),
+                );
+                let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+                let job = sample_scan_job(artifact_id, 1);
+                for _ in 0..2 {
+                    uc.record_outcome(
+                        &job,
+                        ScanRunOutcome::Completed {
+                            role: TEST_SCAN_ROLE,
+                            assessment: ScanAssessment::Analysed,
+                            scanner: "trivy".into(),
+                            findings: vec![finding(
+                                "pkg:npm/foo@1",
+                                "CVE-1",
+                                SeverityThreshold::Critical,
+                            )],
+                            sbom: None,
+                        },
+                    )
+                    .await
+                    .expect("record_outcome");
+                }
+                assert_eq!(
+                    artifacts.get(artifact_id).unwrap().quarantine_status,
+                    QuarantineStatus::Rejected
+                );
+                assert_eq!(
+                    events
+                        .appended_batches()
+                        .iter()
+                        .flat_map(|batch| batch.events.iter())
+                        .filter(|event| matches!(event.event, DomainEvent::ArtifactRejected(_)))
+                        .count(),
+                    1,
+                    "the second decision must not append a duplicate transition"
+                );
+            })
+        });
+        assert_eq!(
+            find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
+                == Some(&"rejected")),
+            Some(2)
         );
     }
 

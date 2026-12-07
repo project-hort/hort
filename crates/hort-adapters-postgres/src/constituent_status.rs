@@ -240,6 +240,12 @@ impl PgConstituentStatusReader {
     pub fn terminal_status_binding() -> Vec<String> {
         terminal_status_binding()
     }
+
+    /// The `$4` binding, shared with the production content-verdict read.
+    #[must_use]
+    pub fn content_verdict_binding() -> Vec<String> {
+        content_verdict_binding()
+    }
 }
 
 impl ConstituentStatusReader for PgConstituentStatusReader {
