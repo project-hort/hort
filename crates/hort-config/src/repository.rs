@@ -250,10 +250,12 @@ pub struct ProxySpec {
     /// registries. When set, Cargo metadata fetches (config.json +
     /// per-crate NDJSON) target this URL instead of `upstream_url`;
     /// the download leg always follows the resolved `RegistryConfig.dl`.
-    /// The cross-spec validator rejects `Some(_)` on non-cargo formats
-    /// and non-proxy repo types so this stays a narrow-surface escape
-    /// hatch (`indexUpstreamUrl` in YAML, under the existing
-    /// `deny_unknown_fields` schema).
+    /// The per-envelope validator rejects `Some(_)` on a non-proxy repo
+    /// type, and the apply-time linter on every format that does not
+    /// resolve the protocol the cargo serving crate declares it reads the
+    /// field for ([`crate::desired::validate_index_upstream_url_requires_consumer`]),
+    /// so this stays a narrow-surface escape hatch (`indexUpstreamUrl` in
+    /// YAML, under the existing `deny_unknown_fields` schema).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_upstream_url: Option<String>,
 }
@@ -736,11 +738,16 @@ fn validate_quota_bytes_field(quota_bytes: Option<i64>, name: &str) -> Option<Va
 }
 
 /// `indexUpstreamUrl` override: per-spec rule mirrors `upstream_url` — must
-/// be an http(s) URL with a host — plus the format/repo-type narrowness
-/// below.
+/// be an http(s) URL with a host — plus the repo-type narrowness below.
+///
+/// Whether the declared `format` reads the field at all is not a
+/// per-envelope question: the cargo serving crate declares the protocol
+/// whose pull-through reads it and the composition root supplies the
+/// formats resolving that protocol, so it is the apply-time linter's row
+/// ([`crate::desired::validate_index_upstream_url_requires_consumer`]).
 fn validate_index_upstream_url(
     idx: &str,
-    env: &Envelope<RepositorySpec>,
+    repo_type: Option<RepositoryType>,
     name: &str,
 ) -> Vec<ValidationError> {
     let kind = Kind::ArtifactRepository;
@@ -756,32 +763,30 @@ fn validate_index_upstream_url(
         });
     }
 
-    // Cross-spec narrowing: `indexUpstreamUrl` is only meaningful for cargo
-    // proxy repositories. The `repo_type != proxy` check is structurally
-    // unreachable today because `validate_hosted_or_staging_type_shape`
-    // already rejects the entire `proxy:` block on non-proxy types — we
-    // restate the rule explicitly so a future refactor that loosens that
-    // guard does not silently expose an `index_upstream_url` write path on
-    // hosted repos.
-    if env.spec.format != "cargo" {
+    // Only a proxy repository pulls through, so only a proxy repository
+    // can read the override. Structurally unreachable today, because
+    // `validate_hosted_or_staging_type_shape` and the virtual shape both
+    // reject the entire `proxy:` block on non-proxy types — restated here
+    // so a future refactor that loosens those guards does not silently
+    // expose an `index_upstream_url` write path on a hosted repository. An
+    // unparsable type is refused too, as before: the type field's own error
+    // names it.
+    if repo_type != Some(RepositoryType::Proxy) {
         errors.push(ValidationError::Invalid {
             kind,
             name: name.to_string(),
-            detail: "proxy.indexUpstreamUrl is only valid for cargo proxy repositories".into(),
-        });
-    }
-    if env.spec.repo_type != "proxy" {
-        errors.push(ValidationError::Invalid {
-            kind,
-            name: name.to_string(),
-            detail: "proxy.indexUpstreamUrl is only valid for cargo proxy repositories".into(),
+            detail: "proxy.indexUpstreamUrl is only valid on a type=proxy repository".into(),
         });
     }
 
     errors
 }
 
-fn validate_proxy_block(env: &Envelope<RepositorySpec>, name: &str) -> Vec<ValidationError> {
+fn validate_proxy_block(
+    env: &Envelope<RepositorySpec>,
+    repo_type: Option<RepositoryType>,
+    name: &str,
+) -> Vec<ValidationError> {
     let Some(p) = env.spec.proxy.as_ref() else {
         return Vec::new();
     };
@@ -800,7 +805,7 @@ fn validate_proxy_block(env: &Envelope<RepositorySpec>, name: &str) -> Vec<Valid
     }
 
     if let Some(idx) = p.index_upstream_url.as_deref() {
-        errors.extend(validate_index_upstream_url(idx, env, name));
+        errors.extend(validate_index_upstream_url(idx, repo_type, name));
     }
 
     errors
@@ -833,7 +838,7 @@ pub fn validate_repository(env: &Envelope<RepositorySpec>) -> Vec<ValidationErro
 
     errors.extend(validate_quota_bytes_field(env.spec.quota_bytes, name));
 
-    errors.extend(validate_proxy_block(env, name));
+    errors.extend(validate_proxy_block(env, repo_type, name));
 
     errors
 }
@@ -1751,30 +1756,31 @@ spec:
         );
     }
 
-    /// Cross-spec narrowing: `indexUpstreamUrl` is meaningful only for
-    /// cargo proxies. A `format != cargo` proxy with the override set
-    /// is rejected with the canonical message.
+    /// The per-envelope validator does not judge the format: whether a
+    /// repository's format reads `indexUpstreamUrl` is a fact the cargo
+    /// serving crate declares and the composition root supplies, so it is
+    /// the apply-time linter's row, not this validator's. A proxy on a
+    /// format nothing reads the field for (`npm`, `oci`) draws the same
+    /// per-envelope verdict as one that does, in either spelling: none.
     #[test]
-    fn proxy_index_upstream_url_rejected_for_non_cargo_format() {
-        let body = "
+    fn proxy_index_upstream_url_shape_does_not_judge_the_format() {
+        for format in ["npm", "oci", "cargo", "Cargo"] {
+            let body = format!(
+                "
   name: x
-  format: npm
+  format: {format}
   type: proxy
-  storage: { backend: filesystem, path: /x }
   proxy:
-    upstreamUrl: https://registry.npmjs.org
+    upstreamUrl: https://upstream.example.com
     indexUpstreamUrl: https://internal-index.example.com
   isPublic: true
   replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml(body).as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(
-            errors.iter().any(|e| e
-                .to_string()
-                .contains("indexUpstreamUrl is only valid for cargo proxy repositories")),
-            "expected non-cargo cross-spec rejection: {errors:?}"
-        );
+"
+            );
+            let env = parse_repository(&p(), yaml(&body).as_bytes()).unwrap();
+            let errors = validate_repository(&env);
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
     }
 
     /// Cross-spec narrowing: `indexUpstreamUrl` requires `type: proxy`.
@@ -1827,7 +1833,7 @@ spec:
         assert!(
             errors.iter().any(|e| e
                 .to_string()
-                .contains("indexUpstreamUrl is only valid for cargo proxy repositories")),
+                .contains("indexUpstreamUrl is only valid on a type=proxy repository")),
             "expected non-proxy cross-spec rejection: {errors:?}"
         );
     }

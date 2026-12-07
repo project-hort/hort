@@ -8013,6 +8013,11 @@ pub struct MockUpstreamProxy {
     /// only observation that distinguishes "the cache entry is gone"
     /// from "something else served the same bytes".
     metadata_calls: AtomicUsize,
+    /// Every `fetch_metadata` call as `(mapping.upstream_url, path)`, in
+    /// call order. The fixtures are keyed by the mapping's `path_prefix`,
+    /// which a consumer that swaps the host leaves alone, so this is the
+    /// only observation of *which* host a metadata document was asked of.
+    metadata_fetch_log: Mutex<Vec<(String, String)>>,
     /// Artifact-fetch fixtures keyed by (path_prefix, path). The
     /// stored body is wrapped in a single-chunk BlobStream on read.
     artifacts: Mutex<HashMap<(String, String), MockArtifactEntry>>,
@@ -8091,6 +8096,7 @@ impl MockUpstreamProxy {
             metadata: Mutex::new(HashMap::new()),
             next_metadata_error: Mutex::new(None),
             metadata_calls: AtomicUsize::new(0),
+            metadata_fetch_log: Mutex::new(Vec::new()),
             artifacts: Mutex::new(HashMap::new()),
             next_artifact_error: Mutex::new(None),
             artifact_calls: AtomicUsize::new(0),
@@ -8127,6 +8133,12 @@ impl MockUpstreamProxy {
     /// answering from one of its own caches.
     pub fn metadata_calls(&self) -> usize {
         self.metadata_calls.load(Ordering::SeqCst)
+    }
+
+    /// Every `fetch_metadata` call so far as `(mapping.upstream_url,
+    /// path)`, in call order — which host each document was asked of.
+    pub fn metadata_fetch_log(&self) -> Vec<(String, String)> {
+        self.metadata_fetch_log.lock().unwrap().clone()
     }
 
     /// Seed an artifact-stream fixture keyed by `(path_prefix, path)`.
@@ -8502,6 +8514,10 @@ impl UpstreamProxy for MockUpstreamProxy {
         // `metadata_body_bytes` against the outcome get the same bytes
         // back and the tempfile is cleaned up after.
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        self.metadata_fetch_log
+            .lock()
+            .unwrap()
+            .push((mapping.upstream_url.clone(), path.clone()));
         let injected = self.next_metadata_error.lock().unwrap().take();
         let no_cache_handle =
             std::mem::take(&mut *self.next_metadata_no_cache_handle.lock().unwrap());

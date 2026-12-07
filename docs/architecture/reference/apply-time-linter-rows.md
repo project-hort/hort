@@ -57,6 +57,8 @@ treats as a hard block.
 | 15 | `ScanPolicyCompositeVerdictModeRetired` / `scan_policy_composite_verdict_mode_retired` | `ScanPolicy.compositeVerdictMode` | any value — the inert state is the absent field. The composed image's verdict decides its manifest's release unconditionally ([ADR 0064](../../adr/0064-a-filesystem-finding-is-about-the-composed-filesystem.md) D2), so neither value selects anything and nothing reads the field. **Retired, not deferred**, like row 17: no future implementation gives it a consumer. The field stays in the `deny_unknown_fields` spec solely so this rejection replaces an `unknown field` parse error |
 | 18 | `OciRepositoryRequiresScanBackends` / `oci_repository_requires_scan_backends` | `ScanPolicy.scanBackends` × governed repository | an **empty** `scanBackends` on an effective policy governing a `format: oci` repository. The composition is the unit of assessment for an OCI artifact and now the only thing carrying a verdict on one ([ADR 0064](../../adr/0064-a-filesystem-finding-is-about-the-composed-filesystem.md) D2), and the waiver returns `SkippedNoBackends` before a composition is resolved — so no image is ever assessed while the waiver is itself the release authority. The **exact complement of row 7c**, which returns early on the empty list this row judges, so the two partition `scanBackends` and neither restates the other. Evaluated over the effective pairing (same resolver as row 7c), because a `ScanPolicy` has no format scope — `global` or `{repository: X}` — so "governs an OCI repository" is a question only the resolved pairing answers. The waiver stays supported for **every other format** |
 | 19 | `VirtualRepositoryRequiresVirtualServe` / `virtual_repository_requires_virtual_serve` | `ArtifactRepository.type: virtual` × `format` | a `type: virtual` repository on a format no inbound crate the binary mounts declares it serves virtually — its `virtualMembers` would be persisted as membership edges and served by nothing ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The answer is the union of each serving crate's own `VIRTUAL_SERVE_FORMATS`, handed to the validator as a required parameter, because a virtual is served by the inbound crate that serves its format — not by the format handler, and not by a list in `hort-config`. Each crate states its own names, aliases included, so a `gradle` virtual the Maven crate serves is admitted where a set of protocol names would refuse it. The message renders the set |
+| 20 | `IndexUpstreamUrlRequiresConsumer` / `index_upstream_url_requires_consumer` | `ArtifactRepository.proxy.indexUpstreamUrl` × `format` | an index override on a repository whose format no fetch reads it for — it would be persisted and never used ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The cargo serving crate declares the protocol its pull-through reads the override for (`INDEX_UPSTREAM_URL_PROTOCOL`), and the composition root expands it to every format registry key whose handler speaks that protocol, aliases included — the lookup the prefetch download leg, the override's other reader, makes by the repository's declared format. Today that is `cargo`. The declared format is compared after `RepositoryFormat` normalisation, so `Cargo` is `cargo`. Formerly a row-0 per-envelope check on the literal `cargo`; row 0 still refuses the field on anything but `type: proxy`. The message renders the set |
+| 21 | `UpstreamNamePrefixRequiresConsumer` / `upstream_name_prefix_requires_consumer` | `UpstreamMapping.upstreamNamePrefix` × the mapped repository's `format` | a name prefix on a mapping whose repository's format no fetch splices it into — it would be persisted and never sent ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The upstream proxy adapter declares the protocol whose registry-API URLs it splices the prefix into (`NAME_PREFIXED_PROTOCOL`), expanded over the format registry as row 20's is. Today that is `oci`. A mapping naming an undeclared repository is row 0's `DanglingReference` and is skipped here. Formerly a row-0 cross-document check against a hand-kept `oci` table. The message renders the set |
 
 Rows 0, 1 and 4 are not in this table because they are not lint rows:
 row 0 is `DesiredState::validate` (per-envelope + cross-document), row 1
@@ -70,9 +72,14 @@ for which of them the offline gate runs.
 Apply aborts on the **first** row with an error finding, so a row
 inserted ahead of an existing one changes which message an
 already-failing config is rejected with. New rows are therefore appended
-at the end — rows 9 through 19 all carry that note in their
-`LinterRule` doc comment, and rows 10–19 were appended in that order for
+at the end — rows 9 through 21 all carry that note in their
+`LinterRule` doc comment, and rows 10–21 were appended in that order for
 exactly this reason.
+
+Rows 20 and 21 moved a rejection **out of** row 0 rather than adding a
+new one, so they are the one case where appending did change a message:
+a configuration that also trips a row 1–19 error is now refused with that
+error first. The set of refused configurations is unchanged.
 
 Appending means **two** places, not one, and row 18 is where that became
 load-bearing. `static_validator_and_apply_agree_on_reject_rule` compares
@@ -109,7 +116,9 @@ the spec. Row 18 is not on it either, and for row 5's reason: a waived
 scan composes nothing under any scanner that ships later. Nor is row 19,
 for row 6b's: its answer is a set the serving crates declare, so a crate
 that starts serving a format virtually admits that format with no edit to
-the row, and the row itself never becomes wrong.
+the row, and the row itself never becomes wrong. Rows 20 and 21 are not
+on it for the same reason: each answer is derived from the declaration of
+the component that reads the field.
 
 Row 5 is still the only row whose subject is **two** operator opt-ins
 collapsing. Row 18 is the surviving half of the row that used to be the

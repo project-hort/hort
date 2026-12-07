@@ -440,10 +440,11 @@ fn validate_tree(
 /// VersionDiscovery-capable format set, the row-18 composing format set
 /// and the row-7c scanner capability map are derived from the same
 /// compiled-in handler registry — and, for row 7c, the same compiled-in
-/// scanner claims — `gitops_boot.rs` uses, and the row-19 virtual-serve
-/// set from the same serving crates' declarations (see
-/// `crate::format_capabilities`), so none of the four rows can drift
-/// either.
+/// scanner claims — `gitops_boot.rs` uses, the row-19 virtual-serve
+/// set from the same serving crates' declarations, and the row-20 and
+/// row-21 field-effectivity sets from the same consumers' declarations
+/// expanded over the same registry (see `crate::format_capabilities`), so
+/// none of those rows can drift either.
 /// The grant-lint base is the secure `LintConfig::default()` (the offline
 /// CLI has no composition-level operator override; the desired-side
 /// `PermissionGrantLintConfig` override still applies inside `validate`).
@@ -454,6 +455,8 @@ fn static_validator(backend: EffectiveStorageBackend) -> StaticConfigValidator {
         Arc::new(crate::format_capabilities::composite_capable_formats()),
         Arc::new(crate::format_capabilities::scan_coverage()),
         Arc::new(crate::format_capabilities::virtual_serve_capable_formats()),
+        Arc::new(crate::format_capabilities::index_upstream_url_formats()),
+        Arc::new(crate::format_capabilities::upstream_name_prefix_formats()),
         Some(backend),
     )
     .with_grant_lint_base(LintConfig::default())
@@ -1164,6 +1167,130 @@ spec:
                 .contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
             "{}",
             report.errors[0].message
+        );
+    }
+
+    /// A proxy repository on `format`, carrying an `indexUpstreamUrl`
+    /// when `index` is set, and (when `prefix` is set) a catch-all
+    /// mapping for it carrying that `upstreamNamePrefix`.
+    fn field_effectivity_tree(format: &str, index: bool, prefix: Option<&str>) -> TempDir {
+        let index_line = if index {
+            "    indexUpstreamUrl: https://index.example.com\n"
+        } else {
+            ""
+        };
+        let repo = format!(
+            "\
+apiVersion: project-hort.de/v1
+kind: ArtifactRepository
+metadata:
+  name: mirror
+spec:
+  name: mirror
+  format: {format}
+  type: proxy
+  isPublic: true
+  replicationPriority: local_only
+  storage:
+    backend: filesystem
+  proxy:
+    upstreamUrl: https://upstream.example.com
+{index_line}"
+        );
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "repositories/r.yaml", &repo);
+        if let Some(prefix) = prefix {
+            let mapping = format!(
+                "\
+apiVersion: project-hort.de/v1
+kind: UpstreamMapping
+metadata:
+  name: mirror-upstream
+spec:
+  repository: mirror
+  pathPrefix: ''
+  upstreamUrl: https://upstream.example.com
+  upstreamNamePrefix: {prefix}
+  auth:
+    type: anonymous
+"
+            );
+            write(dir.path(), "upstreams/m.yaml", &mapping);
+        }
+        dir
+    }
+
+    /// The one error the validator this command builds reports for
+    /// `dir`, which must hold exactly one.
+    fn sole_finding(dir: &TempDir) -> hort_app::lint::LintFinding {
+        let mut files = Vec::new();
+        for sub in ["repositories/r.yaml", "upstreams/m.yaml"] {
+            let path = dir.path().join(sub);
+            if path.exists() {
+                files.push((PathBuf::from(sub), fs::read(path).unwrap()));
+            }
+        }
+        let desired = DesiredState::parse_files(files).unwrap();
+        let mut report = static_validator(EffectiveStorageBackend::Filesystem).validate(&desired);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        report.errors.remove(0)
+    }
+
+    /// Row 20 — `indexUpstreamUrl` on a cargo proxy validates clean
+    /// through the validator this command builds from the composition
+    /// root's own set; on an npm proxy no fetch reads it → exit 1,
+    /// attributed to row 20, with the message naming the derived set.
+    #[test]
+    fn validate_tree_row_20_index_override_is_judged_by_its_reader() {
+        let cargo = field_effectivity_tree("cargo", true, None);
+        let code = validate_tree(
+            cargo.path(),
+            EffectiveStorageBackend::Filesystem,
+            None,
+            false,
+        );
+        assert_eq!(code_str(code), success());
+
+        let npm = field_effectivity_tree("npm", true, None);
+        let code = validate_tree(npm.path(), EffectiveStorageBackend::Filesystem, None, false);
+        assert_eq!(code_str(code), exit(1));
+        let finding = sole_finding(&npm);
+        assert_eq!(
+            finding.rule,
+            hort_app::lint::LinterRule::IndexUpstreamUrlRequiresConsumer
+        );
+        assert!(
+            finding
+                .message
+                .contains("Formats whose pull-through reads it: `cargo`."),
+            "{}",
+            finding.message
+        );
+    }
+
+    /// Row 21 — `upstreamNamePrefix` on a mapping for an OCI proxy
+    /// validates clean; for an npm proxy no fetch carries it → exit 1,
+    /// attributed to row 21, with the message naming the derived set.
+    #[test]
+    fn validate_tree_row_21_name_prefix_is_judged_by_its_reader() {
+        let oci = field_effectivity_tree("oci", false, Some("docker.io"));
+        let code = validate_tree(oci.path(), EffectiveStorageBackend::Filesystem, None, false);
+        assert_eq!(code_str(code), success());
+
+        let npm = field_effectivity_tree("npm", false, Some("docker.io"));
+        let code = validate_tree(npm.path(), EffectiveStorageBackend::Filesystem, None, false);
+        assert_eq!(code_str(code), exit(1));
+        let finding = sole_finding(&npm);
+        assert_eq!(
+            finding.rule,
+            hort_app::lint::LinterRule::UpstreamNamePrefixRequiresConsumer
+        );
+        assert!(
+            finding
+                .message
+                .contains("Formats whose fetches carry it: `oci`."),
+            "{}",
+            finding.message
         );
     }
 

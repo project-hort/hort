@@ -603,6 +603,20 @@ pub struct ApplyConfigUseCase {
     /// `virtualMembers` nothing serves. The composition root passes the
     /// union of the mounted serving crates' own declarations.
     virtual_serve_capable_formats: Arc<HashSet<String>>,
+    /// Row 20 — the format registry keys whose fetches read
+    /// `proxy.indexUpstreamUrl`, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::virtual_serve_capable_formats`]' reason. The composition root
+    /// derives it from the protocol the cargo serving crate declares it
+    /// reads the override for.
+    index_upstream_url_formats: Arc<HashSet<String>>,
+    /// Row 21 — the format registry keys whose fetches carry an
+    /// `UpstreamMapping`'s `upstreamNamePrefix`, handed to the pre-write
+    /// validator unchanged. A **required** [`Self::new`] parameter for the
+    /// same reason. The composition root derives it from the protocol the
+    /// proxy adapter declares it splices the prefix for.
+    upstream_name_prefix_formats: Arc<HashSet<String>>,
 }
 
 /// The retention-policy apply dependencies, installed as
@@ -823,6 +837,16 @@ const PRE_WRITE_REJECT_ROWS: &[(LinterRule, &str, RowAbort)] = &[
         "gitops apply: type=virtual linter rejected ArtifactRepository envelope(s) (no inbound crate this build mounts serves the format virtually, so virtualMembers would be persisted and served by nothing)",
         RowAbort::EveryFinding,
     ),
+    (
+        LinterRule::IndexUpstreamUrlRequiresConsumer,
+        "gitops apply: indexUpstreamUrl linter rejected ArtifactRepository envelope(s) (no fetch reads the override for the repository's format, so it would be persisted and never used)",
+        RowAbort::EveryFinding,
+    ),
+    (
+        LinterRule::UpstreamNamePrefixRequiresConsumer,
+        "gitops apply: upstreamNamePrefix linter rejected UpstreamMapping envelope(s) (no fetch splices the prefix for the repository's format, so it would be persisted and never sent)",
+        RowAbort::EveryFinding,
+    ),
 ];
 
 impl ApplyConfigUseCase {
@@ -849,6 +873,8 @@ impl ApplyConfigUseCase {
         composite_capable_formats: Arc<HashSet<String>>,
         scan_coverage: Arc<crate::scanning::ScanCoverage>,
         virtual_serve_capable_formats: Arc<HashSet<String>>,
+        index_upstream_url_formats: Arc<HashSet<String>>,
+        upstream_name_prefix_formats: Arc<HashSet<String>>,
         retention: Option<RetentionApply>,
     ) -> Self {
         Self {
@@ -898,6 +924,8 @@ impl ApplyConfigUseCase {
             composite_capable_formats,
             scan_coverage,
             virtual_serve_capable_formats,
+            index_upstream_url_formats,
+            upstream_name_prefix_formats,
         }
     }
 
@@ -1215,6 +1243,8 @@ impl ApplyConfigUseCase {
             self.composite_capable_formats.clone(),
             self.scan_coverage.clone(),
             self.virtual_serve_capable_formats.clone(),
+            self.index_upstream_url_formats.clone(),
+            self.upstream_name_prefix_formats.clone(),
             self.effective_storage_backend,
         )
         .with_grant_lint_base(self.lint_config.clone());
@@ -3380,6 +3410,11 @@ mod tests {
             // The caller's row-19 set — the build-shaped one unless a test
             // is showing what another set decides.
             virtual_serve_capable_formats,
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -3490,6 +3525,11 @@ mod tests {
             // The formats the build's serving crates declare they serve
             // virtually, so row 19 judges a harness config as a deployment's.
             crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -5502,8 +5542,8 @@ mod tests {
         env
     }
 
-    /// `upstreamNamePrefix` is OCI-effective only; the cross-spec
-    /// validator (`push_upstream_mapping_format_compatibility_errors`)
+    /// `upstreamNamePrefix` is OCI-effective only; the apply-time
+    /// linter (`validate_upstream_name_prefix_requires_consumer`)
     /// rejects the field on non-OCI repositories. The default
     /// `repo_env` builds an `npm` repository, so the name-prefix tests
     /// need an OCI variant.
@@ -6651,6 +6691,11 @@ mod tests {
             // The formats the build's serving crates declare they serve
             // virtually, so row 19 judges a harness config as a deployment's.
             crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -8250,6 +8295,41 @@ mod tests {
                 expect_rule: LinterRule::VirtualRepositoryRequiresVirtualServe,
                 effective_backend: None,
             },
+            // Row 20 — an index override on an npm proxy. Row 0 no longer
+            // judges the format, so row 20 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env("npm-indexed", "proxy");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("https://index.example.com".into()),
+                        });
+                        r
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlRequiresConsumer,
+                effective_backend: None,
+            },
+            // Row 21 — a name prefix on a mapping for an npm proxy. The
+            // mapping's repository is declared, so row 0's dangling rule
+            // stays quiet and row 21 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![repo_env("npm-prefixed", "proxy")],
+                    upstream_mappings: vec![upstream_mapping_env_with_prefix(
+                        "npm-prefixed-um",
+                        "npm-prefixed",
+                        "",
+                        "https://registry.npmjs.org",
+                        Some("docker.io"),
+                    )],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::UpstreamNamePrefixRequiresConsumer,
+                effective_backend: None,
+            },
         ];
 
         for case in cases {
@@ -8261,6 +8341,8 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 crate::scanning::doubles::coverage(),
                 crate::lint::static_validate::doubles::served_virtually(),
+                crate::lint::static_validate::doubles::index_upstream_url_readers(),
+                crate::lint::static_validate::doubles::name_prefix_carriers(),
                 case.effective_backend,
             );
             let report = validator.validate(&case.desired);
@@ -8415,6 +8497,8 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 crate::scanning::doubles::coverage(),
                 crate::lint::static_validate::doubles::served_virtually(),
+                crate::lint::static_validate::doubles::index_upstream_url_readers(),
+                crate::lint::static_validate::doubles::name_prefix_carriers(),
                 None,
             )
             .with_grant_lint_base(crate::lint::LintConfig::default());
@@ -8541,7 +8625,9 @@ mod tests {
                 | LinterRule::ScanPolicyCompositeVerdictModeRetired
                 | LinterRule::RepositoryQuotaBytesRetired
                 | LinterRule::OciRepositoryRequiresScanBackends
-                | LinterRule::VirtualRepositoryRequiresVirtualServe => Consumption::Table,
+                | LinterRule::VirtualRepositoryRequiresVirtualServe
+                | LinterRule::IndexUpstreamUrlRequiresConsumer
+                | LinterRule::UpstreamNamePrefixRequiresConsumer => Consumption::Table,
                 // Row 2 — its own abort immediately before row 4, so the
                 // cross-kind FK keeps its distinct log line and its
                 // `"; "`-joined envelope.
@@ -8580,6 +8666,8 @@ mod tests {
             LinterRule::RepositoryQuotaBytesRetired,
             LinterRule::OciRepositoryRequiresScanBackends,
             LinterRule::VirtualRepositoryRequiresVirtualServe,
+            LinterRule::IndexUpstreamUrlRequiresConsumer,
+            LinterRule::UpstreamNamePrefixRequiresConsumer,
         ];
 
         let in_table: HashSet<LinterRule> =
@@ -8623,7 +8711,7 @@ mod tests {
             .count();
         assert_eq!(
             (table, dedicated, advisory),
-            (17, 1, 2),
+            (19, 1, 2),
             "the LinterRule bucket counts changed — a silent reclassification \
              (or a variant missing from ALL_RULES) is exactly what this guard \
              exists to catch"

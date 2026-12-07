@@ -532,22 +532,6 @@ use Disposition::{Exclusion, NotAGate, Remedy, Unresolved};
 /// remedy takes yet, the exclusion, and what is not a gate.
 const INVENTORY: &[Decision] = &[
     Decision {
-        id: "field-effectivity",
-        fact: "Which repository and upstream-mapping fields only one format's protocol consumes.",
-        owner: "The protocol adapter that reads the field.",
-        disposition: Remedy(
-            "Field effectivity is derived from the protocol that needs the field \
-                             instead of a hand-kept table.",
-        ),
-        sites: r#"
-        hort-config/src/desired.rs
-            NAME_PREFIX: const:NAME_PREFIX
-            push_upstream_mapping_format_compatibility_errors: const:NAME_PREFIX
-        hort-config/src/repository.rs
-            validate_index_upstream_url: lit:{cargo proxy}
-        "#,
-    },
-    Decision {
         id: "identity",
         fact: "Which format names a repository or a curation rule may declare.",
         owner: "The handler registry: a name is valid exactly when a handler is registered under \
@@ -2044,9 +2028,8 @@ fn every_decision_states_its_fact_owner_and_reason() {
 
 /// Counter-assertions: the corpus is real on every axis, and a known site
 /// of every kind of gate — a format list, a compared constant, a key
-/// prefix, an edge kind, a task kind, a field-effectivity tuple, a media
-/// type, a variant arm, a format-named contract member and its call — is
-/// still found where it is. A lexer change that silently drops one of these
+/// prefix, an edge kind, a task kind, a media type, a variant arm, a
+/// format-named contract member and its call — is still found where it is. A lexer change that silently drops one of these
 /// makes the census vacuous where it matters most, while the inventory
 /// check alone would only report the entry stale.
 #[test]
@@ -2092,18 +2075,6 @@ fn every_axis_is_populated_and_the_known_sites_are_found() {
             "hort-domain/src/events/authorization_events.rs",
             "EVENT_TASK_KINDS",
             "lit:oci-index-child-ingest",
-        ),
-        (
-            Axis::StringKeyed,
-            "hort-config/src/repository.rs",
-            "validate_index_upstream_url",
-            "lit:cargo",
-        ),
-        (
-            Axis::StringKeyed,
-            "hort-config/src/desired.rs",
-            "NAME_PREFIX",
-            "const:NAME_PREFIX",
         ),
         (
             Axis::StringKeyed,

@@ -31,10 +31,20 @@
 //! the push path's `provenance-verify` enqueue gate reads. Each verifier
 //! declares it in its leaf claim crate ([`provenance_backend_claims`]),
 //! and this module asks those claims over the handler registry's keys.
+//!
+//! [`index_upstream_url_formats`] and [`upstream_name_prefix_formats`]
+//! are rows 20's and 21's answers: which formats a per-format field is
+//! read for. Each field's consumer — the cargo serving crate for
+//! `indexUpstreamUrl`, the upstream proxy adapter for
+//! `upstreamNamePrefix` — declares the protocol it reads the field for,
+//! and this module expands that protocol to every registry key whose
+//! handler speaks it, aliases included.
 
 use std::collections::HashSet;
 
 use hort_app::scanning::ScanCoverage;
+use hort_domain::entities::repository::RepositoryFormat;
+use hort_domain::ports::format_handler::protocol_format;
 use hort_domain::ports::provenance::ProvenanceBackendClaim;
 use hort_domain::ports::scanner::ScanBackendClaim;
 
@@ -173,6 +183,49 @@ pub fn scan_coverage() -> ScanCoverage {
     )
 }
 
+/// The registry key of every format whose `proxy.indexUpstreamUrl` some
+/// fetch reads — today `cargo` alone. Row 20 refuses the override on any
+/// other format.
+///
+/// The cargo serving crate declares the protocol its pull-through reads
+/// the override for ([`hort_http_cargo::INDEX_UPSTREAM_URL_PROTOCOL`]);
+/// this expands it over the handler registry. The registry is the
+/// expansion because it is what both readers resolve a repository
+/// through: the serving crate stores what it pulls through that
+/// protocol's handler, and the prefetch download leg looks the handler up
+/// by the repository's declared format, which is a registry key, alias or
+/// not.
+pub fn index_upstream_url_formats() -> HashSet<String> {
+    registry_keys_speaking(&hort_http_cargo::INDEX_UPSTREAM_URL_PROTOCOL)
+}
+
+/// The registry key of every format whose `UpstreamMapping`
+/// `upstreamNamePrefix` some fetch carries — today `oci` alone. Row 21
+/// refuses the prefix on a mapping for any other format.
+///
+/// The upstream proxy adapter declares the protocol whose request URLs it
+/// splices the prefix into
+/// ([`hort_adapters_upstream_http::NAME_PREFIXED_PROTOCOL`]); this expands
+/// it over the handler registry, which is what each caller of those
+/// fetches resolves a repository's declared format through.
+pub fn upstream_name_prefix_formats() -> HashSet<String> {
+    registry_keys_speaking(&hort_adapters_upstream_http::NAME_PREFIXED_PROTOCOL)
+}
+
+/// Every key of [`hort_formats::compiled_in_format_handlers`] whose
+/// handler speaks `protocol` ([`protocol_format`]): the protocol's own key
+/// and every alias its handler lists. Keyed by the registry key because a
+/// repository's declared `format:` is that key — an alias names a format
+/// whose clients speak the protocol, and the fetch that reads a field for
+/// the protocol reads it for them.
+fn registry_keys_speaking(protocol: &RepositoryFormat) -> HashSet<String> {
+    hort_formats::compiled_in_format_handlers()
+        .into_iter()
+        .filter(|(_, handler)| protocol_format(handler.as_ref()) == *protocol)
+        .map(|(key, _)| key)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +248,8 @@ mod tests {
             composite_capable_formats(),
             virtual_serve_capable_formats(),
             provenance_capable_formats(),
+            index_upstream_url_formats(),
+            upstream_name_prefix_formats(),
         ] {
             assert!(!set.is_empty());
             assert!(
@@ -337,6 +392,83 @@ mod tests {
             .into_keys()
             .collect();
         assert!(registered.len() > set.len(), "{registered:?}");
+    }
+
+    /// The derived sets are today's literals: the override is read for
+    /// `cargo` and the prefix carried for `oci`, and for nothing else.
+    #[test]
+    fn the_field_effectivity_sets_are_cargo_and_oci() {
+        let only = |key: &str| -> HashSet<String> { std::iter::once(key.to_owned()).collect() };
+        assert_eq!(index_upstream_url_formats(), only("cargo"));
+        assert_eq!(upstream_name_prefix_formats(), only("oci"));
+    }
+
+    /// An alias is a registry key of its own, and the expansion admits it
+    /// exactly when it resolves the declared protocol's handler — the
+    /// question each field's reader asks, since it reaches the handler by
+    /// the repository's declared format. Neither declared protocol has an
+    /// alias today, so the Maven protocol shows the expansion on a handler
+    /// that does: `gradle` is in, and a set of protocol names alone would
+    /// leave it out and refuse a field its fetch reads.
+    #[test]
+    fn the_expansion_admits_every_alias_that_resolves_the_protocol() {
+        let maven = registry_keys_speaking(&RepositoryFormat::Maven);
+        let expected: HashSet<String> = ["gradle", "maven"].into_iter().map(String::from).collect();
+        assert_eq!(maven, expected);
+
+        // What a derivation from the protocol's own name would admit.
+        let protocol_name_only: HashSet<String> =
+            std::iter::once(RepositoryFormat::Maven.to_string()).collect();
+        assert!(!protocol_name_only.contains("gradle"));
+
+        // Every registry key, alias or not, is in its own handler's
+        // protocol expansion, and a format no handler is registered under
+        // expands to nothing.
+        for (key, handler) in hort_formats::compiled_in_format_handlers() {
+            let protocol = protocol_format(handler.as_ref());
+            assert!(
+                registry_keys_speaking(&protocol).contains(&key),
+                "`{key}` resolves the `{protocol}` handler and must be in its expansion"
+            );
+        }
+        assert!(registry_keys_speaking(&RepositoryFormat::Docker).is_empty());
+    }
+
+    /// The prefetch download leg is `indexUpstreamUrl`'s second reader,
+    /// and it does not ask the serving crate: it applies the override to
+    /// every document the repository's handler addresses to
+    /// `MetadataHost::IndexOverride`, looking the handler up by the
+    /// declared format. So the set row 20 admits must be exactly the
+    /// registry keys whose handler asks for that host — asked here of
+    /// every registered handler, so a second protocol that starts
+    /// separating its index host, or a cargo alias, cannot be admitted by
+    /// one reader and refused by the other.
+    #[test]
+    fn the_index_override_set_is_what_the_prefetch_leg_reads_it_for() {
+        use hort_domain::ports::format_handler::MetadataHost;
+        use hort_domain::types::ArtifactCoords;
+        let asks_the_index_host: HashSet<String> = hort_formats::compiled_in_format_handlers()
+            .into_iter()
+            .filter(|(key, handler)| {
+                let Some(vd) = handler.version_discovery() else {
+                    return false;
+                };
+                let Ok(format) = key.parse::<RepositoryFormat>();
+                let coords = ArtifactCoords {
+                    name: "serde".into(),
+                    name_as_published: "serde".into(),
+                    version: Some("1.0.0".into()),
+                    path: String::new(),
+                    format,
+                    metadata: serde_json::Value::Null,
+                };
+                vd.download_metadata_requests(&coords)
+                    .iter()
+                    .any(|r| r.host == MetadataHost::IndexOverride)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(asks_the_index_host, index_upstream_url_formats());
     }
 
     #[test]

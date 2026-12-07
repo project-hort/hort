@@ -434,6 +434,11 @@ mod tests {
             // The formats the build's serving crates declare they serve
             // virtually, so row 19 judges a harness config as a deployment's.
             crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the

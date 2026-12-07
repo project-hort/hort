@@ -342,6 +342,39 @@ pub(crate) const RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS: &str =
 pub(crate) const RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE: &str =
     "virtual_repository_requires_virtual_serve";
 
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// repository declares `proxy.indexUpstreamUrl` on a format no fetch reads
+/// the override for. The override would be persisted and never used — the
+/// ADR 0015 inert-field block.
+///
+/// **Not retired by a future implementation**, like
+/// [`RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE`]: the row's answer is
+/// the set derived from the serving crate's declaration, so a protocol that
+/// starts reading the override lifts the rejection for its formats with no
+/// edit to the row. One increment per offending repository. Catalog entry
+/// update ships in the same change (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER: &str =
+    "index_upstream_url_requires_consumer";
+
+/// `rule` label value for `hort_apply_config_linter_total` emitted when an
+/// `UpstreamMapping` declares `upstreamNamePrefix` against a repository
+/// whose format no fetch splices the prefix into. The prefix would be
+/// persisted and never sent — the ADR 0015 inert-field block.
+///
+/// **Not retired by a future implementation**, for
+/// [`RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER`]'s reason: the answer is
+/// the set derived from the proxy adapter's declaration. One increment per
+/// offending mapping. Catalog entry update ships in the same change
+/// (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER: &str =
+    "upstream_name_prefix_requires_consumer";
+
 /// The snapshot-free apply-config lint rules.
 ///
 /// The discriminant is carried on every [`LintFinding`] so the apply
@@ -488,6 +521,27 @@ pub enum LinterRule {
     /// that leaves every existing config's reject message exactly as it
     /// was.
     VirtualRepositoryRequiresVirtualServe,
+    /// Row 20 — a repository declaring `proxy.indexUpstreamUrl` whose
+    /// format is absent from
+    /// [`StaticConfigValidator::index_upstream_url_formats`], the formats
+    /// whose fetches read the override. Reject + metric. The set is a
+    /// **required** [`StaticConfigValidator::new`] parameter, so the row
+    /// always runs wherever the validator does.
+    ///
+    /// Appended after row 19 for row 9's own reason. The rejection used to
+    /// be part of row 0, so a configuration that also carries a row 1–19
+    /// error now aborts on that error first; the set of configurations
+    /// refused is unchanged.
+    IndexUpstreamUrlRequiresConsumer,
+    /// Row 21 — an `UpstreamMapping` declaring `upstreamNamePrefix` whose
+    /// repository's format is absent from
+    /// [`StaticConfigValidator::upstream_name_prefix_formats`], the formats
+    /// whose fetches carry the prefix. Reject + metric. A **required**
+    /// [`StaticConfigValidator::new`] parameter, for row 20's reason.
+    ///
+    /// Appended after row 20, and formerly part of row 0, for row 20's
+    /// reasons.
+    UpstreamNamePrefixRequiresConsumer,
 }
 
 impl LinterRule {
@@ -539,6 +593,12 @@ impl LinterRule {
             }
             Self::VirtualRepositoryRequiresVirtualServe => {
                 Some(RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE)
+            }
+            Self::IndexUpstreamUrlRequiresConsumer => {
+                Some(RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER)
+            }
+            Self::UpstreamNamePrefixRequiresConsumer => {
+                Some(RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER)
             }
             Self::SaIssuerFk
             | Self::UnderConstrainedFederatedIdentities
@@ -719,6 +779,22 @@ pub struct StaticConfigValidator {
     /// serves. Production (`gitops_boot` / the offline `validate-config`
     /// CLI) passes the union of the mounted crates' declarations.
     virtual_serve_capable_formats: Arc<HashSet<String>>,
+    /// Row 20 — the format registry keys whose fetches read
+    /// `proxy.indexUpstreamUrl`: every key whose handler speaks the
+    /// protocol the cargo serving crate declares it reads the override
+    /// for, assembled by the composition root. The fact is the reading
+    /// crate's, not a format name held here.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 20 correctly. Empty would refuse every override,
+    /// and a format named here is the second statement this field replaced.
+    index_upstream_url_formats: Arc<HashSet<String>>,
+    /// Row 21 — the format registry keys whose fetches carry an
+    /// `UpstreamMapping`'s `upstreamNamePrefix`: every key whose handler
+    /// speaks the protocol the proxy adapter declares it splices the
+    /// prefix for, assembled by the composition root. A **required**
+    /// [`Self::new`] parameter, for row 20's reason.
+    upstream_name_prefix_formats: Arc<HashSet<String>>,
     /// Row 7b — the deployment's effective global storage backend kind.
     /// `None` ⇒ row 7b is skipped (the apply harness / a composition that
     /// did not opt in); the CLI always supplies `Some`.
@@ -754,12 +830,20 @@ impl StaticConfigValidator {
     /// validator that cannot answer the row rather than one that answers
     /// it from an invented default. Both production callers opt in via
     /// [`Self::with_grant_lint_base`]; see that field's doc.
+    ///
+    /// Every capability set is a positional, required argument so that no
+    /// caller can construct a validator that silently skips a row; how the
+    /// composition root assembles them is its own concern, not this
+    /// constructor's.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
         composite_capable_formats: Arc<HashSet<String>>,
         scan_coverage: Arc<ScanCoverage>,
         virtual_serve_capable_formats: Arc<HashSet<String>>,
+        index_upstream_url_formats: Arc<HashSet<String>>,
+        upstream_name_prefix_formats: Arc<HashSet<String>>,
         effective_storage_backend: Option<EffectiveStorageBackend>,
     ) -> Self {
         Self {
@@ -768,6 +852,8 @@ impl StaticConfigValidator {
             composite_capable_formats,
             scan_coverage,
             virtual_serve_capable_formats,
+            index_upstream_url_formats,
+            upstream_name_prefix_formats,
             effective_storage_backend,
             grant_lint_base: None,
         }
@@ -1058,6 +1144,28 @@ impl StaticConfigValidator {
         ) {
             report.errors.push(LintFinding::error(
                 LinterRule::VirtualRepositoryRequiresVirtualServe,
+                err.to_string(),
+            ));
+        }
+
+        // Rows 20 and 21 — a per-format field on a format whose fetches do
+        // not read it: persisted and never used (ADR 0015). Appended after
+        // row 19 for row 9's own reason.
+        for err in hort_config::desired::validate_index_upstream_url_requires_consumer(
+            desired,
+            self.index_upstream_url_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::IndexUpstreamUrlRequiresConsumer,
+                err.to_string(),
+            ));
+        }
+        for err in hort_config::desired::validate_upstream_name_prefix_requires_consumer(
+            desired,
+            self.upstream_name_prefix_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
                 err.to_string(),
             ));
         }
@@ -1880,6 +1988,21 @@ pub(crate) mod doubles {
                 .collect(),
         )
     }
+
+    /// The formats whose fetches read `proxy.indexUpstreamUrl` in the
+    /// shipped build — the set `hort-server`'s composition derives from the
+    /// cargo serving crate's declaration — so row 20 judges a test
+    /// configuration as it judges a deployment's.
+    pub(crate) fn index_upstream_url_readers() -> Arc<HashSet<String>> {
+        Arc::new(std::iter::once("cargo".to_string()).collect())
+    }
+
+    /// The formats whose fetches carry `upstreamNamePrefix` in the shipped
+    /// build — the set derived from the proxy adapter's declaration — so
+    /// row 21 judges a test configuration as it judges a deployment's.
+    pub(crate) fn name_prefix_carriers() -> Arc<HashSet<String>> {
+        Arc::new(std::iter::once("oci".to_string()).collect())
+    }
 }
 
 #[cfg(test)]
@@ -1914,6 +2037,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         )
     }
@@ -2568,6 +2693,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2594,6 +2721,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2639,6 +2768,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::S3),
         );
         let report = v.validate(&desired);
@@ -2968,6 +3099,8 @@ mod tests {
                 &protocols_only,
             )),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         );
         for alias in ["gradle", "poetry", "yarn", "pnpm"] {
@@ -3186,6 +3319,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -3352,6 +3487,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         )
         .with_grant_lint_base(LintConfig::default())
@@ -3824,6 +3961,8 @@ mod tests {
             formats(&[]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         )
         .validate(&desired);
@@ -3850,6 +3989,8 @@ mod tests {
             formats(&["npm"]),
             crate::scanning::doubles::coverage(),
             doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         )
         .validate(&desired);
@@ -4074,6 +4215,8 @@ mod tests {
             formats(&["oci"]),
             crate::scanning::doubles::coverage(),
             formats(&["cargo", "maven", "npm", "pypi"]),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             None,
         );
         assert_eq!(
@@ -4110,6 +4253,112 @@ mod tests {
         assert_eq!(
             LinterRule::VirtualRepositoryRequiresVirtualServe.metric_rule(),
             Some("virtual_repository_requires_virtual_serve"),
+        );
+    }
+
+    // ---- rows 20 and 21: per-format fields × the formats that read them --
+
+    fn findings_of(report: &StaticLintReport, rule: LinterRule) -> Vec<&str> {
+        report
+            .errors
+            .iter()
+            .filter(|f| f.rule == rule)
+            .map(|f| f.message.as_str())
+            .collect()
+    }
+
+    fn with_index_override(name: &str, format: &str) -> Envelope<RepositorySpec> {
+        let mut env = repo_env(name, format);
+        env.spec.proxy = Some(hort_config::repository::ProxySpec {
+            upstream_url: "https://example.com".into(),
+            index_upstream_url: Some("https://index.example.com".into()),
+        });
+        env
+    }
+
+    fn prefixed_mapping(name: &str, repository: &str) -> Envelope<UpstreamMappingSpec> {
+        let mut env = upstream_mapping_env(name, repository, "https://example.com", false);
+        env.spec.upstream_name_prefix = Some("docker.io".into());
+        env
+    }
+
+    /// The ADR 0015 guarantee for `indexUpstreamUrl` at the validator: an
+    /// override on a format no fetch reads it for is an error, and the
+    /// finding renders the set it was judged against. The override on the
+    /// reading format is not.
+    #[test]
+    fn row20_rejects_an_index_override_no_fetch_reads() {
+        let desired = DesiredState {
+            repositories: vec![
+                with_index_override("npm-mirror", "npm"),
+                with_index_override("crates-mirror", "cargo"),
+            ],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlRequiresConsumer);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`npm-mirror`"), "{}", findings[0]);
+        assert!(findings[0].contains("`cargo`"), "{}", findings[0]);
+    }
+
+    /// The ADR 0015 guarantee for `upstreamNamePrefix` at the validator.
+    #[test]
+    fn row21_rejects_a_name_prefix_no_fetch_carries() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("npm-mirror", "npm"), repo_env("oci-mirror", "oci")],
+            upstream_mappings: vec![
+                prefixed_mapping("npm-um", "npm-mirror"),
+                prefixed_mapping("oci-um", "oci-mirror"),
+            ],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::UpstreamNamePrefixRequiresConsumer);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`npm-um`"), "{}", findings[0]);
+        assert!(findings[0].contains("`oci`"), "{}", findings[0]);
+    }
+
+    /// Rows 20 and 21 are appended in that order: a bundle tripping row 19,
+    /// row 20 and row 21 rejects with row 19's message first.
+    #[test]
+    fn rows20_and_21_are_appended_after_the_existing_rows() {
+        let desired = DesiredState {
+            repositories: vec![
+                virtual_env("all-oci", "oci"),
+                with_index_override("npm-mirror", "npm"),
+            ],
+            upstream_mappings: vec![prefixed_mapping("npm-um", "npm-mirror")],
+            ..Default::default()
+        };
+        let rules: Vec<LinterRule> = oci_validator()
+            .validate(&desired)
+            .errors
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                LinterRule::VirtualRepositoryRequiresVirtualServe,
+                LinterRule::IndexUpstreamUrlRequiresConsumer,
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
+            ]
+        );
+    }
+
+    /// Rows 20's and 21's metric keys are the ones the catalog and the
+    /// apply's emission site share.
+    #[test]
+    fn rows20_and_21_emit_their_catalogued_linter_metrics() {
+        assert_eq!(
+            LinterRule::IndexUpstreamUrlRequiresConsumer.metric_rule(),
+            Some("index_upstream_url_requires_consumer"),
+        );
+        assert_eq!(
+            LinterRule::UpstreamNamePrefixRequiresConsumer.metric_rule(),
+            Some("upstream_name_prefix_requires_consumer"),
         );
     }
 

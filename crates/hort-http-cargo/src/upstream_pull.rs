@@ -1818,6 +1818,62 @@ mod tests {
         assert_eq!(artifact.name, "serde");
         assert_eq!(artifact.version.as_deref(), Some("1.0.214"));
         assert_eq!(artifact.size_bytes as usize, body.len());
+        assert!(
+            mocks
+                .upstream_proxy
+                .metadata_fetch_log()
+                .iter()
+                .all(|(host, _)| host == "https://crates.io"),
+            "{:?}",
+            mocks.upstream_proxy.metadata_fetch_log()
+        );
+    }
+
+    /// What `INDEX_UPSTREAM_URL_PROTOCOL` states, observed at the port: a
+    /// proxy repository of the declared protocol that sets the override
+    /// asks the override host for both index documents and the mapping's
+    /// own host for neither, while the `.crate` still comes from where
+    /// `config.json`'s `dl` points. Gitops apply admits the field on the
+    /// formats resolving this protocol, so a pull-through that stopped
+    /// reading it would turn that admission into an inert field.
+    #[tokio::test]
+    async fn the_declared_protocol_asks_the_override_host_for_both_index_documents() {
+        assert_eq!(
+            crate::INDEX_UPSTREAM_URL_PROTOCOL,
+            crate::UPSTREAM_PROXY_FORMAT
+        );
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let mut repo = cargo_repo("crates-split-index");
+        repo.format = crate::INDEX_UPSTREAM_URL_PROTOCOL;
+        repo.index_upstream_url = Some("https://internal-index.example.com".to_string());
+        mocks.repositories.insert(repo.clone());
+        seed_mapping(&mocks, repo.id, "");
+
+        let body = b"the actual crate body".to_vec();
+        mocks
+            .upstream_proxy
+            .insert_metadata("", "/config.json", CRATES_IO_CONFIG.to_vec());
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            "/se/rd/serde",
+            ndjson_entry("serde", "1.0.214", &sha256_hex(&body)),
+        );
+        mocks
+            .upstream_proxy
+            .insert_artifact("", &artifact_path("serde", "1.0.214"), body);
+
+        try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.214")
+            .await
+            .expect("override pull must succeed");
+
+        let override_host = "https://internal-index.example.com".to_string();
+        assert_eq!(
+            mocks.upstream_proxy.metadata_fetch_log(),
+            vec![
+                (override_host.clone(), "/config.json".to_string()),
+                (override_host, "/se/rd/serde".to_string()),
+            ]
+        );
     }
 
     // ---- PullDedup wrap-coverage tests ----------------------------------------
