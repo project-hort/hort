@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The repository security score's scan time no longer moves backwards and now
+  advances on every completed scan (#479). Existing stored values are corrected
+  by the next scan, not on upgrade.
+
 - OCI manifest pushes and pulls now accept released content when another name for
   the same bytes has an indeterminate scan; rejected content remains withheld (#473).
 

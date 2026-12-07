@@ -308,7 +308,7 @@ fn apply_delta_to_row(
         high_count: saturating_apply(row.high_count, delta.high_delta),
         medium_count: saturating_apply(row.medium_count, delta.medium_delta),
         low_count: saturating_apply(row.low_count, delta.low_delta),
-        last_scan_at: delta.last_scan_at.or(row.last_scan_at),
+        last_scan_at: delta.last_scan_at.max(row.last_scan_at),
         updated_at: now,
     }
 }
@@ -805,6 +805,54 @@ mod tests {
         assert_eq!(upserts[0].last_scan_at, Some(ts(900)));
         assert_eq!(upserts[0].quarantined_count, 0);
         assert_eq!(upserts[0].released_count, 1);
+    }
+
+    #[test]
+    fn scan_time_is_the_maximum_in_either_arrival_order() {
+        let id = Uuid::new_v4();
+        for (first, second) in [(ts(200), ts(100)), (ts(100), ts(200))] {
+            let first_row = apply_delta_to_zero(
+                id,
+                &ScoreDelta {
+                    last_scan_at: Some(first),
+                    ..ScoreDelta::default()
+                },
+                ts(0),
+            );
+            let final_row = apply_delta_to_row(
+                &first_row,
+                &ScoreDelta {
+                    last_scan_at: Some(second),
+                    ..ScoreDelta::default()
+                },
+                ts(0),
+            );
+            assert_eq!(final_row.last_scan_at, Some(ts(200)));
+        }
+    }
+
+    #[test]
+    fn scan_time_merge_preserves_all_absence_cases() {
+        let id = Uuid::new_v4();
+        let missing = apply_delta_to_zero(id, &ScoreDelta::default(), ts(0));
+        let incoming = ScoreDelta {
+            last_scan_at: Some(ts(200)),
+            ..ScoreDelta::default()
+        };
+        assert_eq!(missing.last_scan_at, None);
+        assert_eq!(
+            apply_delta_to_row(&missing, &incoming, ts(0)).last_scan_at,
+            Some(ts(200))
+        );
+        let stored = apply_delta_to_zero(id, &incoming, ts(0));
+        assert_eq!(
+            apply_delta_to_row(&stored, &ScoreDelta::default(), ts(0)).last_scan_at,
+            Some(ts(200))
+        );
+        assert_eq!(
+            apply_delta_to_row(&missing, &ScoreDelta::default(), ts(0)).last_scan_at,
+            None
+        );
     }
 
     #[tokio::test]
