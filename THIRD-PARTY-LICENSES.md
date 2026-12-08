@@ -99,7 +99,7 @@ the result instead.
 | tiny_http | 0.12.0 | MIT | https://github.com/tiny-http/tiny-http |
 | float-cmp | 0.10.0 | MIT | https://github.com/mikedilger/float-cmp |
 | flate2 | 1.1.11 | MIT | https://github.com/rust-lang/flate2-rs |
-| hyper | 1.13.0 | MIT | https://github.com/hyperium/hyper |
+| hyper | 1.13.1 | MIT | https://github.com/hyperium/hyper |
 | unicase | 2.9.0 | MIT | https://github.com/seanmonstar/unicase |
 | either | 1.15.0 | MIT | https://github.com/rayon-rs/either |
 | itertools | 0.14.0 | MIT | https://github.com/rust-itertools/itertools |
@@ -5814,7 +5814,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### hyper 1.13.0 — MIT
+### hyper 1.13.1 — MIT
 
 Repository: https://github.com/hyperium/hyper
 
