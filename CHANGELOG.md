@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-08
+
 ### Security
 
 - `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Both are
