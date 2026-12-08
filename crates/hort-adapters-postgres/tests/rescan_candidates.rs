@@ -205,7 +205,12 @@ async fn seed_artifact(
 /// `rescan_interval_hours`. Each policy gets a unique `name` and
 /// `policy_id` so the UNIQUE constraint never collides with a sibling
 /// binary's row.
-async fn seed_repo_scoped_policy(pool: &PgPool, repo_id: Uuid, rescan_interval_hours: i32) -> Uuid {
+async fn seed_repo_scoped_policy(
+    pool: &PgPool,
+    repo_id: Uuid,
+    rescan_interval_hours: i32,
+    archived: bool,
+) -> Uuid {
     let policy_id = Uuid::new_v4();
     let name = format!("it-rescan-policy-{}", policy_id.simple());
     let scope = json!({ "Repository": repo_id });
@@ -218,7 +223,7 @@ async fn seed_repo_scoped_policy(pool: &PgPool, repo_id: Uuid, rescan_interval_h
            ) VALUES (
                $1, $2, $3, 'high',
                $4, 86400,
-               false, false,
+               false, $5,
                1
            )"#,
     )
@@ -226,9 +231,35 @@ async fn seed_repo_scoped_policy(pool: &PgPool, repo_id: Uuid, rescan_interval_h
     .bind(&name)
     .bind(&scope)
     .bind(rescan_interval_hours)
+    .bind(archived)
     .execute(pool)
     .await
     .expect("seed repo-scoped policy_projections row");
+    policy_id
+}
+
+/// Seed an active Global policy that explicitly waives scanning.
+async fn seed_global_scan_waived_policy(pool: &PgPool) -> Uuid {
+    let policy_id = Uuid::new_v4();
+    let name = format!("it-rescan-global-policy-{}", policy_id.simple());
+    sqlx::query(
+        r#"INSERT INTO public.policy_projections (
+               policy_id, name, scope, severity_threshold,
+               rescan_interval_hours, quarantine_duration_secs,
+               require_approval, archived, scan_backends,
+               stream_version
+           ) VALUES (
+               $1, $2, '"Global"'::jsonb, 'high',
+               24, 86400,
+               false, false, ARRAY[]::text[],
+               1
+           )"#,
+    )
+    .bind(policy_id)
+    .bind(&name)
+    .execute(pool)
+    .await
+    .expect("seed Global scan-waived policy row");
     policy_id
 }
 
@@ -309,7 +340,7 @@ async fn select_eligible_returns_never_scanned_released_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
 
     let port = PgRescanCandidatesRepository::new(pool.clone());
@@ -341,7 +372,7 @@ async fn select_eligible_skips_recently_scanned_within_interval() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let last_scan = now - ChronoDuration::hours(1);
     let artifact = seed_artifact(&pool, repo, Some("released"), Some(last_scan)).await;
@@ -369,7 +400,7 @@ async fn select_eligible_returns_artifact_scanned_before_interval() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let last_scan = now - ChronoDuration::hours(30);
     let artifact = seed_artifact(&pool, repo, Some("released"), Some(last_scan)).await;
@@ -399,7 +430,7 @@ async fn select_eligible_skips_zero_interval_disabled_policy() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 0).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 0, false).await;
     // last_scan_at NULL — would be eligible if the interval were > 0.
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
 
@@ -426,7 +457,7 @@ async fn select_eligible_skips_quarantined_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("quarantined"), None).await;
 
     let port = PgRescanCandidatesRepository::new(pool.clone());
@@ -452,7 +483,7 @@ async fn select_eligible_skips_rejected_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("rejected"), None).await;
 
     let port = PgRescanCandidatesRepository::new(pool.clone());
@@ -478,7 +509,7 @@ async fn select_eligible_skips_artifact_with_pending_scan_job() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
     let _existing = seed_scan_job(&pool, repo, artifact, "pending").await;
 
@@ -505,7 +536,7 @@ async fn select_eligible_returns_artifact_with_completed_scan_job_past_the_inter
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
     // Terminal, and requested longer ago than the resolved interval —
@@ -550,7 +581,7 @@ async fn select_eligible_returns_null_quarantine_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     // quarantine_status NULL — permissive-default terminal state.
     let artifact = seed_artifact(&pool, repo, None, None).await;
 
@@ -712,7 +743,7 @@ async fn select_eligible_errs_on_malformed_checksum() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
     sqlx::query("UPDATE public.artifacts SET checksum_sha256 = $1 WHERE id = $2")
         .bind("z".repeat(64))
@@ -756,7 +787,7 @@ async fn select_stranded_returns_quarantined_artifact_with_no_scan_job_under_sca
     // it), i.e. scanning is active. Deterministic: unlike relying on the
     // DefaultPolicy no-policy fallback, this cannot be shadowed by a
     // sibling test binary's stray Global policy.
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("quarantined"), None).await;
     // No scan job seeded at all.
 
@@ -923,7 +954,7 @@ async fn select_stranded_returns_scan_indeterminate_artifact_with_no_scan_job_un
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
 
     let port = PgRescanCandidatesRepository::new(pool.clone());
@@ -973,7 +1004,7 @@ async fn select_stranded_skips_scan_indeterminate_artifact_with_a_fresh_complete
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     // Exactly the row a `NothingAnalysable` scan leaves behind: the
     // artifact held for want of a verdict, the job completed because
@@ -1060,7 +1091,7 @@ async fn select_stranded_skips_soft_deleted_scan_indeterminate_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     let _job = seed_scan_job(&pool, repo, artifact, "failed").await;
     hort_adapters_postgres::test_support::soft_delete_artifact(&pool, artifact).await;
@@ -1169,7 +1200,7 @@ async fn select_eligible_skips_soft_deleted_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     // Eligible on every other count: released, never scanned, no job.
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
     hort_adapters_postgres::test_support::soft_delete_artifact(&pool, artifact).await;
@@ -1203,7 +1234,7 @@ async fn select_eligible_spends_no_batch_slot_on_a_soft_deleted_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let deleted = seed_artifact(&pool, repo, Some("released"), None).await;
     hort_adapters_postgres::test_support::soft_delete_artifact(&pool, deleted).await;
     let live = seed_artifact(&pool, repo, Some("released"), None).await;
@@ -1231,7 +1262,7 @@ async fn select_stranded_skips_soft_deleted_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     // Stranded on every other count: quarantined with no scan job at all.
     let artifact = seed_artifact(&pool, repo, Some("quarantined"), None).await;
     hort_adapters_postgres::test_support::soft_delete_artifact(&pool, artifact).await;
@@ -1256,7 +1287,7 @@ async fn select_stranded_spends_no_batch_slot_on_a_soft_deleted_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let deleted = seed_artifact(&pool, repo, Some("quarantined"), None).await;
     hort_adapters_postgres::test_support::soft_delete_artifact(&pool, deleted).await;
     let live = seed_artifact(&pool, repo, Some("quarantined"), None).await;
@@ -1288,7 +1319,7 @@ async fn both_sweeps_still_return_a_live_artifact() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let eligible = seed_artifact(&pool, repo, Some("released"), None).await;
     let stranded = seed_artifact(&pool, repo, Some("quarantined"), None).await;
 
@@ -1337,7 +1368,7 @@ async fn select_stranded_returns_a_scan_indeterminate_artifact_whose_no_verdict_
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     // A scan in which every backend ran and reported nothing to analyse:
@@ -1366,6 +1397,89 @@ async fn select_stranded_returns_a_scan_indeterminate_artifact_whose_no_verdict_
     );
 }
 
+/// An archived repository policy leaves the active Global waiver to resolve,
+/// and the waiver's empty `scan_backends` then excludes the held artifact.
+///
+/// **This test pins observed behaviour; it does not endorse it.** The
+/// repository-scoped row's `archived = true` makes the Global arm's
+/// `NOT EXISTS (… archived = false …)` guard true, so a global waiver governs
+/// an artifact held with no verdict — and `select_stranded` is that artifact's
+/// only automatic re-ask (ADR 0007). Whether archiving a repository's own
+/// policy may close that exit is an open design question; if it is answered
+/// "no", this assertion inverts and the change is deliberate rather than a
+/// regression.
+#[tokio::test]
+#[serial(hort_pg_db)]
+async fn select_stranded_resolves_global_waiver_after_repo_policy_archived() {
+    let Some(pool) = admin_pool().await else {
+        return;
+    };
+    let repo = seed_repo(&pool).await;
+    let _repo_policy = seed_repo_scoped_policy(&pool, repo, 24, true).await;
+    let _global_policy = seed_global_scan_waived_policy(&pool).await;
+    let now = Utc::now();
+    let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
+    let _job = seed_scan_job_at(
+        &pool,
+        repo,
+        artifact,
+        "completed",
+        now - ChronoDuration::hours(30),
+    )
+    .await;
+
+    let port = PgRescanCandidatesRepository::new(pool.clone());
+    let rows = port
+        .select_stranded(1000, now)
+        .await
+        .expect("select_stranded Ok");
+    assert!(
+        filter_to(&rows, &[artifact]).is_empty(),
+        "pinned: the resolved Global waiver's empty scan_backends excludes the held \
+         artifact, because the archived repository row does not block the Global arm"
+    );
+}
+
+/// A repository scope containing a key rather than a UUID reaches a cast error.
+#[tokio::test]
+#[serial(hort_pg_db)]
+async fn select_stranded_errors_on_non_uuid_repo_policy_scope() {
+    let Some(pool) = admin_pool().await else {
+        return;
+    };
+    let repo = seed_repo(&pool).await;
+    let policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
+    let malformed_scope = json!({"Repository": format!("it-rescan-{}", repo.simple())});
+    sqlx::query("UPDATE public.policy_projections SET scope = $1 WHERE policy_id = $2")
+        .bind(malformed_scope)
+        .bind(policy)
+        .execute(&pool)
+        .await
+        .expect("write malformed repository scope");
+    let now = Utc::now();
+    let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
+    let _job = seed_scan_job_at(
+        &pool,
+        repo,
+        artifact,
+        "completed",
+        now - ChronoDuration::hours(30),
+    )
+    .await;
+
+    let port = PgRescanCandidatesRepository::new(pool.clone());
+    let error = port
+        .select_stranded(1000, now)
+        .await
+        .expect_err("non-UUID policy scope must raise a cast error");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid input syntax for type uuid"),
+        "unexpected error: {error}"
+    );
+}
+
 /// The same row, re-asked within the interval, is not re-asked again.
 /// Without this the cutover would re-enqueue a scan for every
 /// deterministically-unanalysable artifact on every five-minute tick —
@@ -1377,7 +1491,7 @@ async fn select_stranded_skips_a_scan_indeterminate_artifact_re_asked_within_the
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     let _job = seed_scan_job_at(
@@ -1411,7 +1525,7 @@ async fn select_stranded_absent_verdict_arm_honours_the_resolved_interval() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 168).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 168, false).await;
     let now = Utc::now();
     let recent = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     let _recent_job = seed_scan_job_at(
@@ -1463,7 +1577,7 @@ async fn select_stranded_absent_verdict_arm_reads_a_zero_interval_as_the_default
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 0).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 0, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     let _job = seed_scan_job_at(
@@ -1520,7 +1634,7 @@ async fn select_stranded_still_returns_a_failed_scan_hold_with_no_cooldown() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let held = seed_artifact(&pool, repo, Some("scan_indeterminate"), None).await;
     let _held_job = seed_scan_job_at(
@@ -1571,7 +1685,7 @@ async fn select_stranded_skips_a_quarantined_artifact_with_a_completed_job_howev
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("quarantined"), None).await;
     let _job = seed_scan_job_at(
@@ -1745,7 +1859,7 @@ async fn select_composite_unassessed_returns_a_released_manifest_with_no_observa
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let manifest = seed_manifest(&pool, repo, Some("released")).await;
 
     let port = PgRescanCandidatesRepository::new(pool.clone());
@@ -1777,7 +1891,7 @@ async fn select_composite_unassessed_selects_scoped_and_legacy_manifest_paths() 
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let legacy = seed_manifest(&pool, repo, Some("released")).await;
     let scoped = seed_artifact_at_path(
         &pool,
@@ -2208,7 +2322,7 @@ async fn select_eligible_stops_re_presenting_an_artifact_once_its_scan_reported(
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
 
@@ -2250,7 +2364,7 @@ async fn select_eligible_skips_an_artifact_whose_scan_reported_a_failure_within_
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(&pool, repo, Some("released"), None).await;
     let _failed = seed_scan_job_at(
@@ -2284,7 +2398,7 @@ async fn select_eligible_scan_request_bound_honours_the_resolved_interval() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 168).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 168, false).await;
     let now = Utc::now();
     let recent = seed_artifact(&pool, repo, Some("released"), None).await;
     let _recent_job = seed_scan_job_at(
@@ -2333,7 +2447,7 @@ async fn select_eligible_returns_an_artifact_with_no_scan_job_row_at_all() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let artifact = seed_artifact(
         &pool,
@@ -2370,7 +2484,7 @@ async fn select_composite_unassessed_stops_re_presenting_a_manifest_once_its_sca
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let manifest = seed_manifest(&pool, repo, Some("released")).await;
 
@@ -2408,7 +2522,7 @@ async fn select_composite_unassessed_returns_a_manifest_whose_request_predates_t
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 24).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 24, false).await;
     let now = Utc::now();
     let manifest = seed_manifest(&pool, repo, Some("released")).await;
     let _old = seed_scan_job_at(
@@ -2447,7 +2561,7 @@ async fn select_composite_unassessed_reads_a_zero_interval_as_the_default() {
         return;
     };
     let repo = seed_repo(&pool).await;
-    let _policy = seed_repo_scoped_policy(&pool, repo, 0).await;
+    let _policy = seed_repo_scoped_policy(&pool, repo, 0, false).await;
     let now = Utc::now();
     let recent = seed_manifest(&pool, repo, Some("released")).await;
     let _recent_job = seed_scan_job_at(
