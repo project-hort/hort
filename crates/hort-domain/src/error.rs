@@ -60,6 +60,11 @@ pub enum DomainError {
     #[error("{0}")]
     InvalidState(String),
 
+    /// The staging backend cannot append another chunk to this session.
+    /// The caller must end the session and let the client start a new one.
+    #[error("upload session reached the staging chunk limit ({max_chunks}); start a new upload")]
+    StagingChunkLimitExceeded { max_chunks: usize },
+
     /// Write attempted on a row whose
     /// provenance is the gitops apply pipeline. Returned by
     /// `RepositoryUseCase::update`/`delete` (and equivalents on

@@ -50,6 +50,7 @@ image:
 # -------------------- Replicas --------------------
 # replicaCount > 1 forces:
 #   - storage.backend == "s3" (RWO PVC cannot multi-attach)
+#   - stateful-upload staging follows that shared object store
 #   - ephemeralStore.backend == "redis" (multi-node requires shared ephemeral state)
 # `values.schema.json` blocks the inconsistent middle states.
 replicaCount: 1
@@ -698,15 +699,9 @@ storage:
     sseKmsKeyArn: ""
     # Kubernetes Secret with keys AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.
     existingSecret: ""
-# Stateful-upload staging dir — not a user-tunable value. The deployment
-# hard-wires HORT_STATEFUL_UPLOAD_STAGING_DIR to
-# /var/lib/hort-server/staging/stateful-upload for EVERY backend. The
-# binary's S3-backend default is the fixed /var/lib/hort/... path, which
-# sits on the read-only rootfs (no emptyDir) → under
-# readOnlyRootFilesystem:true, chunked uploads (OCI docker push, Git LFS)
-# silently fail. The chart routes staging through the already-mounted
-# writable `staging` emptyDir for all backends (no new volume); the env
-# always wins over the binary default.
+# Stateful-upload staging follows the configured storage backend. The
+# deployment sets a writable filesystem path for single-replica installs;
+# S3 installs stage chunks in the shared object store instead.
 
 # -------------------- Scheduled tasks --------------------
 # ALL periodic/scheduled tasks now live under the single `scheduledTasks.*`

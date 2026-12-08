@@ -186,6 +186,9 @@ impl FailedBlockEntryDto {
             AppError::Domain(DomainError::AmbiguousExclusion { .. }) => {
                 ("ambiguous_exclusion", err.to_string())
             }
+            AppError::Domain(DomainError::StagingChunkLimitExceeded { .. }) => {
+                ("staging_chunk_limit_exceeded", err.to_string())
+            }
             AppError::Repository(_) => ("repository", "internal error".into()),
             AppError::Storage(_) => ("storage", "internal error".into()),
             AppError::EventStore(_) => ("event_store", "internal error".into()),

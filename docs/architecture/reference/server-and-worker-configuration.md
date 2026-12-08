@@ -547,8 +547,17 @@ it is referenced, not scheduled here.
 | `HORT_UPSTREAM_RESOLVER_REFRESH_SECS` | u32 | `60` | No | Upstream-resolver snapshot refresh cadence. Minimum `5` (lower → error). |
 | `HORT_UPSTREAM_ALLOWLIST_HOSTS` | tri-state CSV | _unset → disabled_ | No | Apply-time upstream-host allowlist. `__deny_all__` → strict deny; `h1,h2` → host list; empty/unset → no enforcement. |
 | `HORT_UPSTREAM_TIMEOUT_SECS` | u64 | `30` | No | **Total** deadline on every upstream pull-through fetch (blob / manifest / metadata / referrers). Read by **both** `hort-server` and `hort-worker` through one adapter helper, so a value applies to the whole deployment. Not an idle deadline: a transfer making uninterrupted progress is still cut at the limit, and the retry restarts at byte 0 — so an upstream blob that cannot finish inside it is unfetchable rather than slow, and this knob is how an operator raises that ceiling. Minimum `1`; unparseable or `0` aborts boot naming the variable and the value (interlock 15 below), never a silent revert to `30`. **Above `600` it stops being the binding limit on the read path**: a coalesced blob pull-through runs inside `HORT_PULL_DEDUP_LEADER_TIMEOUT_SECS` (default `600`), which cancels the leader's fetch outright, so the effective ceiling there is the lower of the two. Chart value: `upstream.timeoutSeconds`. |
-| `HORT_STATEFUL_UPLOAD_STAGING_DIR` | path | _derived_ | No | Stateful-upload chunk staging root. Default: `<HORT_STORAGE_FILESYSTEM_PATH>/stateful-upload-staging` (filesystem) or `/var/lib/hort/stateful-upload-staging` (S3, + boot WARN). Local to each replica: the `staging-sweep` invocation runs in the replica that receives it, over this directory. |
+| `HORT_STATEFUL_UPLOAD_STAGING_DIR` | path | _derived_ | No | Stateful-upload chunk staging root when `HORT_STORAGE_BACKEND=filesystem`. Default: `<HORT_STORAGE_FILESYSTEM_PATH>/stateful-upload-staging`. With S3 storage, staging uses the configured object store and this directory is unused. |
 | `HORT_STAGING_MAX_AGE_SECS` | u64 | _unset → `HORT_OCI_SESSION_MAX_AGE_SECS`_ | No | Staging window: the staging sweep never reclaims staged bytes last written more recently than this, whatever their owner says. May exceed the upload-session lifetime, never undercut it — a value below `HORT_OCI_SESSION_MAX_AGE_SECS` **refuses boot**, naming both variables, because it would make a live upload's bytes old enough to reclaim. `0` or above 30 days (`2592000`) is rejected at parse. |
+
+For a multi-process deployment outside Helm, configure both shared staging
+(`HORT_STORAGE_BACKEND=s3`) and a shared session store (Redis). The server has
+no reliable fleet-size signal and does not refuse boot for a local backend.
+Both Ansible server templates default to `HORT_STORAGE_BACKEND=filesystem` and
+do not check the process count; operators adding server processes must change
+that setting and configure the shared session store.
+Completion deletes the staging entry; an aborted or expired session is collected
+by the sweep after the staging window.
 | `HORT_OCI_LEGACY_CATALOG_ENABLED` | bool | `false` | No | Mount the Docker-legacy global `/v2/_catalog`. |
 | `HORT_OCI_MAX_SESSIONS_PER_PRINCIPAL` | u32 | `32` | No | Per-(repo, principal) OCI upload-session cap. |
 | `HORT_OCI_SESSION_MAX_AGE_SECS` | u64 | `3600` | No | OCI upload-session TTL. Hard-rejected above 7 days (`604800`) — a boot-time interlock. Also the floor and default of `HORT_STAGING_MAX_AGE_SECS`. |
@@ -664,8 +673,9 @@ rather than run misconfigured.
 each row to the `TaskHandler` registered for its `kind` (scan,
 cron-rescan-tick, advisory-watch-tick, service-account-rotation, noop,
 and more). `staging-sweep` is not a worker kind: `hort-server` runs it
-in-process on the replica that receives the invocation, because the
-staged bytes live on that replica's own volume.
+in-process on the replica that receives the invocation. For S3 storage the
+sweep sees shared staging; for filesystem storage it sees that replica's
+local staging directory.
 
 | Subcommand | Purpose |
 |---|---|

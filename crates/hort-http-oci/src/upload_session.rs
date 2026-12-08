@@ -861,11 +861,28 @@ async fn append_chunk_core(
     )
     .await?;
 
-    let appended = ctx
+    let append_result = ctx
         .stateful_upload_staging
         .append_at(OCI_STAGING_OWNER, session_id, offset, limit, stream)
-        .await
-        .map_err(AppError::from)?;
+        .await;
+    let appended = match append_result {
+        Ok(appended) => appended,
+        Err(err @ DomainError::StagingChunkLimitExceeded { .. }) => {
+            // Reservation happened before staging. End the whole session so
+            // neither its claimed offset nor its cap slot outlives refusal.
+            cleanup_session_and_staging(
+                ctx,
+                key,
+                session_id,
+                binding.repo_id,
+                record.principal_id(),
+                session_max_age,
+            )
+            .await;
+            return Err(AppError::Domain(err));
+        }
+        Err(err) => return Err(AppError::Domain(err)),
+    };
 
     match body_length {
         Some(len) => {

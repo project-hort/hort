@@ -801,6 +801,14 @@ fn map_patch_error(err: AppError, session_id: Uuid) -> Response {
             message: msg,
         }
         .into_response(),
+        AppError::Domain(DomainError::StagingChunkLimitExceeded { max_chunks }) => {
+            OciError::BlobUploadInvalid {
+                message: format!(
+                    "upload reached the {max_chunks}-chunk staging limit; start a new upload"
+                ),
+            }
+            .into_response()
+        }
         AppError::RangeInvalid { current } => {
             OciError::RangeNotSatisfiable { current }.into_response()
         }
@@ -1004,6 +1012,14 @@ fn map_put_error(err: AppError, session_id: Uuid) -> Response {
             message: "declared digest did not match uploaded content".into(),
         }
         .into_response(),
+        AppError::Domain(DomainError::StagingChunkLimitExceeded { max_chunks }) => {
+            OciError::BlobUploadInvalid {
+                message: format!(
+                    "upload reached the {max_chunks}-chunk staging limit; start a new upload"
+                ),
+            }
+            .into_response()
+        }
         AppError::RangeInvalid { current } => {
             OciError::RangeNotSatisfiable { current }.into_response()
         }

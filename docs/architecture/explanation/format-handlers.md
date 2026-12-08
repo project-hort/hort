@@ -192,7 +192,7 @@ The read-side data path is structurally narrow
   `pull_dedup` (request-coalescing service — see "Pull-through
   coalescing" below). These represent format-specific coordination,
   not authz-bearing data; the upload state machine, pull-through
-  resolver, Redis-backed staging, and dedup leader/follower
+  resolver, backend-matched upload staging, and dedup leader/follower
   coordination legitimately live in `hort-http-<format>`.
 
 The seven raw data ports (`repositories`, `artifacts`, `refs`,

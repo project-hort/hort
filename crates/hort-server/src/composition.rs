@@ -2569,12 +2569,13 @@ pub async fn build_app_context(
     // Raw upstream-metadata mirror (ADR 0026), built by the caller
     // (`cli::serve`) from the SAME `StorageConfig` the CAS `storage` above
     // was built from (`storage::build_with_mirror`, which shares one S3
-    // backend between the two adapters). Threaded in as a
+    // backend among the three storage ports). Threaded in as a
     // parameter rather than reconstructed here because composition owns the
     // parse and `build_app_context` only receives the type-erased
     // `Arc<dyn StoragePort>`, not the backend config (mirrors the `storage`
     // wiring — the parse is not duplicated).
     metadata_mirror: Arc<dyn MetadataMirrorStore>,
+    object_store_staging: Option<Arc<dyn StatefulUploadStagingPort>>,
     metrics_handle: PrometheusHandle,
     include_repository_label: bool,
     // Sibling toggle for the per-SA label on
@@ -2761,21 +2762,17 @@ pub async fn build_app_context(
     let artifact_group_lifecycle: Arc<dyn ArtifactGroupLifecyclePort> =
         Arc::new(PgArtifactGroupLifecycle::new(event_store.clone()));
 
-    // Format-agnostic stateful-upload staging
-    // (filesystem). Upload session state lives in the EphemeralStore
-    // below; only the chunk payloads land on
-    // the filesystem under `stateful_upload_staging_dir`. See
-    // `verify_stateful_upload_staging_or_fail` for the boot-time
-    // fail-loud gate rationale.
-    let stateful_upload_staging_adapter =
-        FilesystemStatefulUploadStaging::new(stateful_upload_staging_dir.clone());
-    verify_stateful_upload_staging_or_fail(
-        &stateful_upload_staging_adapter,
-        &stateful_upload_staging_dir,
-    )
-    .await?;
+    // Staging follows the CAS backend. The object-store handle is the same
+    // one used by CAS and the metadata mirror; filesystem staging keeps its
+    // writable-root boot check.
     let stateful_upload_staging: Arc<dyn StatefulUploadStagingPort> =
-        Arc::new(stateful_upload_staging_adapter);
+        if let Some(staging) = object_store_staging {
+            staging
+        } else {
+            let adapter = FilesystemStatefulUploadStaging::new(stateful_upload_staging_dir.clone());
+            verify_stateful_upload_staging_or_fail(&adapter, &stateful_upload_staging_dir).await?;
+            Arc::new(adapter)
+        };
 
     // Construct two `EphemeralStore` slots,
     // one per operational class (evictable / durable). The Memory
