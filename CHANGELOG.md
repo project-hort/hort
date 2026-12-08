@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Chunked uploads remain available across multiple server replicas. Outside Helm,
+  multi-process deployments require shared storage and a shared session store (#475).
+
 - `hort_scan_terminal_total{result="rejected"}` now counts rejecting scan
   decisions rather than scans with findings. Dashboards and queries spanning
   the upgrade will show a step in this series (#477).

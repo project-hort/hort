@@ -253,6 +253,9 @@ impl IntoResponse for ApiError {
                 // which stays reserved for event-store optimistic-
                 // concurrency version conflicts.
                 DomainError::InvalidState(_) => (StatusCode::CONFLICT, domain_err.to_string()),
+                DomainError::StagingChunkLimitExceeded { .. } => {
+                    (StatusCode::CONFLICT, domain_err.to_string())
+                }
                 // Caught by the early-return at the top of this function.
                 // Match arm exists so the inner match stays exhaustive —
                 // fail loudly if a future edit removes the early return
