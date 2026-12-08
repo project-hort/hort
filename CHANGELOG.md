@@ -45,8 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Bulk curation waivers can now release artifacts whose scans ended indeterminate,
-  allowing operators to repair those holds without waiving each artifact separately (#480).
+- Bulk curation waivers now reach every hold a single waiver reaches: an
+  indeterminate scan, and a rejection a curator may override. Waiving an
+  already-released artifact reports that rather than recording a second release
+  (#480).
 
 - The repository security score's scan time no longer moves backwards and now
   advances on every completed scan (#479). Existing stored values are corrected

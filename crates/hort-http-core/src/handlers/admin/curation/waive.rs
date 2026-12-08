@@ -5,8 +5,8 @@
 //! authority owns the manual release"). Emits the curator-attributed
 //! [`ArtifactReleased`](hort_domain::events::ArtifactReleased)
 //! (`authority = CuratorWaiver`, `reason = Curator`). Source states are
-//! `Quarantined`, `ScanIndeterminate` and `Rejected`; `None` and
-//! `Released` answer 409 — there is nothing there to release (ADR 0025).
+//! `Quarantined`, `ScanIndeterminate` and `Rejected`; `None` answers
+//! 409 while `Released` is an idempotent success (ADR 0025).
 //!
 //! A `Rejected` artifact is reachable only on the axes the curator's
 //! instrument reaches — scan, curation and provenance, never the
@@ -17,20 +17,19 @@
 //! entirely in `Artifact::release`.
 //!
 //! Status-code mapping:
-//! - `200 OK` — success
+//! - `200 OK` — `released` or `already_released` outcome
 //! - `400 Bad Request` — justification empty / oversize (handler enforces
 //!   BEFORE the use-case call as defence-in-depth; use case re-checks),
-//!   OR domain-rule validation (source-state mismatch, etc.) propagated
-//!   via `AppError::Domain(DomainError::Validation(_))`
+//!   OR domain-rule input validation propagated via
+//!   `AppError::Domain(DomainError::Validation(_))`
 //! - `403 Forbidden` — principal lacks both `Permission::Curate` AND
 //!   `Permission::Admin` (the [`CurateOrAdminPrincipal`] extractor
 //!   short-circuits before the handler body runs)
 //! - `404 Not Found` — `artifact_id` does not resolve (the use case's
 //!   `find_by_id` returns `DomainError::NotFound`)
 //! - `409 Conflict` — event-store optimistic-concurrency conflict
-//!   (`DomainError::Conflict`) OR domain-state invariant
-//!   (`DomainError::Invariant`) classified as a conflict-at-decision-
-//!   time per `classify_append_error`
+//!   (`DomainError::Conflict`) or source-state refusal
+//!   (`DomainError::InvalidState`)
 //! - `500 Internal Server Error` — infrastructure failure (Repository,
 //!   Storage, EventStore, etc.)
 
@@ -40,7 +39,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use hort_app::error::AppError;
@@ -69,6 +68,11 @@ use super::MAX_JUSTIFICATION_BYTES;
 #[derive(Debug, Deserialize)]
 pub struct WaiveRequestDto {
     justification: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WaiveResponseDto {
+    outcome: &'static str,
 }
 
 /// `POST /api/v1/admin/curation/quarantine/:artifact_id/waive`.
@@ -127,11 +131,18 @@ pub async fn post_waive(
         writable_repository_ids: Vec::new(),
     };
 
-    ctx.curation_use_case
+    let outcome = ctx
+        .curation_use_case
         .waive(artifact_id, actor, privileges, body.justification)
         .await?;
 
-    Ok(StatusCode::OK.into_response())
+    Ok((
+        StatusCode::OK,
+        Json(WaiveResponseDto {
+            outcome: outcome.wire_kind(),
+        }),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -279,6 +290,30 @@ mod tests {
             }
             other => panic!("expected ArtifactReleased, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn already_released_response_reports_no_new_release() {
+        let (router, mocks) = harness();
+        let artifact = sample_artifact(QuarantineStatus::Released);
+        let mut repo = sample_repository();
+        repo.id = artifact.repository_id;
+        let id = artifact.id;
+        mocks.artifacts.insert(artifact);
+        mocks.repositories.insert(repo);
+        let resp = router
+            .oneshot(waive_post(
+                id,
+                r#"{"justification":"already reviewed"}"#,
+                Some(principal_with_claims(&["curate"])),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outcome"], "already_released");
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 
     /// Admin caller (no explicit Curate grant) is ALSO accepted by the
