@@ -37,7 +37,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use hort_domain::entities::artifact::{
-    CurationClearance, ProvenanceClearance, QuarantineStatus, ReleaseAuthorization,
+    is_curator_overridable, CurationClearance, ProvenanceClearance, QuarantineStatus,
+    ReleaseAuthorization,
 };
 use hort_domain::error::DomainError;
 use hort_domain::events::{
@@ -262,7 +263,7 @@ impl WaiveTarget {
 /// otherwise fine, or the only way to find out is to bisect the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaiveEntryVerdict {
-    /// Resolved and `Quarantined` or `ScanIndeterminate` — this entry is releasable.
+    /// Resolved with a releasable state and rejection axis, if needed.
     Releasable,
     /// Resolved and already `Released` — the intent is already true.
     /// An idempotent success with no event, mirroring block's
@@ -277,9 +278,7 @@ pub enum WaiveEntryVerdict {
     /// candidate artifact ids so the curator can re-address the decision
     /// at the row they mean.
     Ambiguous(Vec<Uuid>),
-    /// Resolved, but in a state a bulk waive does not reach. Narrower
-    /// than [`CurationUseCase::waive`]'s own source-state set on purpose
-    /// — see [`bulk_waive_applicability`].
+    /// Resolved, but the state or latest rejection reason is not releasable.
     StateNotReleasable(QuarantineStatus),
     /// Resolved and releasable, but the artifact's event stream has no
     /// room for the `ArtifactReleased` this entry would append: it would
@@ -1007,7 +1006,7 @@ impl CurationUseCase {
         actor: ApiActor,
         privileges: CallerPrivileges,
         justification: String,
-    ) -> AppResult<()> {
+    ) -> AppResult<SingleWaiveOutcome> {
         // 1) Privilege gate. Denial is `info!` (architect rule — not
         //    `err`); emit `denied` metric then propagate.
         if let Err(e) = privileges.require_curate_or_admin() {
@@ -1074,6 +1073,15 @@ impl CurationUseCase {
         // `unknown`. Single bounded query — no N+1 (one artifact per
         // `waive` call).
         let repo_label = self.repository_access.metric_label(repository_id).await;
+
+        if prior_status == QuarantineStatus::Released {
+            emit_curation_decision(
+                CurationDecisionLabel::Waive,
+                Some(&repo_label),
+                CurationDecisionResult::Ok,
+            );
+            return Ok(SingleWaiveOutcome::AlreadyReleased);
+        }
 
         // One `ArtifactReleased`. Repeatable: a waived artifact is
         // re-holdable by a rescan verdict or a retroactive curation rule
@@ -1218,7 +1226,7 @@ impl CurationUseCase {
             outcome = "ok",
             "curator waived artifact"
         );
-        Ok(())
+        Ok(SingleWaiveOutcome::Released)
     }
 
     /// Curator-invoked recompute of a `Rejected` artifact's verdict from
@@ -2073,6 +2081,19 @@ impl CurationUseCase {
         // 5) Pre-validation, first pass: what each entry resolved to and
         //    what state it is in.
         let mut entries = reduce_waive_entries(resolved);
+        if let Err(e) = self.classify_rejected_waive_entries(&mut entries).await {
+            let result = classify_append_error(&e);
+            let repo_label = self.repository_access.metric_label(repository_id).await;
+            emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
+            tracing::info!(
+                actor_id = %user_id,
+                correlation_id = %correlation_id,
+                mode,
+                outcome = result.as_str(),
+                "curation bulk waive: rejection axis could not be established; nothing released"
+            );
+            return Err(e);
+        }
 
         // 6) Pre-validation, second pass: room on the stream for the one
         //    event each releasing entry would append. Runs over the whole
@@ -2184,6 +2205,36 @@ impl CurationUseCase {
         Ok(outcome)
     }
 
+    /// A rejected row is releasable only when its latest complete-stream
+    /// rejection identifies an axis the curator may override.
+    async fn classify_rejected_waive_entries(
+        &self,
+        entries: &mut [WaiveEntryReport],
+    ) -> AppResult<()> {
+        for entry in entries.iter_mut() {
+            if entry.verdict != WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected) {
+                continue;
+            }
+            let artifact_id = entry
+                .artifact_id
+                .expect("resolved rejection has an artifact id");
+            let paired = ArtifactAtVersion::load(
+                &*self.artifacts,
+                &*self.events,
+                artifact_id,
+                OverCapStream::Tolerate,
+            )
+            .await?;
+            let reason = scan_history::last_rejection_reason(paired.evidence()?);
+            if paired.artifact().quarantine_status == QuarantineStatus::Rejected
+                && is_curator_overridable(reason.as_ref())
+            {
+                entry.verdict = WaiveEntryVerdict::Releasable;
+            }
+        }
+        Ok(())
+    }
+
     /// Establish, per entry that would append, that the artifact's stream
     /// has room for the one `ArtifactReleased` the entry carries —
     /// rewriting the verdict of any entry that does not to
@@ -2259,11 +2310,9 @@ impl CurationUseCase {
     ///
     /// The source-state set is re-checked here against
     /// [`bulk_waive_applicability`] rather than left to
-    /// `Artifact::release`'s own guard. That guard is **wider** — it
-    /// reaches an overridable `Rejected` — so an
-    /// entry that moved inside the validate→apply window would otherwise
-    /// be released from a state this surface deliberately does not
-    /// reach.
+    /// `Artifact::release` alone. A rejected row's reason is re-read from
+    /// the complete stream so a changed axis cannot inherit preflight's
+    /// eligibility.
     async fn waive_one(
         &self,
         artifact_id: Uuid,
@@ -2293,7 +2342,23 @@ impl CurationUseCase {
         let repository_id = paired.artifact().repository_id;
         let repo_label = self.repository_access.metric_label(repository_id).await;
 
-        let applicability = bulk_waive_applicability(prior_status);
+        if prior_status == QuarantineStatus::Rejected {
+            let reason = match paired.evidence() {
+                Ok(stream) => scan_history::last_rejection_reason(stream),
+                Err(e) => {
+                    emit_curation_decision(
+                        CurationDecisionLabel::Waive,
+                        Some(&repo_label),
+                        classify_append_error(&e),
+                    );
+                    tally.failed.push((artifact_id, e));
+                    return;
+                }
+            };
+            paired.artifact_mut().rejection_reason = reason;
+        }
+        let applicability =
+            bulk_waive_applicability(prior_status, paired.artifact().rejection_reason.as_ref());
         if applicability == WaiveApplicability::AlreadyTrue {
             // ADR 0060 (b) ahead of the append: the intent is already
             // true, so this is an idempotent success with no event.
@@ -2342,11 +2407,8 @@ impl CurationUseCase {
                     ProvenanceClearance::NotRequired,
                 )
                 .map_err(AppError::Domain),
-            // The state moved inside the validate→apply window into
-            // something this surface does not reach — `Artifact::release`
-            // can admit `Rejected` only with a curator waiver and an
-            // overridable rejection reason. The bulk set still excludes
-            // that state. `None` is also excluded by the domain.
+            // The state or rejection axis moved inside the
+            // validate→apply window. `None` is excluded by the domain.
             // `AlreadyTrue` already returned above and is
             // grouped in rather than swept under a `_`: a sixth
             // `QuarantineStatus` has to be classified in
@@ -2355,8 +2417,7 @@ impl CurationUseCase {
             WaiveApplicability::AlreadyTrue | WaiveApplicability::OutOfReach => {
                 Err(AppError::Domain(DomainError::InvalidState(format!(
                     "cannot bulk-waive artifact in state {prior_status}: the state changed \
-                     after this batch was validated, and a bulk waive reaches only a \
-                     quarantined or scan-indeterminate artifact"
+                     after this batch was validated"
                 ))))
             }
         };
@@ -2449,7 +2510,7 @@ impl CurationUseCase {
         if matches!(app_err, AppError::Domain(DomainError::Conflict(_))) {
             match self.artifacts.find_by_id(artifact_id).await {
                 Ok(fresh)
-                    if bulk_waive_applicability(fresh.quarantine_status)
+                    if bulk_waive_applicability(fresh.quarantine_status, None)
                         == WaiveApplicability::AlreadyTrue =>
                 {
                     tracing::info!(
@@ -2860,6 +2921,22 @@ fn normalize_curation_digest(index: usize, raw: &str) -> AppResult<ContentHash> 
     })
 }
 
+/// The outcome of a single manual waive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleWaiveOutcome {
+    Released,
+    AlreadyReleased,
+}
+
+impl SingleWaiveOutcome {
+    pub const fn wire_kind(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::AlreadyReleased => "already_released",
+        }
+    }
+}
+
 /// What a bulk waive does with a resolved entry whose current status is
 /// `status`.
 ///
@@ -2873,29 +2950,39 @@ fn normalize_curation_digest(index: usize, raw: &str) -> AppResult<ContentHash> 
 ///
 /// A waive is an operator repair path: refusing unknown scan risk while
 /// permitting a waive of known critical findings is not a risk boundary.
-/// `Rejected` remains outside this bulk surface; a per-artifact waive
-/// already reaches a rejection with an overridable reason.
+/// `Rejected` is reached only when the latest complete-stream reason is
+/// overridable; the status alone cannot establish that axis.
 ///
 /// Wildcard-free, so a sixth [`QuarantineStatus`] is a compile error here
 /// rather than a state that silently becomes bulk-releasable.
-const fn bulk_waive_applicability(status: QuarantineStatus) -> WaiveApplicability {
+fn bulk_waive_applicability(
+    status: QuarantineStatus,
+    reason: Option<&hort_domain::events::RejectionReason>,
+) -> WaiveApplicability {
     match status {
         QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
             WaiveApplicability::Release
         }
         QuarantineStatus::Released => WaiveApplicability::AlreadyTrue,
-        QuarantineStatus::None | QuarantineStatus::Rejected => WaiveApplicability::OutOfReach,
+        QuarantineStatus::Rejected => {
+            if is_curator_overridable(reason) {
+                WaiveApplicability::Release
+            } else {
+                WaiveApplicability::OutOfReach
+            }
+        }
+        QuarantineStatus::None => WaiveApplicability::OutOfReach,
     }
 }
 
 /// The three answers [`bulk_waive_applicability`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaiveApplicability {
-    /// `Quarantined` or `ScanIndeterminate` — the bulk waive releases from either.
+    /// `Quarantined`, `ScanIndeterminate`, or overridable `Rejected`.
     Release,
     /// `Released` — the intent is already true; idempotent success.
     AlreadyTrue,
-    /// `None` and `Rejected`; the domain can admit the latter conditionally.
+    /// `None`, or `Rejected` without an overridable latest reason.
     OutOfReach,
 }
 
@@ -3031,7 +3118,7 @@ fn reduce_waive_entries(resolved: Vec<(String, EntryResolution)>) -> Vec<WaiveEn
             } => WaiveEntryReport {
                 key,
                 artifact_id: Some(artifact_id),
-                verdict: match bulk_waive_applicability(status) {
+                verdict: match bulk_waive_applicability(status, None) {
                     WaiveApplicability::Release => WaiveEntryVerdict::Releasable,
                     WaiveApplicability::AlreadyTrue => WaiveEntryVerdict::AlreadyReleased,
                     WaiveApplicability::OutOfReach => WaiveEntryVerdict::StateNotReleasable(status),
@@ -3566,6 +3653,25 @@ mod tests {
         assert_eq!(ev.released_by, ReleaseReason::Curator);
         assert_eq!(ev.released_by_user_id, Some(actor.user_id));
         assert_eq!(ev.justification, Some(sample_justification()));
+    }
+
+    #[tokio::test]
+    async fn single_waive_of_released_artifact_is_an_event_free_noop() {
+        let (uc, artifacts, events, lifecycle) = make_use_case();
+        let id = seed_artifact_with_stream(&artifacts, &events, QuarantineStatus::Released);
+        let before = events.stream_snapshot(&StreamId::artifact(id));
+        let outcome = uc
+            .waive(
+                id,
+                api_actor(),
+                curator_privileges(),
+                sample_justification(),
+            )
+            .await
+            .expect("released is converged");
+        assert_eq!(outcome, SingleWaiveOutcome::AlreadyReleased);
+        assert_eq!(events.stream_snapshot(&StreamId::artifact(id)), before);
+        assert!(lifecycle.committed_transitions().is_empty());
     }
 
     /// A `Rejected` artifact whose stream carries **no**
@@ -6608,26 +6714,262 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn bulk_waive_releases_each_overridable_rejection_axis() {
+            for reason in [
+                RejectionReason::Scanner,
+                RejectionReason::ScanPolicyRetroactive,
+                RejectionReason::Curator {
+                    curator_id: Uuid::new_v4(),
+                },
+                RejectionReason::CurationRetroactive {
+                    rule_id: Uuid::new_v4(),
+                },
+                RejectionReason::Provenance,
+            ] {
+                let (uc, artifacts, events, lifecycle) = make_use_case();
+                let repo_id = Uuid::new_v4();
+                let id = seed_with_digest(
+                    &artifacts,
+                    &events,
+                    repo_id,
+                    DIGEST_A,
+                    "blobs/a",
+                    QuarantineStatus::Rejected,
+                );
+                let stream_id = StreamId::artifact(id);
+                events.set_stream(
+                    &stream_id,
+                    vec![
+                        dummy_persisted_event(&stream_id, id, 0),
+                        persisted_artifact_rejected(id, reason.clone(), 1),
+                    ],
+                );
+                let applied = expect_applied(
+                    waive_digests(&uc, repo_id, &[DIGEST_A])
+                        .await
+                        .expect("overridable rejection applies"),
+                );
+                assert_eq!(applied.released_artifact_ids, vec![id], "{reason:?}");
+                let stream = events.stream_snapshot(&stream_id);
+                assert!(matches!(
+                    stream.last().map(|e| &e.event),
+                    Some(DomainEvent::ArtifactReleased(_))
+                ));
+                assert_eq!(lifecycle.committed_transitions().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn bulk_waive_refuses_non_overridable_and_missing_rejections() {
+            for reason in [
+                Some(RejectionReason::Corruption),
+                Some(RejectionReason::Admin),
+                None,
+            ] {
+                let (uc, artifacts, events, lifecycle) = make_use_case();
+                let repo_id = Uuid::new_v4();
+                let id = seed_with_digest(
+                    &artifacts,
+                    &events,
+                    repo_id,
+                    DIGEST_A,
+                    "blobs/a",
+                    QuarantineStatus::Rejected,
+                );
+                let stream_id = StreamId::artifact(id);
+                if let Some(reason) = reason {
+                    events.set_stream(
+                        &stream_id,
+                        vec![
+                            dummy_persisted_event(&stream_id, id, 0),
+                            persisted_artifact_rejected(id, reason, 1),
+                        ],
+                    );
+                }
+                let entries = expect_aborted(
+                    waive_digests(&uc, repo_id, &[DIGEST_A])
+                        .await
+                        .expect("refusal has a report"),
+                );
+                assert_eq!(
+                    entries[0].verdict,
+                    WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected)
+                );
+                assert!(lifecycle.committed_transitions().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn bulk_waive_rechecks_the_rejection_axis_at_apply() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let rejected = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            let sibling = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_B,
+                "blobs/b",
+                QuarantineStatus::Quarantined,
+            );
+            let stream_id = StreamId::artifact(rejected);
+            events.set_stream(
+                &stream_id,
+                vec![
+                    dummy_persisted_event(&stream_id, rejected, 0),
+                    persisted_artifact_rejected(rejected, RejectionReason::Scanner, 1),
+                ],
+            );
+            events.set_stream_after_next_read(
+                &stream_id,
+                vec![
+                    dummy_persisted_event(&stream_id, rejected, 0),
+                    persisted_artifact_rejected(rejected, RejectionReason::Admin, 1),
+                ],
+            );
+            let partial = expect_partial(
+                waive_digests(&uc, repo_id, &[DIGEST_A, DIGEST_B])
+                    .await
+                    .expect("preflight succeeded"),
+            );
+            assert_eq!(partial.failed.len(), 1);
+            assert_eq!(partial.failed[0].0, rejected);
+            assert_eq!(partial.applied.released_artifact_ids, vec![sibling]);
+            assert_eq!(lifecycle.committed_transitions().len(), 1);
+            assert_eq!(events.stream_snapshot(&stream_id).len(), 2);
+        }
+
+        #[tokio::test]
+        async fn bulk_waive_fails_when_a_rejected_stream_grows_past_the_cap_at_apply() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            let stream_id = StreamId::artifact(id);
+            events.set_stream(
+                &stream_id,
+                vec![
+                    dummy_persisted_event(&stream_id, id, 0),
+                    persisted_artifact_rejected(id, RejectionReason::Scanner, 1),
+                ],
+            );
+            let over_cap = (0..=crate::use_cases::STREAM_EVENT_CAP)
+                .map(|n| dummy_persisted_event(&stream_id, id, n))
+                .collect();
+            events.set_stream_after_read_at(1, &stream_id, over_cap);
+            let partial = expect_partial(
+                waive_digests(&uc, repo_id, &[DIGEST_A])
+                    .await
+                    .expect("the stream was readable at preflight"),
+            );
+            assert_eq!(partial.failed.len(), 1);
+            assert_eq!(partial.failed[0].0, id);
+            assert!(matches!(
+                partial.failed[0].1,
+                AppError::Domain(DomainError::Invariant(_))
+            ));
+            assert!(lifecycle.committed_transitions().is_empty());
+        }
+
+        #[tokio::test]
+        async fn bulk_waive_refuses_a_rejected_row_that_changed_before_preflight() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            let stream_id = StreamId::artifact(id);
+            events.set_stream(
+                &stream_id,
+                vec![
+                    dummy_persisted_event(&stream_id, id, 0),
+                    persisted_artifact_rejected(id, RejectionReason::Scanner, 1),
+                ],
+            );
+            artifacts.set_status_after_next_checksum_read(id, QuarantineStatus::None);
+            let entries = expect_aborted(
+                waive_digests(&uc, repo_id, &[DIGEST_A])
+                    .await
+                    .expect("a stale resolution aborts before apply"),
+            );
+            assert_eq!(
+                entries[0].verdict,
+                WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected)
+            );
+            assert!(lifecycle.committed_transitions().is_empty());
+        }
+
+        #[tokio::test]
+        async fn bulk_waive_cannot_release_when_rejection_stream_is_unreadable() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            events.fail_next_read_stream(DomainError::Invariant("unreadable".into()));
+            assert!(waive_digests(&uc, repo_id, &[DIGEST_A]).await.is_err());
+            assert!(lifecycle.committed_transitions().is_empty());
+            assert_eq!(events.stream_snapshot(&StreamId::artifact(id)).len(), 1);
+        }
+
         // -- the source-state set -------------------------------------
 
         /// The bulk route's source-state set, in one place, exhaustively.
         #[test]
         fn the_bulk_source_state_set_classifies_every_status() {
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::Quarantined),
+                bulk_waive_applicability(QuarantineStatus::Quarantined, None),
                 WaiveApplicability::Release
             );
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::ScanIndeterminate),
+                bulk_waive_applicability(QuarantineStatus::ScanIndeterminate, None),
                 WaiveApplicability::Release
             );
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::Released),
+                bulk_waive_applicability(QuarantineStatus::Released, None),
                 WaiveApplicability::AlreadyTrue
+            );
+            assert_eq!(
+                bulk_waive_applicability(
+                    QuarantineStatus::Rejected,
+                    Some(&RejectionReason::Scanner),
+                ),
+                WaiveApplicability::Release,
+            );
+            assert_eq!(
+                bulk_waive_applicability(
+                    QuarantineStatus::Rejected,
+                    Some(&RejectionReason::Corruption),
+                ),
+                WaiveApplicability::OutOfReach,
             );
             for out_of_reach in [QuarantineStatus::None, QuarantineStatus::Rejected] {
                 assert_eq!(
-                    bulk_waive_applicability(out_of_reach),
+                    bulk_waive_applicability(out_of_reach, None),
                     WaiveApplicability::OutOfReach,
                     "{out_of_reach} must not be bulk-releasable"
                 );
@@ -7765,12 +8107,9 @@ mod tests {
         /// The state moved out of reach between validate and apply.
         ///
         /// Pre-validation resolved the row as `Quarantined`; by the time
-        /// the apply step loads it, it is a terminal rejection — a state
-        /// `Artifact::release` *would* admit on an overridable axis and
-        /// this surface deliberately does not reach. The entry is
-        /// refused at the append site and reported in `failed`, which is
-        /// what the narrow source-state re-check in the appending
-        /// function buys.
+        /// the apply step loads it, it is a terminal rejection without a
+        /// recorded reason. The entry is refused at apply and reported in
+        /// `failed`, because the current axis cannot be established.
         #[tokio::test]
         async fn a_state_that_moves_out_of_reach_after_validation_lands_in_failed() {
             let (uc, artifacts, events, lifecycle) = make_use_case();
