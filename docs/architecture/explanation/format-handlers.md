@@ -132,6 +132,38 @@ from here:
    is complex enough that owning it as a native crate is cleaner than
    threading it through the WASM host.
 
+### One compiled-in registry
+
+`hort_formats::compiled_in_format_handlers` in
+`crates/hort-formats/src/lib.rs` is the single construction of built-in
+handlers and their aliases. Composition roots consume it rather than
+reassemble the handler list; `crates/hort-worker/src/composition.rs` delegates
+to it. This keeps the format keys used by the server and worker aligned with
+the handlers that declare them, within the mechanical registration allowed by
+[ADR 0069 D3](../../adr/0069-a-statement-about-an-artifact-belongs-to-whoever-can-observe-it.md).
+
+`registry_of` registers each handler's `format_key()` and
+`alias_formats()` keys, and panics if two handlers claim the same key instead
+of letting one replace the other. The construction contract is pinned by
+`registry_tests::two_handlers_claiming_one_key_refuse_to_build` in
+`crates/hort-formats/src/lib.rs`.
+
+### Provenance capability at composition
+
+The provenance-capable format set is the intersection of compiled-in verifier
+claims and registered handler keys. `hort_app::provenance::provenance_capable_formats`
+in `crates/hort-app/src/provenance.rs` performs the join, and
+`hort-server::format_capabilities::provenance_capable_formats` in
+`crates/hort-server/src/format_capabilities.rs` supplies the claims and the
+compiled-in registry. Claims describe the build, independent of which verifier
+an operator enables on a worker.
+
+`ApplyConfigUseCase::new` in
+`crates/hort-app/src/use_cases/apply_config_use_case.rs` requires that set as
+an argument. A composition root that omits it fails to compile, instead of
+silently defaulting to an empty set and declaring no formats provenance-capable
+at apply time.
+
 ## How handlers reach data
 
 The read-side data path is structurally narrow
