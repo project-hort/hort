@@ -6,9 +6,16 @@
 ## Why this exists, and why it is not optional
 
 `crates/hort-app/tests/format_decision_census.rs` is the durable ledger of
-format-layering decisions. Measured on `origin/develop` 2026-12-06 it holds
-**37 entries**: 25 `NotAGate`, 4 `Remedy`, 1 `Exclusion` — and **7
-`Unresolved`**.
+format-layering decisions. Measured on `origin/develop` 815bacee (2026-12-08)
+it holds **35 entries**: 25 `NotAGate`, 2 `Remedy`, 1 `Exclusion` — and **7
+`Unresolved`**. The 2026-12-06 reading of this paragraph said 37 entries with
+4 `Remedy`; two `Remedy` entries have since left the inventory as their
+remedies landed. Re-measure rather than trusting either figure — the bucket
+counts move with every item, which is why acceptance criterion 3 asks for them
+to be updated rather than matched. **The seven `Unresolved` ids are unchanged**,
+and they are the subject of this item: `prefetch-content-type`,
+`sidecar-metadata`, `per-version-payload`, `per-format-keyspaces`,
+`task-kind-classification`, `upstream-verification`, `provenance-carriage`.
 
 **Six of those seven have a worked-out verdict** — and the verdicts live in
 `docs/plans/469-format-contract.md`, **which never merges** (the architect
@@ -16,6 +23,32 @@ workflow's D7 requires planning docs distilled and deleted before the
 initiative closes, and `docs/plans/` does not exist on `main`). The #469
 feature branch is also no longer the working base (`backlog/508`), so nothing
 pushes that distillation along any more.
+
+**Two of the six are already partly owned by an ADR, and that changes what this
+item may write.** A design review censused the ADRs and refuted the absolute
+form of the claim above:
+
+- **ADR 0069:116-120** states the rule D-2's *corrected* remedy rests on — "a
+  row in a central registry … is a registration rather than a second definition
+  **when the owning crate exports the value and the registry imports it**;
+  retyping the owner's prefix into the registry is a mirror and needs the three
+  conditions". It does not record D-2's five writers, the composition-root
+  implementation, or the read-side guard gap.
+- **ADR 0006:13** states the standing decision D-8 invokes — "**Every**
+  pull-through fetch verifies a checksum … Verification uses the protocol-native
+  digest where one exists". It does not record Go's `h1:` mechanism or the
+  format-owned verifier port the verdict proposes.
+
+So the appendix is the only located record of the **complete** six verdicts, and
+not of every sentence in them. The consequence is a constraint, not a caveat:
+**an entry must not retype what an ADR owns.** ADR 0069 D1 gives a statement one
+author and permits a mirror only under three conditions, so folding ADR 0006's
+verification rule or ADR 0069's registration rule into a census reason *in full*
+would manufacture exactly the guarded coexistence this initiative's own criterion
+calls a defect. For D-2 and D-8 the entry therefore names the ADR as the
+authority — an ADR number is a durable anchor and the comment rule allows it —
+and carries only what the ADR does not record. The other four verdicts were not
+found in the ADR or `docs/architecture/` census and travel in full.
 
 So the situation today is: **the guard that exists to track open format
 decisions will outlive the answers to six of them.** One of those answers is
@@ -45,7 +78,13 @@ is their durable home even before the guard is touched.
    unit's** — if a verdict does not map cleanly onto `NotAGate` / `Remedy` /
    `Exclusion` / `Unresolved`, that is a finding for the architect, not a
    judgement call. D-2 is the likely case: a gate whose remedy was refuted is
-   not the same as a gate awaiting one.
+   not the same as a gate awaiting one. **D-2's own disposition is settled** and
+   is not a decision this unit makes: a design review resolved it as `Remedy`
+   for the *corrected* composition-root registration, with the original
+   import-direction proposal expressly refuted. The reason has to carry both
+   halves — the refutation and the corrected mechanism — so the entry cannot
+   read as "remedy pending". The other five map cleanly: D-1 `NotAGate`; D-4,
+   D-5, D-7 and D-8 `Remedy`.
 2. `prefetch-content-type` stays `Unresolved` **with its reason stated as
    "no analysis exists yet"**, so a reader can tell an unanswered question from
    an unrecorded answer.

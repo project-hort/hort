@@ -593,22 +593,24 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "prefetch-content-type",
-        fact: "Which Content-Type a prefetched artifact is stored, and later served, with.",
-        owner: "The format's serving crate, whose own pull-through stores the same value.",
-        disposition: Unresolved(
-            "The prefetch download leg no longer decides by format, but the \
-                                 stored content type still does — and it is read back: the \
-                                 serving crates send it as the download's Content-Type. Cargo's \
-                                 is `application/x-tar`, and Maven's prefetch stores \
-                                 `application/octet-stream` where its own pull-through stores a \
-                                 per-extension type. Does the content type become a fact the \
-                                 format declares, or does prefetch take it from where the \
-                                 pull-through takes it?",
+        id: "per-format-keyspaces",
+        fact: "The ephemeral-store key prefixes each format's projection and checksum caches \
+               write.",
+        owner: "The crate that writes the keys.",
+        disposition: Remedy(
+            "Five hort-http writers (two cargo, one each PyPI, Maven and npm) own these \
+             prefixes and depend on hort-app, which \
+             holds KEYSPACE_REGISTRY. Importing their exports into that registry would create \
+             a dependency cycle; the original import-direction proposal is refuted. Under \
+             ADR 0069, register exported writer prefixes at the composition root, where both \
+             sides are visible, and pass the populated registry into the app. The existing \
+             guard checks writes but not whether a read uses the store its keyspace class \
+             names; extend it to cover that read-side class choice.",
         ),
         sites: r#"
-        hort-app/src/task_handlers/prefetch_ingest.rs
-            content_type_for: RepositoryFormat::{Cargo Npm}
+        hort-app/src/ephemeral_keyspace.rs
+            KEYSPACE_REGISTRY: lit:{cargo_index_config: cargo_index_proj: mavensum:
+                npm_packument_proj: pypi_simple_proj:}
         "#,
     },
     Decision {
@@ -616,11 +618,14 @@ const INVENTORY: &[Decision] = &[
         fact: "Which artifacts carry a sidecar metadata blob, how it is extracted, and how \
                missing ones are backfilled.",
         owner: "The format handler.",
-        disposition: Unresolved(
-            "Core ingest decides by a `.whl` suffix and reads through a \
-                                 PyPI-named port member. Does this become a format-neutral \
-                                 sidecar-metadata member of the contract, and do the backfill \
-                                 task, its edge kind and its metric label move with it?",
+        disposition: Remedy(
+            "Core ingest decides by a `.whl` suffix and reads through a PyPI-named \
+             member. Give the format a neutral sidecar-metadata accessor; move the edge kind, \
+             backfill task kind and metric label with it. Existing `wheel_metadata` edges \
+             have readers in the PyPI hosted index and the serving use case, so changing the \
+             stored kind requires a data migration and reader compatibility path. The backfill \
+             query is wheel-only too. The accessor's implementation is the answer; a separate \
+             capability flag could disagree with it.",
         ),
         sites: r#"
         hort-app/src/metrics.rs
@@ -657,11 +662,13 @@ const INVENTORY: &[Decision] = &[
         id: "per-version-payload",
         fact: "The per-format shape of a version payload the index-serving layer builds.",
         owner: "The format crate's index builder.",
-        disposition: Unresolved(
-            "The payload types live in hort-app because hort-app cannot \
-                                 depend on the format crates. Does the index builder move behind \
-                                 a port the format implements, or is a closed per-format payload \
-                                 sum accepted as the serving layer's own vocabulary?",
+        disposition: Remedy(
+            "The serving layer carries an opaque format-owned payload through its \
+             status and version filters; no core reader inspects payload fields. Each format \
+             renders it in its own builder after filtering. Keep that builder stage: Maven \
+             chooses its document level and aggregates lastUpdated across surviving entries, \
+             so pre-rendering each entry would change the result. No separate format tag may \
+             disagree with the payload implementation.",
         ),
         sites: r#"
         hort-app/src/use_cases/index_serve.rs
@@ -674,121 +681,17 @@ const INVENTORY: &[Decision] = &[
         "#,
     },
     Decision {
-        id: "per-format-keyspaces",
-        fact: "The ephemeral-store key prefixes each format's projection and checksum caches \
-               write.",
-        owner: "The crate that writes the keys.",
-        disposition: Unresolved(
-            "The registry re-types prefixes the writing crates own, and its \
-                                 guard checks write sites only. Does each writing crate export \
-                                 its prefix as a value the registry imports, and does the guard \
-                                 then check the readers too?",
-        ),
-        sites: r#"
-        hort-app/src/ephemeral_keyspace.rs
-            KEYSPACE_REGISTRY: lit:{cargo_index_config: cargo_index_proj: mavensum:
-                npm_packument_proj: pypi_simple_proj:}
-        "#,
-    },
-    Decision {
-        id: "task-kind-classification",
-        fact: "Per task kind: whether it is known, admin-invocable, destructive or requeued on \
-               lease expiry, and which tier runs it.",
-        owner: "The task handler that defines the kind.",
-        disposition: Unresolved(
-            "Adding a kind here is both 'task kinds plus the jobs.kind \
-                                 migration', which the design calls additive, and 'a name added \
-                                 to a maintained list', which it forbids. Which is it, and if the \
-                                 second, does the classification move onto the task handler?",
-        ),
-        sites: r#"
-        hort-app/src/task_dispatcher.rs
-            TaskDispatcher::append_failure_audit: const:ADMIN_INVOKABLE_TASK_KINDS
-        hort-app/src/use_cases/task_use_case.rs
-            TaskUseCase::enqueue: const:ADMIN_INVOKABLE_TASK_KINDS
-            TaskUseCase::run_in_process: const:ADMIN_INVOKABLE_TASK_KINDS
-        hort-domain/src/events/authorization_events.rs
-            ADMIN_INVOKABLE_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep
-                cron-rescan-tick eventstore-archive eventstore-checkpoint jobs-row-retention-sweep
-                noop oci-membership-edge-backfill policy-reevaluation prefetch prefetch-dependencies
-                prefetch-row-retention-sweep prefetch-tick provenance-verify
-                quarantine-release-sweep replay-seen-prune retention-evaluate retention-purge
-                scan-row-retention-sweep scanner-registry-prune seed-import service-account-rotation
-                staging-sweep wheel-metadata-backfill}
-            DESTROY_CONTENT_TASK_KINDS: lit:{retention-evaluate retention-purge}
-            DESTROY_RECORD_TASK_KINDS: lit:eventstore-archive
-            DESTRUCTIVE_TASK_KINDS: lit:{eventstore-archive retention-evaluate retention-purge}
-            IN_PROCESS_TASK_KINDS: lit:staging-sweep
-            EVENT_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep cron-rescan-tick
-                eventstore-archive eventstore-checkpoint jobs-row-retention-sweep noop
-                oci-index-child-ingest oci-membership-edge-backfill policy-reevaluation prefetch
-                prefetch-dependencies prefetch-row-retention-sweep prefetch-tick provenance-verify
-                quarantine-release-sweep replay-seen-prune retention-evaluate retention-purge scan
-                scan-row-retention-sweep scanner-registry-prune seed-import service-account-rotation
-                staging-sweep verify-event-chain wheel-metadata-backfill}
-            TaskFailed::validate: const:ADMIN_INVOKABLE_TASK_KINDS
-            TaskInvoked::validate: const:ADMIN_INVOKABLE_TASK_KINDS
-            destructive_task_kind_authority: const:{DESTROY_CONTENT_TASK_KINDS
-                DESTROY_RECORD_TASK_KINDS}
-            task_invocation_destructive_authority: const:RETENTION_EVALUATE_TASK_KIND
-            task_invocation_repository_scope: const:{RETENTION_EVALUATE_REPOSITORY_SCOPE_KEY
-                RETENTION_EVALUATE_TASK_KIND}
-            task_kind_runs_in_process: const:IN_PROCESS_TASK_KINDS
-        hort-domain/src/ports/jobs_repository.rs
-            NO_REQUEUE_ON_LEASE_EXPIRY_KINDS: lit:{eventstore-archive eventstore-checkpoint
-                retention-evaluate retention-purge seed-import service-account-rotation
-                verify-event-chain}
-            REQUEUE_ON_LEASE_EXPIRY_KINDS: lit:{advisory-watch-tick api-token-retention-sweep
-                cron-rescan-tick jobs-row-retention-sweep noop oci-index-child-ingest
-                oci-membership-edge-backfill policy-reevaluation prefetch prefetch-dependencies
-                prefetch-row-retention-sweep prefetch-tick provenance-verify
-                quarantine-release-sweep replay-seen-prune scan scan-row-retention-sweep
-                scanner-registry-prune staging-sweep wheel-metadata-backfill}
-        hort-domain/src/types/task_tier.rs
-            TaskTier::classify: const:{KIND_PREFETCH_DEPENDENCIES KIND_QUARANTINE_RELEASE_SWEEP}
-            low_volume_offset: const:{KIND_PROVENANCE_VERIFY KIND_SCAN KIND_SEED_IMPORT}
-        "#,
-    },
-    Decision {
-        id: "upstream-verification",
-        fact: "What counts as upstream verification: a whole-byte digest in SHA-1, SHA-256 or \
-               SHA-512, delivered protocol-native or upstream-published.",
-        owner: "The format's protocol: what its upstream publishes.",
-        disposition: Unresolved(
-            "The contract does not open this decision, so a format whose \
-                                 upstream publishes another kind of proof cannot proxy. Is that a \
-                                 stated exclusion under ADR 0006, or a gate the contract has to \
-                                 open?",
-        ),
-        sites: r#"
-        hort-app/src/task_handlers/oci_index_child_ingest.rs
-            OciIndexChildIngestHandler::ingest_child: VerifiedIngestRequest::ProtocolNative
-            OciIndexChildIngestHandler::warm_child_blobs: VerifiedIngestRequest::ProtocolNative
-        hort-app/src/task_handlers/prefetch_ingest.rs
-            pull_leg: VerifiedIngestRequest::UpstreamPublished
-        hort-app/src/use_cases/ingest_use_case.rs
-            IngestUseCase::ingest_verified: HashAlgorithm::{Sha1 Sha256 Sha512}
-                VerifiedIngestRequest::{ProtocolNative UpstreamPublished}
-            IngestUseCase::ingest_verified_sha1: HashAlgorithm::Sha1
-            IngestUseCase::ingest_verified_sha512: HashAlgorithm::Sha512
-            IngestUseCase::verify_declared_sha256: HashAlgorithm::Sha256
-            IngestUseCase::verify_sha1_upstream: HashAlgorithm::Sha1
-            IngestUseCase::verify_sha512_upstream: HashAlgorithm::Sha512
-        hort-domain/src/types/checksum.rs
-            HashAlgorithm::hex_len: HashAlgorithm::{Sha1 Sha256 Sha512}
-            HashAlgorithm::may_name_content_across_origins: HashAlgorithm::{Sha1 Sha256 Sha512}
-        "#,
-    },
-    Decision {
         id: "provenance-carriage",
         fact: "How a format's attestations travel: OCI referrers, the simplesigning and \
                sigstore-bundle media types, and the subject edge.",
         owner: "The format whose protocol carries the attestation, today OCI.",
-        disposition: Unresolved(
-            "Making provenance capability one definition leaves how \
-                                 attestations are carried in hort-domain and hort-app. Is \
-                                 carriage part of the capability declaration, or part of the \
-                                 composition exclusion?",
+        disposition: Remedy(
+            "Carriage is distinct from composition: an attestation can travel for an \
+             artifact with no constituent group. Put the subject edge and the simplesigning \
+             and sigstore-bundle media types in the format's provenance capability accessor, \
+             with no separate boolean. Move the OCI-specific helpers out of the domain. The \
+             verifier path already reads referrers without composition acquisition; non-OCI \
+             carriage remains hypothetical and this work has no scheduled unit.",
         ),
         sites: r#"
         hort-app/src/use_cases/ingest_use_case.rs
@@ -818,6 +721,58 @@ const INVENTORY: &[Decision] = &[
         hort-domain/src/provenance_bundle.rs
             <module>: lit:docker-manifest-digest
             SimplesigningImage: type
+        "#,
+    },
+    Decision {
+        id: "upstream-verification",
+        fact: "What counts as upstream verification: a whole-byte digest in SHA-1, SHA-256 or \
+               SHA-512, delivered protocol-native or upstream-published.",
+        owner: "The format's protocol: what its upstream publishes.",
+        disposition: Remedy(
+            "ADR 0006 owns the verification requirement. Go is included: its `h1:` \
+             digest hashes a sorted summary of file names and per-file content hashes, not the \
+             raw zip bytes; `/go.mod` has a separate hash. go.sum can supply a known value \
+             without a transparency log, while sumdb supplies one when needed and enabled. \
+             The closed raw-byte algorithm enum cannot express this operation. Give the format \
+             a verifier port and make an absent verifier prevent proxying. That port is \
+             unscheduled new scope.",
+        ),
+        sites: r#"
+        hort-app/src/task_handlers/oci_index_child_ingest.rs
+            OciIndexChildIngestHandler::ingest_child: VerifiedIngestRequest::ProtocolNative
+            OciIndexChildIngestHandler::warm_child_blobs: VerifiedIngestRequest::ProtocolNative
+        hort-app/src/task_handlers/prefetch_ingest.rs
+            pull_leg: VerifiedIngestRequest::UpstreamPublished
+        hort-app/src/use_cases/ingest_use_case.rs
+            IngestUseCase::ingest_verified: HashAlgorithm::{Sha1 Sha256 Sha512}
+                VerifiedIngestRequest::{ProtocolNative UpstreamPublished}
+            IngestUseCase::ingest_verified_sha1: HashAlgorithm::Sha1
+            IngestUseCase::ingest_verified_sha512: HashAlgorithm::Sha512
+            IngestUseCase::verify_declared_sha256: HashAlgorithm::Sha256
+            IngestUseCase::verify_sha1_upstream: HashAlgorithm::Sha1
+            IngestUseCase::verify_sha512_upstream: HashAlgorithm::Sha512
+        hort-domain/src/types/checksum.rs
+            HashAlgorithm::hex_len: HashAlgorithm::{Sha1 Sha256 Sha512}
+            HashAlgorithm::may_name_content_across_origins: HashAlgorithm::{Sha1 Sha256 Sha512}
+        "#,
+    },
+    Decision {
+        id: "prefetch-content-type",
+        fact: "Which Content-Type a prefetched artifact is stored, and later served, with.",
+        owner: "The format's serving crate, whose own pull-through stores the same value.",
+        disposition: Unresolved(
+            "No analysis exists yet. The prefetch download leg no longer decides by format, but the \
+                                 stored content type still does — and it is read back: the \
+                                 serving crates send it as the download's Content-Type. Cargo's \
+                                 is `application/x-tar`, and Maven's prefetch stores \
+                                 `application/octet-stream` where its own pull-through stores a \
+                                 per-extension type. Does the content type become a fact the \
+                                 format declares, or does prefetch take it from where the \
+                                 pull-through takes it?",
+        ),
+        sites: r#"
+        hort-app/src/task_handlers/prefetch_ingest.rs
+            content_type_for: RepositoryFormat::{Cargo Npm}
         "#,
     },
     Decision {
@@ -1018,6 +973,70 @@ const INVENTORY: &[Decision] = &[
             scan_shape_of: ArtifactKind::Other
         hort-domain/src/ports/format_handler.rs
             FormatHandler::scan_kind: ArtifactKind::Other
+        "#,
+    },
+    Decision {
+        id: "task-kind-classification",
+        fact: "Per task kind: whether it is known, admin-invocable, destructive or requeued on \
+               lease expiry, and which tier runs it.",
+        owner: "Handler effects determine lease requeue safety; the authorization model owns \
+                destructive and admin-invocable classification.",
+        disposition: NotAGate(
+            "The lease sweep must classify kinds absent from this replica's handler \
+             map, so the two requeue lists stay reachable without handler instances. Their \
+             exhaustive, disjoint union with EVENT_TASK_KINDS prevents a silent default but \
+             cannot prove a kind is in the correct half; changes to handler effects require \
+             review of that classification. Adding a kind is additive registration, including \
+             the asserted jobs.kind migration. Destructive and admin-invocable lists belong to \
+             the authorization model, not to handlers that could exempt themselves; a new \
+             destructive behavior omitted from those lists needs a behavior-aware source guard.",
+        ),
+        sites: r#"
+        hort-app/src/task_dispatcher.rs
+            TaskDispatcher::append_failure_audit: const:ADMIN_INVOKABLE_TASK_KINDS
+        hort-app/src/use_cases/task_use_case.rs
+            TaskUseCase::enqueue: const:ADMIN_INVOKABLE_TASK_KINDS
+            TaskUseCase::run_in_process: const:ADMIN_INVOKABLE_TASK_KINDS
+        hort-domain/src/events/authorization_events.rs
+            ADMIN_INVOKABLE_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep
+                cron-rescan-tick eventstore-archive eventstore-checkpoint jobs-row-retention-sweep
+                noop oci-membership-edge-backfill policy-reevaluation prefetch prefetch-dependencies
+                prefetch-row-retention-sweep prefetch-tick provenance-verify
+                quarantine-release-sweep replay-seen-prune retention-evaluate retention-purge
+                scan-row-retention-sweep scanner-registry-prune seed-import service-account-rotation
+                staging-sweep wheel-metadata-backfill}
+            DESTROY_CONTENT_TASK_KINDS: lit:{retention-evaluate retention-purge}
+            DESTROY_RECORD_TASK_KINDS: lit:eventstore-archive
+            DESTRUCTIVE_TASK_KINDS: lit:{eventstore-archive retention-evaluate retention-purge}
+            IN_PROCESS_TASK_KINDS: lit:staging-sweep
+            EVENT_TASK_KINDS: lit:{advisory-watch-tick api-token-retention-sweep cron-rescan-tick
+                eventstore-archive eventstore-checkpoint jobs-row-retention-sweep noop
+                oci-index-child-ingest oci-membership-edge-backfill policy-reevaluation prefetch
+                prefetch-dependencies prefetch-row-retention-sweep prefetch-tick provenance-verify
+                quarantine-release-sweep replay-seen-prune retention-evaluate retention-purge scan
+                scan-row-retention-sweep scanner-registry-prune seed-import service-account-rotation
+                staging-sweep verify-event-chain wheel-metadata-backfill}
+            TaskFailed::validate: const:ADMIN_INVOKABLE_TASK_KINDS
+            TaskInvoked::validate: const:ADMIN_INVOKABLE_TASK_KINDS
+            destructive_task_kind_authority: const:{DESTROY_CONTENT_TASK_KINDS
+                DESTROY_RECORD_TASK_KINDS}
+            task_invocation_destructive_authority: const:RETENTION_EVALUATE_TASK_KIND
+            task_invocation_repository_scope: const:{RETENTION_EVALUATE_REPOSITORY_SCOPE_KEY
+                RETENTION_EVALUATE_TASK_KIND}
+            task_kind_runs_in_process: const:IN_PROCESS_TASK_KINDS
+        hort-domain/src/ports/jobs_repository.rs
+            NO_REQUEUE_ON_LEASE_EXPIRY_KINDS: lit:{eventstore-archive eventstore-checkpoint
+                retention-evaluate retention-purge seed-import service-account-rotation
+                verify-event-chain}
+            REQUEUE_ON_LEASE_EXPIRY_KINDS: lit:{advisory-watch-tick api-token-retention-sweep
+                cron-rescan-tick jobs-row-retention-sweep noop oci-index-child-ingest
+                oci-membership-edge-backfill policy-reevaluation prefetch prefetch-dependencies
+                prefetch-row-retention-sweep prefetch-tick provenance-verify
+                quarantine-release-sweep replay-seen-prune scan scan-row-retention-sweep
+                scanner-registry-prune staging-sweep wheel-metadata-backfill}
+        hort-domain/src/types/task_tier.rs
+            TaskTier::classify: const:{KIND_PREFETCH_DEPENDENCIES KIND_QUARANTINE_RELEASE_SWEEP}
+            low_volume_offset: const:{KIND_PROVENANCE_VERIFY KIND_SCAN KIND_SEED_IMPORT}
         "#,
     },
     Decision {
