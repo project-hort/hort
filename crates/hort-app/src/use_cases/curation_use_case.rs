@@ -262,7 +262,7 @@ impl WaiveTarget {
 /// otherwise fine, or the only way to find out is to bisect the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaiveEntryVerdict {
-    /// Resolved and `Quarantined` — this entry is releasable.
+    /// Resolved and `Quarantined` or `ScanIndeterminate` — this entry is releasable.
     Releasable,
     /// Resolved and already `Released` — the intent is already true.
     /// An idempotent success with no event, mirroring block's
@@ -2260,7 +2260,7 @@ impl CurationUseCase {
     /// The source-state set is re-checked here against
     /// [`bulk_waive_applicability`] rather than left to
     /// `Artifact::release`'s own guard. That guard is **wider** — it
-    /// reaches `ScanIndeterminate` and an overridable `Rejected` — so an
+    /// reaches an overridable `Rejected` — so an
     /// entry that moved inside the validate→apply window would otherwise
     /// be released from a state this surface deliberately does not
     /// reach.
@@ -2344,9 +2344,10 @@ impl CurationUseCase {
                 .map_err(AppError::Domain),
             // The state moved inside the validate→apply window into
             // something this surface does not reach — `Artifact::release`
-            // would admit two of those states, and the refusal is here
-            // precisely because the bulk set is narrower than the
-            // domain's. `AlreadyTrue` already returned above and is
+            // can admit `Rejected` only with a curator waiver and an
+            // overridable rejection reason. The bulk set still excludes
+            // that state. `None` is also excluded by the domain.
+            // `AlreadyTrue` already returned above and is
             // grouped in rather than swept under a `_`: a sixth
             // `QuarantineStatus` has to be classified in
             // `bulk_waive_applicability`, where the reasons are, and a
@@ -2355,7 +2356,7 @@ impl CurationUseCase {
                 Err(AppError::Domain(DomainError::InvalidState(format!(
                     "cannot bulk-waive artifact in state {prior_status}: the state changed \
                      after this batch was validated, and a bulk waive reaches only a \
-                     quarantined artifact"
+                     quarantined or scan-indeterminate artifact"
                 ))))
             }
         };
@@ -2866,41 +2867,35 @@ fn normalize_curation_digest(index: usize, raw: &str) -> AppResult<ContentHash> 
 /// the pre-validation pass *and* by the apply step. Those are the two
 /// places that have to agree about it, and the validate→apply window is
 /// exactly where a second copy would let the set widen: an entry
-/// pre-validated as `Quarantined` can be `ScanIndeterminate` by the time
-/// its append runs, and `Artifact::release`'s own guard admits that
-/// state.
+/// pre-validated as `Quarantined` can be `Rejected` by the time
+/// its append runs, and `Artifact::release`'s own guard may admit that
+/// state under a curator waiver.
 ///
-/// The set is **narrower than `Artifact::release`'s** on purpose. That
-/// guard reaches `ScanIndeterminate`, and — on an overridable axis —
-/// `Rejected`; a bulk, fail-open surface reaches neither. A
-/// `scan_indeterminate` hold has an exit that is not a curator override:
-/// the stranded-candidate sweep re-picks it and the arriving verdict
-/// releases or rejects it, so there is no population there for a bulk
-/// verb to rescue. `Rejected` is a recorded verdict, and overriding one
-/// is a decision taken with that verdict in view — which is the
-/// per-artifact `waive`, still available for the one-off.
+/// A waive is an operator repair path: refusing unknown scan risk while
+/// permitting a waive of known critical findings is not a risk boundary.
+/// `Rejected` remains outside this bulk surface; a per-artifact waive
+/// already reaches a rejection with an overridable reason.
 ///
 /// Wildcard-free, so a sixth [`QuarantineStatus`] is a compile error here
 /// rather than a state that silently becomes bulk-releasable.
 const fn bulk_waive_applicability(status: QuarantineStatus) -> WaiveApplicability {
     match status {
-        QuarantineStatus::Quarantined => WaiveApplicability::Release,
+        QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
+            WaiveApplicability::Release
+        }
         QuarantineStatus::Released => WaiveApplicability::AlreadyTrue,
-        QuarantineStatus::None
-        | QuarantineStatus::Rejected
-        | QuarantineStatus::ScanIndeterminate => WaiveApplicability::OutOfReach,
+        QuarantineStatus::None | QuarantineStatus::Rejected => WaiveApplicability::OutOfReach,
     }
 }
 
 /// The three answers [`bulk_waive_applicability`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaiveApplicability {
-    /// `Quarantined` — the one state a bulk waive releases from.
+    /// `Quarantined` or `ScanIndeterminate` — the bulk waive releases from either.
     Release,
     /// `Released` — the intent is already true; idempotent success.
     AlreadyTrue,
-    /// Every other state, including the two `Artifact::release` itself
-    /// admits.
+    /// `None` and `Rejected`; the domain can admit the latter conditionally.
     OutOfReach,
 }
 
@@ -6616,24 +6611,21 @@ mod tests {
         // -- the source-state set -------------------------------------
 
         /// The bulk route's source-state set, in one place, exhaustively.
-        /// `ScanIndeterminate` and `Rejected` are out of reach here even
-        /// though `Artifact::release` admits them — that narrowing is the
-        /// decision this surface was designed around.
         #[test]
-        fn the_bulk_source_state_set_is_quarantined_and_released_only() {
+        fn the_bulk_source_state_set_classifies_every_status() {
             assert_eq!(
                 bulk_waive_applicability(QuarantineStatus::Quarantined),
+                WaiveApplicability::Release
+            );
+            assert_eq!(
+                bulk_waive_applicability(QuarantineStatus::ScanIndeterminate),
                 WaiveApplicability::Release
             );
             assert_eq!(
                 bulk_waive_applicability(QuarantineStatus::Released),
                 WaiveApplicability::AlreadyTrue
             );
-            for out_of_reach in [
-                QuarantineStatus::None,
-                QuarantineStatus::Rejected,
-                QuarantineStatus::ScanIndeterminate,
-            ] {
+            for out_of_reach in [QuarantineStatus::None, QuarantineStatus::Rejected] {
                 assert_eq!(
                     bulk_waive_applicability(out_of_reach),
                     WaiveApplicability::OutOfReach,
@@ -7322,15 +7314,13 @@ mod tests {
             );
         }
 
-        /// A `ScanIndeterminate` hold is out of reach of the bulk
-        /// surface even though `Artifact::release` admits it — the
-        /// narrowing, asserted end to end rather than only on the
-        /// predicate.
+        /// An unscannable artifact can be repaired through the bulk waive,
+        /// and the curator's authority is recorded in its event stream.
         #[tokio::test]
-        async fn waive_digests_does_not_reach_a_scan_indeterminate_hold() {
+        async fn waive_digests_releases_a_scan_indeterminate_hold() {
             let (uc, artifacts, events, lifecycle) = make_use_case();
             let repo_id = Uuid::new_v4();
-            seed_with_digest(
+            let artifact_id = seed_with_digest(
                 &artifacts,
                 &events,
                 repo_id,
@@ -7338,16 +7328,38 @@ mod tests {
                 "blobs/a",
                 QuarantineStatus::ScanIndeterminate,
             );
-            let entries = expect_aborted(
-                waive_digests(&uc, repo_id, &[DIGEST_A])
-                    .await
-                    .expect("an out-of-reach state aborts the batch"),
+            let actor = api_actor();
+            let applied = expect_applied(
+                uc.waive_bulk(
+                    digest_target(repo_id, &[DIGEST_A]),
+                    actor.clone(),
+                    curator_privileges(),
+                    sample_justification(),
+                )
+                .await
+                .expect("an unscannable artifact is waivable"),
             );
-            assert_eq!(
-                entries[0].verdict,
-                WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::ScanIndeterminate)
-            );
-            assert!(lifecycle.committed_transitions().is_empty());
+            assert_eq!(applied.released_artifact_ids, vec![artifact_id]);
+            assert_eq!(lifecycle.committed_transitions().len(), 1);
+            let saved = artifacts
+                .find_by_id(artifact_id)
+                .await
+                .expect("saved artifact");
+            assert_eq!(saved.quarantine_status, QuarantineStatus::Released);
+            let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+            assert_eq!(stream.len(), 2, "the paired commit publishes one event");
+            assert_eq!(stream[1].actor, Actor::Api(actor.clone()));
+            match &stream[1].event {
+                DomainEvent::ArtifactReleased(released) => {
+                    assert_eq!(released.released_by, ReleaseReason::Curator);
+                    assert_eq!(released.released_by_user_id, Some(actor.user_id));
+                    assert_eq!(
+                        released.justification.as_deref(),
+                        Some(sample_justification().as_str())
+                    );
+                }
+                other => panic!("expected ArtifactReleased, got {other:?}"),
+            }
         }
 
         /// Re-running a fully applied call converges: every id in
