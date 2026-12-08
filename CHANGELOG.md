@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every 15 minutes — each run deleted every staged upload and failed pushes in
   flight. `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
   now refuses boot (#470).
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650, reachable
+  wherever hort parses JSON it did not author — upstream registry metadata and
+  client request bodies.
 
 ## [0.19.0] - 2026-12-04
 
