@@ -394,13 +394,14 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
     // serve asks it which files hort holds so it can advertise its own
     // digest for them, and a soft-deleted row is not a file hort serves.
     // The 25th is `find_live_rows_by_repo_and_checksums`, the digest-set
-    // resolver behind the content-addressed curation decisions: a
-    // soft-deleted row is not a row a curator can release or block.
+    // resolver behind the content-addressed curation decisions. The 26th
+    // is the version-set resolver. Neither can address a soft-deleted row
+    // for a curator to release or block.
     (
         "crates/hort-adapters-postgres/src/artifact_repo.rs",
-        28,
-        28,
-        25,
+        29,
+        29,
+        26,
         3,
     ),
     // `protected_claimants` is a live read (both legs); the purge worklist,

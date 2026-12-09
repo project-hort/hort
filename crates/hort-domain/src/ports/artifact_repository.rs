@@ -37,6 +37,10 @@ pub type PackageVersionStatusRow = (String, QuarantineStatus, Option<DateTime<Ut
 /// one question can answer with several rows and another with none.
 pub type ChecksumMatchRow = (ContentHash, Uuid, QuarantineStatus);
 
+/// One live artifact row matched by version in one repository and package.
+/// The version travels with the row because a query can ask for several keys.
+pub type VersionMatchRow = (String, Uuid, QuarantineStatus);
+
 /// Per-`(repository, package)` publish-timestamp row: `(version,
 /// created_at, upstream_published_at)`.
 ///
@@ -166,6 +170,22 @@ pub trait ArtifactRepository: Send + Sync {
             ))
         })
     }
+    /// Return every live row matching the requested versions in this package.
+    /// A page would turn a truncated match into a false absence or uniqueness.
+    fn find_live_rows_by_repo_name_and_versions(
+        &self,
+        repository_id: Uuid,
+        normalized_name: &str,
+        versions: &[String],
+    ) -> BoxFuture<'_, DomainResult<Vec<VersionMatchRow>>> {
+        let _ = (repository_id, normalized_name, versions);
+        Box::pin(async {
+            Err(DomainError::Invariant(
+                "find_live_rows_by_repo_name_and_versions not implemented".into(),
+            ))
+        })
+    }
+
     fn list_by_repository(
         &self,
         repository_id: Uuid,
@@ -980,6 +1000,18 @@ mod tests {
                 if m.contains("find_live_rows_by_repo_and_checksums")),
             "the default must name itself so the gap is diagnosable, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn version_set_default_refuses_to_answer() {
+        let repo = stub();
+        let err = futures::executor::block_on(repo.find_live_rows_by_repo_name_and_versions(
+            Uuid::nil(),
+            "left-pad",
+            &["1.0".into()],
+        ))
+        .expect_err("an unimplemented version-set read must refuse");
+        assert!(matches!(err, DomainError::Invariant(_)));
     }
 
     /// The empty-input edge of the same default: an empty digest set is

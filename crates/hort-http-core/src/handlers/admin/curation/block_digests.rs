@@ -272,9 +272,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let v = body_json(resp).await;
-        let message = v["error"].as_str().unwrap();
-        assert!(message.contains(&twin_one.to_string()), "got: {message}");
-        assert!(message.contains(&twin_two.to_string()), "got: {message}");
+        assert_eq!(v["entries"][0]["position"], 0);
+        assert_eq!(
+            v["entries"][0]["candidate_artifact_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(v["entries"][0]["candidate_artifact_ids"]
+            .to_string()
+            .contains(&twin_one.to_string()));
+        assert!(v["entries"][0]["candidate_artifact_ids"]
+            .to_string()
+            .contains(&twin_two.to_string()));
+        assert!(!v.to_string().contains(DIGEST_A));
         assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 

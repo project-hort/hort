@@ -46,9 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Bulk curation waivers now reach every hold a single waiver reaches: an
-  indeterminate scan, and a rejection a curator may override. Waiving an
-  already-released artifact reports that rather than recording a second release
-  (#480).
+  indeterminate scan, and a rejection a curator may override. Both bulk verbs
+  now resolve a version list exactly: a version past a package's first 256 rows
+  is found instead of reported missing, and a version carrying several files is
+  refused with the candidate artifact ids instead of one being picked (#480).
 
 - The repository security score's scan time no longer moves backwards and now
   advances on every completed scan (#479). Existing stored values are corrected
