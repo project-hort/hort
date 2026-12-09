@@ -1,5 +1,14 @@
 use hort_domain::error::DomainError;
 use hort_domain::ports::identity_provider::OidcValidationError;
+use uuid::Uuid;
+
+/// One ambiguous bulk curation address. The caller can re-address the
+/// decision using one of these artifact ids; the supplied key is omitted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AmbiguousCurationEntry {
+    pub position: usize,
+    pub candidate_artifact_ids: Vec<Uuid>,
+}
 
 /// Application-layer errors.
 ///
@@ -10,6 +19,13 @@ use hort_domain::ports::identity_provider::OidcValidationError;
 pub enum AppError {
     #[error(transparent)]
     Domain(#[from] DomainError),
+
+    /// A bulk block cannot decide which live row the curator addressed.
+    #[error("{message}")]
+    CurationAmbiguous {
+        message: String,
+        entries: Vec<AmbiguousCurationEntry>,
+    },
 
     #[error("repository: {0}")]
     Repository(String),

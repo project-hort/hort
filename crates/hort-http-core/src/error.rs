@@ -346,6 +346,13 @@ impl IntoResponse for ApiError {
                     (StatusCode::CONFLICT, domain_err.to_string())
                 }
             },
+            AppError::CurationAmbiguous { message, entries } => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"error": message, "entries": entries})),
+                )
+                    .into_response();
+            }
             AppError::Repository(_) | AppError::Storage(_) | AppError::EventStore(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal error".to_string(),

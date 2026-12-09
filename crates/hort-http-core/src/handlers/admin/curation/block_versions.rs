@@ -16,7 +16,8 @@
 //!   outcome (including partial success — empty `failed` is the all-OK
 //!   case, non-empty `failed` is the partial-success case)
 //! - `400 Bad Request` — empty / oversize justification (handler
-//!   boundary) OR `versions` empty OR `versions.len() > 100`
+//!   boundary), `versions` empty or over 100, or an ambiguous version
+//!   (structured candidate artifact ids, before any append)
 //! - `403 Forbidden` — principal lacks both Curate AND Admin
 //! - `404 Not Found` — `repository` key does not resolve (the handler
 //!   resolves key → id via `RepositoryUseCase::get_by_key`)
@@ -54,7 +55,7 @@ use super::{MAX_JUSTIFICATION_BYTES, MAX_VERSIONS_PER_CALL};
 /// via `RepositoryUseCase::get_by_key`; a miss surfaces as 404.
 ///
 /// `package` and `versions` are matched against `artifacts` rows via
-/// `ArtifactRepository::find_by_name_in_repo`; unresolvable versions
+/// `ArtifactRepository::find_live_rows_by_repo_name_and_versions`; unresolvable versions
 /// land in `outcome.not_found_versions` (and the call still emits
 /// `ArtifactRejected` for every version that DID resolve).
 #[derive(Debug, Deserialize)]
@@ -189,6 +190,7 @@ impl FailedBlockEntryDto {
             AppError::Domain(DomainError::StagingChunkLimitExceeded { .. }) => {
                 ("staging_chunk_limit_exceeded", err.to_string())
             }
+            AppError::CurationAmbiguous { message, .. } => ("curation_ambiguous", message.clone()),
             AppError::Repository(_) => ("repository", "internal error".into()),
             AppError::Storage(_) => ("storage", "internal error".into()),
             AppError::EventStore(_) => ("event_store", "internal error".into()),
@@ -491,6 +493,42 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn block_versions_refuses_ambiguous_version_without_writing() {
+        let (router, mocks) = harness();
+        let (repo_key, first_id) = seed_repo_with_artifact(&mocks, "left-pad", "1.3.0");
+        let repo_id = mocks.artifacts.get(first_id).unwrap().repository_id;
+        let mut twin = sample_artifact(QuarantineStatus::Quarantined);
+        twin.repository_id = repo_id;
+        twin.name = "left-pad".into();
+        twin.version = Some("1.3.0".into());
+        twin.path = "left-pad/other-file".into();
+        mocks.artifacts.insert(twin);
+        let body = format!(
+            r#"{{"repository":"{repo_key}","package":"left-pad","versions":["1.3.0"],"justification":"valid"}}"#
+        );
+        let resp = router
+            .oneshot(block_versions_post(
+                &body,
+                Some(principal_with_claims(&["curate"])),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["entries"][0]["position"], 0);
+        assert_eq!(
+            v["entries"][0]["candidate_artifact_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!v.to_string().contains("1.3.0"));
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
+    }
+
     /// Empty `versions` → 400 at the handler boundary.
     #[tokio::test]
     async fn block_versions_empty_versions_returns_400() {
@@ -600,6 +638,16 @@ mod tests {
         );
         assert_eq!(dto.error_kind, "conflict");
         assert_eq!(dto.message, "vsn mismatch");
+
+        let dto = FailedBlockEntryDto::from_app_error(
+            id,
+            &AppError::CurationAmbiguous {
+                message: "ambiguous curation address".into(),
+                entries: Vec::new(),
+            },
+        );
+        assert_eq!(dto.error_kind, "curation_ambiguous");
+        assert_eq!(dto.message, "ambiguous curation address");
 
         let dto = FailedBlockEntryDto::from_app_error(
             id,

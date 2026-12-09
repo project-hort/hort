@@ -63,9 +63,9 @@ use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_index_cache_invalidator::UpstreamIndexCacheInvalidator;
-use hort_domain::types::{ContentHash, PageRequest};
+use hort_domain::types::ContentHash;
 
-use crate::error::{AppError, AppResult};
+use crate::error::{AmbiguousCurationEntry, AppError, AppResult};
 use crate::event_store_publisher::EventStorePublisher;
 use crate::metrics::{
     emit_curation_decision, emit_release, values, CurationDecisionLabel, CurationDecisionResult,
@@ -114,18 +114,6 @@ const SHA256_DIGEST_ALGORITHM: &str = "sha256";
 /// bounded work per call (the same 500-row cap every curation listing
 /// uses). Adapter layer also clamps defensively.
 const MAX_QUEUE_LIMIT: u32 = 500;
-
-/// Cap on rows read from `ArtifactRepository::find_by_name_in_repo`
-/// when resolving versions for a `VersionList` block. Mirrors
-/// `MAX_VERSIONS_PER_CALL` + slack so a package with up to ~256 versions
-/// resolves in a single page; larger packages spill into the
-/// not-found list (defensive — `VersionList` is a curator-facing
-/// bulk-input surface, not a discovery surface).
-///
-/// The page is bounded; the use case does not iterate pages
-/// for this query (the curator's expectation is "match my list now,
-/// surface misses").
-const VERSION_RESOLUTION_PAGE_LIMIT: u64 = 256;
 
 /// Target of a [`CurationUseCase::block`] call.
 #[derive(Debug, Clone, PartialEq)]
@@ -2601,53 +2589,40 @@ impl CurationUseCase {
         }
     }
 
-    /// Resolve `versions` against `artifacts.version` inside
-    /// `(repository_id, package)`.
-    ///
-    /// One bounded `find_by_name_in_repo` page
-    /// ([`VERSION_RESOLUTION_PAGE_LIMIT`]) and a per-version match over
-    /// it — the shape `BlockTarget::VersionList` has always had, now the
-    /// shape both verbs share. Versions beyond the page spill into
-    /// [`EntryResolution::None`], as they did: this is a curator-facing
-    /// bulk-input surface, not a discovery surface.
-    ///
-    /// **Never answers [`EntryResolution::Many`].** The match is
-    /// first-row-wins, which is the resolution rule the design named by
-    /// pointing at `BlockTarget::VersionList`, and the formats this
-    /// addressing mode is for are the ones where `artifacts.version` is
-    /// populated and immutable. A format that stores several rows under
-    /// one version string — a PyPI release holding both an sdist and a
-    /// wheel — therefore resolves to one of them here; the
-    /// content-addressed mode is the one that refuses rather than picks.
+    /// Resolve each requested version against every live row in this package.
+    /// A version naming several files is ambiguous; no row is selected on
+    /// behalf of a curator who addressed only the version.
     async fn resolve_versions(
         &self,
         repository_id: Uuid,
         package: &str,
         versions: &[String],
     ) -> AppResult<Vec<(String, EntryResolution)>> {
-        let page = self
+        let rows = self
             .artifacts
-            .find_by_name_in_repo(
-                repository_id,
-                package,
-                PageRequest {
-                    offset: 0,
-                    limit: VERSION_RESOLUTION_PAGE_LIMIT,
-                },
-            )
+            .find_live_rows_by_repo_name_and_versions(repository_id, package, versions)
             .await
             .map_err(AppError::Domain)?;
+        let mut by_version: HashMap<String, Vec<(Uuid, QuarantineStatus)>> = HashMap::new();
+        for (version, id, status) in rows {
+            by_version.entry(version).or_default().push((id, status));
+        }
         Ok(versions
             .iter()
             .map(|version| {
-                let resolution = page
-                    .items
-                    .iter()
-                    .find(|a| a.version.as_deref() == Some(version.as_str()))
-                    .map_or(EntryResolution::None, |a| EntryResolution::One {
-                        artifact_id: a.id,
-                        status: a.quarantine_status,
-                    });
+                let matches = by_version.get(version).map_or(&[][..], Vec::as_slice);
+                let resolution = match matches {
+                    [] => EntryResolution::None,
+                    [(artifact_id, status)] => EntryResolution::One {
+                        artifact_id: *artifact_id,
+                        status: *status,
+                    },
+                    several => {
+                        let mut ids: Vec<Uuid> = several.iter().map(|(id, _)| *id).collect();
+                        ids.sort_unstable();
+                        EntryResolution::Many(ids)
+                    }
+                };
                 (version.clone(), resolution)
             })
             .collect())
@@ -2733,7 +2708,7 @@ impl CurationUseCase {
     ///
     /// **Caller contract.** `artifact_id` is assumed to have been
     /// resolved by the caller — either via `find_by_id` pre-flight
-    /// (`BlockTarget::Artifact`) or via `find_by_name_in_repo`
+    /// (`BlockTarget::Artifact`) or via `find_live_rows_by_repo_name_and_versions`
     /// (`BlockTarget::VersionList` stage 1). A `NotFound` from the
     /// internal `find_by_id` re-load is therefore a *race condition*
     /// (resolution → append window) and lands in `outcome.failed` per
@@ -3043,9 +3018,7 @@ enum EntryResolution {
     },
     /// No live row in this repository.
     None,
-    /// Several live rows carry these bytes. Produced by the digest
-    /// resolver only — see [`CurationUseCase::resolve_versions`] for why
-    /// the version resolver cannot answer it.
+    /// Several live rows carry this address, so the caller must select an artifact id.
     Many(Vec<Uuid>),
 }
 
@@ -3060,35 +3033,45 @@ enum EntryResolution {
 /// behalf before telling them their list was unreadable.
 ///
 /// Ambiguity is a refusal on the block side too, not a pick and not a
-/// `not_found_digests` entry. The bytes *were* found; what cannot be
-/// established is which of the rows carrying them the curator reviewed,
-/// and `not_found` would say the opposite of what happened. The message
-/// names the offending entries by **position and resolved ids** and
+/// `not_found` entry. The address *was* found; what cannot be
+/// established is which of the rows carrying it the curator reviewed,
+/// and `not_found` would say the opposite of what happened. The refusal
+/// carries each offending entry as a position and candidate ids and
 /// never echoes the key: the key is operator-supplied and unbounded, and
 /// the ids are what the curator re-addresses the decision with.
 fn reduce_block_entries(
     resolved: Vec<(String, EntryResolution)>,
 ) -> AppResult<Vec<(String, Option<Uuid>)>> {
-    let mut ambiguous: Vec<String> = Vec::new();
+    let mut ambiguous: Vec<AmbiguousCurationEntry> = Vec::new();
     let mut reduced: Vec<(String, Option<Uuid>)> = Vec::with_capacity(resolved.len());
     for (index, (key, resolution)) in resolved.into_iter().enumerate() {
         match resolution {
             EntryResolution::One { artifact_id, .. } => reduced.push((key, Some(artifact_id))),
             EntryResolution::None => reduced.push((key, None)),
-            EntryResolution::Many(ids) => ambiguous.push(describe_ambiguous_entry(index, &ids)),
+            EntryResolution::Many(ids) => ambiguous.push(AmbiguousCurationEntry {
+                position: index,
+                candidate_artifact_ids: ids,
+            }),
         }
     }
     if ambiguous.is_empty() {
         return Ok(reduced);
     }
-    Err(AppError::Domain(DomainError::Validation(format!(
-        "{count} entr{plural} resolve to more than one live artifact, so the row the \
-         decision was reviewed against cannot be established — re-address the decision \
-         at the artifact id: {detail}",
-        count = ambiguous.len(),
-        plural = if ambiguous.len() == 1 { "y" } else { "ies" },
-        detail = ambiguous.join("; "),
-    ))))
+    let detail = ambiguous
+        .iter()
+        .map(|entry| describe_ambiguous_entry(entry.position, &entry.candidate_artifact_ids))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(AppError::CurationAmbiguous {
+        message: format!(
+            "{count} entr{plural} resolve to more than one live artifact, so the row the \
+             decision was reviewed against cannot be established — re-address the decision \
+             at the artifact id: {detail}",
+            count = ambiguous.len(),
+            plural = if ambiguous.len() == 1 { "y" } else { "ies" },
+        ),
+        entries: ambiguous,
+    })
 }
 
 /// One ambiguous entry, by position and resolved ids.
@@ -3154,6 +3137,7 @@ fn classify_append_error(e: &AppError) -> CurationDecisionResult {
         AppError::Domain(DomainError::InvalidState(_)) => CurationDecisionResult::Conflict,
         AppError::Domain(DomainError::Invariant(_)) => CurationDecisionResult::Conflict,
         AppError::Domain(DomainError::Validation(_)) => CurationDecisionResult::Invalid,
+        AppError::CurationAmbiguous { .. } => CurationDecisionResult::Invalid,
         AppError::Domain(DomainError::Forbidden(_)) => CurationDecisionResult::Denied,
         _ => CurationDecisionResult::Error,
     }
@@ -4463,10 +4447,8 @@ mod tests {
     /// Setup: 5 quarantined artifacts in the same repo+package. The
     /// lifecycle mock's `fail_next_commit` arms ONE failure; in this
     /// mock the failure fires on the NEXT call, then clears. We
-    /// arrange that pattern by ordering the versions deterministically
-    /// (page returns artifacts sorted by version per
-    /// `MockArtifactRepository::find_by_name_in_repo`) and arming the
-    /// failure before the 3rd call.
+    /// arrange that pattern by ordering the input versions deterministically
+    /// and arming the failure before the 3rd call.
     ///
     /// Implementation detail: `MockArtifactLifecycle::fail_next_commit`
     /// fires on the very next `commit_transition_with_score`. To pin
@@ -7065,7 +7047,7 @@ mod tests {
                     ],
                 )
                 .await
-                .expect("resolution reads one bounded page");
+                .expect("exact version resolution");
 
             assert_eq!(resolved.len(), 3, "one answer per input entry, in order");
             assert_eq!(resolved[0].0, DIGEST_A, "the key is echoed verbatim");
@@ -7152,8 +7134,7 @@ mod tests {
 
         // -- the shared version resolver ------------------------------
 
-        /// The version resolver answers one row or none, and mirrors the
-        /// block path's first-row-wins match.
+        /// The version resolver answers one row or none for unique addresses.
         #[tokio::test]
         async fn the_version_resolver_answers_one_or_none() {
             let (uc, artifacts, events, _lifecycle) = make_use_case();
@@ -7173,7 +7154,7 @@ mod tests {
                     &["1.3.0".to_string(), "9.9.9".to_string()],
                 )
                 .await
-                .expect("resolution reads one bounded page");
+                .expect("exact version resolution");
             assert_eq!(
                 resolved[0].1,
                 EntryResolution::One {
@@ -7182,6 +7163,29 @@ mod tests {
                 }
             );
             assert_eq!(resolved[1].1, EntryResolution::None);
+        }
+
+        /// A curator can address the final version even when the package has
+        /// more rows than a listing page can hold.
+        #[tokio::test]
+        async fn the_version_resolver_reaches_past_the_first_page() {
+            let (uc, artifacts, events, _lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            for i in 0..258 {
+                seed_artifact_named(
+                    &artifacts,
+                    &events,
+                    repo_id,
+                    "many",
+                    &format!("{i:08}"),
+                    QuarantineStatus::Quarantined,
+                );
+            }
+            let resolved = uc
+                .resolve_versions(repo_id, "many", &["00000257".into()])
+                .await
+                .expect("the last version resolves");
+            assert!(matches!(resolved[0].1, EntryResolution::One { .. }));
         }
 
         /// Both verbs reach the resolver through one dispatch point, so
@@ -7467,7 +7471,7 @@ mod tests {
                 .await
                 .expect_err("an unreadable request is refused, not partially applied");
             let message = err.to_string();
-            assert!(matches!(err, AppError::Domain(DomainError::Validation(_))));
+            assert!(matches!(err, AppError::CurationAmbiguous { .. }));
             assert!(message.contains(&twin_one.to_string()));
             assert!(message.contains(&twin_two.to_string()));
             assert!(
@@ -7527,7 +7531,9 @@ mod tests {
         #[tokio::test]
         async fn block_bulk_propagates_a_resolution_failure() {
             let (uc, artifacts, _events, lifecycle) = make_use_case();
-            artifacts.fail_next_find_by_name_in_repo(DomainError::Invariant("db down".into()));
+            artifacts.fail_next_find_live_rows_by_repo_name_and_versions(DomainError::Invariant(
+                "db down".into(),
+            ));
             let err = uc
                 .block(
                     BlockTarget::VersionList {
@@ -8052,7 +8058,9 @@ mod tests {
         #[tokio::test]
         async fn waive_bulk_propagates_a_resolution_failure() {
             let (uc, artifacts, _events, lifecycle) = make_use_case();
-            artifacts.fail_next_find_by_name_in_repo(DomainError::Invariant("db down".into()));
+            artifacts.fail_next_find_live_rows_by_repo_name_and_versions(DomainError::Invariant(
+                "db down".into(),
+            ));
             let err = uc
                 .waive_bulk(
                     WaiveTarget::VersionList {

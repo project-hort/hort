@@ -9,7 +9,7 @@ use hort_domain::entities::artifact::{Artifact, QuarantineStatus};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::{Actor, DomainEvent, StreamId};
 use hort_domain::ports::artifact_repository::{
-    ArtifactRepository, ChecksumMatchRow, PackageFileDigestRow,
+    ArtifactRepository, ChecksumMatchRow, PackageFileDigestRow, VersionMatchRow,
 };
 use hort_domain::ports::event_store::{AppendEvents, EventToAppend, ExpectedVersion};
 use hort_domain::types::{ContentHash, LimitedList, Page, PageRequest, LIMIT_LIST_MAX_ITEMS};
@@ -264,6 +264,57 @@ impl ArtifactRepository for PgArtifactRepository {
                 out.push((hash, id, status));
             }
             Ok(out)
+        })
+    }
+
+    fn find_live_rows_by_repo_name_and_versions(
+        &self,
+        repository_id: Uuid,
+        normalized_name: &str,
+        versions: &[String],
+    ) -> BoxFuture<'_, DomainResult<Vec<VersionMatchRow>>> {
+        let name = normalized_name.to_owned();
+        let wanted = versions.to_vec();
+        Box::pin(async move {
+            if wanted.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Return all matches: a version can name multiple files, and
+            // truncating this read would turn ambiguity into a false pick.
+            let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
+                // No element-type spelling here, unlike
+                // `find_live_rows_by_repo_and_checksums`. That query casts to
+                // `character(64)[]` because `bpchar` has its own operator
+                // class, so a `text[]` bound array makes the comparison
+                // `(checksum_sha256)::text` and no index on the column
+                // applies. `name` and `version` are `character varying`,
+                // which shares `text`'s operators: spelling the parameters
+                // `character varying` produced a byte-identical plan
+                // (measured), so the simpler binding stands.
+                //
+                // The read is covered by `idx_artifacts_repo_name_status_covering`
+                // — `(repository_id, name) INCLUDE (version, quarantine_status)
+                // WHERE deleted_at IS NULL` — whose key, INCLUDE columns and
+                // partial predicate match this statement's filter and its whole
+                // projection.
+                "SELECT version, id, quarantine_status FROM artifacts \
+                 WHERE repository_id = $1 AND name = $2 \
+                   AND version = ANY($3::text[]) AND deleted_at IS NULL",
+            )
+            .bind(repository_id)
+            .bind(&name)
+            .bind(&wanted)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(&e, "Artifact", "version_set"))?;
+            rows.into_iter()
+                .map(|(version, id, status)| {
+                    quarantine_status_from_sql(status.as_deref(), || {
+                        format!("find_live_rows_by_repo_name_and_versions({repository_id}, {id})")
+                    })
+                    .map(|decoded| (version, id, decoded))
+                })
+                .collect()
         })
     }
 
@@ -1641,6 +1692,94 @@ mod tests {
         assert_eq!(page.items.len(), 20, "page size matches default limit");
         assert_eq!(page.total, 50, "total reflects the full row set");
 
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// The exact version read reaches a row past the first listing page.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn version_matches_reach_the_last_row_beyond_256() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        seed_artifacts_with_name(&pool, repo_id, "many-versions", 258).await;
+        let repo = repo_under_test(&pool).await;
+        let empty = repo
+            .find_live_rows_by_repo_name_and_versions(repo_id, "many-versions", &[])
+            .await
+            .expect("empty input has no matches");
+        assert!(empty.is_empty());
+        let rows = repo
+            .find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()],
+            )
+            .await
+            .expect("exact version query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "00000257");
+
+        // No plan assertion here, deliberately. A 258-row table makes every
+        // index path cost about the same, so the planner's choice is noise:
+        // forced with `enable_seqscan = off` it picked
+        // `idx_artifacts_name_as_published` and filtered both `name` and
+        // `version`, which says nothing about the plan at a real corpus. An
+        // assertion over that is one that cannot fail for the reason it was
+        // written — the earlier form here checked `"Index Cond"` and
+        // `"version"` as independent substrings and so was satisfied by
+        // `Index Cond: (repository_id = ...)` plus
+        // `Filter: (version = ANY (...))`, the exact miss it meant to exclude.
+        //
+        // What this test establishes is the correctness property the exact
+        // read exists for: a row past the old 256-row page is found. Whether
+        // the covering index is chosen is a cost question, and this project
+        // answers those on a production-shaped corpus, not a seeded handful.
+
+        sqlx::query("ALTER TABLE artifacts DROP CONSTRAINT artifacts_quarantine_status_check")
+            .execute(&pool)
+            .await
+            .expect("allow malformed stored status in isolated test database");
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'bogus' WHERE id = $1")
+            .bind(rows[0].1)
+            .execute(&pool)
+            .await
+            .expect("corrupt status");
+        assert!(
+            repo.find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()]
+            )
+            .await
+            .is_err(),
+            "an unreadable status cannot become a curation answer"
+        );
+        sqlx::query("UPDATE artifacts SET quarantine_status = NULL WHERE id = $1")
+            .bind(rows[0].1)
+            .execute(&pool)
+            .await
+            .expect("restore status");
+
+        sqlx::query("ALTER TABLE artifacts RENAME TO artifacts_hidden")
+            .execute(&pool)
+            .await
+            .expect("hide table to exercise query failure");
+        assert!(
+            repo.find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()]
+            )
+            .await
+            .is_err(),
+            "a query error cannot become absence"
+        );
+        sqlx::query("ALTER TABLE artifacts_hidden RENAME TO artifacts")
+            .execute(&pool)
+            .await
+            .expect("restore table");
         cleanup_repo(&pool, repo_id).await;
     }
 

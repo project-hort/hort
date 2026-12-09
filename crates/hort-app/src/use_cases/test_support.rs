@@ -208,10 +208,9 @@ pub struct MockArtifactRepository {
     /// FIFO of injected errors for
     /// [`find_by_name_in_repo`](ArtifactRepository::find_by_name_in_repo).
     /// Each call pops the front and returns it verbatim. Lets a test
-    /// drive a bulk-decision resolver's failure arm: a failed version
-    /// resolution must fail the call, never read as "nothing matched"
-    /// and act on an empty candidate set.
+    /// drive listing failures without substituting an empty page.
     find_by_name_in_repo_errors: Mutex<std::collections::VecDeque<DomainError>>,
+    find_live_rows_by_repo_name_and_versions_errors: Mutex<std::collections::VecDeque<DomainError>>,
     /// Per-artifact one-shot row replacement applied **after** the next
     /// [`find_by_id`](ArtifactRepository::find_by_id) of that artifact
     /// has served the current row — the artifact-row mirror of
@@ -297,6 +296,9 @@ impl MockArtifactRepository {
             find_by_path_errors: Mutex::new(std::collections::VecDeque::new()),
             find_by_path_error_at: Mutex::new(None),
             find_by_name_in_repo_errors: Mutex::new(std::collections::VecDeque::new()),
+            find_live_rows_by_repo_name_and_versions_errors: Mutex::new(
+                std::collections::VecDeque::new(),
+            ),
             row_after_next_find_by_id: Mutex::new(HashMap::new()),
             status_after_next_find_by_path: Mutex::new(HashMap::new()),
             status_after_next_checksum_read: Mutex::new(HashMap::new()),
@@ -310,6 +312,14 @@ impl MockArtifactRepository {
     /// consecutive failures.
     pub fn fail_next_find_by_name_in_repo(&self, err: DomainError) {
         self.find_by_name_in_repo_errors
+            .lock()
+            .unwrap()
+            .push_back(err);
+    }
+
+    /// Arm the next exact version-set lookup to fail.
+    pub fn fail_next_find_live_rows_by_repo_name_and_versions(&self, err: DomainError) {
+        self.find_live_rows_by_repo_name_and_versions_errors
             .lock()
             .unwrap()
             .push_back(err);
@@ -832,6 +842,37 @@ impl ArtifactRepository for MockArtifactRepository {
         }
         drop(armed);
         drop(artifacts);
+        Box::pin(async move { Ok(rows) })
+    }
+
+    fn find_live_rows_by_repo_name_and_versions(
+        &self,
+        repository_id: Uuid,
+        normalized_name: &str,
+        versions: &[String],
+    ) -> BoxFut<'_, DomainResult<Vec<hort_domain::ports::artifact_repository::VersionMatchRow>>>
+    {
+        if let Some(err) = self
+            .find_live_rows_by_repo_name_and_versions_errors
+            .lock()
+            .unwrap()
+            .pop_front()
+        {
+            return Box::pin(async move { Err(err) });
+        }
+        let rows = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| {
+                a.repository_id == repository_id
+                    && a.name == normalized_name
+                    && a.deleted_at.is_none()
+                    && a.version.as_ref().is_some_and(|v| versions.contains(v))
+            })
+            .map(|a| (a.version.clone().unwrap(), a.id, a.quarantine_status))
+            .collect();
         Box::pin(async move { Ok(rows) })
     }
 
