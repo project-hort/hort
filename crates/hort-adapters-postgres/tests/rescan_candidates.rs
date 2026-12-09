@@ -1400,14 +1400,16 @@ async fn select_stranded_returns_a_scan_indeterminate_artifact_whose_no_verdict_
 /// An archived repository policy leaves the active Global waiver to resolve,
 /// and the waiver's empty `scan_backends` then excludes the held artifact.
 ///
-/// **This test pins observed behaviour; it does not endorse it.** The
-/// repository-scoped row's `archived = true` makes the Global arm's
-/// `NOT EXISTS (… archived = false …)` guard true, so a global waiver governs
-/// an artifact held with no verdict — and `select_stranded` is that artifact's
-/// only automatic re-ask (ADR 0007). Whether archiving a repository's own
-/// policy may close that exit is an open design question; if it is answered
-/// "no", this assertion inverts and the change is deliberate rather than a
-/// regression.
+/// **This is the decided behaviour.** The repository-scoped row's
+/// `archived = true` makes the Global arm's `NOT EXISTS (… archived = false …)`
+/// guard true, so the Global waiver governs the artifact. A waiver means "this
+/// scope is not scanned", so re-asking a scanner about the artifact would
+/// contradict it, and excluding it here is correct. The artifact's exit is the
+/// release sweep instead: its candidate query admits a `scan_indeterminate`
+/// artifact in a waived scope, and the release gate releases it on
+/// `ScanWaived` (ADR 0007). The release-side twin of this test is
+/// `select_expired_archived_repo_policy_leaves_the_global_waiver_to_govern` in
+/// `src/quarantine_release_candidates.rs`.
 #[tokio::test]
 #[serial(hort_pg_db)]
 async fn select_stranded_resolves_global_waiver_after_repo_policy_archived() {
@@ -1435,8 +1437,8 @@ async fn select_stranded_resolves_global_waiver_after_repo_policy_archived() {
         .expect("select_stranded Ok");
     assert!(
         filter_to(&rows, &[artifact]).is_empty(),
-        "pinned: the resolved Global waiver's empty scan_backends excludes the held \
-         artifact, because the archived repository row does not block the Global arm"
+        "the resolved Global waiver's empty scan_backends excludes the held artifact, \
+         because the archived repository row does not block the Global arm"
     );
 }
 

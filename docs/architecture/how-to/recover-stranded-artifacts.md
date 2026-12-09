@@ -360,6 +360,19 @@ a last resort if the HTTP surface itself is unreachable.
   works too. Post-exclusion policy re-evaluation is another. See
   [the curator workflow guide](curator-workflow.md).
 
+  **Where scanning is waived, the release sweep is the automatic exit.**
+  If the artifact's resolved `ScanPolicy` — its repository's own, else the
+  Global one — declares `scanBackends: []`, no verdict will ever arrive, and
+  the release sweep releases a `scan_indeterminate` artifact once its
+  `quarantineDuration` has elapsed, measured from its window anchor or, where
+  none was stored, from when the artifact was created. It decides on what the
+  artifact's history already holds: one never scanned to a verdict releases on
+  the waiver, and one with an earlier verdict releases only if that verdict
+  would release a `quarantined` artifact. `provenanceMode: required` still
+  holds it until its signature verifies. A repository with no resolvable
+  policy is not waived — the default scans — so there, and in any scope that
+  names a backend, the exits above are the only ones.
+
   **`compositeVerdictMode: promoted` is not a lever here, and reaching for
   it costs an outage rather than a no-op.** A composed image's verdict
   decides its manifest's release unconditionally
@@ -372,7 +385,11 @@ a last resort if the HTTP surface itself is unreachable.
   Remove the line from every policy document.
 - **Waiting past `quarantine_until` does nothing on its own.** The
   release predicate has no timer-only authority (ADR 0007); a stranded
-  artifact only releases once a scan actually succeeds.
+  artifact only releases once a scan actually succeeds — *except* where the
+  resolved `ScanPolicy` declares `scanBackends: []`, which is the operator
+  saying this scope is not scanned. There the elapsed window is paired with
+  the waiver authority and the sweep releases the artifact without a scan.
+  See the paragraph above on the automatic exit.
 
 ---
 

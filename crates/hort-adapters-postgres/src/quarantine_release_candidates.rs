@@ -1,32 +1,42 @@
 //! PostgreSQL implementation of [`QuarantineReleaseCandidatesRepository`].
 //!
-//! Returns up to `batch_size` quarantined artifacts whose computed
-//! deadline (`quarantine_window_start + effective_duration`) has
-//! elapsed. The effective duration is `ScanPolicy.quarantineDuration`
-//! resolved with the same precedence
+//! Returns up to `batch_size` held artifacts whose computed deadline has
+//! elapsed: every `quarantined` artifact past
+//! `quarantine_window_start + effective_duration`, and every
+//! `scan_indeterminate` artifact in a **scan-waived scope** (resolved
+//! `scan_backends` empty) past
+//! `COALESCE(quarantine_window_start, created_at) + effective_duration`.
+//! The effective duration is `ScanPolicy.quarantineDuration`, and the
+//! waiver `ScanPolicy.scan_backends`, resolved with the same precedence
 //! `QuarantineUseCase::record_scan_result` uses:
 //!
 //! 1. **Repo-scoped non-archived policy** for `artifacts.repository_id`
-//!    → that policy's `quarantine_duration_secs`.
+//!    → that policy's `quarantine_duration_secs` and waiver.
 //! 2. **Global non-archived policy** when no repo-scoped match exists
-//!    → that policy's `quarantine_duration_secs`.
-//! 3. **`DefaultPolicy::quarantine_duration_secs()`** (86 400 s)
-//!    otherwise — the same tier every other quarantine-window
+//!    → that policy's `quarantine_duration_secs` and waiver.
+//! 3. **`DefaultPolicy::quarantine_duration_secs()`** (86 400 s), not
+//!    waived, otherwise — the same tier every other quarantine-window
 //!    consumer falls back to (ingest, the scan fast path,
 //!    `is_window_elapsed`, the read-path deadline). A repo with no
 //!    resolvable policy row still quarantines everything for 24 h at
 //!    ingest, so it must still surface release candidates once that
-//!    window elapses.
+//!    window elapses; and the default scans, so an absent policy is
+//!    never a waiver.
 //!
 //! Cost is bounded by **number of policies**, not number of artifacts:
 //! there are typically a handful of distinct durations, and the adapter
-//! resolves each quarantined repo's effective duration into a cutoff
-//! instant, then carries the resulting `(repo, cutoff)` pairs into **one**
-//! ordered scan:
+//! resolves each held repo's effective duration into a cutoff instant
+//! beside its waiver, then carries the resulting `(repo, cutoff, waived)`
+//! triples into **one** ordered scan:
 //!
 //! ```text
-//! WHERE quarantine_status = 'quarantined'
-//!   AND quarantine_window_start <= cutoff_for(repository_id)
+//! WHERE (   (quarantine_status = 'quarantined'
+//!            AND quarantine_window_start <= cutoff_for(repository_id))
+//!        OR (quarantine_status = 'scan_indeterminate'
+//!            AND waived_for(repository_id)
+//!            AND COALESCE(quarantine_window_start, created_at)
+//!                <= cutoff_for(repository_id)))
+//!   AND deleted_at IS NULL
 //! ORDER BY release_attempt_at ASC NULLS FIRST, quarantine_window_start ASC
 //! LIMIT $batch_size
 //! ```
@@ -40,10 +50,13 @@
 //!
 //! The partial index `idx_artifacts_quarantine_release_cursor ON
 //! (release_attempt_at NULLS FIRST, quarantine_window_start) WHERE
-//! quarantine_status = 'quarantined'` satisfies the ordering without a
-//! sort; the exact per-repo deadline test is a join predicate, and the
-//! broadest of the cutoffs rides along as an index-condition pre-filter
-//! (Step 2).
+//! quarantine_status = 'quarantined'` covers the `quarantined` arm in
+//! ORDER BY order; the exact per-repo deadline test is a join predicate,
+//! and the broadest of the cutoffs rides along as an index-condition
+//! pre-filter for that arm (Step 2). The `scan_indeterminate` arm's rows
+//! are outside that index's predicate and are reached through
+//! `idx_artifacts_quarantine (quarantine_status)`; which plan the
+//! combined set gets is a cost question for a production-shaped corpus.
 //!
 //! **Fair candidacy — the attempt cursor.** Rows are ordered
 //! `release_attempt_at ASC NULLS FIRST, quarantine_window_start ASC`, and
@@ -68,7 +81,9 @@
 //! check in `release_expired`. The cursor reorders which candidates a
 //! bounded batch re-checks first; it can never authorize a release.
 //!
-//! **Selection is by deadline, never by current policy.** An operator
+//! **Selection of `quarantined` rows is by deadline, never by current
+//! policy.** (The `scan_indeterminate` arm is the one declared
+//! departure — see below.) An operator
 //! policy with `quarantine_duration_secs = 0` is permissive mode — the
 //! policy *exists* but its window collapses to zero. That is a window of
 //! zero length, not an absent one: its cutoff is `now`, so every artifact
@@ -85,14 +100,37 @@
 //! once it is stamped — so excluding their repo from candidacy strands
 //! them `quarantined` permanently.
 //!
+//! **The one departure: a waived scope's `scan_indeterminate` rows.**
+//! `scan_indeterminate` is a hold for want of a verdict (ADR 0007). In a
+//! scanning scope its exit is the stranded rescan, which still owes the
+//! artifact a verdict; selecting it here would let the release ladder act
+//! on a verdict *older than the abstention that caused the hold* — a
+//! `ScanCompleted(0), PolicyEvaluated(Pass), ScanIndeterminate` stream
+//! folds to `Clears` — and pre-empt the answer that is still coming. So
+//! that arm reads current policy and admits a `scan_indeterminate` row
+//! only where the resolved policy waives scanning (`scan_backends: []`):
+//! no newer verdict is obtainable there, the rescan deliberately does not
+//! re-ask (`RescanCandidatesRepository::select_stranded`'s policy guard),
+//! and the release ladder's answer from what is already known —
+//! `ScanWaived` for an unobserved stream, the standing verdict otherwise,
+//! honoured in both directions — is the only one there will be. This is
+//! the first place release selection reads policy at all, and it is the
+//! correctness argument above that licenses it, not cost.
+//!
+//! That arm's deadline falls back to `created_at` where the stored anchor
+//! is NULL, because a NULL anchor on that status is not evidence that no
+//! window is owed — see Step 2.
+//!
 //! **One uncomputable row costs one repository, not the sweep.** The
 //! cutoff is `now` offset by the resolved duration, and a stored
 //! `quarantine_duration_secs` large enough that no such instant exists
 //! used to panic — on a deployment-wide, every-tick sweep, which made
 //! one policy row stop every release in the installation in a crash
-//! loop. That repository is now skipped, named at `error!` level with
-//! the value that cannot be computed with, and every other
-//! repository's candidates come back normally. See `repo_cutoff`.
+//! loop. That repository is now skipped — both arms, so a waived
+//! repository's `scan_indeterminate` rows stay held with its
+//! `quarantined` ones — named at `error!` level with the value that
+//! cannot be computed with, and every other repository's candidates come
+//! back normally. See `repo_cutoff`.
 //!
 //! Whether a selected artifact may actually be released is decided per
 //! artifact in `release_expired`: the scan-axis authority (ADR 0007) and
@@ -139,12 +177,13 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             tracing::debug!(batch_size, %now, "select_expired");
 
             // -----------------------------------------------------------------
-            // Step 1 — resolve every quarantined repo's effective duration.
+            // Step 1 — resolve every held repo's effective duration and
+            // scan waiver.
             //
             // Read every non-archived policy projection's `scope` +
-            // `quarantine_duration_secs`, then walk the quarantined-
-            // artifact rows to build the `repo → duration` map. Cost is
-            // O(policies + quarantined_repos), bounded by the policy set
+            // `quarantine_duration_secs` + waiver, then walk the held-
+            // artifact rows to build the `repo → (duration, waived)` map.
+            // Cost is O(policies + held_repos), bounded by the policy set
             // size: "Cost is bounded by *number of policies*, never
             // number of artifacts."
             //
@@ -161,10 +200,15 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // Pull active policies grouped by scope. Tiny rowcount — at
             // most a handful per deployment — so a single fetch_all is
             // cheaper than a per-repo LATERAL.
+            //
+            // The same read carries the waiver (`scan_backends` empty), so
+            // a repository's duration and its waiver always come from one
+            // policy row — never from two reads that could disagree.
             #[derive(Debug)]
             struct PolicyRow {
                 repo_id: Option<Uuid>, // Some(_) ⇒ Repository(uuid); None ⇒ Global
                 quarantine_duration_secs: i64,
+                waived: bool,
             }
             let policy_rows: Vec<PolicyRow> = sqlx::query(
                 r#"
@@ -174,7 +218,8 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
                         THEN (pp.scope->>'Repository')::uuid
                         ELSE NULL
                     END AS repo_id,
-                    pp.quarantine_duration_secs AS quarantine_duration_secs
+                    pp.quarantine_duration_secs AS quarantine_duration_secs,
+                    cardinality(pp.scan_backends) = 0 AS waived
                 FROM policy_projections pp
                 WHERE pp.archived = false
                   AND (pp.scope ? 'Repository' OR pp.scope ? 'Global')
@@ -189,48 +234,68 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
                 let quarantine_duration_secs: i64 = row
                     .try_get("quarantine_duration_secs")
                     .map_err(|e| decode_err(&e))?;
+                let waived: bool = row.try_get("waived").map_err(|e| decode_err(&e))?;
                 Ok::<PolicyRow, DomainError>(PolicyRow {
                     repo_id,
                     quarantine_duration_secs,
+                    waived,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
             // Split into repo-scoped (overrides) and the global default.
-            let mut repo_scoped: HashMap<Uuid, i64> = HashMap::new();
-            let mut global_duration: Option<i64> = None;
+            // Each entry is `(duration_secs, waived)` from one row.
+            let mut repo_scoped: HashMap<Uuid, (i64, bool)> = HashMap::new();
+            let mut global_policy: Option<(i64, bool)> = None;
             for p in policy_rows {
+                let resolved = (p.quarantine_duration_secs, p.waived);
                 match p.repo_id {
                     Some(repo) => {
                         // Repo-scoped policy. If somehow multiple rows
                         // exist (apply pipeline should prevent this),
                         // first read wins — the apply pipeline enforces
                         // at most one non-archived policy per scope.
-                        repo_scoped
-                            .entry(repo)
-                            .or_insert(p.quarantine_duration_secs);
+                        repo_scoped.entry(repo).or_insert(resolved);
                     }
                     None => {
-                        global_duration.get_or_insert(p.quarantine_duration_secs);
+                        global_policy.get_or_insert(resolved);
                     }
                 }
             }
 
-            // Walk the quarantined repos. The set of repos that currently
-            // hold any quarantined artifact is the only set we need a
-            // duration for; resolve each via the precedence above.
+            // Walk the held repos. The set of repos that currently hold a
+            // release-sweep row of either status is the only set we need
+            // a resolution for; resolve each via the precedence above.
+            //
+            // The two statuses enter on different terms: `quarantined`
+            // keeps its anchor requirement exactly as before, while
+            // `scan_indeterminate` enters anchored or not — a stored
+            // NULL anchor on that status is not evidence that no window
+            // is owed (see the waived arm of Step 2).
+            //
+            // This statement picks the repositories to resolve, not the
+            // rows to release: the ordered scan in Step 2 re-applies its
+            // own status and `deleted_at` tests to every row it returns.
+            // A precedence slip here (`A AND deleted_at IS NULL OR B`)
+            // therefore selects no soft-deleted row. What it does admit is
+            // a repository whose only held rows are soft-deleted into the
+            // resolution loop below — one wasted resolution, and a
+            // spurious `error!` from `repo_cutoff` when that repository's
+            // duration is uncomputable. The parentheses that keep
+            // soft-deleted rows out of the batch are the ordered
+            // statement's.
             //
             // Soft-deleted artifacts are excluded here and in the
-            // per-duration scan below: deletion is the terminal event on
+            // ordered scan below: deletion is the terminal event on
             // the artifact's stream, so releasing one afterwards would
             // append a lifecycle event past the terminal and make a
             // replay reconstruct a deleted artifact as live.
-            let quarantined_repos: Vec<Uuid> = sqlx::query(
+            let held_repos: Vec<Uuid> = sqlx::query(
                 r#"
                 SELECT DISTINCT repository_id
                 FROM artifacts
-                WHERE quarantine_status = 'quarantined'
-                  AND quarantine_window_start IS NOT NULL
+                WHERE ((quarantine_status = 'quarantined' AND quarantine_window_start IS NOT NULL)
+                        OR quarantine_status = 'scan_indeterminate')
                   AND deleted_at IS NULL
                 "#,
             )
@@ -246,11 +311,11 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-            // Turn each quarantined repo's resolved effective duration into
+            // Turn each held repo's resolved effective duration into
             // the cutoff instant its artifacts' windows must have started
-            // at or before, and keep the `(repo, cutoff)` pairs for the
-            // single query below. Precedence is repo-scoped non-archived
-            // policy > global non-archived policy >
+            // at or before, and keep the `(repo, cutoff, waived)` triples
+            // for the single query below. Precedence is repo-scoped
+            // non-archived policy > global non-archived policy >
             // `DefaultPolicy::quarantine_duration_secs()` — the same
             // three-tier resolution every other consumer of the quarantine
             // window uses (`QuarantineUseCase::record_scan_result`, the
@@ -259,18 +324,28 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // is the tier chain's only copy that can read the domain's own
             // default.
             //
-            // Every resolved duration whose cutoff can be computed at all
-            // produces a pair (`repo_cutoff` carries the one exception,
-            // which is a defective stored row rather than a policy
-            // decision): this step selects by DEADLINE only. A permissive
-            // window is a zero-length window, not an absent one — its
-            // cutoff is `now`, which is the same arithmetic
-            // `effective_quarantine_deadline(anchor, 0)` gives the scan
-            // fast path — so every artifact the repo still holds is past
-            // its deadline and belongs in the candidate set. Deciding here
-            // that a repo's artifacts should not be released would be an
-            // authority decision, and those belong to `release_expired`
-            // (ADR 0007 scan authority, ADR 0027 provenance clearance).
+            // The waiver resolves through the same tier chain and from the
+            // same row as the duration. The third tier is **not** a
+            // waiver: `DefaultPolicy` governs an unconfigured repository
+            // and it scans, so a repository with no resolvable policy row
+            // resolves to `(default, false)` — the same reading
+            // `scan_axis_release_authority` gives an absent policy.
+            //
+            // For the `quarantined` arm every resolved duration whose
+            // cutoff can be computed at all produces a pair (`repo_cutoff`
+            // carries the one exception, which is a defective stored row
+            // rather than a policy decision): that arm selects by
+            // DEADLINE only. A permissive window is a zero-length window,
+            // not an absent one — its cutoff is `now`, which is the same
+            // arithmetic `effective_quarantine_deadline(anchor, 0)` gives
+            // the scan fast path — so every artifact the repo still holds
+            // is past its deadline and belongs in the candidate set.
+            // Deciding here that a repo's `quarantined` artifacts should
+            // not be released would be an authority decision, and those
+            // belong to `release_expired` (ADR 0007 scan authority, ADR
+            // 0027 provenance clearance). The `waived` flag is read only
+            // by the `scan_indeterminate` arm; see Step 2 for why that
+            // arm, and only that arm, reads current policy.
             //
             // The `.max(0)` clamp makes zero and negative resolve the same
             // way — both say the window is behind us — and keeps the
@@ -278,37 +353,38 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // duration would otherwise select rows whose window has NOT
             // elapsed.
             //
-            // The two arrays are filled in this one loop, so they stay the
-            // same length and every repo keeps its own cutoff. The repo
-            // list arrived `DISTINCT`, which the join below relies on: a
-            // repeated repo would match its artifacts once per copy and
-            // return the same id several times inside one batch, spending
-            // the budget on duplicates.
-            let mut cutoff_repos: Vec<Uuid> = Vec::with_capacity(quarantined_repos.len());
-            let mut cutoffs: Vec<DateTime<Utc>> = Vec::with_capacity(quarantined_repos.len());
+            // The three arrays are filled in this one loop, so they stay
+            // the same length and every repo keeps its own cutoff and
+            // waiver. The repo list arrived `DISTINCT`, which the join
+            // below relies on: a repeated repo would match its artifacts
+            // once per copy and return the same id several times inside
+            // one batch, spending the budget on duplicates.
+            let mut cutoff_repos: Vec<Uuid> = Vec::with_capacity(held_repos.len());
+            let mut cutoffs: Vec<DateTime<Utc>> = Vec::with_capacity(held_repos.len());
+            let mut waivers: Vec<bool> = Vec::with_capacity(held_repos.len());
             // The latest of all the cutoffs, tracked here because this loop
             // already visits every one of them. Step 2 explains what it is
             // for.
             let mut broadest_cutoff: Option<DateTime<Utc>> = None;
-            for repo in quarantined_repos {
-                let secs = repo_scoped
+            for repo in held_repos {
+                let (secs, waived) = repo_scoped
                     .get(&repo)
                     .copied()
-                    .or(global_duration)
-                    .unwrap_or_else(DefaultPolicy::quarantine_duration_secs)
-                    .max(0);
-                let Some(cutoff) = repo_cutoff(repo, secs, now) else {
+                    .or(global_policy)
+                    .unwrap_or((DefaultPolicy::quarantine_duration_secs(), false));
+                let Some(cutoff) = repo_cutoff(repo, secs.max(0), now) else {
                     continue;
                 };
                 broadest_cutoff = Some(broadest_cutoff.map_or(cutoff, |widest| widest.max(cutoff)));
                 cutoff_repos.push(repo);
                 cutoffs.push(cutoff);
+                waivers.push(waived);
             }
 
             // No pair survived the loop. Either no repository holds a
-            // quarantined artifact at all — the honest meaning of "no
-            // candidates" — or every quarantined repository's duration
-            // was uncomputable, in which case `repo_cutoff` has already
+            // release-sweep row at all — the honest meaning of "no
+            // candidates" — or every such repository's duration was
+            // uncomputable, in which case `repo_cutoff` has already
             // named each one at `error!` level. There is nothing to
             // query either way.
             let Some(broadest_cutoff) = broadest_cutoff else {
@@ -319,10 +395,10 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // Step 2 — one ordered scan over every expired candidate.
             //
             // **The budget must not be consumable by one duration group.**
-            // The per-repo cutoffs ride in as a `(repo, cutoff)` relation
-            // and the `LIMIT` is applied once, over the whole candidate set
-            // in cursor order, so `release_attempt_at` is a single global
-            // rotation.
+            // The per-repo cutoffs ride in as a `(repo, cutoff, waived)`
+            // relation and the `LIMIT` is applied once, over the whole
+            // candidate set of both arms in cursor order, so
+            // `release_attempt_at` is a single global rotation.
             //
             // The shape this replaced issued one query per distinct
             // duration and spent a shared budget across them, breaking out
@@ -338,44 +414,93 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // but that is a different question from which rows reach the
             // batch, and only the first one is the handler's.
             //
-            // The partial index
+            // **The `quarantined` arm** is the deadline test it has always
+            // been. The partial index
             // `idx_artifacts_quarantine_release_cursor ON
             // (release_attempt_at NULLS FIRST, quarantine_window_start)
-            // WHERE quarantine_status = 'quarantined'` serves the ORDER BY
-            // directly (same column order, same NULLS FIRST). The exact
-            // deadline test is per row, against that row's own repo cutoff,
-            // so it cannot be an index condition — `$3`, the latest of all
-            // the cutoffs, restores one that can be. It is a widening of
-            // the exact test and never narrower: a row that qualifies under
-            // its own `now - D_repo` necessarily satisfies
-            // `now - min(D)`, so the pre-filter rejects only rows the join
-            // predicate would reject anyway, inside the index and without a
-            // heap fetch.
+            // WHERE quarantine_status = 'quarantined'` covers that arm's
+            // rows in ORDER BY order. Its exact deadline test is per row,
+            // against that row's own repo cutoff, so it cannot be an index
+            // condition — `$4`, the latest of all the cutoffs, restores one
+            // that can be. It is a widening of the exact test and never
+            // narrower: a row that qualifies under its own `now - D_repo`
+            // necessarily satisfies `now - min(D)`, so the pre-filter
+            // rejects only rows the join predicate would reject anyway.
+            //
+            // **The `scan_indeterminate` arm** admits a held-for-want-of-a-
+            // verdict row only where its resolved policy waives scanning,
+            // and it is the one place this module reads current policy to
+            // decide candidacy rather than deadline alone. That is
+            // deliberate. A waived scope is not scanned, so no newer
+            // verdict is obtainable for the row and the release ladder's
+            // answer from what is already known — `ScanWaived` for an
+            // unobserved stream, the earlier verdict otherwise — is the
+            // only answer there will ever be. A *scanning* scope still
+            // owes the artifact a verdict, and the ladder there would act
+            // on a verdict older than the abstention that caused the hold:
+            // a `ScanCompleted(0), PolicyEvaluated(Pass), ScanIndeterminate`
+            // stream folds to `Clears`, so selecting it would pre-empt the
+            // answer the rescan is still coming to give. Excluding it is
+            // what keeps that release from happening.
+            //
+            // Its deadline is `COALESCE(quarantine_window_start,
+            // created_at)`. A stored NULL anchor on this status is not
+            // evidence that no window is owed: `fail_scan_indeterminate`
+            // is valid from `None` and writes no anchor, and the later
+            // `supersede_absent_verdict` derives one onto the entity and
+            // its `ArtifactQuarantined` event through a write that does
+            // not persist that column — so the row can stay NULL while its
+            // own stream records a window. `created_at` is what the domain
+            // seeds that derivation from (`derive_for_re_entry` takes the
+            // artifact's `minted_at`), and every further input to it only
+            // moves the anchor earlier, so the fallback never releases
+            // sooner than the derived anchor would; under a zero window it
+            // is no wait at all. `$4` is not applied here: it exists to
+            // give the `quarantined` arm an index condition.
+            //
+            // **The outer parentheses around the two arms are
+            // load-bearing.** `AND a.deleted_at IS NULL` must bind to the
+            // whole disjunction; a slip that binds it to one arm alone
+            // returns the other arm's soft-deleted rows in the batch, and
+            // the sweep would then append a release past the artifact's
+            // terminal event. The structural guard over this module's SQL
+            // matches on statement text, which such a slip still
+            // satisfies. The behavioural check is
+            // `select_expired_does_not_select_a_soft_deleted_waived_scan_indeterminate`,
+            // whose fixture carries a soft-deleted row of **each** status
+            // for that reason: a fixture holding one status cannot see a
+            // slip that frees the other arm.
             //
             // The ORDER BY is the anti-starvation contract, not a
-            // cosmetic: never-attempted rows (NULL cursor) lead, so a
-            // freshly-expired artifact is served on the next tick no
-            // matter how large the unreleasable backlog ahead of it is;
-            // stamped rows rotate behind them in stamp order.
+            // cosmetic: never-attempted rows (NULL cursor) of either
+            // status lead, so a freshly-expired artifact is served on the
+            // next tick no matter how large the unreleasable backlog ahead
+            // of it is; stamped rows rotate behind them in stamp order.
+            // Anchor-less never-attempted rows tie on both keys, and
+            // nothing orders them among themselves.
             // -----------------------------------------------------------------
             let rows = sqlx::query(
                 r#"
-                WITH deadline(repository_id, cutoff) AS (
-                    SELECT * FROM unnest($1::uuid[], $2::timestamptz[])
+                WITH deadline(repository_id, cutoff, waived) AS (
+                    SELECT * FROM unnest($1::uuid[], $2::timestamptz[], $3::bool[])
                 )
                 SELECT a.id AS artifact_id
                 FROM artifacts a
                 JOIN deadline d ON d.repository_id = a.repository_id
-                WHERE a.quarantine_status = 'quarantined'
-                  AND a.quarantine_window_start <= $3
-                  AND a.quarantine_window_start <= d.cutoff
+                WHERE ((a.quarantine_status = 'quarantined'
+                        AND a.quarantine_window_start <= $4
+                        AND a.quarantine_window_start <= d.cutoff)
+                    OR (a.quarantine_status = 'scan_indeterminate'
+                        AND d.waived
+                        AND COALESCE(a.quarantine_window_start, a.created_at) <= d.cutoff))
                   AND a.deleted_at IS NULL
                 ORDER BY a.release_attempt_at ASC NULLS FIRST, a.quarantine_window_start ASC
-                LIMIT $4
+                LIMIT $5
                 "#,
             )
             .bind(&cutoff_repos)
             .bind(&cutoffs)
+            .bind(&waivers)
             .bind(broadest_cutoff)
             .bind(i64::from(batch_size))
             .fetch_all(&self.pool)
@@ -454,8 +579,9 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
 /// inventing one here would release artifacts under a duration no
 /// operator set.
 ///
-/// Fail-closed, and **loud**: the artifacts stay quarantined, which is
-/// the safe direction, but "this repository had nothing to release" and
+/// Fail-closed, and **loud**: the artifacts stay held — `quarantined`
+/// ones, and the `scan_indeterminate` ones a waiver would otherwise
+/// have admitted — which is the safe direction, but "this repository had nothing to release" and
 /// "this repository cannot be computed" are the same observation from
 /// outside — so the `error!` carries the repository id and the value
 /// that cannot be computed with.
@@ -478,9 +604,10 @@ fn repo_cutoff(repo: Uuid, secs: i64, now: DateTime<Utc>) -> Option<DateTime<Utc
             quarantine_duration_secs = secs,
             "quarantine release sweep: this repository's effective quarantine duration has no \
              representable deadline, so its release candidates cannot be selected — skipping \
-             it and sweeping the remaining repositories. Its quarantined artifacts stay held \
-             until the duration is corrected; correct the ScanPolicy quarantineDuration for \
-             this repository (or the global policy it inherits from) and re-apply."
+             it and sweeping the remaining repositories. Its quarantined artifacts, and its \
+             scan_indeterminate artifacts under a scan waiver, stay held until the duration is \
+             corrected; correct the ScanPolicy quarantineDuration for this repository (or the \
+             global policy it inherits from) and re-apply."
         );
     }
     cutoff
@@ -550,6 +677,19 @@ mod tests {
     /// Seed a quarantined artifact whose window started `started` and
     /// return its id.
     async fn seed_quarantined_artifact(pool: &PgPool, repo: Uuid, started: DateTime<Utc>) -> Uuid {
+        seed_held_artifact(pool, repo, "quarantined", Some(started), Utc::now()).await
+    }
+
+    /// Seed an artifact row at `status` with the given stored window
+    /// anchor (`None` writes a NULL anchor) and `created_at`, and return
+    /// its id.
+    async fn seed_held_artifact(
+        pool: &PgPool,
+        repo: Uuid,
+        status: &str,
+        anchor: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let key = id.simple().to_string();
         let sha256 = format!("{key}{key}");
@@ -557,22 +697,35 @@ mod tests {
             r#"INSERT INTO public.artifacts (
                    id, repository_id, name, name_as_published, version, path,
                    size_bytes, checksum_sha256, content_type, storage_key,
-                   quarantine_status, quarantine_window_start
+                   quarantine_status, quarantine_window_start, created_at
                ) VALUES (
                    $1, $2, 'qrc-it', 'qrc-it', '0.0.0', $3,
                    0, $4, 'application/octet-stream', $4,
-                   'quarantined', $5
+                   $5, $6, $7
                )"#,
         )
         .bind(id)
         .bind(repo)
         .bind(format!("simple/qrc-it/{key}.tar.gz"))
         .bind(&sha256)
-        .bind(started)
+        .bind(status)
+        .bind(anchor)
+        .bind(created_at)
         .execute(pool)
         .await
-        .expect("seed quarantined artifact row");
+        .expect("seed held artifact row");
         id
+    }
+
+    /// Seed a `scan_indeterminate` artifact. `anchor: None` is the
+    /// NULL-anchor row a `None`-origin `fail_scan_indeterminate` leaves.
+    async fn seed_indeterminate_artifact(
+        pool: &PgPool,
+        repo: Uuid,
+        anchor: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+    ) -> Uuid {
+        seed_held_artifact(pool, repo, "scan_indeterminate", anchor, created_at).await
     }
 
     /// Read an artifact's fairness cursor straight from the row.
@@ -608,30 +761,102 @@ mod tests {
         quarantine_duration_secs: i64,
         provenance_mode: &str,
     ) {
+        seed_policy(
+            pool,
+            PolicyFixture {
+                scope: json!({ "Repository": repo_id }),
+                quarantine_duration_secs,
+                provenance_mode,
+                scan_backends: &["trivy"],
+                archived: false,
+            },
+        )
+        .await;
+    }
+
+    /// The shape of one seeded `policy_projections` row.
+    struct PolicyFixture<'a> {
+        scope: serde_json::Value,
+        quarantine_duration_secs: i64,
+        provenance_mode: &'a str,
+        /// Empty ⇒ the operator's scan waiver.
+        scan_backends: &'a [&'a str],
+        archived: bool,
+    }
+
+    async fn seed_policy(pool: &PgPool, policy: PolicyFixture<'_>) {
         let policy_id = Uuid::new_v4();
         let name = format!("it-qrc-policy-{}", policy_id.simple());
-        let scope = json!({ "Repository": repo_id });
+        let backends: Vec<String> = policy
+            .scan_backends
+            .iter()
+            .map(|b| (*b).to_string())
+            .collect();
         sqlx::query(
             r#"INSERT INTO public.policy_projections (
                    policy_id, name, scope, severity_threshold,
                    rescan_interval_hours, quarantine_duration_secs,
                    require_approval, archived, provenance_mode,
-                   stream_version
+                   scan_backends, stream_version
                ) VALUES (
                    $1, $2, $3, 'high',
                    24, $4,
-                   false, false, $5,
-                   1
+                   false, $5, $6,
+                   $7, 1
                )"#,
         )
         .bind(policy_id)
         .bind(&name)
-        .bind(&scope)
-        .bind(quarantine_duration_secs)
-        .bind(provenance_mode)
+        .bind(&policy.scope)
+        .bind(policy.quarantine_duration_secs)
+        .bind(policy.archived)
+        .bind(policy.provenance_mode)
+        .bind(&backends)
         .execute(pool)
         .await
-        .expect("seed repo-scoped policy_projections row");
+        .expect("seed policy_projections row");
+    }
+
+    /// A repository-scoped policy that waives scanning (`scan_backends:
+    /// []`) with the given window.
+    async fn seed_repo_waived_policy(pool: &PgPool, repo_id: Uuid, secs: i64) {
+        seed_policy(
+            pool,
+            PolicyFixture {
+                scope: json!({ "Repository": repo_id }),
+                quarantine_duration_secs: secs,
+                provenance_mode: "verify_if_present",
+                scan_backends: &[],
+                archived: false,
+            },
+        )
+        .await;
+    }
+
+    /// The Global policy, waived or scanning, with the given window.
+    async fn seed_global_policy(pool: &PgPool, secs: i64, waived: bool) {
+        seed_policy(
+            pool,
+            PolicyFixture {
+                scope: json!("Global"),
+                quarantine_duration_secs: secs,
+                provenance_mode: "verify_if_present",
+                scan_backends: if waived { &[] } else { &["trivy"] },
+                archived: false,
+            },
+        )
+        .await;
+    }
+
+    /// `select_expired`'s ids, in batch order.
+    async fn selected_ids(pool: &PgPool, batch: u32, now: DateTime<Utc>) -> Vec<Uuid> {
+        PgQuarantineReleaseCandidatesRepository::new(pool.clone())
+            .select_expired(batch, now)
+            .await
+            .expect("select_expired Ok")
+            .into_iter()
+            .map(|c| c.artifact_id)
+            .collect()
     }
 
     /// Seed a repository-scoped policy whose quarantine window is
@@ -1478,6 +1703,523 @@ mod tests {
     }
 
     // ===================================================================
+    // The `scan_indeterminate` arm — a waived scope releases its
+    // undecided holds.
+    //
+    // Every assertion here is on the adapter's candidate list. Handed
+    // any of these ids directly, `release_expired` already releases the
+    // waived ones, so an outcome-level assertion would pass whether or
+    // not selection reached them; selection is the half under test.
+    //
+    // The selection fixtures put the subject row in a repository holding
+    // no other anchored row of either status. A `quarantined`
+    // sibling would carry the repository through the pre-selection on
+    // its own and hide a pre-selection that never admits
+    // `scan_indeterminate`; an anchored `scan_indeterminate` sibling
+    // would hide one that admits it only with an anchor.
+    // ===================================================================
+
+    /// The window every waived-scope fixture below resolves to.
+    const WAIVED_WINDOW_SECS: i64 = 3600;
+
+    fn window() -> chrono::Duration {
+        chrono::Duration::seconds(WAIVED_WINDOW_SECS)
+    }
+
+    /// A second, longer window, for the fixtures that give the two policy
+    /// tiers different durations.
+    const LONG_WINDOW_SECS: i64 = 24 * 3600;
+
+    /// An instant past the [`WAIVED_WINDOW_SECS`] deadline and inside the
+    /// [`LONG_WINDOW_SECS`] one: a row anchored here is a candidate under
+    /// the short window and not under the long one, so which tier its
+    /// duration came from decides whether it is selected.
+    fn between_the_two_deadlines(now: DateTime<Utc>) -> DateTime<Utc> {
+        now - window() - chrono::Duration::hours(1)
+    }
+
+    /// An anchored `scan_indeterminate` row in a waived scope whose window
+    /// has elapsed is a candidate. Its stream, in the shape this models,
+    /// carries an `ArtifactQuarantined` and a `ScanIndeterminate` and no
+    /// `ScanCompleted`, so the ladder answers `ScanWaived` for it — that
+    /// half is the app layer's and is not observable here.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_selects_an_anchored_waived_scan_indeterminate_past_its_window() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let anchor = now - window() - chrono::Duration::minutes(1);
+        let held = seed_indeterminate_artifact(&pool, repo, Some(anchor), anchor).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![held],
+            "a waived scope's scan_indeterminate row past its deadline must be a candidate",
+        );
+    }
+
+    /// The negative of the test above, and the one that keeps the arm's
+    /// deadline test honest: the same row with its window still open is
+    /// not a candidate. Without it an arm that dropped the deadline test
+    /// would satisfy every other assertion in this section.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_an_anchored_waived_scan_indeterminate_in_its_window() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        // Anchored ten minutes ago under a one-hour window; created long
+        // before, so only the anchor can be what keeps it out.
+        let anchor = now - chrono::Duration::minutes(10);
+        let created = now - chrono::Duration::days(3);
+        let held = seed_indeterminate_artifact(&pool, repo, Some(anchor), created).await;
+
+        let ids = selected_ids(&pool, 1000, now).await;
+        assert!(
+            !ids.contains(&held),
+            "an open window holds a waived scan_indeterminate row exactly as it holds a \
+             quarantined one; got {ids:?}",
+        );
+    }
+
+    /// The stored anchor, where there is one, is the deadline's base even
+    /// when it is **earlier** than `created_at` — the shape first-seen
+    /// evidence and the upstream publish-time clamp produce. Here the
+    /// anchor's deadline has passed and `created_at + D` has not, so the
+    /// row is selected only if the anchor wins; `created_at` is the
+    /// fallback for a NULL anchor, never a floor under a present one.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_measures_from_a_stored_anchor_earlier_than_created_at() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let anchor = now - window() - chrono::Duration::minutes(10);
+        let created = now - chrono::Duration::minutes(10);
+        let held = seed_indeterminate_artifact(&pool, repo, Some(anchor), created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![held],
+            "an anchor past its deadline selects the row even though created_at + D has not \
+             elapsed",
+        );
+    }
+
+    /// A NULL anchor is measured from `created_at`: once `created_at + D`
+    /// has elapsed the row is a candidate. Today's code misses it on
+    /// three predicates at once — the status filter, the pre-selection's
+    /// `quarantine_window_start IS NOT NULL`, and the `<=` tests a NULL
+    /// can never satisfy.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_selects_an_anchorless_waived_scan_indeterminate_once_created_at_elapses(
+    ) {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let created = now - window() - chrono::Duration::minutes(1);
+        let held = seed_indeterminate_artifact(&pool, repo, None, created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![held],
+            "an anchor-less waived scan_indeterminate row older than its window must be a \
+             candidate",
+        );
+    }
+
+    /// The other half, and what distinguishes the `created_at` fallback
+    /// from no deadline at all: an anchor-less row created inside the
+    /// window is not yet a candidate. A stored NULL anchor is not proof
+    /// that no window is owed — the row's own stream can record one the
+    /// column never received — so it waits as long as the anchor the
+    /// domain would derive for it.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_an_anchorless_waived_scan_indeterminate_before_created_at_elapses(
+    ) {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let created = now - window() + chrono::Duration::minutes(10);
+        let held = seed_indeterminate_artifact(&pool, repo, None, created).await;
+
+        let ids = selected_ids(&pool, 1000, now).await;
+        assert!(
+            !ids.contains(&held),
+            "an anchor-less row created inside the window must wait it out; got {ids:?}",
+        );
+    }
+
+    /// A scanning scope's `scan_indeterminate` rows are not candidates,
+    /// anchored or not. That scope still owes them a verdict through the
+    /// stranded rescan, and the ladder would otherwise act on whatever
+    /// older verdict their stream carries.
+    ///
+    /// A `quarantined` row in the same scanning repository *is* selected:
+    /// the waiver test belongs to the `scan_indeterminate` arm alone. The
+    /// waived control in the second repository makes the exclusion an
+    /// assertion about the policy rather than about an empty result.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_scan_indeterminate_in_a_scanning_scope() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+
+        let scanning = seed_repo(&pool).await;
+        seed_repo_scoped_policy(&pool, scanning, WAIVED_WINDOW_SECS).await;
+        let anchored = seed_indeterminate_artifact(&pool, scanning, Some(long_ago), long_ago).await;
+        let anchorless = seed_indeterminate_artifact(&pool, scanning, None, long_ago).await;
+        let quarantined = seed_quarantined_artifact(&pool, scanning, long_ago).await;
+
+        let waived = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, waived, WAIVED_WINDOW_SECS).await;
+        let control = seed_indeterminate_artifact(&pool, waived, None, long_ago).await;
+
+        let mut ids = selected_ids(&pool, 1000, now).await;
+        ids.sort();
+        let mut expected = vec![quarantined, control];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "scanning scope: its quarantined row is selected and neither scan_indeterminate \
+             row is (anchored {anchored}, anchor-less {anchorless})",
+        );
+    }
+
+    /// Resolution precedence (a): a repository-scoped **scanning** policy
+    /// shadows a Global waiver. Fails if the repo-scoped row stops
+    /// shadowing the Global one. The second repository has no policy of
+    /// its own, so the Global waiver governs it and its row is selected —
+    /// proof that the waiver was read at all.
+    ///
+    /// The duration resolves through the same chain, and the two tiers
+    /// carry different windows so that is observable too: a short
+    /// repo-scoped window under a long Global one, with a `quarantined`
+    /// row in the shadowed repository placed between the two deadlines.
+    /// It is selected only if its repository's duration came from the
+    /// repo-scoped row; read from the Global row it is still in its
+    /// window.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_repo_scoped_scanning_shadows_a_global_waiver() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        seed_global_policy(&pool, LONG_WINDOW_SECS, true).await;
+        let shadowed = seed_repo(&pool).await;
+        seed_repo_scoped_policy(&pool, shadowed, WAIVED_WINDOW_SECS).await;
+        let inheriting = seed_repo(&pool).await;
+
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+        let held = seed_indeterminate_artifact(&pool, shadowed, None, long_ago).await;
+        let control = seed_indeterminate_artifact(&pool, inheriting, None, long_ago).await;
+        let between = between_the_two_deadlines(now);
+        let quarantined = seed_quarantined_artifact(&pool, shadowed, between).await;
+
+        let mut ids = selected_ids(&pool, 1000, now).await;
+        ids.sort();
+        let mut expected = vec![control, quarantined];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "the repo-scoped scanning policy governs {held} and the duration of {quarantined}; \
+             only the Global-governed scan_indeterminate row and the quarantined row past the \
+             repo-scoped deadline are candidates",
+        );
+    }
+
+    /// Resolution precedence (b): a repository-scoped **waiver** under a
+    /// scanning Global policy is selected. The second repository inherits
+    /// the scanning Global policy and its row stays out.
+    ///
+    /// The duration half, in the direction that would release early: a
+    /// long repo-scoped window under a short Global one, with a second
+    /// anchor-less row in the waived repository created between the two
+    /// deadlines. Its own repository's window is still open, so it is not
+    /// a candidate; a duration read from the Global row would select it.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_repo_scoped_waiver_wins_over_a_scanning_global() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        seed_global_policy(&pool, WAIVED_WINDOW_SECS, false).await;
+        let waived = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, waived, LONG_WINDOW_SECS).await;
+        let inheriting = seed_repo(&pool).await;
+
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+        let held = seed_indeterminate_artifact(&pool, waived, None, long_ago).await;
+        let scanned = seed_indeterminate_artifact(&pool, inheriting, None, long_ago).await;
+        let in_window =
+            seed_indeterminate_artifact(&pool, waived, None, between_the_two_deadlines(now)).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![held],
+            "the repo-scoped waiver governs its own repository, and so does its window: \
+             {in_window} is still inside it; {scanned} inherits a scanning Global policy and \
+             stays out",
+        );
+    }
+
+    /// Resolution precedence (c): an **archived** repository-scoped
+    /// policy is no policy, so the Global waiver governs and the row is
+    /// selected. The release-side twin of
+    /// `select_stranded_resolves_global_waiver_after_repo_policy_archived`
+    /// in `tests/rescan_candidates.rs`: the rescan excludes this artifact
+    /// because its scope is waived, and this arm is its exit.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_archived_repo_policy_leaves_the_global_waiver_to_govern() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_policy(
+            &pool,
+            PolicyFixture {
+                scope: json!({ "Repository": repo }),
+                quarantine_duration_secs: WAIVED_WINDOW_SECS,
+                provenance_mode: "verify_if_present",
+                scan_backends: &["trivy"],
+                archived: true,
+            },
+        )
+        .await;
+        seed_global_policy(&pool, WAIVED_WINDOW_SECS, true).await;
+
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+        let held = seed_indeterminate_artifact(&pool, repo, None, long_ago).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![held],
+            "an archived repo-scoped policy does not shadow the Global waiver",
+        );
+    }
+
+    /// Resolution precedence (d): no resolvable policy is **not** a
+    /// waiver — `DefaultPolicy` governs an unconfigured repository and it
+    /// scans. Fails if the fallback is written as waived.
+    ///
+    /// A `quarantined` row in the same repository is selected, so the
+    /// repository was pre-selected and resolved (to the default window);
+    /// only the waiver is what excludes its `scan_indeterminate` rows.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_no_resolvable_policy_is_not_a_waiver() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        let now = Utc::now();
+        let past_default = now
+            - chrono::Duration::seconds(DefaultPolicy::quarantine_duration_secs())
+            - chrono::Duration::days(1);
+        let anchored =
+            seed_indeterminate_artifact(&pool, repo, Some(past_default), past_default).await;
+        let anchorless = seed_indeterminate_artifact(&pool, repo, None, past_default).await;
+        let quarantined = seed_quarantined_artifact(&pool, repo, past_default).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![quarantined],
+            "no policy ⇒ the scanning default ⇒ neither scan_indeterminate row \
+             ({anchored}, {anchorless}) is a candidate",
+        );
+    }
+
+    /// The combined set shares one `LIMIT` and one cursor. Never-attempted
+    /// rows of **either** status lead stamped rows of either status, and
+    /// the stamped ones rotate behind them stalest first, whatever their
+    /// status.
+    ///
+    /// No order is asserted *among* the never-attempted rows: the
+    /// anchor-less one ties with nothing here, but an anchor-less row
+    /// ties on both sort keys with any other, and nothing guarantees the
+    /// relative order of a tie.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_never_attempted_rows_of_either_status_lead_stamped_rows() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let days = |n: i64| now - window() - chrono::Duration::days(n);
+
+        // Stamped rows carry the OLDEST windows, so window-start ordering
+        // alone would put them first.
+        let stamped_quarantined = seed_quarantined_artifact(&pool, repo, days(9)).await;
+        let stamped_indeterminate =
+            seed_indeterminate_artifact(&pool, repo, Some(days(8)), days(8)).await;
+        let fresh_quarantined = seed_quarantined_artifact(&pool, repo, days(2)).await;
+        let fresh_indeterminate =
+            seed_indeterminate_artifact(&pool, repo, Some(days(1)), days(1)).await;
+        let fresh_anchorless = seed_indeterminate_artifact(&pool, repo, None, days(1)).await;
+
+        let adapter = PgQuarantineReleaseCandidatesRepository::new(pool.clone());
+        adapter
+            .mark_attempted(&[stamped_quarantined], now - chrono::Duration::minutes(1))
+            .await
+            .expect("mark_attempted Ok");
+        adapter
+            .mark_attempted(&[stamped_indeterminate], now - chrono::Duration::hours(1))
+            .await
+            .expect("mark_attempted Ok");
+
+        let all = selected_ids(&pool, 1000, now).await;
+        assert_eq!(all.len(), 5, "every row is past its deadline; got {all:?}");
+        let mut head = all[..3].to_vec();
+        head.sort();
+        let mut fresh = vec![fresh_quarantined, fresh_indeterminate, fresh_anchorless];
+        fresh.sort();
+        assert_eq!(
+            head, fresh,
+            "never-attempted rows of both statuses lead; got {all:?}",
+        );
+        assert_eq!(
+            all[3..].to_vec(),
+            vec![stamped_indeterminate, stamped_quarantined],
+            "stamped rows rotate behind, stalest stamp first, across statuses",
+        );
+
+        // One LIMIT over both arms: a batch of three is exactly the
+        // never-attempted rows.
+        let mut batch = selected_ids(&pool, 3, now).await;
+        batch.sort();
+        assert_eq!(batch, fresh, "the shared LIMIT is spent in cursor order");
+    }
+
+    /// A soft-deleted waived `scan_indeterminate` row is not a candidate,
+    /// anchored or not. The structural guard over this module's SQL
+    /// matches on statement text, which an `A AND deleted_at IS NULL OR B`
+    /// precedence slip still satisfies — this is the behavioural check
+    /// that slip would fail. The live control keeps the assertion off an
+    /// empty result.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_a_soft_deleted_waived_scan_indeterminate() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let repo = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, repo, WAIVED_WINDOW_SECS).await;
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+        let deleted_anchored =
+            seed_indeterminate_artifact(&pool, repo, Some(long_ago), long_ago).await;
+        let deleted_anchorless = seed_indeterminate_artifact(&pool, repo, None, long_ago).await;
+        // A soft-deleted `quarantined` row belongs here as much as the two
+        // above: the predicate's outer parentheses are what keep the
+        // liveness test from binding to one arm only, and a slip that frees
+        // the OTHER arm is invisible to a fixture holding one status. The
+        // live row beside it is what makes the repository reachable at all,
+        // so an empty result cannot satisfy this assertion.
+        let deleted_quarantined =
+            seed_held_artifact(&pool, repo, "quarantined", Some(long_ago), long_ago).await;
+        let live = seed_indeterminate_artifact(&pool, repo, None, long_ago).await;
+        sqlx::query("UPDATE public.artifacts SET deleted_at = now() WHERE id = ANY($1)")
+            .bind(vec![
+                deleted_anchored,
+                deleted_anchorless,
+                deleted_quarantined,
+            ])
+            .execute(&pool)
+            .await
+            .expect("soft-delete three rows");
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![live],
+            "soft-deleted rows are never candidates, whichever arm would admit them",
+        );
+    }
+
+    /// An uncomputable duration drops a waived repository's
+    /// `scan_indeterminate` rows exactly as it drops its `quarantined`
+    /// ones: no deadline exists to test either against. The healthy
+    /// waived repository beside it comes back normally.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_uncomputable_duration_drops_the_waived_repos_scan_indeterminate_rows() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::days(3);
+
+        let broken = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, broken, i64::MAX).await;
+        let broken_anchored =
+            seed_indeterminate_artifact(&pool, broken, Some(long_ago), long_ago).await;
+        let broken_anchorless = seed_indeterminate_artifact(&pool, broken, None, long_ago).await;
+
+        let healthy = seed_repo(&pool).await;
+        seed_repo_waived_policy(&pool, healthy, WAIVED_WINDOW_SECS).await;
+        let healthy_row = seed_indeterminate_artifact(&pool, healthy, None, long_ago).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![healthy_row],
+            "the defective repository's rows ({broken_anchored}, {broken_anchorless}) stay \
+             held; the healthy one's is selected",
+        );
+    }
+
+    // ===================================================================
     // `repo_cutoff` — the uncomputable-duration skip
     //
     // DB-free: the decision is pure arithmetic over `(secs, now)`, so
@@ -1658,6 +2400,11 @@ mod tests {
             rendered.contains("skipping"),
             "the log must say the repository was skipped — 'no releases here' must not read \
              as calm; got {rendered}"
+        );
+        assert!(
+            rendered.contains("scan_indeterminate"),
+            "the log must say the repository's waived scan_indeterminate rows stay held too, \
+             not only its quarantined ones; got {rendered}"
         );
     }
 

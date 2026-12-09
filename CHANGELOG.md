@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `notFoundCacheSeconds` now takes effect on every format, not only Maven: a
   mapping declaring it on an npm, PyPI, cargo or OCI repository now applies (#469).
 
+- An artifact held for an indeterminate scan in a scope whose `ScanPolicy`
+  declares no scan backends now releases on the sweep once its quarantine window
+  has elapsed, instead of waiting for a curator's waive (#480).
+
 ### Fixed
 
 - Bulk curation waivers now reach every hold a single waiver reaches: an
