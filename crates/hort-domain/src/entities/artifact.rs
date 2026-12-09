@@ -5702,9 +5702,12 @@ mod tests {
 
     /// Inv #3 — the curator's manual release is a valid
     /// `ScanIndeterminate` exit, and since one authority owns that
-    /// release it is the only one (ADR 0007, "One authority owns the
-    /// manual release"). The findings path `reject_from_scan` is
-    /// disjoint and unchanged.
+    /// release it is the only *manual* one (ADR 0007, "One authority owns
+    /// the manual release"). It is not the only exit: the timer release
+    /// on an enumerated scan-axis authority is admitted from this state
+    /// too, and the release sweep drives it for a scan-waived scope — see
+    /// `invariant_3_scan_indeterminate_releases_via_timer_on_scan_authority`.
+    /// The findings path `reject_from_scan` is disjoint and unchanged.
     #[test]
     fn invariant_3_scan_indeterminate_releases_via_curator_waiver() {
         let mut a = scan_indeterminate_artifact();
@@ -5716,6 +5719,51 @@ mod tests {
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
+    }
+
+    /// Inv #3 — the unattended exit. `Release` from `ScanIndeterminate`
+    /// admits the timer pairing with every scan-axis authority, and the
+    /// release sweep depends on it: in a scan-waived scope it selects a
+    /// `scan_indeterminate` artifact and releases it on `ScanWaived` (or,
+    /// where the stream carries a standing verdict, on the authority that
+    /// verdict yields). Narrowing the timer arm to `Quarantined` would
+    /// strand every such artifact; this is the domain-side pin.
+    ///
+    /// The provenance precondition still applies on this edge: a
+    /// `Pending` clearance refuses the same timer release.
+    #[test]
+    fn invariant_3_scan_indeterminate_releases_via_timer_on_scan_authority() {
+        for authz in [
+            ReleaseAuthorization::ScanWaived,
+            ReleaseAuthorization::ScanSucceeded,
+            ReleaseAuthorization::ScanCleared,
+            ReleaseAuthorization::ScanRecorded,
+        ] {
+            let mut a = scan_indeterminate_artifact();
+            assert!(
+                a.release(
+                    ReleaseReason::Timer,
+                    authz,
+                    ProvenanceClearance::NotRequired
+                )
+                .is_ok(),
+                "{authz:?}: the timer release from ScanIndeterminate is admitted"
+            );
+            assert_eq!(a.quarantine_status, QuarantineStatus::Released);
+
+            let mut pending = scan_indeterminate_artifact();
+            assert!(
+                matches!(
+                    pending.release(ReleaseReason::Timer, authz, ProvenanceClearance::Pending),
+                    Err(DomainError::Invariant(_))
+                ),
+                "{authz:?}: a Pending provenance clearance still refuses it"
+            );
+            assert_eq!(
+                pending.quarantine_status,
+                QuarantineStatus::ScanIndeterminate
+            );
+        }
     }
 
     /// Inv #2/#3 fail-closed: the realistic sweep scenario for a

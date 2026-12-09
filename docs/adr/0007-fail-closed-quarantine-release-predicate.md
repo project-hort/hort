@@ -46,7 +46,7 @@ A `ScanRunOutcome::Failed` that exhausts `HORT_SCANNER_MAX_ATTEMPTS` is a scanne
 
   **Amended (issue #115, 2026-08-05) — "failed **or no job row at all**".** The rescue path above keyed on a *failed* job row, which silently excluded a second, worse stranding shape: an artifact quarantined with **no `kind='scan'` job ever enqueued**. Such a row is invisible to `select_eligible` (which requires `released`/`NULL`) *and* to the original `select_stranded` (whose `JOIN LATERAL` on the most-recent scan job produces no join row at all when none exists) — so it stays `quarantined` and 503s indefinitely, and with no manual per-artifact rescan surface in the product there is no operator recovery. The concrete producer was the seed-import cutover path (`register_by_hash_inner`'s `quarantine_anchor_override` branch), which stamped the backdated anchor without enqueueing the scan; that inflow is now closed at the source (the branch enqueues scan + provenance atomically with the quarantine transition, the same `commit_transition_with_enqueues` shape `ingest_inner` uses). For the rows already stranded in deployed environments, `select_stranded` is widened to a `LEFT JOIN LATERAL` with predicate `(last_job.status = 'failed' OR last_job.status IS NULL)`.
 
-  The widening carries a **scan-policy guard**, and it is load-bearing: candidacy additionally requires the artifact's resolved policy (repo-scoped-else-global-else-`DefaultPolicy`, the same resolution `select_eligible` uses) to actually scan — `COALESCE(cardinality(scan_backends), <default-len>) > 0`. A job-less quarantined artifact under a `scan_backends: []` (ScanWaived) policy is **not** stranded: it releases via the existing `ScanWaived` authority, and enqueueing a scan for it would contradict the operator's own explicit opt-out. Terminal states (`rejected`, `scan_indeterminate`) and `is_deleted` remain never selected, exactly as before. No new release authority is added — this only restores the *scan* that the existing authorities already required.
+  The widening carries a **scan-policy guard**, and it is load-bearing: candidacy additionally requires the artifact's resolved policy (repo-scoped-else-global-else-`DefaultPolicy`, the same resolution `select_eligible` uses) to actually scan — `COALESCE(cardinality(scan_backends), <default-len>) > 0`. A job-less quarantined artifact under a `scan_backends: []` (ScanWaived) policy is **not** stranded: it releases via the existing `ScanWaived` authority, and enqueueing a scan for it would contradict the operator's own explicit opt-out. Terminal states (`rejected`, `scan_indeterminate`) and `is_deleted` remain never selected, exactly as before. *(Stale for `scan_indeterminate` on both sweeps: the rescan selects it since the 2026-11-07 amendment below, and the release sweep selects it in a scan-waived scope since the 2026-12-09 amendment below.)* No new release authority is added — this only restores the *scan* that the existing authorities already required.
 - **any other status** (`None` — the permissive default, no window to fall back into; or an already-terminal status) → terminal **`scan_indeterminate`**, exactly as before this amendment. A best-effort artifact-load failure resolves to `None` here and therefore also fails to `scan_indeterminate` (safe direction).
 
 **The self-healing promise is about the release axis, not about retention (amended 2026-11-09; issue #288 — *wording pending maintainer approval*).** "Re-scanned once the scanner recovers, self-healing without operator intervention" describes what *ends the hold*, and that is unchanged: only a scan, or one of the enumerated authorities, releases the artifact. It is not a promise that the artifact's row and bytes persist until that happens. An independently authorised retention policy — one whose `heldStates` names `quarantined` or `scan_indeterminate`, and whose predicate carries a positive age bound on every successful branch, measured from the artifact's **entry into that state** — may dispose of the artifact after that span has run in the state. The hold is still indefinite in the sense that matters here: nothing times out into `released`, nothing times out into `rejected`, and an artifact a scanner can still reach is still healed by reaching it.
@@ -441,7 +441,7 @@ is **not** the graver state. This amendment extends the same property to it.
 *Context* are unchanged. The artifact returns to a **hold**, never to
 `released`: release still requires one of the enumerated authorities, and a
 `ScanCompleted` on the stream is what authority 1 reads. No authority is
-added and no release path changes. What changes is that the stricter of two
+added and no release path changes *(the second half no longer holds — the 2026-12-09 amendment below gives the timer release a `scan_indeterminate` candidate in a scan-waived scope; point 1 still describes what an arriving verdict does)*. What changes is that the stricter of two
 restrictive outcomes stops being the one an *absence* produces — ADR 0065
 D2 and D4, both of which name this ADR as a source.
 
@@ -459,9 +459,78 @@ Re-assessment stays bounded by the scan job's existing attempt budget and
 backoff: a deterministic abstention answers the same way every time and must
 not become a hot loop.
 
+### A waived scope releases its undecided holds (issue #480, amended 2026-12-09 — *wording pending maintainer approval*)
+
+The 2026-11-07 amendment made `scan_indeterminate` a hold whose exit is a
+verdict, reached through the stranded rescan. A scope whose resolved
+`ScanPolicy` declares `scan_backends: []` has no such exit by design: the
+rescan's policy guard correctly refuses to ask a scanner about a scope the
+operator declared unscanned, and the release sweep did not select the state
+at all. Such an artifact had only the curator's manual release.
+
+**Decision.** The release sweep's candidate selection admits a
+`scan_indeterminate` artifact **in a scan-waived scope only** — the resolved
+policy (repository-scoped non-archived, else Global non-archived, else
+`DefaultPolicy`, which scans and is never a waiver) has an empty backend
+list — once its window has elapsed. The `quarantined` arm of the selection
+is unchanged in every respect. No transition-table row, no authority and no
+predicate changes: `Release` from `ScanIndeterminate` already admits the
+timer pairing with every scan-axis authority, an indeterminate-only stream
+already folds to *unobserved* so the ladder already mints `ScanWaived` for
+it, and `release_expired` already releases such an artifact when handed it.
+The selection was the whole gap.
+
+**Why the waiver scoping is load-bearing — correctness, not cost.** The fold
+ignores `ScanIndeterminate`, so a stream of `ScanCompleted(0)`,
+`PolicyEvaluated(Pass)`, `ScanIndeterminate` reads as clearing, and the
+ladder would release such an artifact on `ScanSucceeded` under a *scanning*
+policy too — on a verdict older than the abstention that caused the hold.
+The same is true of a clearing stream under a waiver; the difference is the
+next clause. A scanning scope still **owes** the artifact a verdict, so acting
+on a superseded one pre-empts an answer that is coming. Under a waiver no
+newer verdict is obtainable, and the ladder honours what is known in both
+directions: a clearing verdict releases, a blocking verdict under `reject`
+and a superseded scan are skipped.
+
+**The deadline falls back to `created_at`, not to no wait.** A stored NULL
+`quarantine_window_start` on this status is not evidence that no window is
+owed: `fail_scan_indeterminate` is valid from `None` and writes no anchor,
+and a later `supersede_absent_verdict` stamps a derived anchor on the entity
+and on its `ArtifactQuarantined` event through a column-scoped write that
+does not persist it — so the row can stay NULL while its own stream records
+a window. The selection tests `COALESCE(quarantine_window_start, created_at)`
+against the resolved duration. That is the anchor the domain derives for this
+population (`derive_for_re_entry` seeds it from the artifact's creation, and
+every further input only moves it earlier), so the fallback never releases
+sooner than the derived anchor would; under a zero window it is no wait at
+all.
+
+**A declared departure.** Release selection was by computed deadline and
+never by current policy. The `scan_indeterminate` arm reads policy; it is the
+only place selection does, and the correctness argument above is what
+licenses it.
+
+**Accepted and not closed here.** Two shapes are selected and still obtain no
+authority. (1) A blocking verdict in a waived scope: `ScanWaived` requires an
+unobserved stream, so a `scan_indeterminate` artifact whose stream carries a
+blocking `ScanCompleted` is skipped under `reject` (it releases on
+`ScanRecorded` under `record`), as is one whose scan a later rejection
+superseded. (2) A parent-gated blob under `Required` provenance:
+`cascade_provenance_clearance` is forbidden from `ScanIndeterminate`, so such
+a constituent is selected every rotation, counted `held_parent_gated`, and not
+released. Neither is decidable from a column, so neither is closed by a
+stream read in candidate selection.
+
+**What this amendment makes stale.** The *Terminal states … remain never
+selected* sentence in the issue #115 amendment; the *no release path changes*
+half of the 2026-11-07 amendment's fail-closed paragraph (its point 1 — what an
+arriving verdict does — is unchanged); and the first *Consequences* bullet's
+*in both cases the timer cannot release it*. Each is annotated where it
+stands.
+
 ## Consequences
 
-- A missing or failed scan **fails closed**: the artifact does not leak out when its timer expires. A never-scanned (`None`-status) or already-terminal artifact lands in `scan_indeterminate`; an artifact still `quarantined` when its scan exhausts retries stays `quarantined` and is auto-rescanned once the scanner recovers (issue #6, above) — in both cases the timer cannot release it.
+- A missing or failed scan **fails closed**: the artifact does not leak out when its timer expires. A never-scanned (`None`-status) or already-terminal artifact lands in `scan_indeterminate`; an artifact still `quarantined` when its scan exhausts retries stays `quarantined` and is auto-rescanned once the scanner recovers (issue #6, above) — in both cases the timer cannot release it **on the strength of the missing scan**. Where the resolved policy waives scanning, the timer releases a `scan_indeterminate` artifact on the `ScanWaived` authority (or on the standing verdict its stream already carries) once its window has elapsed — the 2026-12-09 amendment; the waiver is the authority there, not the timer.
 - **A held artifact is not thereby undeletable** (2026-11-09; issue #288 — *wording pending maintainer approval*). `quarantined`, `rejected` and `scan_indeterminate` remain GC-protected by default and against every policy that does not say otherwise. A retention policy may opt a state in (`spec.heldStates`), and then only with a positive age bound on **every** successful branch of its predicate, re-anchored to the artifact's entry into that state; the purge checks the authority the resulting `ArtifactExpired` carries and never the artifact's bare status. Nothing here adds a release authority, shortens an observation window, or makes a held artifact deliverable: the only new outcome is disposal, which is what retention has always been for.
 - Adding any new release path means adding an authority to the enumerated predicate, with its own guard — there is no "fall through to released".
 - The `scan_backends: []` waiver is an explicit, audited authority, not an accidental gap.

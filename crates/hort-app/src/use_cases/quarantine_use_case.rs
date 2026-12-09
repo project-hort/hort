@@ -2240,7 +2240,7 @@ impl QuarantineUseCase {
             //
             // A stream that breached `STREAM_EVENT_CAP` cannot be read to
             // its tail, so no gate can be decided from it: skip this
-            // candidate — it stays quarantined, which is the fail-closed
+            // candidate — it stays held, which is the fail-closed
             // answer — and keep sweeping, because one unreadable stream
             // must not stop every other candidate from releasing.
             // `error!`, not `warn!`: the artifact is frozen until an
@@ -2261,7 +2261,7 @@ impl QuarantineUseCase {
                         error = %e,
                         "skipping: the candidate's artifact row and stream version \
                          could not be paired, so no release authority can be derived \
-                         from them — artifact stays quarantined"
+                         from them — artifact stays held at its current status"
                     );
                     continue;
                 }
@@ -2282,8 +2282,8 @@ impl QuarantineUseCase {
                         artifact_id = %artifact_id,
                         error = %e,
                         "skipping: artifact stream cannot be read completely, so no \
-                         release authority can be derived from it — artifact stays \
-                         quarantined and accepts no further lifecycle events"
+                         release authority can be derived from it — artifact stays held \
+                         at its current status and accepts no further lifecycle events"
                     );
                     continue;
                 }
@@ -2325,8 +2325,11 @@ impl QuarantineUseCase {
             // provenance clearance), and the provenance side cannot be
             // allowed to depend on scan-authority constructibility.
             //
-            // The candidates handed to this sweep are already past their
-            // computed deadline (the adapter's candidacy filter). A
+            // The candidates handed to this sweep are past the deadline
+            // the adapter's candidacy filter computed for them — for a
+            // waived `scan_indeterminate` row with no stored anchor, a
+            // deadline measured from `created_at`, which is never later
+            // than the anchor the domain would derive for it. A
             // `Required` + `Pending` candidate can neither release
             // (fail-closed — `Pending` denies the timer arm below) nor
             // stay held forever. Enqueue a FINAL `provenance-verify` for
@@ -2334,7 +2337,10 @@ impl QuarantineUseCase {
             // landed just before expiry or re-holds the candidate (an
             // unsigned artifact is held indefinitely — ADR 0039's
             // 2026-09-12 amendment, D1/D4). This is also the backstop if
-            // the S3 signature-arrival enqueue was lost.
+            // the S3 signature-arrival enqueue was lost. It fires for a
+            // waived `scan_indeterminate` candidate too, harmlessly:
+            // `complete_provenance` reads no window, so a deadline taken
+            // from the `created_at` fallback changes nothing it decides.
             //
             // The enqueue does NOT change the release decision — the
             // sweep still never releases a `Pending` candidate (the domain
@@ -2417,7 +2423,7 @@ impl QuarantineUseCase {
 
             // Construct the real release
             // authority, fail-closed (ADR 0007). No authority ⇒ skip; the
-            // artifact stays quarantined. quarantine_until is
+            // artifact stays held at its current status. quarantine_until is
             // candidacy-only and is never consulted here.
             let Some(authz) = Self::resolve_release_authority(persisted, policy.as_ref()) else {
                 // Counted only when provenance already cleared — one of
@@ -2455,7 +2461,7 @@ impl QuarantineUseCase {
                             error = %e,
                             "skipping: the candidate's stream has no room for the \
                              ArtifactReleased this release would append — artifact stays \
-                             quarantined"
+                             held at its current status"
                         );
                         continue;
                     }
@@ -9100,11 +9106,24 @@ spec:
             event_version: 1,
             stored_at: Utc::now(),
         };
-        let verified = PersistedEvent {
+        let verified = provenance_verified_event(&stream_id, artifact_id, 2, cascaded_from);
+        events.set_stream(&stream_id, vec![quarantined, scan_completed, verified]);
+    }
+
+    /// A `ProvenanceVerified` [`PersistedEvent`] at `position` from the
+    /// identity [`seed_required_provenance_policy`] admits.
+    /// `cascaded_from: Some(subject)` models a cascaded clearance.
+    fn provenance_verified_event(
+        stream_id: &StreamId,
+        artifact_id: Uuid,
+        position: u64,
+        cascaded_from: Option<ContentHash>,
+    ) -> PersistedEvent {
+        PersistedEvent {
             event_id: Uuid::new_v4(),
             stream_id: stream_id.clone(),
-            stream_position: 2,
-            global_position: 3,
+            stream_position: position,
+            global_position: position + 1,
             event: DomainEvent::ProvenanceVerified(hort_domain::events::ProvenanceVerified {
                 artifact_id,
                 content_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -9125,8 +9144,7 @@ spec:
             actor: system_actor(),
             event_version: 1,
             stored_at: Utc::now(),
-        };
-        events.set_stream(&stream_id, vec![quarantined, scan_completed, verified]);
+        }
     }
 
     /// A `Required`-mode artifact with NO
@@ -11403,6 +11421,378 @@ spec:
             ),
             Some(ReleaseAuthorization::ScanSucceeded),
             "what the verdict changed: the authority the sweep will release under"
+        );
+    }
+
+    // -- A waived scope releases its undecided holds (ADR 0007) --------------
+    //
+    // The release sweep's candidate query admits a `scan_indeterminate`
+    // artifact only where its resolved policy waives scanning, and the
+    // ladder then answers from what the stream already holds. Nothing in
+    // `release_expired` filters on status, so these tests drive it
+    // directly with such a candidate; the candidacy half is the Postgres
+    // adapter's (`quarantine_release_candidates`).
+
+    /// A repo-scoped policy that waives scanning (`scan_backends: []`)
+    /// under the given enforcement mode.
+    fn seed_waived_policy_with_enforcement(
+        projections: &Arc<MockPolicyProjectionRepository>,
+        repository_id: Uuid,
+        enforcement: ScanEnforcement,
+    ) {
+        let mut p = projection(
+            PolicyScope::Repository(repository_id),
+            SeverityThreshold::Critical,
+        );
+        p.scan_backends = vec![];
+        p.enforcement = enforcement;
+        projections.insert(p);
+    }
+
+    /// Seed a `scan_indeterminate` artifact whose stream is the
+    /// `ArtifactQuarantined` it was first held on, then `history`, then
+    /// the `ScanIndeterminate` that put it where it is. Positions are
+    /// assigned in order.
+    fn seed_indeterminate_with_history(
+        artifacts: &Arc<MockArtifactRepository>,
+        repositories: &Arc<MockRepositoryRepository>,
+        events: &Arc<MockEventStore>,
+        history: impl FnOnce(Uuid) -> Vec<DomainEvent>,
+    ) -> Uuid {
+        let anchor = Utc::now() - chrono::Duration::days(3);
+        let artifact_id = seed_scan_indeterminate_artifact(artifacts, repositories, events, anchor);
+        let stream_id = StreamId::artifact(artifact_id);
+        let seeded = events.stream_snapshot(&stream_id);
+        let (first, indeterminate) = (seeded[0].clone(), seeded[1].event.clone());
+        let mut stream = vec![first];
+        for event in history(artifact_id)
+            .into_iter()
+            .chain(std::iter::once(indeterminate))
+        {
+            let mut persisted = dummy_persisted_event(&stream_id, artifact_id, stream.len() as u64);
+            persisted.event = event;
+            stream.push(persisted);
+        }
+        events.set_stream(&stream_id, stream);
+        artifact_id
+    }
+
+    /// **Pins, not tests of the candidacy change.** For a
+    /// `scan_indeterminate` artifact whose stream carries a
+    /// `ScanCompleted`, under a **waived** policy, the ladder answers
+    /// exactly as it does for a `quarantined` one: a clearing verdict
+    /// releases on `ScanSucceeded` / `ScanCleared`, a blocking verdict
+    /// releases on `ScanRecorded` under `record`, and a blocking verdict
+    /// under `reject` or a scan a later rejection superseded is skipped.
+    /// Every row passes on code that predates the waived arm of the
+    /// candidate query; they stand against a later change to the ladder.
+    ///
+    /// Seeded under a waived policy on purpose. Under a scanning one the
+    /// clearing rows would pin a release the candidate query exists to
+    /// prevent — the verdict is older than the abstention that caused the
+    /// hold, and a scanning scope still owes the artifact a newer one —
+    /// so the waiver is part of each row's premise, not incidental to it.
+    /// A waived scope will never produce that newer verdict, and the
+    /// ladder honours what is known in both directions.
+    ///
+    /// The `Superseded` row is reachable at this status: `Rejected` →
+    /// `ReEvaluate` in-window → `Quarantined` → `FailScanIndeterminate`,
+    /// with the re-evaluation appending no `ScanCompleted`.
+    #[tokio::test]
+    async fn release_expired_waived_scan_indeterminate_ladder_answers_are_unchanged() {
+        let clean = SeveritySummary {
+            critical: 0,
+            high: 0,
+            medium: 0,
+            low: 0,
+            negligible: 0,
+        };
+        let below_threshold = SeveritySummary {
+            critical: 0,
+            high: 0,
+            medium: 0,
+            low: 2,
+            negligible: 0,
+        };
+        let blocking = SeveritySummary {
+            critical: 1,
+            high: 0,
+            medium: 0,
+            low: 0,
+            negligible: 0,
+        };
+        type History = Box<dyn FnOnce(Uuid) -> Vec<DomainEvent>>;
+        let verdict = |severity: SeveritySummary, result: PolicyResult| -> History {
+            Box::new(move |id| {
+                vec![
+                    scan_completed_event(id, 1, severity).event,
+                    policy_evaluated_event(id, 2, result).event,
+                ]
+            })
+        };
+        let superseded_scan = blocking.clone();
+        let superseded: History = Box::new(move |id| {
+            vec![
+                scan_completed_event(id, 1, superseded_scan).event,
+                policy_evaluated_event(id, 2, PolicyResult::Fail).event,
+                rejected_event(id, 3).event,
+                DomainEvent::ArtifactQuarantined(hort_domain::events::ArtifactQuarantined {
+                    artifact_id: id,
+                    quarantine_window_start: Utc::now(),
+                }),
+            ]
+        });
+
+        let cases: Vec<(&str, ScanEnforcement, History, Option<ReleaseAuthorization>)> = vec![
+            (
+                "Clears, finding-free",
+                ScanEnforcement::Reject,
+                verdict(clean, PolicyResult::Pass),
+                Some(ReleaseAuthorization::ScanSucceeded),
+            ),
+            (
+                "Clears, permitted findings",
+                ScanEnforcement::Reject,
+                verdict(below_threshold, PolicyResult::Pass),
+                Some(ReleaseAuthorization::ScanCleared),
+            ),
+            (
+                "Holds under record",
+                ScanEnforcement::Record,
+                verdict(blocking.clone(), PolicyResult::Fail),
+                Some(ReleaseAuthorization::ScanRecorded),
+            ),
+            (
+                "Holds under reject",
+                ScanEnforcement::Reject,
+                verdict(blocking, PolicyResult::Fail),
+                None,
+            ),
+            ("Superseded", ScanEnforcement::Record, superseded, None),
+        ];
+
+        for (name, enforcement, history, expected) in cases {
+            let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+            let artifact_id =
+                seed_indeterminate_with_history(&artifacts, &repositories, &events, history);
+            let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+            seed_waived_policy_with_enforcement(&projections, repo_id, enforcement);
+            let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+
+            assert_eq!(
+                sweep_release_authority(&projections, &stream, repo_id).await,
+                expected,
+                "{name}: the ladder's answer under a waived policy",
+            );
+
+            let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+            let status = artifacts.get(artifact_id).unwrap().quarantine_status;
+            if expected.is_some() {
+                assert_eq!(summary.released, vec![artifact_id], "{name}: released");
+                assert_eq!(status, QuarantineStatus::Released, "{name}");
+            } else {
+                assert!(summary.released.is_empty(), "{name}: skipped");
+                assert_eq!(summary.skipped_no_scan_authority, 1, "{name}");
+                assert_eq!(status, QuarantineStatus::ScanIndeterminate, "{name}");
+                assert!(lifecycle.committed_transitions().is_empty(), "{name}");
+            }
+        }
+    }
+
+    /// **The parent-gated stuck shape, pinned — not fixed.** A layer blob
+    /// held `scan_indeterminate` in a waived scope under `provenance_mode:
+    /// Required`, whose parent manifest has not verified. The waiver gives
+    /// it its scan-axis authority, and the provenance gate holds it:
+    /// `cascade_provenance_clearance` is forbidden from
+    /// `ScanIndeterminate`, so the parent's cascade skips it, and a blob
+    /// can carry no attestation of its own, so no verify is enqueued
+    /// either. Every rotation selects it, counts it `held_parent_gated`,
+    /// and releases nothing.
+    ///
+    /// The counter-case shows what holds it: the same artifact with a
+    /// `ProvenanceVerified` on its own stream releases on the next tick.
+    /// If the cascade is ever admitted from `ScanIndeterminate`, the
+    /// first half of this test is the one to revise.
+    #[tokio::test]
+    async fn release_expired_holds_a_parent_gated_waived_scan_indeterminate_blob_every_tick() {
+        let (uc, artifacts, events, lifecycle, repositories, projections, jobs, refs) =
+            make_use_case_with_jobs_and_refs();
+        let anchor = Utc::now() - chrono::Duration::days(3);
+        let artifact_id =
+            seed_scan_indeterminate_artifact(&artifacts, &repositories, &events, anchor);
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let mut policy = seed_required_provenance_policy(&projections, repo_id);
+        policy.scan_backends = vec![];
+        projections.insert(policy);
+        seed_inbound_edge(&refs, &artifacts, artifact_id, "primary_content").await;
+        seed_inbound_edge(&refs, &artifacts, artifact_id, "oci_layer").await;
+        let stream_id = StreamId::artifact(artifact_id);
+
+        assert_eq!(
+            sweep_release_authority(&projections, &events.stream_snapshot(&stream_id), repo_id)
+                .await,
+            Some(ReleaseAuthorization::ScanWaived),
+            "premise: the scan axis is not what holds it",
+        );
+
+        for tick in 0..3 {
+            let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+            assert!(summary.released.is_empty(), "tick {tick}: never released");
+            assert_eq!(summary.held_parent_gated, 1, "tick {tick}");
+            assert_eq!(summary.skipped_provenance_pending, 0, "tick {tick}");
+            assert_eq!(summary.skipped_no_scan_authority, 0, "tick {tick}");
+            assert_eq!(
+                artifacts.get(artifact_id).unwrap().quarantine_status,
+                QuarantineStatus::ScanIndeterminate,
+                "tick {tick}",
+            );
+        }
+        assert!(
+            jobs.enqueue_calls().is_empty(),
+            "no verify is ever enqueued"
+        );
+        assert!(lifecycle.committed_transitions().is_empty());
+
+        let mut stream = events.stream_snapshot(&stream_id);
+        stream.push(provenance_verified_event(
+            &stream_id,
+            artifact_id,
+            stream.len() as u64,
+            None,
+        ));
+        events.set_stream(&stream_id, stream);
+
+        let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+        assert_eq!(
+            summary.released,
+            vec![artifact_id],
+            "with its own clearance the same artifact releases on the waiver",
+        );
+    }
+
+    /// **The headline case, end to end through the sweep.** An artifact
+    /// held `scan_indeterminate` straight from ingest: no stored window
+    /// anchor, no `ArtifactQuarantined` anywhere on its stream — only the
+    /// `ArtifactIngested` it was minted with and the `ScanIndeterminate`
+    /// that held it — never scanned to a verdict, in a scope whose policy
+    /// waives scanning and requires no provenance. Once the candidate
+    /// query hands it over, the sweep releases it by timer on the waiver.
+    ///
+    /// Every other fixture in this section is anchored and carries an
+    /// `ArtifactQuarantined`; this one is the shape the waived arm of the
+    /// candidate query exists for, so nothing in the release path may
+    /// depend on either.
+    #[test]
+    fn release_expired_releases_an_anchorless_waived_scan_indeterminate_on_the_waiver() {
+        use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+
+        let (artifact_id, captured) = capture_audit_events(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+                let artifact = sample_artifact(QuarantineStatus::ScanIndeterminate);
+                let (artifact_id, repo_id) = (artifact.id, artifact.repository_id);
+                assert_eq!(
+                    artifact.quarantine_window_start, None,
+                    "premise: no stored anchor"
+                );
+                let sha256 = artifact.sha256_checksum.clone();
+                artifacts.insert(artifact);
+                let mut repo = sample_repository();
+                repo.id = repo_id;
+                repositories.insert(repo);
+
+                let stream_id = StreamId::artifact(artifact_id);
+                let mut ingested = dummy_persisted_event(&stream_id, artifact_id, 0);
+                ingested.event =
+                    DomainEvent::ArtifactIngested(hort_domain::events::ArtifactIngested {
+                        artifact_id,
+                        repository_id: repo_id,
+                        name: "my-pkg".into(),
+                        version: Some("1.0.0".into()),
+                        sha256,
+                        size_bytes: 2048,
+                        source: IngestSource::Direct,
+                        metadata: serde_json::Value::Null,
+                        metadata_blob: None,
+                        upstream_published_at: None,
+                    });
+                let mut indeterminate = dummy_persisted_event(&stream_id, artifact_id, 1);
+                indeterminate.event =
+                    DomainEvent::ScanIndeterminate(hort_domain::events::ScanIndeterminate {
+                        artifact_id,
+                        scanner: "trivy".into(),
+                        reason: "trivy=no_analyzer_matched_fs_empty_report".into(),
+                        attempts: 5,
+                    });
+                events.set_stream(&stream_id, vec![ingested, indeterminate]);
+                seed_scan_waived_policy(&projections, repo_id);
+
+                let stream = events.stream_snapshot(&stream_id);
+                assert!(
+                    !stream
+                        .iter()
+                        .any(|e| matches!(e.event, DomainEvent::ArtifactQuarantined(_))),
+                    "premise: the None-origin stream records no window"
+                );
+                let policy = resolve_active_policy_for_repo(&*projections, repo_id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    QuarantineUseCase::provenance_clearance_for(&stream, policy.as_ref()),
+                    ProvenanceClearance::NotRequired,
+                    "premise: no provenance requirement"
+                );
+
+                let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+
+                assert_eq!(summary.released, vec![artifact_id]);
+                assert_eq!(summary.skipped_no_scan_authority, 0);
+                assert_eq!(summary.skipped_provenance_pending, 0);
+                assert_eq!(summary.held_parent_gated, 0);
+                assert_eq!(
+                    artifacts.get(artifact_id).unwrap().quarantine_status,
+                    QuarantineStatus::Released
+                );
+                let transitions = lifecycle.committed_transitions();
+                assert_eq!(transitions.len(), 1, "one candidate, one append");
+                let (saved, batch, _meta) = &transitions[0];
+                assert_eq!(saved.quarantine_status, QuarantineStatus::Released);
+                assert_eq!(batch.events.len(), 1);
+                let DomainEvent::ArtifactReleased(ev) = &batch.events[0].event else {
+                    panic!("ArtifactReleased expected, got {:?}", batch.events[0].event);
+                };
+                assert_eq!(ev.released_by, ReleaseReason::Timer);
+                artifact_id
+            })
+        });
+
+        // The authority the sweep actually released on, read from its own
+        // success line rather than re-derived beside it.
+        let success: Vec<_> = captured
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::INFO
+                    && e.message() == "released expired artifact"
+                    && e.target
+                        .starts_with("hort_app::use_cases::quarantine_use_case")
+            })
+            .collect();
+        assert_eq!(
+            success.len(),
+            1,
+            "exactly the sweep's success line; captured {captured:#?}"
+        );
+        let expected_id = artifact_id.to_string();
+        assert_eq!(success[0].field("artifact_id"), Some(expected_id.as_str()));
+        assert_eq!(
+            success[0].field("authority"),
+            Some(release_authority_label(ReleaseAuthorization::ScanWaived)),
+            "released on the waiver: no scan evidence, none required; saw {:#?}",
+            success[0]
         );
     }
 
