@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An artifact un-rejected by a policy change while its quarantine window was
+  still open is now released by the timer once the window elapses, instead of
+  staying quarantined indefinitely; affected artifacts release on the next sweep
+  (#484).
+
 - Bulk curation waivers now reach every hold a single waiver reaches: an
   indeterminate scan, and a rejection a curator may override. Both bulk verbs
   now resolve a version list exactly: a version past a package's first 256 rows

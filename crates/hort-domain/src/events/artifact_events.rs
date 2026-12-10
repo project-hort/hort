@@ -971,6 +971,42 @@ pub enum ReEvaluationTrigger {
     ProvenanceMisrejectionRepair,
 }
 
+impl ReEvaluationTrigger {
+    /// Did the transition this trigger names **re-derive a scan verdict**
+    /// over the artifact's stored findings?
+    ///
+    /// The release gate asks this of an [`ArtifactReEvaluated`] that
+    /// returned an artifact from `Rejected` to the hold: only a
+    /// re-derived verdict that no longer holds the artifact is evidence
+    /// the release sweep may act on (release authority
+    /// `PolicyReEvaluation`, ADR 0041's un-reject direction). The same
+    /// `ArtifactReEvaluated` + `ArtifactQuarantined` pair is also what
+    /// the provenance-misrejection repair appends, and that repair
+    /// consulted no policy and judged no scan evidence — so the event
+    /// pair alone cannot say which happened, and this discriminator is
+    /// what does.
+    ///
+    /// - The three policy-change triggers re-ran the evaluator over the
+    ///   stored findings under the changed policy.
+    /// - [`Self::CuratorRequested`] re-ran the same evaluator under the
+    ///   current policy, on a curator's request.
+    /// - [`Self::ProvenanceMisrejectionRepair`] withdrew a structurally
+    ///   invalid rejection; no verdict was reached.
+    ///
+    /// Exhaustive with no wildcard: a future trigger must be classified
+    /// here deliberately, because answering `true` for it widens what the
+    /// release sweep accepts as a re-judgement.
+    pub fn re_derives_scan_verdict(&self) -> bool {
+        match self {
+            ReEvaluationTrigger::ExclusionAdded { .. }
+            | ReEvaluationTrigger::ExclusionRemoved { .. }
+            | ReEvaluationTrigger::PolicyUpdated { .. }
+            | ReEvaluationTrigger::CuratorRequested => true,
+            ReEvaluationTrigger::ProvenanceMisrejectionRepair => false,
+        }
+    }
+}
+
 /// Audit record for a re-evaluation pass decision (ADR 0041).
 ///
 /// Emitted on the artifact's stream when a gate-affecting `ScanPolicy`
@@ -2487,6 +2523,45 @@ mod re_evaluated_event_tests {
             }
         );
         assert!(!format!("{t:?}").is_empty());
+    }
+
+    /// `re_derives_scan_verdict` over every trigger. The four that
+    /// re-ran the evaluator over stored findings answer `true`; the
+    /// provenance-misrejection repair, which consulted no policy and
+    /// judged no scan evidence, answers `false` — and it is the one the
+    /// release gate must not mistake for a re-judgement, because it
+    /// appends the identical `ArtifactReEvaluated` + `ArtifactQuarantined`
+    /// pair.
+    #[test]
+    fn re_derives_scan_verdict_is_true_for_every_trigger_but_the_provenance_repair() {
+        for (trigger, re_derives) in [
+            (
+                ReEvaluationTrigger::ExclusionAdded {
+                    exclusion_id: Uuid::from_u128(10),
+                },
+                true,
+            ),
+            (
+                ReEvaluationTrigger::ExclusionRemoved {
+                    exclusion_id: Uuid::from_u128(11),
+                },
+                true,
+            ),
+            (
+                ReEvaluationTrigger::PolicyUpdated {
+                    policy_id: Uuid::from_u128(12),
+                },
+                true,
+            ),
+            (ReEvaluationTrigger::CuratorRequested, true),
+            (ReEvaluationTrigger::ProvenanceMisrejectionRepair, false),
+        ] {
+            assert_eq!(
+                trigger.re_derives_scan_verdict(),
+                re_derives,
+                "{trigger:?}.re_derives_scan_verdict()"
+            );
+        }
     }
 
     // ---- the new RejectionReason variant round-trips ----

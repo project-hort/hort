@@ -41,9 +41,11 @@ use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-use hort_domain::entities::artifact::ReleaseOrigin;
+use hort_domain::entities::artifact::{
+    is_curator_overridable, is_scan_clearable, QuarantineStatus, ReleaseOrigin,
+};
 use hort_domain::events::{
-    DomainEvent, PersistedEvent, PolicyResult, RejectionReason, SeveritySummary,
+    DomainEvent, PersistedEvent, PolicyResult, RejectionReason, ReleaseReason, SeveritySummary,
 };
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::types::{ContentHash, Finding};
@@ -164,12 +166,15 @@ pub(crate) fn latest_release_origin(stream: &[PersistedEvent]) -> ReleaseOrigin 
 /// it on the scan axis of the release gate (ADR 0007). Produced by
 /// [`latest_scan_standing`].
 ///
-/// Four answers rather than a boolean, because the release ladder has to
+/// Five answers rather than a boolean, because the release ladder has to
 /// tell "the verdict blocked" apart from the two reasons there is no
 /// verdict to read at all: quarantine invariant 2 (a
 /// never-successfully-scanned artifact never releases on the timer
 /// alone) and the rule that a scan-axis authority never lifts a
 /// rejection from another axis are both distinctions a boolean loses.
+/// The fifth, [`Self::ReJudged`], is the one answer that is not about
+/// the scan's own verdict at all: a policy re-evaluation has re-derived
+/// it since, and that re-judgement is what the gate acts on.
 ///
 /// The clearing answer carries one bit beside it — whether the scan
 /// found anything — because the release authority it justifies depends
@@ -182,10 +187,42 @@ pub(crate) enum ScanStanding {
     /// verdict and must never un-gate a missing observation.
     Unobserved,
     /// An `ArtifactRejected` sits LATER in the evidence than the latest
-    /// `ScanCompleted`. Whatever that scan decided has been superseded
-    /// by a rejection — scanner, curator or provenance — and no
-    /// scan-axis authority may lift it.
+    /// `ScanCompleted`, and nothing has re-judged the artifact since that
+    /// rejection. Whatever that scan decided has been superseded by a
+    /// rejection — scanner, curator or provenance — and no scan-axis
+    /// authority may lift it.
     Superseded,
+    /// A policy re-evaluation re-judged the artifact's latest scan and
+    /// returned the artifact from a scan-axis rejection. What the fold
+    /// establishes from the evidence, and all it establishes: an
+    /// `ArtifactReEvaluated` with a verdict-re-deriving trigger
+    /// ([`ReEvaluationTrigger::re_derives_scan_verdict`](hort_domain::events::ReEvaluationTrigger::re_derives_scan_verdict))
+    /// and `previous_status == Rejected` lies later in the evidence than
+    /// the latest `ScanCompleted`; when it was appended at least one
+    /// condemnation was in force and every condemnation in force was
+    /// scan-clearable (see [`latest_scan_standing`] for when a
+    /// condemnation is in force); and no `ArtifactRejected` is later
+    /// than it. That the re-derived verdict no longer holds the artifact
+    /// is the producer's statement — the event does not carry it, and
+    /// the fold does not read `new_status`.
+    ///
+    /// The release authority this justifies is
+    /// `ReleaseAuthorization::PolicyReEvaluation` — the authority ADR
+    /// 0041 names for the un-reject direction, completed by a timer
+    /// release once the window the re-evaluation deliberately left
+    /// running has elapsed. It claims no verdict value, which is why it
+    /// is honest here where neither clearing authority is: the re-derived
+    /// verdict may still block and merely no longer be enforced (a
+    /// `reject → record` loosen), and the fold does not read the latest
+    /// scan's recorded verdict when it answers this — that verdict may
+    /// be the `Fail` the rejection acted on, or the `Pass` of a clean
+    /// rescan that withheld the transition because the artifact was
+    /// already `Rejected`.
+    ///
+    /// Deliberately outside [`Self::observation_stands`]: the re-judged
+    /// verdict is what the gate acts on here, not the observation, so
+    /// `enforcement: record`'s arm has nothing to add to it.
+    ReJudged,
     /// The scan ran, the verdict reached on it does NOT block, and
     /// nothing has rejected the artifact since.
     ///
@@ -225,6 +262,10 @@ impl ScanStanding {
     /// the two no-observation answers. It is the same computation read
     /// differently, not a second derivation.
     ///
+    /// [`Self::ReJudged`] is not folded in: a re-judgement already
+    /// yields its own authority ahead of the `record` arm, so the
+    /// observation behind it is never what decides.
+    ///
     /// The scan-axis release question — "does the latest verdict clear
     /// the artifact, and under which authority?" — is the OTHER
     /// projection of the same value, and it lives in
@@ -238,16 +279,105 @@ impl ScanStanding {
     }
 }
 
+/// The condemnations in force on an artifact, as the facts the
+/// re-judgement leg of [`latest_scan_standing`] reads.
+///
+/// A condemnation is **in force** from the `ArtifactRejected` that
+/// recorded it until an event lifts it on its own axis. The census of
+/// what lifts one is every transition out of `Rejected` the domain has,
+/// each decided here from the event that records it and not from the
+/// entity guard that admitted it:
+///
+/// - **`ArtifactReleased { released_by: Curator }`** — the manual waive.
+///   It lifts every condemnation the curator's instrument reaches
+///   ([`is_curator_overridable`]) and no other: a condemnation it is not
+///   entitled to lift stays in force even if a release event names it,
+///   because the fold does not take the entity's admission of the waive
+///   as evidence that the waive was entitled.
+/// - **An accepted re-judgement** (`ArtifactReEvaluated`, legs 1–3 of
+///   [`latest_scan_standing`]) — lifts them all, which is only ever
+///   scan-clearable ones, because leg 3 refuses otherwise. Decided on
+///   the set as of just before it.
+/// - **Everything else lifts nothing.** That covers the other release
+///   origins — `Timer` and `Admin` are refused from `Rejected`, and a
+///   `PolicyReEvaluation` release is the companion of an
+///   `ArtifactReEvaluated` that carries the decision itself — and every
+///   refused `ArtifactReEvaluated`, the provenance-misrejection repair's
+///   included: it is only valid where no `ArtifactRejected` is on the
+///   stream, so there is nothing in force for it to lift, and where one
+///   is, holding is the fail-closed answer.
+///
+/// Three facts rather than the reasons themselves, because the questions
+/// asked of the set are three: is anything in force, is anything in
+/// force that a re-judgement may not clear, and is anything in force
+/// that a curator's waive may not lift. Every fact is **sticky across
+/// `ScanCompleted`** — a rescan of a rejected artifact appends a
+/// `ScanCompleted` and withholds the `ArtifactRejected`, so a
+/// condemnation older than the latest scan can be the one in force.
+#[derive(Clone, Copy, Default)]
+struct CondemnationsInForce {
+    /// At least one condemnation is in force.
+    any: bool,
+    /// A condemnation in force is not scan-clearable.
+    unclearable: bool,
+    /// A condemnation in force is not one a curator's waive may lift.
+    unwaivable: bool,
+}
+
+impl CondemnationsInForce {
+    /// An `ArtifactRejected` recorded `reason`.
+    fn condemn(&mut self, reason: &RejectionReason) {
+        self.any = true;
+        self.unclearable |= !is_scan_clearable(Some(reason));
+        self.unwaivable |= !is_curator_overridable(Some(reason));
+    }
+
+    /// Leg 3: something is in force, and all of it is scan-clearable.
+    fn re_judgeable(self) -> bool {
+        self.any && !self.unclearable
+    }
+
+    /// An accepted re-judgement lifted what was in force.
+    fn lift_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// An `ArtifactReleased` with origin `released_by`. Wildcard-free,
+    /// so a fifth [`ReleaseReason`] is a compile error here and has to
+    /// be classified as lifting or not.
+    fn release(&mut self, released_by: &ReleaseReason) {
+        match released_by {
+            // What survives a waive is exactly what it was not entitled
+            // to lift. Whether those leftovers are scan-clearable is not
+            // tracked separately; treating them as unclearable is the
+            // fail-closed reading, and today every reason a curator may
+            // not lift is also one a re-judgement may not clear.
+            ReleaseReason::Curator => {
+                self.any = self.unwaivable;
+                self.unclearable = self.unwaivable;
+            }
+            ReleaseReason::Timer | ReleaseReason::Admin | ReleaseReason::PolicyReEvaluation => {}
+        }
+    }
+}
+
 /// Where the artifact's latest scan leaves the scan axis of the release
 /// gate — **the one definition of "does the latest scan verdict block?"**
 ///
 /// `events` is the artifact's domain events in stream order. Both release
-/// paths call this, which is the whole reason it exists:
+/// paths call this, which is the whole reason it exists, and the
+/// scan-time path can call it twice:
 ///
 /// - the `release_expired` sweep passes the candidate's complete
 ///   persisted stream;
-/// - the scan-time inline fast path passes the batch it is about to
-///   append, which after the commit IS the tail of that stream.
+/// - `record_scan_result` always passes the complete prior stream it
+///   paired, before appending anything — the standing the inline fast path
+///   uses when the scan's verdict is unchanged and so the batch appends
+///   no new scan evidence. This is the call that lets the fast path
+///   answer [`ScanStanding::ReJudged`];
+/// - the inline fast path passes the batch it is about to append when
+///   the verdict changed, which after the commit IS the tail of that
+///   stream.
 ///
 /// They used to derive the answer from two different facts — the sweep
 /// from `ScanCompleted.finding_count == 0` ("did the scanner find
@@ -294,10 +424,84 @@ impl ScanStanding {
 /// stream is sound for the same reason the suffix check is: the batch
 /// carries the latest `ScanCompleted` and everything after it, and an
 /// `ArtifactRejected` already on the stream is EARLIER than that scan —
-/// exactly the case the "later than" clause excludes.
+/// exactly the case the "later than" clause excludes. For the same
+/// reason the batch call can never answer [`ScanStanding::ReJudged`],
+/// and need not: a re-judgement earlier than the scan the batch carries
+/// is one that scan has already replaced. A re-judgement the fast path
+/// does release on is read by the prior-stream call above, on the
+/// unchanged-verdict path, where no new `ScanCompleted` replaces it.
+///
+/// # A re-judgement since the latest scan
+///
+/// A policy loosen that lands while the observation window is still
+/// open returns a scan-rejected artifact to `Quarantined` and leaves the
+/// stream reading `ScanCompleted`, `PolicyEvaluated(Fail)`,
+/// `ArtifactRejected(Scanner)`, `ArtifactReEvaluated`,
+/// `ArtifactQuarantined`. Read for the scan alone that is a rejection
+/// later than the latest scan, and the artifact would be held for a
+/// verdict no one will ever re-derive. So the walk also keeps *the
+/// condemnations in force* ([`CondemnationsInForce`]) and *what has
+/// decided since the latest scan*: nothing, a rejection, or a
+/// re-judgement. An `ArtifactReEvaluated` counts as a re-judgement only
+/// when all three hold:
+///
+/// 1. its trigger re-derived a scan verdict — the
+///    provenance-misrejection repair appends the identical event pair
+///    and judged nothing;
+/// 2. it returned the artifact from `Rejected` — a tighten, or a
+///    re-evaluation of an artifact already held, lifted nothing;
+/// 3. at least one condemnation is in force, and **every** condemnation
+///    in force is scan-clearable ([`is_scan_clearable`]) — so a
+///    curation, provenance, corruption or admin condemnation recorded
+///    as an `ArtifactRejected`, that nothing entitled to lift it has
+///    lifted, is never cleared by a re-judgement, **whatever the
+///    producer of the event believed and whichever `ArtifactRejected`
+///    it read**. A producer that paired a stale row can append a
+///    scan-axis rejection on top of a curator's block and then reverse
+///    that one; the curator's block is still in force, and leg 3 is
+///    decided from the events, not from the producer's read of them.
+///
+/// Condemnations are read from `ArtifactRejected` events and nothing
+/// else. Every current producer of a transition into `Rejected` appends
+/// one, the corruption tombstone and a disproving provenance
+/// verification included, so a condemnation never recorded that way is
+/// invisible here: a legacy stream carrying an `ArtifactCorrupted` or
+/// `ProvenanceRejected` with no companion `ArtifactRejected`, under a
+/// later scan-axis rejection, has only the scan-axis one in force, and
+/// a re-judgement reversing it is accepted. Such a stream is outside
+/// what this fold holds. With no `ArtifactRejected` on the stream at
+/// all, nothing is in force and leg 3 fails.
+///
+/// Only the `ReJudged` answer consults the condemnations in force. The
+/// verdict-based answers are read off the latest scan alone, so a later
+/// `ScanCompleted` carrying new evidence answers `Clears` or `Holds`
+/// whatever is still in force: the hold leg 3 adds lasts until the next
+/// scan evidence on the stream, not until the block is lifted.
+///
+/// Any other `ArtifactReEvaluated` has no effect. Leg 3 is decided on
+/// the condemnations in force as of just before the event; only an
+/// accepted re-judgement then lifts them, so a refused one leaves them
+/// standing and two consecutive re-judgements each answer for the
+/// episode they close.
+///
+/// The answer resolves in this order: no `ScanCompleted` ⇒ `Unobserved`;
+/// a rejection since ⇒ `Superseded`; a re-judgement since ⇒ `ReJudged`;
+/// otherwise the verdict-based answers. A later `ArtifactRejected`
+/// therefore still supersedes a re-judgement, a later `ScanCompleted`
+/// replaces it with that scan's own verdict, and a re-judgement since
+/// the latest scan is answered as `ReJudged` whatever that scan's
+/// verdict was — the fold reads no verdict when it answers it.
 pub(crate) fn latest_scan_standing<'a>(
     events: impl IntoIterator<Item = &'a DomainEvent>,
 ) -> ScanStanding {
+    /// What has decided the artifact since the latest scan.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DecidedSince {
+        Nothing,
+        Rejection,
+        ReJudgement,
+    }
+
     /// The latest `ScanCompleted` seen so far by the pass below, and
     /// what has landed since it.
     struct LatestScan {
@@ -306,23 +510,27 @@ pub(crate) fn latest_scan_standing<'a>(
         clean_count: bool,
         /// The verdict reached on this scan; `None` until one is seen.
         verdict: Option<PolicyResult>,
-        /// An `ArtifactRejected` landed after this scan.
-        rejected_after: bool,
+        /// The last decision about the artifact taken after this scan.
+        decided_since: DecidedSince,
     }
 
     // Forward pass. Every `ScanCompleted` discards whatever the previous
     // one established, so what survives the walk describes the LATEST
     // scan and only the events after it — which is what makes "no
     // rejection later than the latest scan" fall out without a second
-    // pass over a suffix.
+    // pass over a suffix. `in_force` is the one fact the walk carries
+    // ACROSS scans: a rescan of a rejected artifact appends a
+    // `ScanCompleted` and withholds the `ArtifactRejected`, so a
+    // condemnation older than the latest scan can still be in force.
     let mut latest: Option<LatestScan> = None;
+    let mut in_force = CondemnationsInForce::default();
     for event in events {
         match event {
             DomainEvent::ScanCompleted(sc) => {
                 latest = Some(LatestScan {
                     clean_count: sc.finding_count == 0,
                     verdict: None,
-                    rejected_after: false,
+                    decided_since: DecidedSince::Nothing,
                 });
             }
             DomainEvent::PolicyEvaluated(p) => {
@@ -334,9 +542,23 @@ pub(crate) fn latest_scan_standing<'a>(
                     }
                 }
             }
-            DomainEvent::ArtifactRejected(_) => {
+            DomainEvent::ArtifactRejected(r) => {
+                in_force.condemn(&r.rejected_by);
                 if let Some(scan) = latest.as_mut() {
-                    scan.rejected_after = true;
+                    scan.decided_since = DecidedSince::Rejection;
+                }
+            }
+            DomainEvent::ArtifactReleased(r) => in_force.release(&r.released_by),
+            // Decided on the condemnations in force as of just before
+            // this event; only an accepted re-judgement lifts them.
+            DomainEvent::ArtifactReEvaluated(re)
+                if re.trigger.re_derives_scan_verdict()
+                    && re.previous_status == QuarantineStatus::Rejected
+                    && in_force.re_judgeable() =>
+            {
+                in_force.lift_all();
+                if let Some(scan) = latest.as_mut() {
+                    scan.decided_since = DecidedSince::ReJudgement;
                 }
             }
             _ => {}
@@ -345,7 +567,14 @@ pub(crate) fn latest_scan_standing<'a>(
 
     match latest {
         None => ScanStanding::Unobserved,
-        Some(scan) if scan.rejected_after => ScanStanding::Superseded,
+        Some(LatestScan {
+            decided_since: DecidedSince::Rejection,
+            ..
+        }) => ScanStanding::Superseded,
+        Some(LatestScan {
+            decided_since: DecidedSince::ReJudgement,
+            ..
+        }) => ScanStanding::ReJudged,
         Some(LatestScan {
             verdict: Some(PolicyResult::Pass),
             clean_count,
@@ -548,8 +777,8 @@ mod tests {
     use hort_domain::entities::scan_policy::SeverityThreshold;
     use hort_domain::events::{
         Actor, ApprovalDecided, ApprovalDecision, ArtifactQuarantined, ArtifactRejected,
-        ArtifactReleased, DomainEvent, PersistedEvent, RejectionReason, ReleaseReason,
-        ScanAssessment, ScanCompleted, SeveritySummary, StreamId,
+        ArtifactReleased, DomainEvent, PersistedEvent, ReEvaluationTrigger, RejectionReason,
+        ReleaseReason, ScanAssessment, ScanCompleted, SeveritySummary, StreamId,
     };
     use hort_domain::ports::storage::StoragePort;
     use hort_domain::types::{ComponentRelation, ContentHash, Finding};
@@ -675,33 +904,6 @@ mod tests {
         )
     }
 
-    fn verdict(artifact_id: Uuid, position: u64, result: PolicyResult) -> PersistedEvent {
-        let stream_id = StreamId::artifact(artifact_id);
-        persisted(
-            &stream_id,
-            position,
-            DomainEvent::PolicyEvaluated(hort_domain::events::PolicyEvaluated {
-                artifact_id,
-                policy_id: Uuid::new_v4(),
-                result,
-                violations: Vec::new(),
-            }),
-        )
-    }
-
-    fn rejected(artifact_id: Uuid, position: u64) -> PersistedEvent {
-        let stream_id = StreamId::artifact(artifact_id);
-        persisted(
-            &stream_id,
-            position,
-            DomainEvent::ArtifactRejected(ArtifactRejected {
-                artifact_id,
-                rejected_by: RejectionReason::Scanner,
-                reason: "critical finding".into(),
-            }),
-        )
-    }
-
     fn standing_of(stream: &[PersistedEvent]) -> ScanStanding {
         latest_scan_standing(stream.iter().map(|e| &e.event))
     }
@@ -731,7 +933,11 @@ mod tests {
     #[test]
     fn a_verdict_without_a_scan_is_not_an_observation() {
         let artifact_id = Uuid::new_v4();
-        let stream = vec![verdict(artifact_id, 0, PolicyResult::Pass)];
+        let stream = vec![persisted_policy_evaluated(
+            artifact_id,
+            PolicyResult::Pass,
+            0,
+        )];
         assert_eq!(standing_of(&stream), ScanStanding::Unobserved);
     }
 
@@ -746,7 +952,7 @@ mod tests {
                 0,
                 findings_in_tier(13, SeverityThreshold::High),
             ),
-            verdict(artifact_id, 1, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 1),
         ];
         assert_eq!(
             standing_of(&stream),
@@ -765,7 +971,7 @@ mod tests {
                 0,
                 findings_in_tier(13, SeverityThreshold::Critical),
             ),
-            verdict(artifact_id, 1, PolicyResult::Fail),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
         ];
         assert_eq!(standing_of(&stream), ScanStanding::Holds);
     }
@@ -775,8 +981,8 @@ mod tests {
         let artifact_id = Uuid::new_v4();
         let stream = vec![
             scan_completed(artifact_id, 0, no_findings()),
-            verdict(artifact_id, 1, PolicyResult::Pass),
-            rejected(artifact_id, 2),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
         ];
         assert_eq!(standing_of(&stream), ScanStanding::Superseded);
     }
@@ -793,10 +999,10 @@ mod tests {
                 0,
                 findings_in_tier(3, SeverityThreshold::Critical),
             ),
-            verdict(artifact_id, 1, PolicyResult::Fail),
-            rejected(artifact_id, 2),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
             scan_completed(artifact_id, 3, no_findings()),
-            verdict(artifact_id, 4, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 4),
         ];
         assert_eq!(
             standing_of(&stream),
@@ -820,8 +1026,8 @@ mod tests {
                 0,
                 findings_in_tier(3, SeverityThreshold::Critical),
             ),
-            verdict(artifact_id, 1, PolicyResult::Fail),
-            verdict(artifact_id, 2, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 2),
         ];
         assert_eq!(standing_of(&stream), ScanStanding::Holds);
     }
@@ -880,7 +1086,7 @@ mod tests {
         let stream = vec![
             scan_completed(artifact_id, 0, findings_in_tier(3, SeverityThreshold::High)),
             // A promotion decision, several appends later.
-            verdict(artifact_id, 7, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 7),
         ];
         assert_eq!(
             standing_of(&stream),
@@ -899,13 +1105,13 @@ mod tests {
         let artifact_id = Uuid::new_v4();
         let blocking_but_countless = vec![
             scan_completed(artifact_id, 0, no_findings()),
-            verdict(artifact_id, 1, PolicyResult::Fail),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
         ];
         assert_eq!(standing_of(&blocking_but_countless), ScanStanding::Holds);
 
         let passing_with_findings = vec![
             scan_completed(artifact_id, 0, findings_in_tier(7, SeverityThreshold::High)),
-            verdict(artifact_id, 1, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 1),
         ];
         assert_eq!(
             standing_of(&passing_with_findings),
@@ -915,6 +1121,801 @@ mod tests {
         );
     }
 
+    // ---- a re-judgement since the latest scan -------------------------------
+    //
+    // The stream a policy loosen leaves when it lands inside the
+    // observation window: the scan, its blocking verdict, the rejection
+    // that acted on it, and the re-evaluation that returned the artifact to
+    // the hold. Each case below varies exactly one of the three legs the
+    // fold checks, or one event around them.
+
+    fn policy_updated() -> ReEvaluationTrigger {
+        ReEvaluationTrigger::PolicyUpdated {
+            policy_id: Uuid::new_v4(),
+        }
+    }
+
+    /// A blocking scan, the scan-axis rejection that acted on it, and
+    /// `condemnation` in place of that rejection's reason, followed by an
+    /// in-window loosen's `ArtifactReEvaluated` + `ArtifactQuarantined`.
+    fn loosened_in_window(
+        artifact_id: Uuid,
+        condemnation: RejectionReason,
+        trigger: ReEvaluationTrigger,
+        previous_status: QuarantineStatus,
+    ) -> Vec<PersistedEvent> {
+        vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, condemnation, 2),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                trigger,
+                previous_status,
+                QuarantineStatus::Quarantined,
+                3,
+            ),
+            persisted_artifact_requarantined(artifact_id, 4),
+        ]
+    }
+
+    /// The defect's own stream shape. Before the re-judgement was read it
+    /// folded to `Superseded`, which no policy shape turns into an
+    /// authority, so an artifact a loosen returned to the hold in-window
+    /// was held for a verdict no one would ever re-derive.
+    ///
+    /// Both scan-axis reasons are re-judgeable: a retroactive tighten's
+    /// re-hold is reversed by a later loosen exactly as a fresh scan's
+    /// rejection is.
+    #[test]
+    fn a_loosen_in_window_re_judges_the_latest_scan() {
+        let artifact_id = Uuid::new_v4();
+        for condemnation in [
+            RejectionReason::Scanner,
+            RejectionReason::ScanPolicyRetroactive,
+        ] {
+            let stream = loosened_in_window(
+                artifact_id,
+                condemnation.clone(),
+                ReEvaluationTrigger::ExclusionAdded {
+                    exclusion_id: Uuid::new_v4(),
+                },
+                QuarantineStatus::Rejected,
+            );
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::ReJudged,
+                "{condemnation:?} reversed by a loosen"
+            );
+        }
+    }
+
+    /// Every verdict-re-deriving trigger yields the re-judgement — the
+    /// curator's single-artifact re-evaluation included, because it runs
+    /// the same evaluator over the same stored findings.
+    #[test]
+    fn every_verdict_re_deriving_trigger_re_judges() {
+        let artifact_id = Uuid::new_v4();
+        for trigger in [
+            ReEvaluationTrigger::ExclusionAdded {
+                exclusion_id: Uuid::new_v4(),
+            },
+            ReEvaluationTrigger::ExclusionRemoved {
+                exclusion_id: Uuid::new_v4(),
+            },
+            policy_updated(),
+            ReEvaluationTrigger::CuratorRequested,
+        ] {
+            let stream = loosened_in_window(
+                artifact_id,
+                RejectionReason::Scanner,
+                trigger,
+                QuarantineStatus::Rejected,
+            );
+            assert_eq!(standing_of(&stream), ScanStanding::ReJudged, "{trigger:?}");
+        }
+    }
+
+    /// **Leg (a).** The provenance-misrejection repair appends the
+    /// identical `ArtifactReEvaluated` + `ArtifactQuarantined` pair, and
+    /// consulted no policy. It is never a re-judgement, and the
+    /// artifact's standing is what it was without it.
+    ///
+    /// Two shapes. The realistic one: the repair is reachable only where
+    /// no `ArtifactRejected` stands behind the `Rejected` status at all,
+    /// so the standing is the scan's own — `Clears` here, exactly as
+    /// before the re-judgement was read. And the adversarial one, which
+    /// satisfies the other two legs on purpose: a scan-axis condemnation
+    /// on the stream and `previous_status == Rejected`, so only the
+    /// trigger stands between it and `ReJudged`.
+    #[test]
+    fn the_provenance_misrejection_repair_is_not_a_re_judgement() {
+        let artifact_id = Uuid::new_v4();
+        let realistic = vec![
+            scan_completed(artifact_id, 0, no_findings()),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 1),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                ReEvaluationTrigger::ProvenanceMisrejectionRepair,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                2,
+            ),
+            persisted_artifact_requarantined(artifact_id, 3),
+        ];
+        assert_eq!(
+            standing_of(&realistic),
+            ScanStanding::Clears {
+                findings_present: false
+            },
+            "the repair leaves the scan's own standing in place"
+        );
+
+        let adversarial = loosened_in_window(
+            artifact_id,
+            RejectionReason::Scanner,
+            ReEvaluationTrigger::ProvenanceMisrejectionRepair,
+            QuarantineStatus::Rejected,
+        );
+        assert_eq!(standing_of(&adversarial), ScanStanding::Superseded);
+    }
+
+    /// **Leg (b).** A re-evaluation that did not return the artifact from
+    /// `Rejected` lifted nothing — a tighten of an artifact already held,
+    /// or one already released — so a rejection before it still
+    /// supersedes the scan.
+    #[test]
+    fn a_re_evaluation_that_lifted_no_rejection_is_not_a_re_judgement() {
+        let artifact_id = Uuid::new_v4();
+        for previous_status in [
+            QuarantineStatus::Quarantined,
+            QuarantineStatus::Released,
+            QuarantineStatus::ScanIndeterminate,
+            QuarantineStatus::None,
+        ] {
+            let stream = loosened_in_window(
+                artifact_id,
+                RejectionReason::Scanner,
+                policy_updated(),
+                previous_status,
+            );
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "previous_status {previous_status:?}"
+            );
+        }
+    }
+
+    /// **Leg (c)**, and the case both refuted repairs got wrong. A
+    /// curation, provenance, corruption or admin rejection recorded as an
+    /// `ArtifactRejected` is never cleared by a scan-axis re-evaluation —
+    /// even one whose event claims it re-judged the verdict and lifted a
+    /// rejection. The fold decides from the condemnations in force rather
+    /// than trusting the producer: the standing stays `Superseded`, which
+    /// no policy shape releases. A re-evaluation over a stream with no
+    /// `ArtifactRejected` at all has nothing in force to reverse, and the
+    /// scan's own blocking verdict holds.
+    #[test]
+    fn a_re_judgement_never_clears_a_rejection_from_another_axis() {
+        let artifact_id = Uuid::new_v4();
+        for condemnation in [
+            RejectionReason::Curator {
+                curator_id: Uuid::new_v4(),
+            },
+            RejectionReason::CurationRetroactive {
+                rule_id: Uuid::new_v4(),
+            },
+            RejectionReason::Provenance,
+            RejectionReason::Corruption,
+            RejectionReason::Admin,
+        ] {
+            let stream = loosened_in_window(
+                artifact_id,
+                condemnation.clone(),
+                policy_updated(),
+                QuarantineStatus::Rejected,
+            );
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "{condemnation:?} is not scan-clearable"
+            );
+        }
+
+        // No `ArtifactRejected` anywhere: there is no condemnation for
+        // the re-judgement to have reversed, so it is not one. The scan's
+        // own blocking verdict holds.
+        let no_condemnation = vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                2,
+            ),
+        ];
+        assert_eq!(standing_of(&no_condemnation), ScanStanding::Holds);
+    }
+
+    /// A curator's block recorded after a scan-axis rejection joins it
+    /// in force rather than replacing it, and a re-judgement cannot lift
+    /// the pair: one condemnation in force is not scan-clearable.
+    #[test]
+    fn a_later_condemnation_from_another_axis_is_in_force() {
+        let artifact_id = Uuid::new_v4();
+        let stream = vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+            persisted_artifact_rejected(
+                artifact_id,
+                RejectionReason::Curator {
+                    curator_id: Uuid::new_v4(),
+                },
+                3,
+            ),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                4,
+            ),
+        ];
+        assert_eq!(standing_of(&stream), ScanStanding::Superseded);
+    }
+
+    /// A rescan of a `Rejected` artifact appends `ScanCompleted` +
+    /// `PolicyEvaluated(Fail)` and withholds the `ArtifactRejected` — the
+    /// artifact is already terminal. A re-judgement after it still
+    /// reverses the rejection that predates the rescan, which is why the
+    /// condemnations in force are the one fact a `ScanCompleted` does not
+    /// reset.
+    #[test]
+    fn a_re_judgement_after_a_rescan_that_withheld_the_rejection_re_judges() {
+        let artifact_id = Uuid::new_v4();
+        let stream = vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+            // The rescan: a fresh blocking verdict, no `ArtifactRejected`.
+            scan_completed(
+                artifact_id,
+                3,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 4),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                5,
+            ),
+            persisted_artifact_requarantined(artifact_id, 6),
+        ];
+        assert_eq!(standing_of(&stream), ScanStanding::ReJudged);
+    }
+
+    /// Every reason that is not scan-clearable — the condemnations a
+    /// scan-axis rejection appended on top of one can hide.
+    fn cross_axis_condemnations() -> Vec<RejectionReason> {
+        vec![
+            RejectionReason::Curator {
+                curator_id: Uuid::new_v4(),
+            },
+            RejectionReason::CurationRetroactive {
+                rule_id: Uuid::new_v4(),
+            },
+            RejectionReason::Provenance,
+            RejectionReason::Corruption,
+            RejectionReason::Admin,
+        ]
+    }
+
+    /// **The stream the leg exists for.** A curator's block is never
+    /// lifted; a tighten pass that paired a stale row re-holds the
+    /// artifact anyway and appends a scan-axis rejection on top of it;
+    /// an in-window loosen then reverses that one. The most recent
+    /// `ArtifactRejected` is scan-clearable, and the re-judgement still
+    /// does not count: the block underneath is in force, and no event on
+    /// the stream lifted it.
+    ///
+    /// Also with a rescan between the two rejections, which withheld its
+    /// own `ArtifactRejected` because the artifact was already terminal:
+    /// a rule scoped to "since the latest `ScanCompleted`" would see only
+    /// the scan-axis rejection there.
+    #[test]
+    fn a_scan_axis_rejection_on_top_of_another_axis_is_not_re_judgeable() {
+        let artifact_id = Uuid::new_v4();
+        for underneath in cross_axis_condemnations() {
+            let stream = vec![
+                scan_completed(
+                    artifact_id,
+                    0,
+                    findings_in_tier(1, SeverityThreshold::Critical),
+                ),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+                persisted_artifact_rejected(artifact_id, underneath.clone(), 2),
+                persisted_artifact_re_evaluated(
+                    artifact_id,
+                    policy_updated(),
+                    QuarantineStatus::Quarantined,
+                    QuarantineStatus::Rejected,
+                    3,
+                ),
+                persisted_artifact_rejected(artifact_id, RejectionReason::ScanPolicyRetroactive, 4),
+                persisted_artifact_re_evaluated(
+                    artifact_id,
+                    policy_updated(),
+                    QuarantineStatus::Rejected,
+                    QuarantineStatus::Quarantined,
+                    5,
+                ),
+                persisted_artifact_requarantined(artifact_id, 6),
+            ];
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "{underneath:?} under a scan-axis rejection"
+            );
+
+            let straddling_a_rescan = vec![
+                scan_completed(
+                    artifact_id,
+                    0,
+                    findings_in_tier(1, SeverityThreshold::Critical),
+                ),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+                persisted_artifact_rejected(artifact_id, underneath.clone(), 2),
+                scan_completed(
+                    artifact_id,
+                    3,
+                    findings_in_tier(1, SeverityThreshold::Critical),
+                ),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 4),
+                persisted_artifact_re_evaluated(
+                    artifact_id,
+                    policy_updated(),
+                    QuarantineStatus::Quarantined,
+                    QuarantineStatus::Rejected,
+                    5,
+                ),
+                persisted_artifact_rejected(artifact_id, RejectionReason::ScanPolicyRetroactive, 6),
+                persisted_artifact_re_evaluated(
+                    artifact_id,
+                    policy_updated(),
+                    QuarantineStatus::Rejected,
+                    QuarantineStatus::Quarantined,
+                    7,
+                ),
+                persisted_artifact_requarantined(artifact_id, 8),
+            ];
+            assert_eq!(
+                standing_of(&straddling_a_rescan),
+                ScanStanding::Superseded,
+                "{underneath:?} under a scan-axis rejection, a rescan between them"
+            );
+        }
+    }
+
+    /// A re-judgement the fold refused leaves the condemnations in force
+    /// standing: the curator's block it could not reverse is still what a
+    /// later re-judgement would have to reverse, on top of the scan-axis
+    /// rejection appended after it.
+    #[test]
+    fn a_refused_re_judgement_lifts_nothing() {
+        let artifact_id = Uuid::new_v4();
+        let stream = vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(
+                artifact_id,
+                RejectionReason::Curator {
+                    curator_id: Uuid::new_v4(),
+                },
+                2,
+            ),
+            // Refused by leg 3 — the producer claims it lifted the block.
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                3,
+            ),
+            persisted_artifact_requarantined(artifact_id, 4),
+            persisted_artifact_rejected(artifact_id, RejectionReason::ScanPolicyRetroactive, 5),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                6,
+            ),
+            persisted_artifact_requarantined(artifact_id, 7),
+        ];
+        assert_eq!(standing_of(&stream), ScanStanding::Superseded);
+    }
+
+    /// An accepted re-judgement lifts what it reversed, so the next
+    /// episode starts with nothing in force. A later `ArtifactReEvaluated`
+    /// claiming to return the artifact from `Rejected` with no
+    /// `ArtifactRejected` since has nothing to have reversed, and the
+    /// latest scan's own verdict answers.
+    #[test]
+    fn an_accepted_re_judgement_lifts_what_it_reversed() {
+        let artifact_id = Uuid::new_v4();
+        let mut stream = loosened_in_window(
+            artifact_id,
+            RejectionReason::Scanner,
+            policy_updated(),
+            QuarantineStatus::Rejected,
+        );
+        stream.extend([
+            scan_completed(artifact_id, 5, no_findings()),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 6),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                7,
+            ),
+        ]);
+        assert_eq!(
+            standing_of(&stream),
+            ScanStanding::Clears {
+                findings_present: false
+            }
+        );
+    }
+
+    /// **The manual waive lifts what a curator may lift.** A curator
+    /// waived the block; a retroactive tighten later re-held the released
+    /// artifact on the scan axis, and a loosen reversed that. The
+    /// curator's block was lifted by the authority entitled to lift it,
+    /// so only the scan-axis rejection is in force and the re-judgement
+    /// counts.
+    #[test]
+    fn a_curator_waive_lifts_what_a_curator_may_lift() {
+        let artifact_id = Uuid::new_v4();
+        let stream_id = StreamId::artifact(artifact_id);
+        for waived in [
+            RejectionReason::Scanner,
+            RejectionReason::Curator {
+                curator_id: Uuid::new_v4(),
+            },
+            RejectionReason::CurationRetroactive {
+                rule_id: Uuid::new_v4(),
+            },
+            RejectionReason::Provenance,
+        ] {
+            let stream = waived_then_re_held_and_loosened(artifact_id, &stream_id, waived.clone());
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::ReJudged,
+                "{waived:?} lifted by the waive"
+            );
+        }
+    }
+
+    /// **And nothing a curator may not lift.** A release event naming the
+    /// curator over a corruption tombstone or an admin rejection is not
+    /// evidence that either was lifted — the entity refuses that waive,
+    /// and the fold does not take its admission on trust either — so the
+    /// condemnation stays in force under the later scan-axis one.
+    #[test]
+    fn a_curator_waive_does_not_lift_what_a_curator_may_not() {
+        let artifact_id = Uuid::new_v4();
+        let stream_id = StreamId::artifact(artifact_id);
+        for unwaivable in [RejectionReason::Corruption, RejectionReason::Admin] {
+            let stream =
+                waived_then_re_held_and_loosened(artifact_id, &stream_id, unwaivable.clone());
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "{unwaivable:?} is beyond the waive"
+            );
+        }
+    }
+
+    /// **No other release lifts anything.** `Timer` and `Admin` are
+    /// refused from `Rejected`; a `PolicyReEvaluation` release is the
+    /// companion of an `ArtifactReEvaluated` that carries the decision
+    /// itself. None of them is an authority over a curator's block, so a
+    /// stream that shows one after the block leaves the block in force.
+    #[test]
+    fn no_release_but_the_curator_waive_lifts_a_condemnation() {
+        let artifact_id = Uuid::new_v4();
+        let stream_id = StreamId::artifact(artifact_id);
+        for origin in [
+            ReleaseReason::Timer,
+            ReleaseReason::Admin,
+            ReleaseReason::PolicyReEvaluation,
+        ] {
+            let mut stream = waived_then_re_held_and_loosened(
+                artifact_id,
+                &stream_id,
+                RejectionReason::Curator {
+                    curator_id: Uuid::new_v4(),
+                },
+            );
+            stream[3] = released(&stream_id, 3, origin);
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "a {origin:?} release lifts nothing"
+            );
+        }
+    }
+
+    /// A clean scan, `condemnation`, a release by the curator, a
+    /// retroactive tighten of the released artifact, and an in-window
+    /// loosen reversing it.
+    fn waived_then_re_held_and_loosened(
+        artifact_id: Uuid,
+        stream_id: &StreamId,
+        condemnation: RejectionReason,
+    ) -> Vec<PersistedEvent> {
+        vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, condemnation, 2),
+            released(stream_id, 3, ReleaseReason::Curator),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Released,
+                QuarantineStatus::Rejected,
+                4,
+            ),
+            persisted_artifact_rejected(artifact_id, RejectionReason::ScanPolicyRetroactive, 5),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                6,
+            ),
+            persisted_artifact_requarantined(artifact_id, 7),
+        ]
+    }
+
+    /// What a curator's waive cannot lift is treated as unclearable by a
+    /// re-judgement too, without a fact of its own. That is fail-closed
+    /// whatever the predicates say, and today it is also exact: pin it,
+    /// so a reason that becomes scan-clearable without becoming
+    /// curator-overridable is a decision someone sees.
+    ///
+    /// The reasons walked are the domain's own vocabulary
+    /// ([`RejectionReason::ALL_KIND_SAMPLES`]) plus the reason-less
+    /// `None`, and the walk proves it reached every variant: an
+    /// exhaustive, wildcard-free match hands back one flag per variant,
+    /// and every flag must be set by the end. A new variant fails to
+    /// compile at the match until it is given a flag of its own; the
+    /// flag's field must then be named in the destructuring below (it
+    /// has no `..`), and a name bound there but left out of the check is
+    /// an unused variable, which the gate's `-D warnings` refuses. So a
+    /// variant the match names and the walk never reaches turns this
+    /// test red rather than going unchecked.
+    #[test]
+    fn every_reason_a_curator_may_not_lift_is_one_a_re_judgement_may_not_clear() {
+        /// One flag per [`RejectionReason`] variant, and one for `None`.
+        #[derive(Default)]
+        struct Reached {
+            none: bool,
+            scanner: bool,
+            scan_policy_retroactive: bool,
+            curator: bool,
+            curation_retroactive: bool,
+            provenance: bool,
+            corruption: bool,
+            admin: bool,
+        }
+
+        let mut reached = Reached::default();
+        let reasons = std::iter::once(None)
+            .chain(RejectionReason::ALL_KIND_SAMPLES.iter().cloned().map(Some));
+        for reason in reasons {
+            let flag = match &reason {
+                None => &mut reached.none,
+                Some(RejectionReason::Scanner) => &mut reached.scanner,
+                Some(RejectionReason::ScanPolicyRetroactive) => {
+                    &mut reached.scan_policy_retroactive
+                }
+                Some(RejectionReason::Curator { .. }) => &mut reached.curator,
+                Some(RejectionReason::CurationRetroactive { .. }) => {
+                    &mut reached.curation_retroactive
+                }
+                Some(RejectionReason::Provenance) => &mut reached.provenance,
+                Some(RejectionReason::Corruption) => &mut reached.corruption,
+                Some(RejectionReason::Admin) => &mut reached.admin,
+            };
+            *flag = true;
+            if !is_curator_overridable(reason.as_ref()) {
+                assert!(!is_scan_clearable(reason.as_ref()), "{reason:?}");
+            }
+        }
+
+        let Reached {
+            none,
+            scanner,
+            scan_policy_retroactive,
+            curator,
+            curation_retroactive,
+            provenance,
+            corruption,
+            admin,
+        } = reached;
+        assert!(
+            [
+                none,
+                scanner,
+                scan_policy_retroactive,
+                curator,
+                curation_retroactive,
+                provenance,
+                corruption,
+                admin,
+            ]
+            .into_iter()
+            .all(|reached| reached),
+            "the walk must reach every reason the match names"
+        );
+    }
+
+    /// **Order: a re-judgement since the latest scan beats that scan's
+    /// passing verdict.** A clean rescan of a `Rejected` artifact records
+    /// `ScanCompleted` + `PolicyEvaluated(Pass)` and withholds the
+    /// transition — the artifact is terminal — and the next loosen pass
+    /// un-rejects it. The release that follows is the re-judgement's,
+    /// and its audit token says so: not the clearing token the pass
+    /// alone would have minted.
+    #[test]
+    fn a_re_judgement_after_a_passing_rescan_is_still_the_re_judgement() {
+        let artifact_id = Uuid::new_v4();
+        let stream = vec![
+            scan_completed(
+                artifact_id,
+                0,
+                findings_in_tier(1, SeverityThreshold::Critical),
+            ),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+            // The clean rescan, its transition withheld.
+            scan_completed(artifact_id, 3, no_findings()),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 4),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                5,
+            ),
+            persisted_artifact_requarantined(artifact_id, 6),
+        ];
+        assert_eq!(standing_of(&stream), ScanStanding::ReJudged);
+    }
+
+    /// A rejection after the re-judgement supersedes it, on any axis:
+    /// fail-closed is untouched, and the re-judgement is not sticky.
+    #[test]
+    fn a_rejection_after_the_re_judgement_supersedes_it() {
+        let artifact_id = Uuid::new_v4();
+        for later in [
+            RejectionReason::ScanPolicyRetroactive,
+            RejectionReason::CurationRetroactive {
+                rule_id: Uuid::new_v4(),
+            },
+            RejectionReason::Provenance,
+        ] {
+            let mut stream = loosened_in_window(
+                artifact_id,
+                RejectionReason::Scanner,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+            );
+            stream.push(persisted_artifact_rejected(artifact_id, later.clone(), 5));
+            assert_eq!(
+                standing_of(&stream),
+                ScanStanding::Superseded,
+                "a later {later:?} rejection"
+            );
+        }
+    }
+
+    /// A scan later than the re-judgement replaces it: the newest
+    /// observation is the evidence, and its own verdict decides — a
+    /// blocking one holds, a passing one clears.
+    #[test]
+    fn a_later_scan_replaces_the_re_judgement() {
+        let artifact_id = Uuid::new_v4();
+        let mut blocking = loosened_in_window(
+            artifact_id,
+            RejectionReason::Scanner,
+            policy_updated(),
+            QuarantineStatus::Rejected,
+        );
+        blocking.push(scan_completed(
+            artifact_id,
+            5,
+            findings_in_tier(1, SeverityThreshold::Critical),
+        ));
+        blocking.push(persisted_policy_evaluated(
+            artifact_id,
+            PolicyResult::Fail,
+            6,
+        ));
+        assert_eq!(standing_of(&blocking), ScanStanding::Holds);
+
+        let mut clean = loosened_in_window(
+            artifact_id,
+            RejectionReason::Scanner,
+            policy_updated(),
+            QuarantineStatus::Rejected,
+        );
+        clean.push(scan_completed(artifact_id, 5, no_findings()));
+        clean.push(persisted_policy_evaluated(
+            artifact_id,
+            PolicyResult::Pass,
+            6,
+        ));
+        assert_eq!(
+            standing_of(&clean),
+            ScanStanding::Clears {
+                findings_present: false
+            }
+        );
+    }
+
+    /// A re-judgement re-derives a scan's verdict, so without a scan
+    /// there is nothing it re-judged: the artifact is unobserved and
+    /// quarantine invariant 2 holds for this authority too.
+    #[test]
+    fn a_re_judgement_without_a_scan_is_unobserved() {
+        let artifact_id = Uuid::new_v4();
+        let stream = vec![
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 0),
+            persisted_artifact_re_evaluated(
+                artifact_id,
+                policy_updated(),
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                1,
+            ),
+            persisted_artifact_requarantined(artifact_id, 2),
+        ];
+        assert_eq!(standing_of(&stream), ScanStanding::Unobserved);
+    }
+
     /// `observation_stands()` over every standing — the
     /// `enforcement: record` arm's question, which folds in a blocking
     /// verdict and nothing else. Both shapes of the clearing answer are
@@ -922,7 +1923,7 @@ mod tests {
     /// authority applies, never whether the observation stands.
     ///
     /// The standing's OTHER projection — which `ReleaseAuthorization` a
-    /// clearing answer justifies — is pinned over the same four
+    /// clearing answer justifies — is pinned over the same five
     /// standings by
     /// `quarantine_use_case::tests::clearing_scan_authority_maps_every_standing`,
     /// beside the one ladder both release paths call.
@@ -931,6 +1932,10 @@ mod tests {
         for (standing, stands) in [
             (ScanStanding::Unobserved, false),
             (ScanStanding::Superseded, false),
+            // A re-judgement yields its own authority ahead of the
+            // `record` arm; the observation behind it is never what
+            // decides.
+            (ScanStanding::ReJudged, false),
             (
                 ScanStanding::Clears {
                     findings_present: false,

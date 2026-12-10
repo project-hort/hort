@@ -59,13 +59,16 @@ use crate::use_cases::scan_history;
 use crate::use_cases::{refuse_append_past_cap, ArtifactAtVersion, OverCapStream};
 
 /// The static authority-kind label for the timer-release
-/// `info!` line. Only the four timer-authorities reach this:
-/// `PolicyReEvaluation` / `CuratorWaiver` never pair with
-/// `ReleaseReason::Timer` (they would be rejected by the domain
-/// predicate before producing an event), and the resolver only ever
-/// returns `ScanSucceeded` / `ScanCleared` / `ScanWaived` /
-/// `ScanRecorded`. The
-/// remaining arms are an exhaustive-match guard, not a reachable path.
+/// `info!` line. Five authorities reach this: the four scan-axis tokens
+/// `ScanSucceeded` / `ScanCleared` / `ScanWaived` / `ScanRecorded`, and
+/// `PolicyReEvaluation`, which [`scan_axis_release_authority`]'s step 0
+/// returns for a [`scan_history::ScanStanding::ReJudged`] standing and
+/// which the domain predicate admits paired with `ReleaseReason::Timer`
+/// — the timer sweep, or the scan path's inline fast path, completing a
+/// re-judgement once its window has elapsed. `CuratorWaiver` never pairs
+/// with `ReleaseReason::Timer` (the domain predicate refuses the pair
+/// before producing an event) and the resolver never returns it; its arm
+/// is an exhaustive-match guard, not a reachable path.
 fn release_authority_label(authz: ReleaseAuthorization) -> &'static str {
     match authz {
         ReleaseAuthorization::ScanSucceeded => "scan_succeeded",
@@ -113,9 +116,15 @@ fn clearing_scan_authority(standing: scan_history::ScanStanding) -> Option<Relea
         // Spelled out rather than wildcarded: a future `ScanStanding`
         // variant must be a compile error here, not a silent `None`
         // that holds artifacts the gate should have released.
+        // `ReJudged` is not a clearing verdict: the fold answers it
+        // without reading the latest scan's recorded verdict, which may
+        // block, and the re-derived verdict may block too (a
+        // `reject → record` loosen). Its authority is answered by the
+        // ladder's own step 0, never by a token that asserts a pass.
         scan_history::ScanStanding::Holds
         | scan_history::ScanStanding::Unobserved
-        | scan_history::ScanStanding::Superseded => None,
+        | scan_history::ScanStanding::Superseded
+        | scan_history::ScanStanding::ReJudged => None,
     }
 }
 
@@ -174,6 +183,28 @@ fn clearing_scan_authority(standing: scan_history::ScanStanding) -> Option<Relea
 /// verdict that cleared is audited as what it checked, never as one
 /// the operator declined to act on.
 ///
+/// Step 0 is disjoint from all three by construction: it reads the one
+/// standing none of them admits.
+///
+/// 0. A policy re-evaluation RE-JUDGED the latest scan's verdict since
+///    it was recorded ([`scan_history::ScanStanding::ReJudged`]) ⇒
+///    [`ReleaseAuthorization::PolicyReEvaluation`], under every policy
+///    shape. A re-evaluation with a verdict-re-deriving trigger returned
+///    the artifact from `Rejected` to the hold while its window was
+///    still open, and every condemnation in force when it did was
+///    scan-clearable; the timer is candidacy and the re-judgement is the
+///    authority — ADR 0041's un-reject authority, completed by a timer
+///    release (the sweep's, or the scan path's inline fast path on an
+///    unchanged verdict) once the window it deliberately left running
+///    has elapsed. Neither clearing token is honest here: the standing
+///    is answered without reading the latest scan's recorded verdict,
+///    which may still be the `Fail` the rejection acted on, and the
+///    re-derived one may still block and merely no longer be enforced.
+///    Answered ahead of the `record` arm and the waiver because it is
+///    the more specific statement — a decision was taken about this
+///    artifact's evidence — and because neither of those could describe
+///    it: `ScanRecorded` would claim the verdict was never enforced,
+///    `ScanWaived` that nothing was scanned.
 /// 1. The latest scan's verdict CLEARS the artifact
 ///    ([`scan_history::ScanStanding::Clears`]) ⇒ the authority
 ///    [`clearing_scan_authority`] resolves for it —
@@ -235,6 +266,15 @@ fn scan_axis_release_authority(
     standing: scan_history::ScanStanding,
     policy: Option<&ScanPolicyProjection>,
 ) -> Option<ReleaseAuthorization> {
+    // Step 0 — a re-judgement since the latest scan. The policy is not
+    // consulted: the re-evaluation already applied the policy that
+    // governed it, and nothing a later declaration says un-decides it. A
+    // later tighten that re-holds the artifact appends an
+    // `ArtifactRejected`, which the standing reads as `Superseded`.
+    if standing == scan_history::ScanStanding::ReJudged {
+        return Some(ReleaseAuthorization::PolicyReEvaluation);
+    }
+
     // Step 1 — the latest verdict does not block. Which of the two
     // clearing authorities applies is `clearing_scan_authority`'s
     // answer.
@@ -282,9 +322,14 @@ fn scan_axis_release_authority(
         // `ScanStanding` variant must be a compile error here, not a
         // silent widening of the waiver over evidence nobody has
         // looked at yet.
+        //
+        // `ReJudged` was answered at step 0 and carries a
+        // `ScanCompleted` as well — the re-judgement is of that scan's
+        // findings — so the waiver's premise is false of it too.
         scan_history::ScanStanding::Clears { .. }
         | scan_history::ScanStanding::Holds
-        | scan_history::ScanStanding::Superseded => false,
+        | scan_history::ScanStanding::Superseded
+        | scan_history::ScanStanding::ReJudged => false,
     };
     if no_scan_evidence && matches!(policy, Some(p) if p.scan_backends.is_empty()) {
         return Some(ReleaseAuthorization::ScanWaived);
@@ -865,8 +910,12 @@ impl QuarantineUseCase {
         // Uses the EXISTING accepted timer pairs the `release_expired`
         // sweep already uses — `ScanSucceeded` for a finding-free scan,
         // `ScanCleared` for one whose verdict permitted its findings,
-        // `ScanRecorded` under `enforcement: record`; no authority is
-        // introduced here that the sweep cannot also mint. The atomicity
+        // `ScanRecorded` under `enforcement: record`, and
+        // `PolicyReEvaluation` for an artifact a re-evaluation returned
+        // to the hold (reachable here only on an unchanged verdict,
+        // through the prior stream's standing — a changed verdict's
+        // batch carries a newer scan than any re-judgement); no
+        // authority is introduced here that the sweep cannot also mint. The atomicity
         // invariant is the batch: a changed verdict and its release are
         // one append, never a clean-but-still-quarantined intermediate.
         // An unchanged verdict uses the prior standing from the paired
@@ -953,11 +1002,11 @@ impl QuarantineUseCase {
                 }
                 Err(_) => {
                     // Fail-closed (ADR 0007 + ADR 0027): the only way
-                    // the predicate denies a `(Timer,
-                    // ScanSucceeded|ScanCleared|ScanRecorded)` release
-                    // from a
-                    // `Quarantined` candidate is a `Pending` provenance
-                    // clearance (Required mode, not yet verified).
+                    // the predicate denies a `(Timer, <any authority
+                    // the ladder answers>)` release from a `Quarantined`
+                    // candidate is a `Pending` provenance clearance
+                    // (Required mode, not yet verified) — every timer
+                    // row carries the same provenance precondition.
                     // Suppress the inline release — the clean
                     // `ScanCompleted` still commits and the artifact
                     // stays `Quarantined`; the `release_expired` sweep
@@ -2192,6 +2241,10 @@ impl QuarantineUseCase {
     /// when the application layer can prove a release authority for the
     /// candidate:
     ///
+    /// - a policy re-evaluation re-derived the latest scan's verdict,
+    ///   found it no longer holds the artifact and returned it from a
+    ///   scan-axis rejection to the hold, and nothing has rejected it
+    ///   since ⇒ [`ReleaseAuthorization::PolicyReEvaluation`], OR
     /// - the artifact's latest `ScanCompleted` found nothing and
     ///   nothing has rejected it since ⇒
     ///   [`ReleaseAuthorization::ScanSucceeded`], OR
@@ -5062,7 +5115,7 @@ mod tests {
             no_findings(),
         ));
         let mut verdict =
-            policy_evaluated_event(artifact_id, STREAM_EVENT_CAP - 1, PolicyResult::Pass);
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, STREAM_EVENT_CAP - 1);
         verdict.correlation_id = stream.last().expect("scan event").correlation_id;
         let DomainEvent::PolicyEvaluated(payload) = &mut verdict.event else {
             unreachable!()
@@ -6639,7 +6692,7 @@ spec:
         let mut verified = stream.pop().expect("provenance event");
         verified.stream_position += 1;
         verified.global_position += 1;
-        let mut verdict = policy_evaluated_event(artifact_id, 2, PolicyResult::Pass);
+        let mut verdict = persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 2);
         verdict.correlation_id = stream[1].correlation_id;
         let DomainEvent::PolicyEvaluated(payload) = &mut verdict.event else {
             unreachable!()
@@ -7791,34 +7844,6 @@ spec:
     // inferred from two.
     // -----------------------------------------------------------------
 
-    /// Build a `PolicyEvaluated` [`PersistedEvent`] at `position` — the
-    /// verdict event the scan path appends beside the `ScanCompleted`
-    /// it was reached on, and the fact the release gate reads.
-    fn policy_evaluated_event(
-        artifact_id: Uuid,
-        position: u64,
-        result: PolicyResult,
-    ) -> PersistedEvent {
-        let stream_id = StreamId::artifact(artifact_id);
-        PersistedEvent {
-            event_id: Uuid::new_v4(),
-            stream_id,
-            stream_position: position,
-            global_position: position + 1,
-            event: DomainEvent::PolicyEvaluated(PolicyEvaluated {
-                artifact_id,
-                policy_id: Uuid::new_v4(),
-                result,
-                violations: Vec::new(),
-            }),
-            correlation_id: Uuid::new_v4(),
-            causation_id: None,
-            actor: system_actor(),
-            event_version: 1,
-            stored_at: Utc::now(),
-        }
-    }
-
     /// **The production case, as a test (sweep half).** Thirteen
     /// findings, no CRITICAL, in a repository with the default
     /// `enforcement: reject` and a `Critical` threshold: the verdict
@@ -7854,7 +7879,7 @@ spec:
                     1,
                     findings_in_tier(13, SeverityThreshold::High),
                 ),
-                policy_evaluated_event(artifact_id, 2, PolicyResult::Pass),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 2),
             ],
         );
 
@@ -7984,7 +8009,7 @@ spec:
                 1,
                 findings_in_tier(13, SeverityThreshold::High),
             ),
-            policy_evaluated_event(artifact_id, 2, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 2),
         ];
 
         assert_eq!(
@@ -8012,7 +8037,7 @@ spec:
         let stream = vec![
             dummy_persisted_event(&stream_id, artifact_id, 0),
             scan_completed_event(artifact_id, 1, no_findings()),
-            policy_evaluated_event(artifact_id, 2, PolicyResult::Pass),
+            persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 2),
         ];
 
         assert_eq!(
@@ -8230,7 +8255,7 @@ spec:
                     1,
                     findings_in_tier(13, SeverityThreshold::High),
                 ),
-                policy_evaluated_event(artifact_id, 2, PolicyResult::Fail),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Fail, 2),
             ],
         );
 
@@ -8318,7 +8343,7 @@ spec:
             &stream_id,
             vec![
                 dummy_persisted_event(&stream_id, artifact_id, 0),
-                policy_evaluated_event(artifact_id, 1, PolicyResult::Pass),
+                persisted_policy_evaluated(artifact_id, PolicyResult::Pass, 1),
             ],
         );
 
@@ -10385,13 +10410,13 @@ spec:
     }
 
     /// `release_authority_label` maps every
-    /// [`ReleaseAuthorization`] arm. The four timer authorities
+    /// [`ReleaseAuthorization`] arm. The five timer authorities
     /// (`ScanSucceeded` / `ScanCleared` / `ScanWaived` /
-    /// `ScanRecorded`) are the live mapping; the
-    /// `PolicyReEvaluation` / `CuratorWaiver` arms are an
-    /// exhaustive-match guard (never reached on the timer path) and are
+    /// `ScanRecorded`, and `PolicyReEvaluation` completing a
+    /// re-judgement) are the live mapping; the `CuratorWaiver` arm is an
+    /// exhaustive-match guard (never reached on the timer path) and is
     /// pinned here so the 100%-coverage `hort-app` requirement holds
-    /// without a reachable production caller for them.
+    /// without a reachable production caller for it.
     ///
     /// The list is the whole point of the test name, so it is the whole
     /// enum: `ScanRecorded` and `CuratorWaiver` were absent from it
@@ -10430,9 +10455,10 @@ spec:
     /// `ScanCleared`, so the split is pinned once here rather than twice
     /// through the paths that call it.
     ///
-    /// The three non-clearing standings resolve to `None`: a blocking
-    /// verdict, a never-scanned artifact and a superseded scan are all
-    /// cases the clearing authorities must never cover, and the rest of
+    /// The four non-clearing standings resolve to `None`: a blocking
+    /// verdict, a never-scanned artifact, a superseded scan and a
+    /// re-judged one are all cases the clearing authorities must never
+    /// cover, and the rest of
     /// [`scan_axis_release_authority`]'s ladder decides what happens
     /// next.
     #[test]
@@ -10455,6 +10481,9 @@ spec:
             scan_history::ScanStanding::Holds,
             scan_history::ScanStanding::Unobserved,
             scan_history::ScanStanding::Superseded,
+            // A re-judgement is not a clearing verdict: neither token
+            // that asserts one may describe it.
+            scan_history::ScanStanding::ReJudged,
         ] {
             assert_eq!(
                 clearing_scan_authority(standing),
@@ -10542,6 +10571,7 @@ spec:
             ("Holds", ScanStanding::Holds),
             ("Unobserved", ScanStanding::Unobserved),
             ("Superseded", ScanStanding::Superseded),
+            ("ReJudged", ScanStanding::ReJudged),
         ];
         // Grid columns. "absent" is the unconfigured repo, which
         // `DefaultPolicy` governs and which scans — never a waiver.
@@ -10557,10 +10587,12 @@ spec:
         const CLEARED: Option<ReleaseAuthorization> = Some(ReleaseAuthorization::ScanCleared);
         const RECORDED: Option<ReleaseAuthorization> = Some(ReleaseAuthorization::ScanRecorded);
         const WAIVED: Option<ReleaseAuthorization> = Some(ReleaseAuthorization::ScanWaived);
+        const RE_JUDGED: Option<ReleaseAuthorization> =
+            Some(ReleaseAuthorization::PolicyReEvaluation);
         const HELD: Option<ReleaseAuthorization> = None;
 
         // One cell per (standing, policy); no cell derived from another.
-        let expected: [[Option<ReleaseAuthorization>; 5]; 5] = [
+        let expected: [[Option<ReleaseAuthorization>; 5]; 6] = [
             // Clears{clean}    — step 1, whatever the policy says.
             [SUCCEEDED, SUCCEEDED, SUCCEEDED, SUCCEEDED, SUCCEEDED],
             // Clears{findings} — step 1's other token, likewise.
@@ -10579,12 +10611,22 @@ spec:
             //                    scan-axis token lifts another axis,
             //                    the waiver's included.
             [HELD, HELD, HELD, HELD, HELD],
+            // ReJudged        — a re-evaluation re-derived the latest
+            //                    scan's verdict and lifted a scan-axis
+            //                    rejection; the re-judgement is the
+            //                    authority under every policy shape,
+            //                    ahead of `record` (which would claim the
+            //                    verdict was never enforced) and of the
+            //                    waiver (which would claim nothing was
+            //                    scanned).
+            [RE_JUDGED, RE_JUDGED, RE_JUDGED, RE_JUDGED, RE_JUDGED],
         ];
 
         // Counter-assertion: the grid is not vacuous. All four
-        // scan-axis tokens AND the fail-closed answer appear in it, so
+        // scan-axis tokens, the re-judgement's AND the fail-closed answer
+        // appear in it, so
         // a ladder that collapsed to one answer could not pass.
-        for token in [SUCCEEDED, CLEARED, RECORDED, WAIVED, HELD] {
+        for token in [SUCCEEDED, CLEARED, RECORDED, WAIVED, RE_JUDGED, HELD] {
             assert!(
                 expected.iter().flatten().any(|cell| *cell == token),
                 "the grid must exercise {token:?}, or it proves nothing about it"
@@ -11526,7 +11568,7 @@ spec:
             Box::new(move |id| {
                 vec![
                     scan_completed_event(id, 1, severity).event,
-                    policy_evaluated_event(id, 2, result).event,
+                    persisted_policy_evaluated(id, result, 2).event,
                 ]
             })
         };
@@ -11534,7 +11576,7 @@ spec:
         let superseded: History = Box::new(move |id| {
             vec![
                 scan_completed_event(id, 1, superseded_scan).event,
-                policy_evaluated_event(id, 2, PolicyResult::Fail).event,
+                persisted_policy_evaluated(id, PolicyResult::Fail, 2).event,
                 rejected_event(id, 3).event,
                 DomainEvent::ArtifactQuarantined(hort_domain::events::ArtifactQuarantined {
                     artifact_id: id,
@@ -11793,6 +11835,623 @@ spec:
             Some(release_authority_label(ReleaseAuthorization::ScanWaived)),
             "released on the waiver: no scan evidence, none required; saw {:#?}",
             success[0]
+        );
+    }
+
+    // -- A re-judgement is the authority the timer completes (ADR 0041) ------
+    //
+    // A loosen landing inside the observation window returns a
+    // scan-rejected artifact to the hold instead of releasing it, and
+    // leaves the release to this sweep. The cases below drive the sweep
+    // over the stream shapes around that one: the ones it must still hold,
+    // and the `scan_indeterminate` reach every clearing authority shares.
+    // The combined path — the policy pass committing the re-quarantine,
+    // then this sweep releasing — is driven end to end beside the pass,
+    // in `policy_use_case`'s tests.
+
+    /// A `PolicyUpdated` trigger — a re-evaluation that re-derived a
+    /// verdict.
+    fn re_deriving_trigger() -> hort_domain::events::ReEvaluationTrigger {
+        hort_domain::events::ReEvaluationTrigger::PolicyUpdated {
+            policy_id: Uuid::new_v4(),
+        }
+    }
+
+    /// Seed a `quarantined` artifact (and its repository) whose stream is
+    /// `history(artifact_id)`, positions assigned in order.
+    fn seed_quarantined_with_history(
+        artifacts: &Arc<MockArtifactRepository>,
+        repositories: &Arc<MockRepositoryRepository>,
+        events: &Arc<MockEventStore>,
+        history: impl FnOnce(Uuid) -> Vec<DomainEvent>,
+    ) -> Uuid {
+        let artifact_id =
+            seed_artifact_with_repo(artifacts, repositories, QuarantineStatus::Quarantined);
+        let stream_id = StreamId::artifact(artifact_id);
+        let stream = history(artifact_id)
+            .into_iter()
+            .enumerate()
+            .map(|(position, event)| {
+                let mut persisted = dummy_persisted_event(&stream_id, artifact_id, position as u64);
+                persisted.event = event;
+                persisted
+            })
+            .collect();
+        events.set_stream(&stream_id, stream);
+        artifact_id
+    }
+
+    /// Run one sweep over `artifact_id` and assert it was held for want
+    /// of a scan authority: nothing released, nothing committed.
+    async fn assert_sweep_holds_for_no_scan_authority(
+        uc: &QuarantineUseCase,
+        artifacts: &Arc<MockArtifactRepository>,
+        lifecycle: &Arc<MockArtifactLifecycle>,
+        artifact_id: Uuid,
+        case: &str,
+    ) {
+        let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+        assert!(summary.released.is_empty(), "{case}: must not release");
+        assert_eq!(summary.skipped_no_scan_authority, 1, "{case}");
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Quarantined,
+            "{case}"
+        );
+        assert!(lifecycle.committed_transitions().is_empty(), "{case}");
+    }
+
+    /// **The class both refuted repairs belonged to.** A curator-rejected
+    /// artifact whose stream carries an `ArtifactReEvaluated` claiming to
+    /// have lifted that rejection is NOT released by the sweep.
+    ///
+    /// The scan before the rejection was clean, so any repair that reads
+    /// the re-evaluation as "the rejection no longer counts" — clearing
+    /// the superseded bit, or synthesising a passing verdict — hands this
+    /// artifact `ScanSucceeded` and releases it past a curator's block.
+    /// What keeps it held is the fold's own eligibility check on the
+    /// condemnation the re-judgement would have reversed, which does not
+    /// trust the producer of the event: `Artifact::re_evaluate` refuses
+    /// this transition, and the fold refuses to read it even so.
+    #[tokio::test]
+    async fn release_expired_does_not_release_a_curator_rejected_artifact_carrying_a_re_evaluation()
+    {
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id = seed_quarantined_with_history(&artifacts, &repositories, &events, |id| {
+            vec![
+                scan_completed_event(id, 0, no_findings()).event,
+                persisted_policy_evaluated(id, PolicyResult::Pass, 1).event,
+                persisted_artifact_rejected(
+                    id,
+                    hort_domain::events::RejectionReason::Curator {
+                        curator_id: Uuid::new_v4(),
+                    },
+                    0,
+                )
+                .event,
+                persisted_artifact_re_evaluated(
+                    id,
+                    hort_domain::events::ReEvaluationTrigger::CuratorRequested,
+                    QuarantineStatus::Rejected,
+                    QuarantineStatus::Quarantined,
+                    0,
+                )
+                .event,
+                persisted_artifact_requarantined(id, 0).event,
+            ]
+        });
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+
+        assert_eq!(
+            scan_history::latest_scan_standing(stream.iter().map(|e| &e.event)),
+            scan_history::ScanStanding::Superseded,
+        );
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            None,
+            "no authority lifts a curator's block"
+        );
+        assert_sweep_holds_for_no_scan_authority(
+            &uc,
+            &artifacts,
+            &lifecycle,
+            artifact_id,
+            "curator-rejected",
+        )
+        .await;
+    }
+
+    /// **A scan-axis rejection on top of a block from another axis.** A
+    /// tighten pass that paired a stale row can re-hold an artifact a
+    /// curator has already blocked and append a scan-axis rejection on
+    /// top of the block; an in-window loosen then reverses that one, the
+    /// only one it reads. The most recent `ArtifactRejected` is
+    /// scan-clearable — and the sweep still holds the artifact, because
+    /// the block underneath is in force and nothing entitled to lift it
+    /// has.
+    ///
+    /// The stream is the one the producers write, event for event: the
+    /// scan's verdict passed under the policy then in force (a Critical
+    /// finding that policy permitted, which is what a later tighten
+    /// re-derives as failing); the block is a curator's lone
+    /// `ArtifactRejected`, or a disproving verification's
+    /// `ProvenanceRejected` and its companion; the stale tighten writes
+    /// `ArtifactReEvaluated(Quarantined → Rejected)` ahead of its
+    /// `ArtifactRejected`, and the loosen
+    /// `ArtifactReEvaluated(Rejected → Quarantined)` ahead of its
+    /// `ArtifactQuarantined`. How it got written is not what the fold
+    /// trusts.
+    #[tokio::test]
+    async fn release_expired_does_not_release_a_block_under_a_later_scan_axis_rejection() {
+        for underneath in [
+            hort_domain::events::RejectionReason::Curator {
+                curator_id: Uuid::new_v4(),
+            },
+            hort_domain::events::RejectionReason::Provenance,
+        ] {
+            let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+            let block = underneath.clone();
+            let artifact_id = seed_quarantined_with_history(
+                &artifacts,
+                &repositories,
+                &events,
+                |id| {
+                    let mut history = vec![
+                        scan_completed_event(
+                            id,
+                            0,
+                            findings_in_tier(1, SeverityThreshold::Critical),
+                        )
+                        .event,
+                        persisted_policy_evaluated(id, PolicyResult::Pass, 1).event,
+                    ];
+                    if block == hort_domain::events::RejectionReason::Provenance {
+                        history.push(DomainEvent::ProvenanceRejected(
+                            hort_domain::events::ProvenanceRejected {
+                                artifact_id: id,
+                                content_hash: artifacts.get(id).unwrap().sha256_checksum,
+                                backend: "cosign".into(),
+                                reason: hort_domain::ports::provenance::ProvenanceRejectReason::UntrustedIdentity,
+                            },
+                        ));
+                    }
+                    history.extend([
+                        persisted_artifact_rejected(id, block, 0).event,
+                        persisted_artifact_re_evaluated(
+                            id,
+                            re_deriving_trigger(),
+                            QuarantineStatus::Quarantined,
+                            QuarantineStatus::Rejected,
+                            0,
+                        )
+                        .event,
+                        persisted_artifact_rejected(
+                            id,
+                            hort_domain::events::RejectionReason::ScanPolicyRetroactive,
+                            0,
+                        )
+                        .event,
+                        persisted_artifact_re_evaluated(
+                            id,
+                            re_deriving_trigger(),
+                            QuarantineStatus::Rejected,
+                            QuarantineStatus::Quarantined,
+                            0,
+                        )
+                        .event,
+                        persisted_artifact_requarantined(id, 0).event,
+                    ]);
+                    history
+                },
+            );
+            let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+            let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+            assert_eq!(
+                scan_history::latest_scan_standing(stream.iter().map(|e| &e.event)),
+                scan_history::ScanStanding::Superseded,
+                "{underneath:?} is still in force"
+            );
+            assert_eq!(
+                sweep_release_authority(&projections, &stream, repo_id).await,
+                None,
+                "{underneath:?}: no authority lifts it"
+            );
+            assert_sweep_holds_for_no_scan_authority(
+                &uc,
+                &artifacts,
+                &lifecycle,
+                artifact_id,
+                &format!("{underneath:?} under a scan-axis rejection"),
+            )
+            .await;
+        }
+    }
+
+    /// **The audit token of a re-judgement after a passing rescan.** A
+    /// clean rescan of a `Rejected` artifact records `ScanCompleted` +
+    /// `PolicyEvaluated(Pass)` and withholds the transition; the next
+    /// loosen un-rejects it in-window. The sweep releases it on the
+    /// re-judgement — `PolicyReEvaluation`, not the `ScanSucceeded` the
+    /// passing verdict alone would have justified: the decision that
+    /// returned the artifact to the hold is the re-judgement's.
+    #[tokio::test]
+    async fn release_expired_releases_a_re_judgement_after_a_passing_rescan_on_the_re_judgement() {
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id = seed_quarantined_with_history(&artifacts, &repositories, &events, |id| {
+            vec![
+                scan_completed_event(id, 0, findings_in_tier(1, SeverityThreshold::Critical)).event,
+                persisted_policy_evaluated(id, PolicyResult::Fail, 1).event,
+                persisted_artifact_rejected(id, hort_domain::events::RejectionReason::Scanner, 0)
+                    .event,
+                scan_completed_event(id, 3, no_findings()).event,
+                persisted_policy_evaluated(id, PolicyResult::Pass, 4).event,
+                persisted_artifact_re_evaluated(
+                    id,
+                    re_deriving_trigger(),
+                    QuarantineStatus::Rejected,
+                    QuarantineStatus::Quarantined,
+                    0,
+                )
+                .event,
+                persisted_artifact_requarantined(id, 0).event,
+            ]
+        });
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            Some(ReleaseAuthorization::PolicyReEvaluation),
+        );
+        let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+        assert_eq!(summary.released, vec![artifact_id]);
+        assert_eq!(lifecycle.committed_transitions().len(), 1);
+    }
+
+    /// **The inline fast path completes a re-judgement too.** A
+    /// `reject → record` loosen returned a scan-rejected artifact to the
+    /// hold in-window; by its next rescan the window has elapsed. The
+    /// rescan's verdict is unchanged — same findings, same policy, same
+    /// `Fail` — so `record_scan_result` appends no new scan evidence and
+    /// asks the release ladder of the prior stream's standing, which is
+    /// `ReJudged`. The artifact is released inline, by the timer, on
+    /// `PolicyReEvaluation`, exactly as the sweep would have released it
+    /// one tick later.
+    #[test]
+    fn an_unchanged_rescan_releases_a_re_judged_artifact_inline_on_the_re_judgement() {
+        use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id =
+            seed_artifact_with_repo(&artifacts, &repositories, QuarantineStatus::Quarantined);
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let mut policy = projection(PolicyScope::Repository(repo_id), SeverityThreshold::High);
+        policy.quarantine_duration_secs = 24 * 3600;
+        projections.insert(policy.clone());
+        let findings = findings_from_summary(&findings_in_tier(1, SeverityThreshold::Critical));
+        let stream_id = StreamId::artifact(artifact_id);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // The scan rejects it, its window still open.
+        rt.block_on(uc.record_scan_result(
+            artifact_id,
+            "trivy".into(),
+            findings.clone(),
+            ScanAssessment::Analysed,
+            TEST_SCAN_ROLE,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Rejected,
+            "premise: the scan rejected it"
+        );
+
+        // The policy stops enforcing, and the loosen returns the artifact
+        // to the hold in-window — the pair the pass commits, and the row
+        // it leaves. Then the window elapses.
+        policy.enforcement = ScanEnforcement::Record;
+        projections.insert(policy);
+        let mut stream = events.stream_snapshot(&stream_id);
+        let next = stream.len() as u64;
+        stream.push(persisted_artifact_re_evaluated(
+            artifact_id,
+            re_deriving_trigger(),
+            QuarantineStatus::Rejected,
+            QuarantineStatus::Quarantined,
+            next,
+        ));
+        stream.push(persisted_artifact_requarantined(artifact_id, next + 1));
+        events.set_stream(&stream_id, stream);
+        let mut artifact = artifacts.get(artifact_id).unwrap();
+        artifact.quarantine_status = QuarantineStatus::Quarantined;
+        artifact.rejection_reason = None;
+        artifact.quarantine_window_start = Some(Utc::now() - chrono::Duration::days(3));
+        artifacts.insert(artifact);
+        let commits_before = lifecycle.committed_transitions().len();
+
+        // The rescan.
+        let ((), captured) = capture_audit_events(|| {
+            rt.block_on(uc.record_scan_result(
+                artifact_id,
+                "trivy".into(),
+                findings,
+                ScanAssessment::Analysed,
+                TEST_SCAN_ROLE,
+                None,
+            ))
+            .unwrap();
+        });
+
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), commits_before + 1);
+        let (saved, batch, _) = &transitions[commits_before];
+        assert!(
+            !batch
+                .events
+                .iter()
+                .any(|e| matches!(e.event, DomainEvent::ScanCompleted(_))),
+            "premise: the verdict is unchanged, so no new scan evidence is appended"
+        );
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Released);
+        assert!(
+            batch.events.iter().any(|e| matches!(
+                &e.event,
+                DomainEvent::ArtifactReleased(r) if r.released_by == ReleaseReason::Timer
+            )),
+            "an inline timer release: {:?}",
+            batch.events
+        );
+        let release_lines: Vec<_> = captured
+            .iter()
+            .filter(|e| e.message() == "released expired artifact")
+            .collect();
+        assert_eq!(release_lines.len(), 1);
+        assert_eq!(
+            release_lines[0].field("source"),
+            Some("scan_complete_fast_path")
+        );
+        assert_eq!(
+            release_lines[0].field("authority"),
+            Some("policy_re_evaluation")
+        );
+    }
+
+    /// An `ArtifactRejected` after the re-evaluation still supersedes it,
+    /// and the sweep does not release — whatever the later rejection's
+    /// axis. Fail-closed is untouched by the re-judgement: it is not
+    /// sticky, and the latest decision about the artifact is the one the
+    /// gate reads.
+    #[tokio::test]
+    async fn release_expired_does_not_release_a_re_judged_artifact_rejected_again() {
+        for later in [
+            hort_domain::events::RejectionReason::ScanPolicyRetroactive,
+            hort_domain::events::RejectionReason::CurationRetroactive {
+                rule_id: Uuid::new_v4(),
+            },
+        ] {
+            let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+            let later_reason = later.clone();
+            let artifact_id =
+                seed_quarantined_with_history(&artifacts, &repositories, &events, |id| {
+                    vec![
+                        scan_completed_event(
+                            id,
+                            0,
+                            findings_in_tier(1, SeverityThreshold::Critical),
+                        )
+                        .event,
+                        persisted_policy_evaluated(id, PolicyResult::Fail, 1).event,
+                        persisted_artifact_rejected(
+                            id,
+                            hort_domain::events::RejectionReason::Scanner,
+                            0,
+                        )
+                        .event,
+                        persisted_artifact_re_evaluated(
+                            id,
+                            re_deriving_trigger(),
+                            QuarantineStatus::Rejected,
+                            QuarantineStatus::Quarantined,
+                            0,
+                        )
+                        .event,
+                        persisted_artifact_requarantined(id, 0).event,
+                        persisted_artifact_rejected(id, later_reason, 0).event,
+                    ]
+                });
+            let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+            let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+            assert_eq!(
+                sweep_release_authority(&projections, &stream, repo_id).await,
+                None,
+                "{later:?} after the re-judgement"
+            );
+            assert_sweep_holds_for_no_scan_authority(
+                &uc,
+                &artifacts,
+                &lifecycle,
+                artifact_id,
+                &format!("{later:?} after the re-judgement"),
+            )
+            .await;
+        }
+    }
+
+    /// The provenance-misrejection repair appends the same
+    /// `ArtifactReEvaluated` + `ArtifactQuarantined` pair a loosen does,
+    /// and is never a re-judgement: the artifact's release outcome is
+    /// what it was before re-judgements were read.
+    ///
+    /// The realistic repair stream has no `ArtifactRejected` behind the
+    /// `Rejected` status — that absence is the repair's precondition — so
+    /// its scan stands and it releases on the scan's own authority,
+    /// `ScanSucceeded`, exactly as before. The adversarial stream carries
+    /// a scan-axis rejection the repair trigger would otherwise reverse;
+    /// it stays held, exactly as before.
+    #[tokio::test]
+    async fn release_expired_outcome_after_a_provenance_misrejection_repair_is_unchanged() {
+        let repair = || {
+            persisted_artifact_re_evaluated(
+                Uuid::nil(),
+                hort_domain::events::ReEvaluationTrigger::ProvenanceMisrejectionRepair,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Quarantined,
+                0,
+            )
+            .event
+        };
+
+        // Realistic: no condemnation on the stream.
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id = seed_quarantined_with_history(&artifacts, &repositories, &events, |id| {
+            vec![
+                scan_completed_event(id, 0, no_findings()).event,
+                persisted_policy_evaluated(id, PolicyResult::Pass, 1).event,
+                repair(),
+                persisted_artifact_requarantined(id, 0).event,
+            ]
+        });
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            Some(ReleaseAuthorization::ScanSucceeded),
+            "the repair leaves the scan's own authority in place"
+        );
+        let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+        assert_eq!(summary.released, vec![artifact_id]);
+        assert_eq!(lifecycle.committed_transitions().len(), 1);
+
+        // Adversarial: a scan-axis condemnation the repair does not reverse.
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id = seed_quarantined_with_history(&artifacts, &repositories, &events, |id| {
+            vec![
+                scan_completed_event(id, 0, findings_in_tier(1, SeverityThreshold::Critical)).event,
+                persisted_policy_evaluated(id, PolicyResult::Fail, 1).event,
+                persisted_artifact_rejected(id, hort_domain::events::RejectionReason::Scanner, 0)
+                    .event,
+                repair(),
+                persisted_artifact_requarantined(id, 0).event,
+            ]
+        });
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            None,
+            "the repair is not a re-judgement of the scan it follows"
+        );
+        assert_sweep_holds_for_no_scan_authority(
+            &uc,
+            &artifacts,
+            &lifecycle,
+            artifact_id,
+            "scan-rejected, then repaired",
+        )
+        .await;
+    }
+
+    /// **Reach from `scan_indeterminate` — parity, one test, two halves.**
+    /// A re-judged artifact whose later rescan abstained sits at
+    /// `scan_indeterminate`, and the fold ignores the `ScanIndeterminate`
+    /// event, so its standing is still `ReJudged`.
+    ///
+    /// - In a **waived** scope the sweep's candidate query selects it,
+    ///   and the sweep releases it on `PolicyReEvaluation` — the same
+    ///   reach every clearing authority has from this state.
+    /// - In a **scanning** scope it is not selected at all. That half is
+    ///   the candidate query's alone, and it reads no stream: the
+    ///   Postgres adapter's
+    ///   `select_expired_does_not_select_scan_indeterminate_in_a_scanning_scope`
+    ///   pins it for every stream shape, this one included. What this
+    ///   test pins instead is that the ladder gives the scanning scope's
+    ///   artifact the same answer — the re-judgement is a decision about
+    ///   evidence, and no policy shape un-decides it — so the
+    ///   confinement is selection's and nothing else's, exactly as it is
+    ///   for a clearing verdict.
+    #[tokio::test]
+    async fn release_expired_re_judged_scan_indeterminate_has_the_reach_every_clearing_authority_has(
+    ) {
+        let history = |id: Uuid| {
+            vec![
+                scan_completed_event(id, 1, findings_in_tier(1, SeverityThreshold::Critical)).event,
+                persisted_policy_evaluated(id, PolicyResult::Fail, 2).event,
+                persisted_artifact_rejected(id, hort_domain::events::RejectionReason::Scanner, 0)
+                    .event,
+                persisted_artifact_re_evaluated(
+                    id,
+                    re_deriving_trigger(),
+                    QuarantineStatus::Rejected,
+                    QuarantineStatus::Quarantined,
+                    0,
+                )
+                .event,
+                persisted_artifact_requarantined(id, 0).event,
+            ]
+        };
+
+        // Waived: selected, released on the re-judgement.
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id =
+            seed_indeterminate_with_history(&artifacts, &repositories, &events, history);
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        seed_waived_policy_with_enforcement(&projections, repo_id, ScanEnforcement::Reject);
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+        assert!(
+            matches!(
+                stream.last().map(|e| &e.event),
+                Some(DomainEvent::ScanIndeterminate(_))
+            ),
+            "premise: the abstention is the latest event"
+        );
+        assert_eq!(
+            scan_history::latest_scan_standing(stream.iter().map(|e| &e.event)),
+            scan_history::ScanStanding::ReJudged,
+        );
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            Some(ReleaseAuthorization::PolicyReEvaluation),
+        );
+        let summary = uc.release_expired(vec![artifact_id]).await.unwrap();
+        assert_eq!(summary.released, vec![artifact_id], "waived: released");
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Released
+        );
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), 1);
+        assert!(
+            matches!(
+                &transitions[0].1.events[0].event,
+                DomainEvent::ArtifactReleased(released) if released.released_by == ReleaseReason::Timer
+            ),
+            "a timer release: {:?}",
+            transitions[0].1.events[0].event
+        );
+
+        // Scanning: the same stream, the same ladder answer — so the only
+        // thing standing between this artifact and a release is that the
+        // candidate query does not hand it over.
+        let (_uc, artifacts, events, _lifecycle, repositories, projections) = make_use_case();
+        let artifact_id =
+            seed_indeterminate_with_history(&artifacts, &repositories, &events, history);
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        let mut scanning = projection(
+            PolicyScope::Repository(repo_id),
+            SeverityThreshold::Critical,
+        );
+        scanning.scan_backends = vec!["trivy".to_string()];
+        projections.insert(scanning);
+        let stream = events.stream_snapshot(&StreamId::artifact(artifact_id));
+        assert_eq!(
+            sweep_release_authority(&projections, &stream, repo_id).await,
+            Some(ReleaseAuthorization::PolicyReEvaluation),
+            "scanning: the ladder answers as it does for a clearing verdict; selection confines it"
         );
     }
 

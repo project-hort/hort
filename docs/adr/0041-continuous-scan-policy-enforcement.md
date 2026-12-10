@@ -82,6 +82,17 @@ Five invariants, each preserving a foundation:
    by fiat. No "fall-through to released", no degraded authority. The un-reject
    path keeps using authority #5; the release predicate stays enumerated and
    unchanged.
+
+   *Clarified 2026-12-10 (issue #484; ADR 0007's amendment of the same date):
+   "never on a timer" means never on the timer **alone**. Where a loosen lands
+   inside the observation window, the un-reject returns the artifact to
+   `quarantined` and a timer release completes it once the window elapses (the
+   release sweep's, or the scan path's inline one on an unchanged verdict) —
+   expiry is candidacy, the re-judgement is the authority, and it is still
+   authority #5 (`(Timer, PolicyReEvaluation)`). What stays forbidden is a
+   release whose only justification is that time passed. "Unchanged" is
+   likewise about the authorities: the enumeration gains no authority, but it
+   gains that one pairing row.*
 2. **Both directions derive from one evaluation.** Loosening clears
    now-passing rejections; tightening re-holds now-failing releases. Both come
    from the same `evaluate_scan_result` over the same stored findings, so the
@@ -197,7 +208,13 @@ gate re-run over the artifact's own evidence.
 - **No new release *authority* — but new release *composition*.** The un-reject
   direction reuses authority #5 (`PolicyReEvaluation`); ADR 0007's enumerated
   predicate gains no arm, and the old draft's sixth authority + `scan_backends:[]`
-  guard are gone. It does **not** follow that the loosen direction is free reuse:
+  guard are gone. *(Clarified 2026-12-10, issue #484: no **authority** — but
+  one **pairing row**, `(Timer, PolicyReEvaluation)`. An un-reject that lands
+  in-window returns the artifact to the hold, and without that row the
+  release sweep could not complete it, so the loosening case was not in fact
+  served for an artifact whose window was still open. ADR 0007's amendment of
+  the same date records the row and the stream condition it is constructed
+  from.)* It does **not** follow that the loosen direction is free reuse:
   the `re_evaluate` path must gain the cross-axis conjunction of invariant #6
   (reason guard + provenance precondition), and landing that fixes a pre-existing
   fail-open in the existing post-exclusion pass.
