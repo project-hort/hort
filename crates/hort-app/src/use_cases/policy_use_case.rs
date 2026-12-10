@@ -2272,29 +2272,21 @@ impl PolicyUseCase {
                     );
                     return;
                 }
-                if self
-                    .commit_re_evaluation(
-                        paired,
-                        policy_id,
-                        trigger,
-                        QuarantineStatus::Rejected,
-                        QuarantineStatus::Quarantined,
-                        ProvenanceClearance::NotRequired,
-                        curation,
-                    )
-                    .await
-                {
-                    tallies.reset_quarantined += 1;
-                    tracing::info!(
-                        artifact_id = %artifact_id,
-                        outcome = "reset_to_quarantined",
-                        "artifact re-evaluated (loosen)",
-                    );
-                    emit_policy_evaluation(
-                        policy_decision_point::RE_EVALUATION,
-                        PolicyEvaluationResult::ResetToQuarantined,
-                    );
-                }
+                // The DERIVED provenance clearance, not a value that is
+                // only true of this arm. The window decision above was taken
+                // against the pass's `now`; `re_evaluate` re-takes it against
+                // its own, later clock, so an artifact whose deadline falls
+                // between the two lands on the release arm inside the
+                // entity. Handing it `NotRequired` there would release under
+                // a `Required` provenance nothing verified. With the derived
+                // value the release arm applies the real gate and refuses:
+                // the artifact stays `Rejected` and is counted as held,
+                // exactly as a pass started a moment later would have left
+                // and counted it.
+                let committed = self
+                    .commit_re_evaluation(paired, policy_id, trigger, derived_provenance, curation)
+                    .await;
+                tallies.record_commit(artifact_id, committed);
             }
             ReEvaluationOutcome::ResetToReleased => {
                 // The scan now passes and the window has elapsed — but
@@ -2341,29 +2333,10 @@ impl PolicyUseCase {
                     return;
                 }
 
-                if self
-                    .commit_re_evaluation(
-                        paired,
-                        policy_id,
-                        trigger,
-                        QuarantineStatus::Rejected,
-                        QuarantineStatus::Released,
-                        provenance,
-                        curation,
-                    )
-                    .await
-                {
-                    tallies.reset_released += 1;
-                    tracing::info!(
-                        artifact_id = %artifact_id,
-                        outcome = "reset_to_released",
-                        "artifact re-evaluated (loosen)",
-                    );
-                    emit_policy_evaluation(
-                        policy_decision_point::RE_EVALUATION,
-                        PolicyEvaluationResult::ResetToReleased,
-                    );
-                }
+                let committed = self
+                    .commit_re_evaluation(paired, policy_id, trigger, provenance, curation)
+                    .await;
+                tallies.record_commit(artifact_id, committed);
             }
         }
     }
@@ -2413,21 +2386,32 @@ impl PolicyUseCase {
     /// `commit_transition` call.
     ///
     /// `provenance` / `curation` are the cross-axis release clearances the
-    /// caller computed (ADR 0041 invariant #6); they are threaded into
+    /// caller **derived** (ADR 0041 invariant #6); they are threaded into
     /// [`Artifact::re_evaluate`], which is the domain authority for the
-    /// conjunction. The caller has already verified whichever conjuncts
-    /// apply to its arm (so a denial here is a defence-in-depth re-check,
-    /// surfaced as a best-effort skip). The re-quarantine arm carries a
-    /// resolved `curation` and a not-gating `provenance`: the timer
-    /// release it hands off to re-applies the provenance precondition and
-    /// has no curation input at all, so only the latter can be deferred.
+    /// conjunction. Both must be the artifact's real clearances whichever
+    /// arm the caller expects, because the caller does not choose the arm:
+    /// `re_evaluate` re-decides the observation window against its own
+    /// clock, later than the one the caller decided against, and a
+    /// deadline between the two moves an expected re-quarantine onto the
+    /// release arm. A clearance that is true only of the expected arm is a
+    /// release precondition the entity is told is satisfied when it is not.
+    /// The caller has already verified whichever conjuncts apply to the
+    /// arm it expects, so a denial here is the release arm's provenance
+    /// gate meeting a window that closed during the pass — a hold, not a
+    /// malfunction, returned as [`LoosenCommit::HeldCrossAxis`].
     ///
-    /// Returns `true` on success, `false` on best-effort skip
-    /// (typically `DomainError::Conflict` from a parallel scan or
-    /// admin operation that bumped the artifact stream after the
-    /// pairing, or the domain re-check denying the release).
-    /// The caller logs the warn and increments the appropriate counter
-    /// only on `true`. The release arm additionally ticks
+    /// For the same reason the audit event's `new_status` and the score
+    /// delta are read from the entity **after** the transition, not taken
+    /// from the caller: they describe the transition that is appended.
+    ///
+    /// Returns the status the artifact reached on success,
+    /// [`LoosenCommit::HeldCrossAxis`] when the entity's provenance gate
+    /// refused a release the window closing mid-pass put it on, and
+    /// [`LoosenCommit::Skipped`] on a best-effort skip (typically
+    /// `DomainError::Conflict` from a parallel scan or admin operation
+    /// that bumped the artifact stream after the pairing). The caller
+    /// tallies by the returned value, never by the arm it expected. The
+    /// release arm additionally ticks
     /// `hort_quarantine_released_total{reason=policy_re_evaluation}`
     /// here rather than at the caller, because only this scope can see
     /// both which companion event `re_evaluate` produced and whether
@@ -2437,17 +2421,14 @@ impl PolicyUseCase {
     /// the verdict was derived from, not by a read taken here. A
     /// rejection or release that committed in between therefore fails
     /// this append instead of being overwritten by it.
-    #[allow(clippy::too_many_arguments)]
     async fn commit_re_evaluation(
         &self,
         mut paired: ArtifactAtVersion,
         policy_id: Uuid,
         trigger: ReEvaluationTrigger,
-        previous_status: QuarantineStatus,
-        new_status: QuarantineStatus,
         provenance: ProvenanceClearance,
         curation: CurationClearance,
-    ) -> bool {
+    ) -> LoosenCommit {
         let artifact_id = paired.artifact().id;
         let stream_id = paired.stream_id().clone();
         let expected_version = paired.expected_version();
@@ -2463,19 +2444,21 @@ impl PolicyUseCase {
                 "re-evaluation: the artifact's stream has no room for the re-evaluation \
                  pair this would append; skipping artifact",
             );
-            return false;
+            return LoosenCommit::Skipped;
         }
 
         // The artifact entity's `re_evaluate(now)` mutates state and
         // returns the companion transition event (`ArtifactQuarantined`
         // or `ArtifactReleased { PolicyReEvaluation }`). The
         // boundary-time discriminator inside `re_evaluate` mirrors the
-        // pure-domain helper's discriminator; the two must agree on
-        // boundary semantics. The `now` here is the same wall-clock
-        // the pass started with — passed implicitly via `Utc::now()`
-        // because `re_evaluate` is on the entity, not the pure
-        // helper. Boundary precision is per-second; the pass usually
-        // completes inside that window.
+        // pure-domain helper's discriminator on boundary semantics, but
+        // NOT on the instant: this `Utc::now()` is read here, after the
+        // pass's own `now` and after every await in between, so the
+        // entity may take the other arm than the one the caller derived.
+        // That is safe only because `provenance` / `curation` are the
+        // derived clearances rather than arm-specific stand-ins, and
+        // because everything below reads the arm off the entity.
+        let previous_status = paired.artifact().quarantine_status;
         // The anchor the re-quarantine arm would stamp — the artifact's
         // own age evidence, assembled in the one place every hold path
         // assembles it. Resolved before the call because the entity does
@@ -2484,30 +2467,65 @@ impl PolicyUseCase {
             .anchor_resolver
             .derive_for_re_entry(paired.artifact())
             .await;
-        let companion_event =
-            match paired
-                .artifact_mut()
-                .re_evaluate(Utc::now(), provenance, curation, derived)
-            {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(
+        let entity_now = Utc::now();
+        let companion_event = match paired
+            .artifact_mut()
+            .re_evaluate(entity_now, provenance, curation, derived)
+        {
+            Ok(e) => e,
+            Err(e) => {
+                // Was provenance the only conjunct that refused? Ask
+                // the entity, not a re-statement of its guards: the
+                // same transition, at the same clock, on a discarded
+                // copy, with the provenance leg cleared. The in-window
+                // arm never reads provenance, so a copy that succeeds
+                // took the release arm, and the refusal was its
+                // provenance gate meeting a window that closed during
+                // the pass. That is the hold a pass started a moment
+                // later derives before committing, so it is counted
+                // as one rather than as a skip. Nothing the copy
+                // decides is appended.
+                let held_by_provenance = paired
+                    .artifact()
+                    .clone()
+                    .re_evaluate(
+                        entity_now,
+                        ProvenanceClearance::NotRequired,
+                        curation,
+                        derived,
+                    )
+                    .is_ok();
+                if held_by_provenance {
+                    tracing::info!(
                         artifact_id = %artifact_id,
                         policy_id = %policy_id,
-                        trigger = ?trigger,
-                        error = %e,
-                        "artifact state machine rejected re-evaluation; skipping artifact",
+                        provenance = ?provenance,
+                        outcome = "held_cross_axis",
+                        "artifact re-evaluation held: the observation window closed \
+                         during the pass and the release conjunction's provenance \
+                         leg does not currently clear (ADR 0041 invariant #6)",
                     );
-                    return false;
+                    return LoosenCommit::HeldCrossAxis;
                 }
-            };
+                tracing::warn!(
+                    artifact_id = %artifact_id,
+                    policy_id = %policy_id,
+                    trigger = ?trigger,
+                    error = %e,
+                    "artifact state machine rejected re-evaluation; skipping artifact",
+                );
+                return LoosenCommit::Skipped;
+            }
+        };
 
-        // Which arm was taken is decided by the companion event that is
-        // about to be appended, not by the caller's `new_status`: the
-        // entity re-derives the observation-window boundary against its
-        // own `Utc::now()`, so a pass that computed `ResetToReleased`
-        // can still land on the re-quarantine arm. Only the release arm
-        // is a release, and it counts only once the append below wins.
+        // Which arm was taken is decided by the entity, not by the
+        // caller's derivation: it re-derives the observation-window
+        // boundary against its own `Utc::now()`. The audit event, the
+        // score delta, the release metric and the caller's tally all read
+        // this one value, so none of them can describe a transition other
+        // than the companion event appended beside it. Only the release
+        // arm is a release, and it counts only once the append below wins.
+        let new_status = paired.artifact().quarantine_status;
         let releases = matches!(companion_event, DomainEvent::ArtifactReleased(_));
 
         let re_evaluated = ArtifactReEvaluated {
@@ -2560,7 +2578,7 @@ impl PolicyUseCase {
                     // a bulk re-evaluation releasing seven artifacts
                     // ticks seven times. Placed inside the `Ok` arm
                     // because a lost append released nothing — the
-                    // function returns `false` on conflict, and a tick
+                    // function returns `Skipped` on conflict, and a tick
                     // before the commit would count a release that did
                     // not happen. `re_evaluate`'s release arm is
                     // `ReleaseReason::PolicyReEvaluation` by
@@ -2568,7 +2586,7 @@ impl PolicyUseCase {
                     // appended event cannot disagree.
                     emit_release(values::REASON_POLICY_RE_EVALUATION);
                 }
-                true
+                LoosenCommit::Reached(new_status)
             }
             Err(DomainError::Conflict(msg)) => {
                 tracing::warn!(
@@ -2578,7 +2596,7 @@ impl PolicyUseCase {
                     conflict = %msg,
                     "concurrent modification during re-evaluation pass; skipping artifact",
                 );
-                false
+                LoosenCommit::Skipped
             }
             Err(e) => {
                 tracing::warn!(
@@ -2588,7 +2606,7 @@ impl PolicyUseCase {
                     error = %e,
                     "re-evaluation commit_transition failed; skipping artifact",
                 );
-                false
+                LoosenCommit::Skipped
             }
         }
     }
@@ -2897,6 +2915,79 @@ struct LoosenTallies {
     /// non-scan-clearable rejection reason, or a scan-clear artifact whose
     /// provenance / curation gate currently denies the release.
     held_cross_axis: u64,
+}
+
+/// What one loosen-direction commit came to, as
+/// [`PolicyUseCase::commit_re_evaluation`] reports it to the tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoosenCommit {
+    /// The transition committed and the artifact reached this status.
+    Reached(QuarantineStatus),
+    /// The entity refused the release arm on provenance after the window
+    /// closed during the pass. The artifact stays `Rejected`: a hold, the
+    /// same one a later pass derives before committing.
+    HeldCrossAxis,
+    /// Best-effort skip, already logged: a lost append race, a stream at
+    /// the cap, a failed commit. Counted in no bucket — the population /
+    /// counter gap is the "follow-up pass warranted" signal.
+    Skipped,
+}
+
+impl LoosenTallies {
+    /// Tally one loosen commit by what it **came to**, which is not always
+    /// the arm the pass derived: the entity re-decides the observation
+    /// window against a later clock (see
+    /// [`PolicyUseCase::commit_re_evaluation`]). Counting by the derived
+    /// arm would report a release as "unchanged" in
+    /// `hort_policy_reevaluation_artifacts_total` while
+    /// `hort_quarantine_released_total` counted it as released.
+    fn record_commit(&mut self, artifact_id: Uuid, committed: LoosenCommit) {
+        let (outcome, result) = match committed {
+            LoosenCommit::Reached(reached) => match reached {
+                QuarantineStatus::Released => {
+                    self.reset_released += 1;
+                    ("reset_to_released", PolicyEvaluationResult::ResetToReleased)
+                }
+                QuarantineStatus::Quarantined => {
+                    self.reset_quarantined += 1;
+                    (
+                        "reset_to_quarantined",
+                        PolicyEvaluationResult::ResetToQuarantined,
+                    )
+                }
+                // `re_evaluate` has two targets; a commit that reached any
+                // other status is one this tally has no bucket for, and
+                // folding it into either would report a transition that
+                // did not happen.
+                QuarantineStatus::None
+                | QuarantineStatus::Rejected
+                | QuarantineStatus::ScanIndeterminate => {
+                    tracing::error!(
+                        artifact_id = %artifact_id,
+                        reached = %reached,
+                        "re-evaluation committed a status that is neither re-evaluation \
+                         target; not tallied",
+                    );
+                    return;
+                }
+            },
+            LoosenCommit::HeldCrossAxis => {
+                self.held_cross_axis += 1;
+                emit_policy_evaluation(
+                    policy_decision_point::RE_EVALUATION,
+                    PolicyEvaluationResult::StillRejected,
+                );
+                return;
+            }
+            LoosenCommit::Skipped => return,
+        };
+        tracing::info!(
+            artifact_id = %artifact_id,
+            outcome,
+            "artifact re-evaluated (loosen)",
+        );
+        emit_policy_evaluation(policy_decision_point::RE_EVALUATION, result);
+    }
 }
 
 /// Per-outcome counters for the **tighten** direction of a re-evaluation
@@ -10749,5 +10840,513 @@ mod tests {
             read_quarantine_released(snap).is_empty(),
             "a release whose append lost counts no release"
         );
+    }
+
+    // =====================================================================
+    // Loosen direction: the window is decided twice, on two clocks
+    // =====================================================================
+    //
+    // `run_policy_re_evaluation_pass` reads `now` once and derives each
+    // candidate's arm against it; `commit_re_evaluation` then hands
+    // `Artifact::re_evaluate` a fresh `Utc::now()`, and the entity decides
+    // the window again. An artifact whose deadline falls between the two
+    // reads is derived onto the re-quarantine arm and lands, inside the
+    // entity, on the release arm.
+    //
+    // The seam is the one await that sits strictly between the two reads
+    // and is reached only once the pass has committed to a reset arm: the
+    // anchor resolver's upstream-mapping read inside `commit_re_evaluation`
+    // (it reads mappings only for an artifact carrying an
+    // `upstream_published_at`). `DeadlineCrossingMappings` holds that read
+    // open until the artifact's deadline has passed, so the second clock is
+    // past the deadline while the first was before it — deterministically,
+    // not by racing the scheduler. Every test asserts the read happened
+    // exactly once: with no commit reached, "nothing was released" would
+    // prove nothing about the second clock.
+
+    use hort_domain::ports::repository_upstream_mapping_repository::{
+        RepositoryUpstreamMapping, RepositoryUpstreamMappingRepository,
+    };
+
+    /// The margin between the fixture's deadline and the moment the
+    /// fixture is built. The pass must read its `now` inside it — all
+    /// in-memory mocks — so a pass that overran it shows up as a failed
+    /// premise (the seam's read began after the deadline), never as a
+    /// silently-passing test.
+    const DEADLINE_MARGIN_MS: i64 = 1_500;
+
+    /// The upstream-mapping read of the anchor resolver, held open until
+    /// `deadline` is in the past. Returns no mappings, so the artifact's
+    /// upstream publish claim is untrusted and the anchor is unchanged.
+    struct DeadlineCrossingMappings {
+        deadline: DateTime<Utc>,
+        calls: std::sync::atomic::AtomicUsize,
+        waited: std::sync::atomic::AtomicBool,
+    }
+
+    impl DeadlineCrossingMappings {
+        fn new(deadline: DateTime<Utc>) -> Self {
+            Self {
+                deadline,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                waited: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Whether the read **began before the deadline** — it entered
+        /// its wait loop. The read starts after the pass's `now`, so this
+        /// implies the pass's `now` was before the deadline too and the
+        /// pass derived the re-quarantine arm. `calls() == 1` alone does
+        /// not: under a provenance that clears, a pass whose `now` was
+        /// already late derives the release arm and reaches the read as
+        /// well, and every other assertion then holds without a crossing.
+        fn waited(&self) -> bool {
+            self.waited.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Both halves of the race tests' premise.
+        fn assert_crossed(&self) {
+            assert_eq!(self.calls(), 1, "premise: the commit was reached");
+            assert!(
+                self.waited(),
+                "premise: the read began before the deadline, so the pass derived \
+                 the re-quarantine arm and the crossing happened inside the commit"
+            );
+        }
+    }
+
+    impl RepositoryUpstreamMappingRepository for DeadlineCrossingMappings {
+        fn list_for_repository(
+            &self,
+            _repository_id: Uuid,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<Vec<RepositoryUpstreamMapping>>>
+        {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while Utc::now() <= self.deadline {
+                    self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok(Vec::new())
+            })
+        }
+
+        fn list_all(
+            &self,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<Vec<RepositoryUpstreamMapping>>>
+        {
+            unreachable!("the anchor resolver reads one repository's mappings")
+        }
+
+        fn upsert(
+            &self,
+            _mapping: RepositoryUpstreamMapping,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<()>> {
+            unreachable!("the anchor resolver does not write mappings")
+        }
+
+        fn delete(
+            &self,
+            _repository_id: Uuid,
+            _path_prefix: &str,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<()>> {
+            unreachable!("the anchor resolver does not write mappings")
+        }
+
+        fn list_managed_by_gitops(
+            &self,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<Vec<RepositoryUpstreamMapping>>>
+        {
+            unreachable!("the anchor resolver reads one repository's mappings")
+        }
+    }
+
+    /// One clean-scan, scan-rejected candidate whose observation window
+    /// closes `DEADLINE_MARGIN_MS` from now, under a policy with the given
+    /// provenance mode, and a pass whose anchor resolver holds the
+    /// commit-time read open across that deadline. Returns the use case,
+    /// the lifecycle double, the artifact repository, the seam, the
+    /// policy and the artifact.
+    #[allow(clippy::type_complexity)]
+    fn deadline_crossing_fixture(
+        provenance_mode: ProvenanceMode,
+    ) -> (
+        PolicyUseCase,
+        Arc<crate::use_cases::test_support::MockArtifactLifecycle>,
+        Arc<crate::use_cases::test_support::MockArtifactRepository>,
+        Arc<DeadlineCrossingMappings>,
+        Uuid,
+        Uuid,
+    ) {
+        let events = Arc::new(MockEventStore::new());
+        let projections = Arc::new(MockPolicyProjections::new());
+        let artifacts = Arc::new(crate::use_cases::test_support::MockArtifactRepository::new());
+        let lifecycle = Arc::new(crate::use_cases::test_support::MockArtifactLifecycle::new(
+            artifacts.clone(),
+            events.clone(),
+        ));
+        let storage = Arc::new(crate::use_cases::test_support::MockStoragePort::new());
+        let curation_rules =
+            Arc::new(crate::use_cases::test_support::MockCurationRuleRepository::new());
+        let jobs = Arc::new(crate::use_cases::test_support::MockJobsRepository::default());
+
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        p.provenance_mode = provenance_mode;
+        let window = chrono::Duration::seconds(p.quarantine_duration_secs);
+        projections.insert(p);
+
+        let deadline = Utc::now() + chrono::Duration::milliseconds(DEADLINE_MARGIN_MS);
+        let mut artifact = rejected_artifact_for_repo(repo_id, "xz-utils");
+        artifact.quarantine_window_start = Some(deadline - window);
+        // Present so the anchor resolver reaches the mapping read — the
+        // seam. With no mapping trusting it, it moves no anchor.
+        artifact.upstream_published_at = Some(deadline - window - chrono::Duration::days(1));
+        let artifact_id = artifact.id;
+        artifacts.insert(artifact);
+        // critical = 0 ⇒ clean verdict, no findings blob; no
+        // `ProvenanceVerified`, so `Required` derives `Pending`.
+        events.seed_stream(
+            StreamId::artifact(artifact_id),
+            vec![
+                persisted_scan_completed(artifact_id, 0, 0),
+                persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 1),
+            ],
+        );
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![]);
+
+        let gate = Arc::new(DeadlineCrossingMappings::new(deadline));
+        let anchor_resolver = Arc::new(QuarantineAnchorResolver::new(
+            Arc::new(crate::use_cases::test_support::MockArtifactRepository::new()),
+            Arc::new(crate::use_cases::test_support::MockContentReferenceIndex::new()),
+            Arc::new(crate::use_cases::test_support::MockPolicyProjectionRepository::new()),
+            gate.clone() as Arc<dyn RepositoryUpstreamMappingRepository>,
+        ));
+        let uc = PolicyUseCase::new(
+            crate::event_store_publisher::wrap_for_test(events),
+            projections,
+            artifacts.clone(),
+            lifecycle.clone(),
+            storage,
+            default_repository_access(),
+            curation_rules,
+            jobs,
+            HashMap::new(),
+            anchor_resolver,
+        );
+        (uc, lifecycle, artifacts, gate, policy_id, artifact_id)
+    }
+
+    /// **The fail-open.** Scan clean, curation clear, provenance
+    /// `Required` and never verified. The pass's `now` is before the
+    /// deadline, so it derives `ResetToQuarantined`; the entity's clock
+    /// is past it, so the entity takes the release arm. The release arm's
+    /// provenance gate must see the artifact's real clearance (`Pending`)
+    /// and refuse: the artifact stays `Rejected`, as it would under a pass
+    /// started a moment later. It must not be released under a provenance
+    /// nothing verified.
+    #[tokio::test]
+    async fn loosen_does_not_release_unverified_required_provenance_when_the_deadline_passes_mid_pass(
+    ) {
+        let (uc, lifecycle, artifacts, gate, policy_id, artifact_id) =
+            deadline_crossing_fixture(ProvenanceMode::Required);
+
+        uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
+            .await;
+
+        gate.assert_crossed();
+        assert!(
+            lifecycle.committed_transitions().is_empty(),
+            "no release under unverified Required provenance: {:?}",
+            lifecycle.committed_transitions(),
+        );
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Rejected,
+        );
+    }
+
+    /// Same crossing, with a provenance mode that clears — so the
+    /// entity's release is legitimate and commits. The audit event and
+    /// the score delta must describe that release, not the re-quarantine
+    /// the pass derived: `new_status` is what the entity reached, and the
+    /// delta is computed from the same value.
+    #[tokio::test]
+    async fn loosen_audit_and_score_carry_the_status_reached_when_the_deadline_passes_mid_pass() {
+        let (uc, lifecycle, _artifacts, gate, policy_id, artifact_id) =
+            deadline_crossing_fixture(ProvenanceMode::VerifyIfPresent);
+
+        uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
+            .await;
+
+        gate.assert_crossed();
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), 1, "the release commits");
+        let (committed, batch, _) = &transitions[0];
+        assert_eq!(committed.id, artifact_id);
+        assert_eq!(committed.quarantine_status, QuarantineStatus::Released);
+        assert!(
+            matches!(batch.events[1].event, DomainEvent::ArtifactReleased(_)),
+            "premise: the entity took the release arm"
+        );
+        match &batch.events[0].event {
+            DomainEvent::ArtifactReEvaluated(e) => {
+                assert_eq!(e.previous_status, QuarantineStatus::Rejected);
+                assert_eq!(
+                    e.new_status,
+                    QuarantineStatus::Released,
+                    "the audit event names the transition that was appended"
+                );
+            }
+            other => panic!("expected ArtifactReEvaluated, got {other:?}"),
+        }
+        let deltas = lifecycle.score_deltas();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].1.rejected_delta, -1);
+        assert_eq!(deltas[0].1.released_delta, 1);
+        assert_eq!(deltas[0].1.quarantined_delta, 0);
+    }
+
+    /// `hort_policy_reevaluation_artifacts_total` by `result`, out of a
+    /// captured snapshot.
+    fn reevaluation_results(snap: metrics_util::debugging::Snapshot) -> HashMap<String, u64> {
+        use metrics_util::debugging::DebugValue;
+        use metrics_util::MetricKind;
+
+        let mut by_result = HashMap::new();
+        for (ck, _, _, value) in snap.into_vec() {
+            if ck.kind() != MetricKind::Counter
+                || ck.key().name() != "hort_policy_reevaluation_artifacts_total"
+            {
+                continue;
+            }
+            let result = ck
+                .key()
+                .labels()
+                .find(|l| l.key() == "result")
+                .map(|l| l.value().to_string())
+                .unwrap_or_default();
+            let n = match value {
+                DebugValue::Counter(n) => n,
+                other => panic!("expected Counter, got {other:?}"),
+            };
+            by_result.insert(result, n);
+        }
+        by_result
+    }
+
+    /// Run one deadline-crossing pass under a metrics capture, assert the
+    /// crossing's premise, and return the outcome counter by `result`.
+    fn crossing_pass_results(provenance_mode: ProvenanceMode) -> HashMap<String, u64> {
+        use crate::metrics::capture_metrics;
+
+        let mut gate = None;
+        let snap = capture_metrics(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, _lifecycle, _artifacts, g, policy_id, _artifact_id) =
+                    deadline_crossing_fixture(provenance_mode);
+                uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
+                    .await;
+                gate = Some(g);
+            });
+        });
+        gate.expect("the pass ran").assert_crossed();
+        reevaluation_results(snap)
+    }
+
+    /// The pass's outcome metric counts the same crossing as a release:
+    /// `hort_policy_reevaluation_artifacts_total{result="released"}` must
+    /// agree with `hort_quarantine_released_total`, which already ticks
+    /// off the appended event.
+    #[test]
+    fn loosen_outcome_metric_counts_the_status_reached_when_the_deadline_passes_mid_pass() {
+        let by_result = crossing_pass_results(ProvenanceMode::VerifyIfPresent);
+        assert_eq!(
+            by_result.get("released").copied().unwrap_or(0),
+            1,
+            "{by_result:?}"
+        );
+        assert_eq!(
+            by_result.get("unchanged").copied().unwrap_or(0),
+            0,
+            "{by_result:?}"
+        );
+    }
+
+    /// The crossing the entity refuses — `Required` provenance nothing
+    /// verified — is a hold, not a malfunction: it lands in `unchanged`,
+    /// where a pass started a moment later counts the same artifact
+    /// (derived onto the release arm and held on provenance before the
+    /// commit). Counted in no bucket, it would read as the skipped-
+    /// artifact gap the catalog defines as "a follow-up pass is
+    /// warranted".
+    #[test]
+    fn loosen_outcome_metric_counts_a_refused_crossing_as_held() {
+        let by_result = crossing_pass_results(ProvenanceMode::Required);
+        assert_eq!(
+            by_result.get("unchanged").copied().unwrap_or(0),
+            1,
+            "{by_result:?}"
+        );
+        assert_eq!(
+            by_result.get("released").copied().unwrap_or(0),
+            0,
+            "{by_result:?}"
+        );
+    }
+
+    /// One scan-clean, scan-rejected candidate whose window opened just
+    /// now — so the pass derives the re-quarantine arm and the entity
+    /// takes it — under `Required` provenance nothing verified.
+    #[allow(clippy::type_complexity)]
+    fn in_window_required_fixture() -> (
+        PolicyUseCase,
+        Arc<crate::use_cases::test_support::MockArtifactLifecycle>,
+        Uuid,
+    ) {
+        let (uc, events, projections, artifacts, lifecycle, _storage) =
+            make_use_case_with_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        p.provenance_mode = ProvenanceMode::Required;
+        projections.insert(p);
+
+        let mut artifact = rejected_artifact_for_repo(repo_id, "xz-utils");
+        artifact.quarantine_window_start = Some(Utc::now());
+        let artifact_id = artifact.id;
+        artifacts.insert(artifact);
+        events.seed_stream(
+            StreamId::artifact(artifact_id),
+            vec![
+                persisted_scan_completed(artifact_id, 0, 0),
+                persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 1),
+            ],
+        );
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![]);
+        (uc, lifecycle, policy_id)
+    }
+
+    /// The in-window re-quarantine keeps the artifact held, so the
+    /// outcome metric counts it `unchanged` — never `released`, which
+    /// the tally reserves for a commit that reached `Released`.
+    #[test]
+    fn loosen_outcome_metric_counts_the_in_window_re_quarantine_as_unchanged() {
+        use crate::metrics::capture_metrics;
+
+        let mut committed = 0;
+        let snap = capture_metrics(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, lifecycle, policy_id) = in_window_required_fixture();
+                uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
+                    .await;
+                committed = lifecycle.committed_transitions().len();
+            });
+        });
+        assert_eq!(committed, 1, "premise: the re-quarantine commits");
+
+        let by_result = reevaluation_results(snap);
+        assert_eq!(
+            by_result.get("unchanged").copied().unwrap_or(0),
+            1,
+            "{by_result:?}"
+        );
+        assert_eq!(
+            by_result.get("released").copied().unwrap_or(0),
+            0,
+            "{by_result:?}"
+        );
+    }
+
+    /// A refusal the provenance leg does not explain stays a skip. The
+    /// entity is asked again with provenance cleared, and a candidate it
+    /// refuses either way — here one not in `Rejected`, which
+    /// `re_evaluate` does not accept — was not held by provenance, even
+    /// though the window is closed and provenance is `Pending`.
+    #[tokio::test]
+    async fn loosen_commit_refused_for_a_reason_other_than_provenance_is_a_skip() {
+        let (uc, events, _projections, _artifacts, lifecycle, _storage) =
+            make_use_case_with_re_eval_harness();
+        let mut artifact = rejected_artifact_for_repo(Uuid::new_v4(), "xz-utils");
+        artifact.quarantine_status = QuarantineStatus::Quarantined;
+        artifact.rejection_reason = Some(RejectionReason::Scanner);
+        artifact.quarantine_deadline = None;
+        let artifact_id = artifact.id;
+        events.seed_stream(
+            StreamId::artifact(artifact_id),
+            vec![persisted_scan_completed(artifact_id, 0, 0)],
+        );
+        let paired = ArtifactAtVersion::pair(&*events, artifact, OverCapStream::Tolerate)
+            .await
+            .unwrap();
+        let policy_id = Uuid::new_v4();
+
+        let committed = uc
+            .commit_re_evaluation(
+                paired,
+                policy_id,
+                policy_updated_trigger(policy_id),
+                ProvenanceClearance::Pending,
+                CurationClearance::Cleared,
+            )
+            .await;
+
+        assert_eq!(committed, LoosenCommit::Skipped);
+        assert!(lifecycle.committed_transitions().is_empty());
+    }
+
+    /// A commit that reached neither re-evaluation target is tallied in
+    /// no bucket: folding it into either would report a transition that
+    /// did not happen.
+    #[test]
+    fn loosen_tally_does_not_bucket_a_status_outside_the_re_evaluation_targets() {
+        let mut tallies = LoosenTallies::default();
+        tallies.record_commit(
+            Uuid::new_v4(),
+            LoosenCommit::Reached(QuarantineStatus::Rejected),
+        );
+        assert_eq!(
+            (
+                tallies.still_rejected,
+                tallies.reset_quarantined,
+                tallies.reset_released,
+                tallies.held_cross_axis,
+            ),
+            (0, 0, 0, 0),
+        );
+    }
+
+    /// The other side of passing the derived clearance on the
+    /// re-quarantine arm: inside the window, a `Pending` provenance does
+    /// not gate. The artifact goes back to `Quarantined` and the timer
+    /// release applies the provenance precondition at window end.
+    #[tokio::test]
+    async fn loosen_re_quarantines_in_window_under_unverified_required_provenance() {
+        let (uc, lifecycle, policy_id) = in_window_required_fixture();
+
+        uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
+            .await;
+
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), 1, "the re-quarantine commits");
+        assert_eq!(
+            transitions[0].0.quarantine_status,
+            QuarantineStatus::Quarantined
+        );
+        match &transitions[0].1.events[0].event {
+            DomainEvent::ArtifactReEvaluated(e) => {
+                assert_eq!(e.new_status, QuarantineStatus::Quarantined);
+            }
+            other => panic!("expected ArtifactReEvaluated, got {other:?}"),
+        }
     }
 }
