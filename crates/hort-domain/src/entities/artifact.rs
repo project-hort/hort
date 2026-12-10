@@ -528,9 +528,24 @@ pub enum ReleaseAuthorization {
     /// `record` un-gates the scan axis, never the provenance or
     /// curation ones.
     ScanRecorded,
-    /// Post-exclusion policy re-evaluation removed the block (the
-    /// existing `re_evaluate()` path; kept distinct so the predicate
-    /// does not have to special-case `Rejected`).
+    /// A policy re-evaluation re-derived the verdict over the stored
+    /// findings of the artifact's latest scan and found it no longer
+    /// holds the artifact (ADR 0041's un-reject direction). Two pairings:
+    ///
+    /// - with [`ReleaseReason::PolicyReEvaluation`] — the pass released
+    ///   the artifact itself because its window had already elapsed;
+    /// - with [`ReleaseReason::Timer`] — the pass returned the artifact
+    ///   from a scan-axis rejection to the hold because its window had
+    ///   **not** elapsed, and a timer release — the sweep's, or the scan
+    ///   path's inline one on an unchanged verdict — completes it once it
+    ///   has. The timer is candidacy, the re-judgement is the authority.
+    ///   Constructible only by the application layer from the stream (an
+    ///   `ArtifactReEvaluated` with a verdict-re-deriving trigger from
+    ///   `Rejected`, later than the latest `ScanCompleted`, appended while
+    ///   at least one condemnation was in force and every one in force
+    ///   was scan-clearable, with no `ArtifactRejected` later than it),
+    ///   and carrying the same
+    ///   provenance AND-precondition as every other timer authority.
     PolicyReEvaluation,
     /// A curator (`Permission::Curate`) issued a manual release
     /// ("waive"). Pairs ONLY with [`ReleaseReason::Curator`] in the
@@ -1531,9 +1546,12 @@ impl Artifact {
     /// filter (which rows to consider), not its *authorization*. A
     /// timer-driven
     /// release requires a finding-free scan, a scan whose verdict
-    /// cleared it, an explicit `scan_backends:[]` waiver, or a recorded
-    /// verdict under `enforcement: record`; expiry alone can never
-    /// release.
+    /// cleared it, an explicit `scan_backends:[]` waiver, a recorded
+    /// verdict under `enforcement: record`, or a policy re-evaluation
+    /// that re-derived the latest scan's verdict and lifted the
+    /// scan-axis rejection it reversed
+    /// ([`ReleaseAuthorization::PolicyReEvaluation`]); expiry alone can
+    /// never release.
     ///
     /// The entity emits
     /// the event with `released_by_user_id = None` and
@@ -1642,10 +1660,12 @@ impl Artifact {
         // ScanCleared, ScanWaived or ScanRecorded (the four scan-axis
         // authorities: the scan found nothing / the scan's verdict
         // permitted what it found / the operator waived scanning / the
-        // operator declared the verdict non-gating).
-        // PolicyReEvaluation / CuratorWaiver
-        // are system / curator authorities and pair with
-        // their own ReleaseReason.
+        // operator declared the verdict non-gating), or by
+        // PolicyReEvaluation (a re-judgement of the latest scan's stored
+        // findings returned the artifact from a scan-axis rejection to a
+        // hold whose window has since elapsed). PolicyReEvaluation also
+        // pairs with its own ReleaseReason; CuratorWaiver pairs with
+        // the curator's alone.
         // A computed deadline `<= now()` alone is NOT a release
         // authority — the window is never read here; expiry is the
         // sweep's *candidacy* signal, not its *authorization*.
@@ -1658,8 +1678,8 @@ impl Artifact {
         // append-only stream still carries (ADR 0002).
         // ADR 0027: the timer arm carries a provenance
         // AND-precondition. A
-        // `(Timer, ScanSucceeded|ScanCleared|ScanWaived|ScanRecorded)` release
-        // is authorized only when `provenance ∈ {NotRequired, Cleared}` —
+        // `(Timer, ScanSucceeded|ScanCleared|ScanWaived|ScanRecorded|PolicyReEvaluation)`
+        // release is authorized only when `provenance ∈ {NotRequired, Cleared}` —
         // a `Pending` (Required mode, not yet a `ProvenanceVerified`)
         // candidate stays quarantined (fail-closed). The Curator /
         // PolicyReEval arms IGNORE the provenance param — explicit
@@ -1687,6 +1707,23 @@ impl Artifact {
             // provenance, so a `Pending` (Required, unverified) candidate
             // still stays quarantined.
             (ReleaseReason::Timer, ReleaseAuthorization::ScanRecorded) => provenance_clears_timer,
+            // A policy re-evaluation re-derived the verdict over the
+            // stored findings of the artifact's latest scan, found it no
+            // longer holds the artifact, and returned it from a scan-axis
+            // rejection to the hold while its window was still open. The
+            // timer is candidacy; the re-judgement is the authority (ADR
+            // 0041's un-reject direction, completed by a timer release —
+            // the sweep's, or the scan path's inline one on an unchanged
+            // verdict — once the window it deliberately left running has
+            // elapsed). Same
+            // AND-precondition as every other timer row: the re-judgement
+            // was about scan evidence and says nothing about provenance,
+            // so a `Pending` candidate stays held. From `Rejected` this
+            // pairing never reaches here — the guard above refuses every
+            // unattended pairing on that source state.
+            (ReleaseReason::Timer, ReleaseAuthorization::PolicyReEvaluation) => {
+                provenance_clears_timer
+            }
             (ReleaseReason::Timer, _) => false,
             // No authority pairs with `Admin`. The reason stays in the
             // vocabulary because the stream is append-only and past
@@ -1702,8 +1739,9 @@ impl Artifact {
             return Err(DomainError::Invariant(
                 "release not authorized: timer-only release requires a \
                  finding-free scan, a scan whose verdict cleared the \
-                 artifact, an explicit scan_backends:[] waiver or a \
-                 recorded verdict under enforcement:record, \
+                 artifact, an explicit scan_backends:[] waiver, a \
+                 recorded verdict under enforcement:record or a policy \
+                 re-evaluation that lifted a scan-axis rejection, \
                  and a cleared/not-required provenance gate \
                  (fail-closed release predicate, ADR 0007)"
                     .into(),
@@ -4287,18 +4325,38 @@ mod tests {
             .is_ok());
     }
 
+    /// `(Timer, PolicyReEvaluation)` — the release sweep completing a
+    /// re-judgement that returned the artifact to the hold in-window.
+    /// Authorized under the same provenance AND-precondition as every
+    /// other timer row: `NotRequired` and `Cleared` release, `Pending`
+    /// holds. The `Pending` half is what keeps the re-judgement — a
+    /// statement about scan evidence — from releasing past an unverified
+    /// `Required`-mode signature.
     #[test]
-    fn release_timer_policy_re_evaluation_denied() {
-        let mut a = quarantined_artifact();
-        assert!(matches!(
-            a.release(
+    fn release_timer_policy_re_evaluation_carries_the_provenance_precondition() {
+        for (clearance, releases) in [
+            (ProvenanceClearance::NotRequired, true),
+            (ProvenanceClearance::Cleared, true),
+            (ProvenanceClearance::Pending, false),
+        ] {
+            let mut a = quarantined_artifact();
+            let result = a.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::PolicyReEvaluation,
-                ProvenanceClearance::NotRequired
-            ),
-            Err(DomainError::Invariant(_))
-        ));
-        assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
+                clearance,
+            );
+            if releases {
+                let event = result.expect("(Timer, PolicyReEvaluation) releases");
+                assert_eq!(event.released_by, ReleaseReason::Timer);
+                assert_eq!(a.quarantine_status, QuarantineStatus::Released);
+            } else {
+                assert!(
+                    matches!(result, Err(DomainError::Invariant(_))),
+                    "{clearance:?} must hold the artifact, got {result:?}"
+                );
+                assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
+            }
+        }
     }
 
     /// `ReleaseReason::Admin` has no allow row left: one authority owns
@@ -4423,10 +4481,13 @@ mod tests {
         let mut a = quarantined_artifact();
         a.quarantine_window_start = Some(Utc::now() - chrono::Duration::hours(72));
         a.quarantine_deadline = Some(Utc::now() - chrono::Duration::hours(48));
+        // `CuratorWaiver` is the one authority with no timer row at all
+        // — every other one is a timer authority since
+        // `(Timer, PolicyReEvaluation)` became an allow row.
         let err = a
             .release(
                 ReleaseReason::Timer,
-                ReleaseAuthorization::PolicyReEvaluation,
+                ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
             )
             .unwrap_err();
@@ -4589,6 +4650,12 @@ mod tests {
     /// constructible) does NOT timer-release under ANY `ProvenanceClearance`
     /// — provenance never *adds* release authority, only ever an
     /// AND-precondition that can subtract it.
+    ///
+    /// `PolicyReEvaluation` is no longer in this sweep: it is a timer
+    /// authority, and what keeps it away from a never-scanned artifact is
+    /// that the application layer constructs it only from a stream
+    /// carrying a `ScanCompleted` (the re-judgement re-derives *that*
+    /// scan's verdict) — pinned at the fold, not here.
     #[test]
     fn f6_fail_closed_unscanned_never_timer_releases_under_any_clearance() {
         for clearance in [
@@ -4596,21 +4663,17 @@ mod tests {
             ProvenanceClearance::Cleared,
             ProvenanceClearance::Pending,
         ] {
-            for authz in [
-                ReleaseAuthorization::PolicyReEvaluation,
-                ReleaseAuthorization::CuratorWaiver,
-            ] {
-                let mut a = quarantined_artifact();
-                assert!(
-                    matches!(
-                        a.release(ReleaseReason::Timer, authz, clearance),
-                        Err(DomainError::Invariant(_))
-                    ),
-                    "timer release with non-scan authority {authz:?} and clearance \
-                     {clearance:?} must be denied (fail-closed predicate)"
-                );
-                assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
-            }
+            let authz = ReleaseAuthorization::CuratorWaiver;
+            let mut a = quarantined_artifact();
+            assert!(
+                matches!(
+                    a.release(ReleaseReason::Timer, authz, clearance),
+                    Err(DomainError::Invariant(_))
+                ),
+                "timer release with non-scan authority {authz:?} and clearance \
+                 {clearance:?} must be denied (fail-closed predicate)"
+            );
+            assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
         }
     }
 
@@ -4782,7 +4845,7 @@ mod tests {
         }
     }
 
-    /// `Cleared`/`NotRequired` cannot rescue a non-scan timer authority —
+    /// `Cleared`/`NotRequired` cannot rescue a non-timer authority —
     /// provenance clearing the gate does NOT substitute for the scan gate.
     #[test]
     fn provenance_cleared_does_not_substitute_for_scan_authority() {
@@ -4794,7 +4857,7 @@ mod tests {
             assert!(matches!(
                 a.release(
                     ReleaseReason::Timer,
-                    ReleaseAuthorization::PolicyReEvaluation,
+                    ReleaseAuthorization::CuratorWaiver,
                     clearance,
                 ),
                 Err(DomainError::Invariant(_))
@@ -5683,20 +5746,19 @@ mod tests {
     #[test]
     fn invariant_2_timer_alone_never_releases_unscanned_artifact() {
         let mut a = quarantined_artifact();
-        // No ScanSucceeded / ScanWaived authority is constructible.
-        for authz in [
-            ReleaseAuthorization::PolicyReEvaluation,
-            ReleaseAuthorization::CuratorWaiver,
-        ] {
-            assert!(matches!(
-                a.release(
-                    ReleaseReason::Timer,
-                    authz,
-                    ProvenanceClearance::NotRequired
-                ),
-                Err(DomainError::Invariant(_))
-            ));
-        }
+        // No ScanSucceeded / ScanWaived authority is constructible, and
+        // neither is PolicyReEvaluation: the application layer derives
+        // it only from a re-judgement of a `ScanCompleted` on the stream,
+        // so an unscanned artifact never holds it. What is left is the
+        // authority with no timer row at all.
+        assert!(matches!(
+            a.release(
+                ReleaseReason::Timer,
+                ReleaseAuthorization::CuratorWaiver,
+                ProvenanceClearance::NotRequired
+            ),
+            Err(DomainError::Invariant(_))
+        ));
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
     }
 
@@ -5733,11 +5795,16 @@ mod tests {
     /// `Pending` clearance refuses the same timer release.
     #[test]
     fn invariant_3_scan_indeterminate_releases_via_timer_on_scan_authority() {
+        // `PolicyReEvaluation` is here because it is a timer authority:
+        // a re-judgement standing on the stream gains, at this status,
+        // exactly the reach every clearing authority has — confined to
+        // waived scopes by the sweep's candidate selection, not here.
         for authz in [
             ReleaseAuthorization::ScanWaived,
             ReleaseAuthorization::ScanSucceeded,
             ReleaseAuthorization::ScanCleared,
             ReleaseAuthorization::ScanRecorded,
+            ReleaseAuthorization::PolicyReEvaluation,
         ] {
             let mut a = scan_indeterminate_artifact();
             assert!(
@@ -5775,21 +5842,19 @@ mod tests {
     /// token is ever constructed for an unscanned artifact.
     #[test]
     fn invariant_3_scan_indeterminate_timer_without_scan_authority_denied() {
-        for authz in [
-            ReleaseAuthorization::PolicyReEvaluation,
-            ReleaseAuthorization::CuratorWaiver,
-        ] {
-            let mut b = scan_indeterminate_artifact();
-            assert!(matches!(
-                b.release(
-                    ReleaseReason::Timer,
-                    authz,
-                    ProvenanceClearance::NotRequired
-                ),
-                Err(DomainError::Invariant(_))
-            ));
-            assert_eq!(b.quarantine_status, QuarantineStatus::ScanIndeterminate);
-        }
+        // `PolicyReEvaluation` is a timer authority constructible only
+        // over a scanned stream (see `invariant_2_…`); the one token with
+        // no timer row is what an unscanned artifact is left with.
+        let mut b = scan_indeterminate_artifact();
+        assert!(matches!(
+            b.release(
+                ReleaseReason::Timer,
+                ReleaseAuthorization::CuratorWaiver,
+                ProvenanceClearance::NotRequired
+            ),
+            Err(DomainError::Invariant(_))
+        ));
+        assert_eq!(b.quarantine_status, QuarantineStatus::ScanIndeterminate);
     }
 
     /// Inv #3 — re_evaluate() is NOT widened to ScanIndeterminate (spec

@@ -992,14 +992,19 @@ fn expected_release_ok(
         ProvenanceClearance::NotRequired | ProvenanceClearance::Cleared
     );
     match (reason, authz) {
-        // The four scan-axis timer authorities, all carrying the same
-        // provenance AND-precondition: the scan found nothing /
-        // the verdict permitted what it found / the operator waived
-        // scanning / the operator declared the verdict non-gating.
+        // The five timer authorities, all carrying the same provenance
+        // AND-precondition: the scan found nothing / the verdict
+        // permitted what it found / the operator waived scanning / the
+        // operator declared the verdict non-gating / a policy
+        // re-evaluation re-judged the latest scan and lifted the
+        // scan-axis rejection, leaving the window to run out.
         (ReleaseReason::Timer, ReleaseAuthorization::ScanSucceeded)
         | (ReleaseReason::Timer, ReleaseAuthorization::ScanCleared)
         | (ReleaseReason::Timer, ReleaseAuthorization::ScanWaived)
-        | (ReleaseReason::Timer, ReleaseAuthorization::ScanRecorded) => provenance_clears_timer,
+        | (ReleaseReason::Timer, ReleaseAuthorization::ScanRecorded)
+        | (ReleaseReason::Timer, ReleaseAuthorization::PolicyReEvaluation) => {
+            provenance_clears_timer
+        }
         // `ReleaseReason::Admin` has no allow row: one authority owns the
         // manual release and it is the curator's. The reason stays
         // readable on historical streams (the stream is append-only,

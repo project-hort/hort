@@ -5492,12 +5492,10 @@ pub fn persisted_scan_completed(
     } else {
         None
     };
-    PersistedEvent {
-        event_id: Uuid::new_v4(),
-        stream_id: StreamId::artifact(artifact_id),
+    persisted_on_artifact_stream(
+        artifact_id,
         stream_position,
-        global_position: stream_position,
-        event: DomainEvent::ScanCompleted(ScanCompleted {
+        DomainEvent::ScanCompleted(ScanCompleted {
             artifact_id,
             scanner: "trivy".into(),
             finding_count: critical,
@@ -5512,12 +5510,7 @@ pub fn persisted_scan_completed(
             findings_blob_retained: None,
             assessment: ScanAssessment::Analysed,
         }),
-        correlation_id: Uuid::new_v4(),
-        causation_id: None,
-        actor: Actor::Api(api_actor()),
-        event_version: 1,
-        stored_at: Utc::now(),
-    }
+    )
 }
 
 /// Build an `ArtifactRejected` `PersistedEvent` carrying `rejected_by`.
@@ -5529,16 +5522,94 @@ pub fn persisted_artifact_rejected(
     rejected_by: RejectionReason,
     stream_position: u64,
 ) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactRejected(ArtifactRejected {
+            artifact_id,
+            rejected_by,
+            reason: "seeded rejection".into(),
+        }),
+    )
+}
+
+/// Build a `PolicyEvaluated` `PersistedEvent` carrying `result` — the
+/// verdict the scan path appends beside every `ScanCompleted`, and the
+/// fact the release gate reads as that scan's verdict.
+pub fn persisted_policy_evaluated(
+    artifact_id: Uuid,
+    result: hort_domain::events::PolicyResult,
+    stream_position: u64,
+) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::PolicyEvaluated(hort_domain::events::PolicyEvaluated {
+            artifact_id,
+            policy_id: Uuid::new_v4(),
+            result,
+            violations: Vec::new(),
+        }),
+    )
+}
+
+/// Build an `ArtifactReEvaluated` `PersistedEvent` that moved the
+/// artifact from `previous_status` to `new_status` under `trigger`.
+///
+/// Both directions append one, and a fixture says which it is building
+/// by writing what its producer writes: an in-window loosen (or the
+/// provenance-misrejection repair) returns the artifact
+/// `Rejected → Quarantined`, the first half of a pair whose second half
+/// is [`persisted_artifact_requarantined`]; a retroactive tighten re-holds
+/// it `previous_status → Rejected`, ahead of the `ArtifactRejected`
+/// companion.
+pub fn persisted_artifact_re_evaluated(
+    artifact_id: Uuid,
+    trigger: hort_domain::events::ReEvaluationTrigger,
+    previous_status: QuarantineStatus,
+    new_status: QuarantineStatus,
+    stream_position: u64,
+) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactReEvaluated(hort_domain::events::ArtifactReEvaluated {
+            artifact_id,
+            policy_id: Uuid::new_v4(),
+            trigger,
+            previous_status,
+            new_status,
+        }),
+    )
+}
+
+/// Build the `ArtifactQuarantined` `PersistedEvent` a return to the hold
+/// appends beside its `ArtifactReEvaluated`. The anchor is three days
+/// old: a window already running, which is what a return to the hold
+/// preserves rather than restarts.
+pub fn persisted_artifact_requarantined(artifact_id: Uuid, stream_position: u64) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+            artifact_id,
+            quarantine_window_start: Utc::now() - chrono::Duration::days(3),
+        }),
+    )
+}
+
+/// The envelope every `persisted_*` artifact-stream builder above shares.
+fn persisted_on_artifact_stream(
+    artifact_id: Uuid,
+    stream_position: u64,
+    event: DomainEvent,
+) -> PersistedEvent {
     PersistedEvent {
         event_id: Uuid::new_v4(),
         stream_id: StreamId::artifact(artifact_id),
         stream_position,
         global_position: stream_position,
-        event: DomainEvent::ArtifactRejected(ArtifactRejected {
-            artifact_id,
-            rejected_by,
-            reason: "seeded rejection".into(),
-        }),
+        event,
         correlation_id: Uuid::new_v4(),
         causation_id: None,
         actor: Actor::Api(api_actor()),

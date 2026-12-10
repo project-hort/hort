@@ -3222,7 +3222,8 @@ mod tests {
     use hort_domain::ports::BoxFuture;
 
     use crate::use_cases::test_support::{
-        persisted_artifact_rejected, persisted_provenance_verified, persisted_scan_completed,
+        persisted_artifact_rejected, persisted_policy_evaluated, persisted_provenance_verified,
+        persisted_scan_completed,
     };
 
     use super::*;
@@ -6433,12 +6434,14 @@ mod tests {
         );
     }
 
-    /// Inserts the seeded `ScanCompleted` + `ArtifactRejected { Scanner }`
-    /// and rejected artifact and returns the artifact id. The artifact is
-    /// inserted into the shared `MockArtifactRepository`; the
-    /// scan-completed AND rejection events are seeded onto the artifact
-    /// stream so the re-eval pass can read both back via `read_stream`
-    /// (the scan summary + the scan-clearable rejection reason). Caller is
+    /// Inserts the seeded `ScanCompleted` + `PolicyEvaluated(Fail)` +
+    /// `ArtifactRejected { Scanner }` — the batch the scan path appends
+    /// when it rejects — and the rejected artifact, and returns the
+    /// artifact id. The artifact is inserted into the shared
+    /// `MockArtifactRepository`; the events are seeded onto the artifact
+    /// stream so the re-eval pass can read them back via `read_stream`
+    /// (the scan summary + the scan-clearable rejection reason), and so
+    /// the release sweep reads the verdict the scan path wrote. Caller is
     /// responsible for seeding the per-policy `repository_id` filter via
     /// [`MockArtifactRepository::seed_rejected_for_policy`].
     ///
@@ -6468,12 +6471,52 @@ mod tests {
         seed_placeholder_findings_blob(storage, critical);
         events.seed_stream(
             StreamId::artifact(artifact_id),
-            vec![
-                persisted_scan_completed(artifact_id, critical, 0),
-                persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 1),
-            ],
+            rejected_with_scan_stream(artifact_id, critical),
         );
         artifact_id
+    }
+
+    /// The stream [`seed_rejected_with_scan`] seeds: the scan, its `Fail`
+    /// verdict and the `Scanner` rejection, at positions 0..=2.
+    fn rejected_with_scan_stream(artifact_id: Uuid, critical: u32) -> Vec<PersistedEvent> {
+        vec![
+            persisted_scan_completed(artifact_id, critical, 0),
+            persisted_policy_evaluated(artifact_id, hort_domain::events::PolicyResult::Fail, 1),
+            persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+        ]
+    }
+
+    /// The stream of an artifact seeded by [`seed_rejected_with_scan`]
+    /// with `critical = 0`, after a concurrent blocking rescan committed
+    /// on top of it: the seeded stream, extended by the rescan's
+    /// `ScanCompleted` and its `PolicyEvaluated(Fail)`. The artifact is
+    /// already `Rejected`, so the scan path withholds the
+    /// `ArtifactRejected` and appends the verdict alone. Built from
+    /// [`rejected_with_scan_stream`], so it stays an extension of what the
+    /// pairing read whatever the fixture seeds — a replacement that is not
+    /// one could lose the append for a reason other than the race.
+    fn rejected_with_scan_after_blocking_rescan(artifact_id: Uuid) -> Vec<PersistedEvent> {
+        let mut stream = rejected_with_scan_stream(artifact_id, 0);
+        let next = stream.len() as u64;
+        stream.push(persisted_scan_completed(artifact_id, 9, next));
+        stream.push(persisted_policy_evaluated(
+            artifact_id,
+            hort_domain::events::PolicyResult::Fail,
+            next + 1,
+        ));
+        stream
+    }
+
+    /// Open the observation window of an artifact seeded by
+    /// [`seed_rejected_with_scan`]: anchored now, so a loosen landing on
+    /// it returns it to the hold rather than releasing it.
+    fn open_window(
+        artifacts: &Arc<crate::use_cases::test_support::MockArtifactRepository>,
+        artifact_id: Uuid,
+    ) {
+        let mut artifact = artifacts.get(artifact_id).unwrap();
+        artifact.quarantine_window_start = Some(Utc::now());
+        artifacts.insert(artifact);
     }
 
     #[tokio::test]
@@ -6641,18 +6684,8 @@ mod tests {
 
         // Anchor = now → computed deadline (anchor + 24h policy
         // duration) is 24h in the future → ResetToQuarantined on Clean.
-        let mut artifact = rejected_artifact_for_repo(repo_id, "xz-utils");
-        artifact.quarantine_window_start = Some(Utc::now());
-        let artifact_id = artifact.id;
-        artifacts.insert(artifact);
-        seed_placeholder_findings_blob(&storage, 1);
-        events.seed_stream(
-            StreamId::artifact(artifact_id),
-            vec![
-                persisted_scan_completed(artifact_id, 1, 0),
-                persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 1),
-            ],
-        );
+        let artifact_id = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+        open_window(&artifacts, artifact_id);
         artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
 
         add_exclusion_then_run_pass(&uc, policy_id).await;
@@ -6675,6 +6708,335 @@ mod tests {
             DomainEvent::ArtifactQuarantined(_) => {}
             other => panic!("expected ArtifactQuarantined, got {other:?}"),
         }
+    }
+
+    // -- An in-window loosen, completed by the timer sweep ------------------
+    //
+    // The combined path: the pass returns a scan-rejected artifact to the
+    // hold because its window is still open, the window elapses, and the
+    // release sweep — a separate use case reading the same stores — must
+    // release it on the re-judgement. Before the sweep read the
+    // re-judgement, the stream folded to `Superseded` and the artifact was
+    // held forever; both tests below fail on that code at the release.
+
+    /// The release sweep over the stores the policy pass committed into,
+    /// run after the window has elapsed. Asserts the artifact released,
+    /// and returns the authority the sweep logged on its success line —
+    /// the authority the release was actually decided on, not one
+    /// re-derived beside it.
+    fn run_release_sweep_after_window(
+        artifacts: &Arc<crate::use_cases::test_support::MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+        lifecycle: &Arc<crate::use_cases::test_support::MockArtifactLifecycle>,
+        projections: &Arc<MockPolicyProjections>,
+        storage: &Arc<crate::use_cases::test_support::MockStoragePort>,
+        artifact_id: Uuid,
+    ) -> Option<String> {
+        let (summary, captured) = sweep_after_window(
+            artifacts,
+            events,
+            lifecycle,
+            projections,
+            storage,
+            artifact_id,
+        );
+        assert_eq!(
+            summary.released,
+            vec![artifact_id],
+            "the sweep must release the re-judged artifact (skipped for want of a scan \
+             authority: {})",
+            summary.skipped_no_scan_authority
+        );
+        let success: Vec<_> = captured
+            .iter()
+            .filter(|e| e.message() == "released expired artifact")
+            .collect();
+        assert_eq!(success.len(), 1, "one release, one success line");
+        success[0].field("authority").map(str::to_string)
+    }
+
+    /// The release sweep over the stores the policy pass committed into,
+    /// run after the window has elapsed: its summary, and the audit
+    /// events it emitted.
+    fn sweep_after_window(
+        artifacts: &Arc<crate::use_cases::test_support::MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+        lifecycle: &Arc<crate::use_cases::test_support::MockArtifactLifecycle>,
+        projections: &Arc<MockPolicyProjections>,
+        storage: &Arc<crate::use_cases::test_support::MockStoragePort>,
+        artifact_id: Uuid,
+    ) -> (
+        hort_domain::ports::quarantine_release::ReleaseExpiredSummary,
+        Vec<crate::use_cases::test_support::tracing_capture::CapturedEvent>,
+    ) {
+        use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+        use crate::use_cases::test_support::{
+            anchor_resolver_without_evidence, sample_repository, MockContentReferenceIndex,
+            MockJobsRepository, MockRepositoryRepository,
+        };
+
+        // The window elapses. The sweep never reads it — expiry is the
+        // candidate query's concern — but the artifact it is handed is
+        // the one that query would hand it.
+        let mut artifact = artifacts.get(artifact_id).unwrap();
+        artifact.quarantine_window_start = Some(Utc::now() - chrono::Duration::hours(25));
+        let repo_id = artifact.repository_id;
+        artifacts.insert(artifact);
+        let repositories = Arc::new(MockRepositoryRepository::new());
+        let mut repo = sample_repository();
+        repo.id = repo_id;
+        repositories.insert(repo);
+
+        let quarantine = crate::use_cases::quarantine_use_case::QuarantineUseCase::new(
+            artifacts.clone(),
+            crate::event_store_publisher::wrap_for_test(events.clone()),
+            lifecycle.clone(),
+            repositories,
+            projections.clone(),
+            Arc::new(MockContentReferenceIndex::new()),
+            storage.clone(),
+            Arc::new(MockJobsRepository::new()),
+            anchor_resolver_without_evidence(),
+        );
+        capture_audit_events(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(quarantine.release_expired(vec![artifact_id]))
+                .unwrap()
+        })
+    }
+
+    /// The stream an in-window loosen leaves, and the standing it folds
+    /// to.
+    fn standing_after_pass(
+        events: &Arc<MockEventStore>,
+        artifact_id: Uuid,
+    ) -> scan_history::ScanStanding {
+        let stream = events.seeded_stream(&StreamId::artifact(artifact_id));
+        scan_history::latest_scan_standing(stream.iter().map(|e| &e.event))
+    }
+
+    /// **The defect, end to end.** Rejected on a scan; an exclusion
+    /// clears its only finding while the window is still open, so the
+    /// pass returns it to `Quarantined`; the window elapses; the timer
+    /// sweep releases it — on `PolicyReEvaluation`, the re-judgement's
+    /// own authority. Not `ScanSucceeded` or `ScanCleared`: the scan's
+    /// recorded verdict is still the `Fail` the rejection acted on.
+    ///
+    /// Synchronous, because the release sweep's authority is read from
+    /// its success line through a capturing subscriber that installs
+    /// itself for a runtime this test builds.
+    #[test]
+    fn an_in_window_loosen_is_released_by_the_timer_sweep_on_the_re_judgement() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_use_case_with_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p);
+        let artifact_id = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+        open_window(&artifacts, artifact_id);
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(add_exclusion_then_run_pass(&uc, policy_id));
+
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the loosen landed in-window and returned the artifact to the hold"
+        );
+        assert_eq!(
+            standing_after_pass(&events, artifact_id),
+            scan_history::ScanStanding::ReJudged,
+        );
+
+        let authority = run_release_sweep_after_window(
+            &artifacts,
+            &events,
+            &lifecycle,
+            &projections,
+            &storage,
+            artifact_id,
+        );
+        assert_eq!(
+            authority.as_deref(),
+            Some("policy_re_evaluation"),
+            "released by the timer on the re-judgement"
+        );
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Released
+        );
+    }
+
+    /// **A `reject → record` loosen.** The policy stops enforcing a
+    /// verdict that still blocks: the pass un-rejects in-window, and the
+    /// re-derived verdict is still `Fail`, merely no longer enforced. The
+    /// timer sweep releases it on `PolicyReEvaluation` — not on an
+    /// authority that asserts a passing verdict, and not on
+    /// `ScanRecorded` either, which would claim the verdict was never
+    /// enforced when it was, and then re-judged.
+    #[test]
+    fn a_reject_to_record_loosen_in_window_is_released_on_the_re_judgement() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_use_case_with_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        // The policy after the update: the same threshold the Critical
+        // finding still crosses, now recorded rather than enforced. The
+        // update path writes this projection and then runs the pass with
+        // the `PolicyUpdated` trigger, which is what is driven here.
+        p.enforcement = ScanEnforcement::Record;
+        projections.insert(p);
+        let artifact_id = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+        open_window(&artifacts, artifact_id);
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(uc.run_policy_re_evaluation_pass(
+                policy_id,
+                ReEvaluationTrigger::PolicyUpdated { policy_id },
+            ));
+
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the loosen landed in-window and returned the artifact to the hold"
+        );
+        assert_eq!(
+            standing_after_pass(&events, artifact_id),
+            scan_history::ScanStanding::ReJudged,
+        );
+
+        let authority = run_release_sweep_after_window(
+            &artifacts,
+            &events,
+            &lifecycle,
+            &projections,
+            &storage,
+            artifact_id,
+        );
+        assert_eq!(authority.as_deref(), Some("policy_re_evaluation"));
+    }
+
+    /// **A curator's block under a later scan-axis rejection, end to
+    /// end through the real producers.** A curator's block commits after
+    /// the tighten pass read its page and before it paired this artifact:
+    /// the row the pass holds still says `Quarantined`, the stream it
+    /// pairs with already carries `ArtifactRejected(Curator)`. The tighten
+    /// re-holds it anyway and appends `ArtifactRejected(ScanPolicyRetroactive)`
+    /// on top of the block — that producer defect is outside this
+    /// fold's reach and is not what this test pins. What it pins is the
+    /// rest: an in-window loosen reverses the scan-axis rejection, which
+    /// is the only one the pass reads, and the timer sweep must still
+    /// hold the artifact, because the curator's block was never lifted by
+    /// anything entitled to lift it.
+    #[test]
+    fn a_curator_block_under_a_later_scan_axis_rejection_is_held_by_the_timer_sweep() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_use_case_with_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+
+        // The tightened policy: the stored Critical finding now blocks.
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p.clone());
+
+        // The page row: `Quarantined`, window still open.
+        let findings = vec![sample_finding("CVE-2024-3094", SeverityThreshold::Critical)];
+        let artifact_id = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Quarantined,
+            &findings,
+        );
+        open_window(&artifacts, artifact_id);
+
+        // What committed after the page was read: the curator's block.
+        let stream_id = StreamId::artifact(artifact_id);
+        let mut stream = events.seeded_stream(&stream_id);
+        stream.push(persisted_policy_evaluated(
+            artifact_id,
+            hort_domain::events::PolicyResult::Pass,
+            1,
+        ));
+        stream.push(persisted_artifact_rejected(
+            artifact_id,
+            RejectionReason::Curator {
+                curator_id: Uuid::new_v4(),
+            },
+            2,
+        ));
+        events.seed_stream(stream_id.clone(), stream);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // The tighten pass, over the stale row.
+        artifacts.seed_rejected_for_policy(policy_id, vec![]);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+        rt.block_on(uc.run_policy_re_evaluation_pass(
+            policy_id,
+            ReEvaluationTrigger::PolicyUpdated { policy_id },
+        ));
+        assert_eq!(
+            scan_history::last_rejection_reason(&events.seeded_stream(&stream_id)),
+            Some(RejectionReason::ScanPolicyRetroactive),
+            "premise: the scan-axis rejection now sits on top of the curator's block"
+        );
+
+        // The operator loosens `reject → record` while the window is open.
+        p.enforcement = ScanEnforcement::Record;
+        projections.insert(p);
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![]);
+        rt.block_on(uc.run_policy_re_evaluation_pass(
+            policy_id,
+            ReEvaluationTrigger::PolicyUpdated { policy_id },
+        ));
+        drop(rt);
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the loosen reversed the scan-axis rejection in-window"
+        );
+
+        assert_eq!(
+            standing_after_pass(&events, artifact_id),
+            scan_history::ScanStanding::Superseded,
+            "the curator's block is still in force"
+        );
+        let (summary, _) = sweep_after_window(
+            &artifacts,
+            &events,
+            &lifecycle,
+            &projections,
+            &storage,
+            artifact_id,
+        );
+        assert!(summary.released.is_empty(), "the timer sweep must hold it");
+        assert_eq!(summary.skipped_no_scan_authority, 1);
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Quarantined
+        );
     }
 
     /// Re-evaluation pass emits
@@ -10499,18 +10861,14 @@ mod tests {
         artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
         artifacts.seed_active_for_policy(policy_id, vec![]);
 
-        // The concurrent writer: a blocking scan and the rejection it
-        // drove, landing at positions 2 and 3. Installed right after the
-        // pairing's read, so the derivation runs on the clean evidence the
-        // read returned while the stream has already moved on.
+        // The concurrent writer: a blocking rescan's `ScanCompleted` and
+        // verdict, landing at positions 3 and 4 on top of the three seeded
+        // events. Installed right after the pairing's read, so the
+        // derivation runs on the clean evidence the read returned while
+        // the stream has already moved on.
         events.set_stream_after_next_read(
             StreamId::artifact(artifact_id_2),
-            vec![
-                persisted_scan_completed(artifact_id_2, 0, 0),
-                persisted_artifact_rejected(artifact_id_2, RejectionReason::Scanner, 1),
-                persisted_scan_completed(artifact_id_2, 9, 2),
-                persisted_artifact_rejected(artifact_id_2, RejectionReason::Scanner, 3),
-            ],
+            rejected_with_scan_after_blocking_rescan(artifact_id_2),
         );
 
         uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
@@ -10809,17 +11167,13 @@ mod tests {
                 artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
                 artifacts.seed_active_for_policy(policy_id, vec![]);
 
-                // The concurrent writer: a blocking scan and the
-                // rejection it drove, landing right after the pairing's
-                // read. The derivation still decides to release.
+                // The concurrent writer: a blocking rescan's
+                // `ScanCompleted` and verdict, extending the seeded stream
+                // right after the pairing's read. The derivation still
+                // decides to release.
                 events.set_stream_after_next_read(
                     StreamId::artifact(artifact_id),
-                    vec![
-                        persisted_scan_completed(artifact_id, 0, 0),
-                        persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 1),
-                        persisted_scan_completed(artifact_id, 9, 2),
-                        persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 3),
-                    ],
+                    rejected_with_scan_after_blocking_rescan(artifact_id),
                 );
 
                 uc.run_policy_re_evaluation_pass(policy_id, policy_updated_trigger(policy_id))
