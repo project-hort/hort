@@ -1500,6 +1500,16 @@ impl ApplyConfigUseCase {
         let plan = diff(snapshot, desired);
         self.check_upstream_allowlist_for_plan(&plan.upstream_mappings)?;
 
+        // ----- populated-repository deletes (pre-write refusal) -----
+        // A planned repository delete whose repository still holds artifact
+        // rows is refused HERE, before the first write: the apply has no
+        // rollback, so refusing at the stage-2 delete itself would leave
+        // stage-1 rows already written. The stage-2 delete repeats the
+        // refusal atomically; this pass is what makes it predictable. See
+        // `refuse_populated_repository_deletes`.
+        self.refuse_populated_repository_deletes(&plan.repositories, snapshot)
+            .await?;
+
         Ok(())
     }
 

@@ -22,6 +22,13 @@ impl ApplyConfigUseCase {
             report.updated += 1;
         }
         for id in &plan.delete {
+            // The port refuses a repository that still holds artifact rows,
+            // atomically against a concurrent ingest
+            // (`DomainError::RepositoryNotEmpty`). The pre-write pass
+            // already refused every delete it could see was populated, so
+            // reaching that refusal here means an ingest landed in between
+            // — the stage-1 writes before this point stand, the artifact
+            // rows survive.
             self.repositories.delete_managed(*id).await?;
             emit_gitops_object(gitops_kind::REPOSITORY, GitopsObjectResult::Deleted);
             report.deleted += 1;
@@ -62,6 +69,57 @@ impl ApplyConfigUseCase {
             self.curation_rules
                 .set_curation_rules_for_repository(repo.id, &rule_ids)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse every planned repository delete whose repository still holds
+    /// any `artifacts` row, live or soft-deleted, with
+    /// [`DomainError::RepositoryNotEmpty`] carrying that count.
+    ///
+    /// Deleting the repository row would cascade its artifact rows away in
+    /// SQL — no `ArtifactDeleted` event, the purge worklist gone with them,
+    /// the streams left describing artifacts the catalog no longer has.
+    /// Removing a repository from the configuration is therefore not a
+    /// licence to delete what it holds; the operator gets a named refusal
+    /// and the repository stays.
+    ///
+    /// Runs in the pre-write validation pass, so a refusal lands before any
+    /// apply write. That makes it predictable, not atomic: an ingest
+    /// committing between this read and the stage-2 delete is caught by
+    /// `delete_managed`, which repeats the refusal in one transaction with
+    /// the delete — after stage 1 has written, which is why this pass
+    /// exists.
+    ///
+    /// Walks the snapshot rather than `plan.delete`, so the refusal names
+    /// the repository by its key: the plan carries ids only, and every id
+    /// in it came from this snapshot.
+    pub(super) async fn refuse_populated_repository_deletes(
+        &self,
+        plan: &KindPlan<RepositorySpec, Uuid>,
+        snapshot: &CurrentSnapshot,
+    ) -> AppResult<()> {
+        for current in snapshot
+            .repositories
+            .iter()
+            .filter(|r| plan.delete.contains(&r.id))
+        {
+            let artifact_rows = self.repositories.count_artifact_rows(current.id).await?;
+            if artifact_rows > 0 {
+                tracing::error!(
+                    kind = "repository",
+                    name = %current.key,
+                    artifact_rows,
+                    decision = "rejected_repository_not_empty",
+                    "gitops apply: repository removed from the configuration still holds \
+                     artifacts — refusing to delete it"
+                );
+                return Err(DomainError::RepositoryNotEmpty {
+                    name: current.key.clone(),
+                    artifact_rows,
+                }
+                .into());
+            }
         }
         Ok(())
     }
@@ -694,5 +752,151 @@ mod tests {
             "expected empty rule_ids, got {:?}",
             last.1
         );
+    }
+
+    // -- removing a repository that still holds artifacts --------------------
+
+    /// Apply `npm-keep` + `npm-gone`, then record `rows` artifact rows on
+    /// `npm-gone`. Returns the harness and `npm-gone`'s id.
+    async fn harness_with_populated_repository(rows: u64) -> (Harness, Uuid) {
+        use hort_domain::ports::repository_repository::RepositoryRepository;
+
+        let h = build_harness();
+        let mut desired = DesiredState::default();
+        desired.repositories.push(repo_env("npm-keep", "hosted"));
+        desired.repositories.push(repo_env("npm-gone", "hosted"));
+        h.uc.apply(desired, env_oidc()).await.unwrap();
+        let gone = h.repos.find_by_key("npm-gone").await.unwrap().id;
+        h.repos.seed_artifact_rows(gone, rows);
+        (h, gone)
+    }
+
+    /// The configuration that drops `npm-gone` and, in the same apply,
+    /// adds stage-1 objects — a curation rule and a claim mapping — whose
+    /// writes would land before the stage-2 repository delete.
+    fn desired_dropping_npm_gone() -> DesiredState {
+        let mut desired = DesiredState::default();
+        desired.repositories.push(repo_env("npm-keep", "hosted"));
+        desired
+            .curation_rules
+            .push(rule_env("block-evil", "block", "evil*", "known bad"));
+        desired
+            .claim_mappings
+            .push(cm_env("devs", "engineering", "developer"));
+        desired
+    }
+
+    #[track_caller]
+    fn assert_refused_npm_gone(err: AppError, rows: u64) {
+        match err {
+            AppError::Domain(DomainError::RepositoryNotEmpty {
+                name,
+                artifact_rows,
+            }) => {
+                assert_eq!(name, "npm-gone");
+                assert_eq!(artifact_rows, rows);
+            }
+            other => panic!("expected RepositoryNotEmpty, got {other:?}"),
+        }
+    }
+
+    /// Removing a populated repository from the configuration is refused
+    /// with the named error and its count, **before any apply write**:
+    /// the stage-1 curation rule and claim mapping of the same apply are
+    /// not written, the repository port sees no write at all, and the
+    /// repository is still there. Without the pre-write pass the stage-1
+    /// writes land and only the stage-2 delete refuses — the repository
+    /// would survive, stage 1 would not be untouched.
+    #[tokio::test]
+    async fn apply_refuses_removing_a_populated_repository_before_any_write() {
+        use hort_domain::ports::repository_repository::RepositoryRepository;
+
+        let (h, gone) = harness_with_populated_repository(2).await;
+        let repo_calls_before = h.repos.calls().len();
+        let rule_saves_before = h.rule_repo.save_count();
+        let authority_commits_before = h.authority.commits().len();
+        let claim_mappings_before = h.claim_mappings.managed_count();
+
+        let err =
+            h.uc.apply(desired_dropping_npm_gone(), env_oidc())
+                .await
+                .unwrap_err();
+
+        assert_refused_npm_gone(err, 2);
+        assert_eq!(
+            h.repos.calls().len(),
+            repo_calls_before,
+            "no repository write — neither the delete nor any save"
+        );
+        assert_eq!(
+            h.rule_repo.save_count(),
+            rule_saves_before,
+            "stage 1: no rule write"
+        );
+        assert_eq!(
+            h.authority.commits().len(),
+            authority_commits_before,
+            "stage 1: no claim-mapping commit"
+        );
+        assert_eq!(h.claim_mappings.managed_count(), claim_mappings_before);
+        assert_eq!(h.repos.find_by_key("npm-gone").await.unwrap().id, gone);
+    }
+
+    /// The boot path's preflight refuses the same configuration, so a boot
+    /// that would remove a populated repository parks before `apply`.
+    #[tokio::test]
+    async fn preflight_refuses_removing_a_populated_repository() {
+        let (h, _) = harness_with_populated_repository(5).await;
+        let err =
+            h.uc.preflight_validate(&desired_dropping_npm_gone(), &env_oidc())
+                .await
+                .unwrap_err();
+        assert_refused_npm_gone(err, 5);
+    }
+
+    /// An empty managed repository removed from the configuration still
+    /// deletes, and the stage-1 objects of the same apply land.
+    #[tokio::test]
+    async fn apply_still_deletes_an_empty_managed_repository() {
+        use crate::use_cases::test_support::MockCall;
+        use hort_domain::ports::repository_repository::RepositoryRepository;
+
+        let (h, gone) = harness_with_populated_repository(0).await;
+
+        let report =
+            h.uc.apply(desired_dropping_npm_gone(), env_oidc())
+                .await
+                .unwrap();
+
+        assert!(h.repos.calls().contains(&MockCall::DeleteManaged(gone)));
+        assert!(matches!(
+            h.repos.find_by_key("npm-gone").await,
+            Err(DomainError::NotFound { .. })
+        ));
+        assert_eq!(report.per_kind.repositories.deleted, 1);
+        assert_eq!(h.rule_repo.save_count(), 1, "the stage-1 rule landed");
+    }
+
+    /// An ingest that lands between the pre-write pass and the stage-2
+    /// delete is refused by the port itself, and the refusal reaches the
+    /// caller unchanged — the repository survives.
+    #[tokio::test]
+    async fn stage_two_delete_refusal_reaches_the_caller() {
+        use hort_domain::ports::repository_repository::RepositoryRepository;
+
+        let (h, gone) = harness_with_populated_repository(0).await;
+        let mut plan: KindPlan<RepositorySpec, Uuid> = KindPlan::default();
+        plan.delete.push(gone);
+        h.repos.seed_artifact_rows(gone, 1);
+        let mut report = ApplyReport::default();
+
+        let err =
+            h.uc.apply_repository_rows(&plan, &DesiredState::default(), &mut report)
+                .await
+                .unwrap_err();
+
+        assert_refused_npm_gone(err, 1);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(h.repos.find_by_key("npm-gone").await.unwrap().id, gone);
     }
 }

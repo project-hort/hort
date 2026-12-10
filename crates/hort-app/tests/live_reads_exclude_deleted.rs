@@ -348,13 +348,16 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
         1,
         0,
     ),
-    // `get_storage_usage` — a catalog weight, so live rows only.
+    // `get_storage_usage` — a catalog weight, so live rows only. And the
+    // count a repository deletion refuses on, which is declared: a
+    // soft-deleted artifact row cascades with the repository row exactly
+    // like a live one.
     (
         "crates/hort-adapters-postgres/src/repository_repo.rs",
+        2,
+        2,
         1,
         1,
-        1,
-        0,
     ),
     // The curator decision audit log: a `LEFT JOIN` reached only for the
     // `--repository` / `--package` filters, where a liveness predicate
