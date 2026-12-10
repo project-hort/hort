@@ -50,7 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # Python version, they call `python3` — so bumping it needs only that the tag
 # exists as a *-slim-trixie variant and still carries python3, pip3 and the
 # `python3 -m pip install build twine` below.
-FROM python:3.15-slim-trixie@sha256:61aca6f3a67d6b3f77996c9fc0e370163fa6402857657f6de7f014ec681a66e9
+FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash curl ca-certificates jq git xz-utils \
