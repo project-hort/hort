@@ -266,6 +266,36 @@ pub struct MockArtifactRepository {
     /// nothing, because the two are different facts and a fixture that
     /// can only produce the second cannot show the first is handled.
     find_by_id_errors: Mutex<std::collections::VecDeque<DomainError>>,
+    /// Per-direction state of the two ADR 0041 population reads
+    /// ([`list_rejected_for_policy`](ArtifactRepository::list_rejected_for_policy),
+    /// [`list_active_for_policy`](ArtifactRepository::list_active_for_policy)):
+    /// how many pages each has served, the call index each is armed to
+    /// fail at, and a hook run after each page is cut. See
+    /// [`Self::fail_policy_page_read_at`] and [`Self::on_policy_page_read`].
+    policy_page_reads: Mutex<PolicyPageReads>,
+}
+
+/// Which ADR 0041 population read a [`MockArtifactRepository`] hook or
+/// failure is armed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyPopulation {
+    /// `list_rejected_for_policy` — the loosen direction.
+    Rejected,
+    /// `list_active_for_policy` — the tighten direction.
+    Active,
+}
+
+/// A hook a test arms to act as **another writer** between two pages of a
+/// population walk: it runs after a page has been cut, with the population
+/// it was cut from, the 0-based call index, and the stored rows.
+pub type PolicyPageHook =
+    Box<dyn FnMut(PolicyPopulation, usize, &mut HashMap<Uuid, Artifact>) + Send>;
+
+#[derive(Default)]
+struct PolicyPageReads {
+    calls: HashMap<PolicyPopulation, usize>,
+    fail_at: HashMap<PolicyPopulation, (usize, DomainError)>,
+    hook: Option<PolicyPageHook>,
 }
 
 /// One recorded call to either backfill-candidacy query. See
@@ -303,7 +333,98 @@ impl MockArtifactRepository {
             status_after_next_find_by_path: Mutex::new(HashMap::new()),
             status_after_next_checksum_read: Mutex::new(HashMap::new()),
             find_by_id_errors: Mutex::new(std::collections::VecDeque::new()),
+            policy_page_reads: Mutex::new(PolicyPageReads::default()),
         }
+    }
+
+    /// Arm the `call`-th (0-based) page read of `population` to fail with
+    /// `err`. The reads before it answer normally, so a walk can be failed
+    /// **mid-walk**, after pages it has already acted on.
+    pub fn fail_policy_page_read_at(
+        &self,
+        population: PolicyPopulation,
+        call: usize,
+        err: DomainError,
+    ) {
+        self.policy_page_reads
+            .lock()
+            .unwrap()
+            .fail_at
+            .insert(population, (call, err));
+    }
+
+    /// Arm a hook run after every population page is cut — see
+    /// [`PolicyPageHook`]. Lets a test remove or move a row the walk has
+    /// already passed, which is the case a cursor has to survive.
+    pub fn on_policy_page_read(&self, hook: PolicyPageHook) {
+        self.policy_page_reads.lock().unwrap().hook = Some(hook);
+    }
+
+    /// How many page reads `population` has been asked for.
+    pub fn policy_page_reads(&self, population: PolicyPopulation) -> usize {
+        self.policy_page_reads
+            .lock()
+            .unwrap()
+            .calls
+            .get(&population)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// One keyset page of `population` for `policy_id`, shared by both
+    /// population reads so they cannot page differently: filter by status
+    /// and the seeded per-policy repository set (every repository when none
+    /// was seeded), order by id, start strictly after `page.after_id`, take
+    /// `page.limit`. Then count the call, honour an armed failure, and run
+    /// the armed hook.
+    fn policy_population_page(
+        &self,
+        population: PolicyPopulation,
+        policy_id: Uuid,
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> DomainResult<Vec<Artifact>> {
+        use hort_domain::entities::artifact::QuarantineStatus;
+        let filter = match population {
+            PolicyPopulation::Rejected => &self.rejected_policy_filter,
+            PolicyPopulation::Active => &self.active_policy_filter,
+        }
+        .lock()
+        .unwrap()
+        .get(&policy_id)
+        .cloned();
+        let mut reads = self.policy_page_reads.lock().unwrap();
+        let call = *reads.calls.entry(population).or_insert(0);
+        reads.calls.insert(population, call + 1);
+        if reads.fail_at.get(&population).map(|(at, _)| *at) == Some(call) {
+            let (_, err) = reads.fail_at.remove(&population).expect("armed above");
+            return Err(err);
+        }
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let mut items: Vec<Artifact> = artifacts
+            .values()
+            .filter(|a| {
+                let in_status = match population {
+                    PolicyPopulation::Rejected => a.quarantine_status == QuarantineStatus::Rejected,
+                    PolicyPopulation::Active => matches!(
+                        a.quarantine_status,
+                        QuarantineStatus::Quarantined | QuarantineStatus::Released
+                    ),
+                };
+                in_status
+                    && a.deleted_at.is_none()
+                    && page.after_id.is_none_or(|after| a.id > after)
+                    && filter
+                        .as_ref()
+                        .is_none_or(|repo_ids| repo_ids.contains(&a.repository_id))
+            })
+            .map(Self::projected)
+            .collect();
+        items.sort_by_key(|a| a.id);
+        items.truncate(page.limit as usize);
+        if let Some(hook) = reads.hook.as_mut() {
+            hook(population, call, &mut artifacts);
+        }
+        Ok(items)
     }
 
     /// Arm the next
@@ -1117,98 +1238,30 @@ impl ArtifactRepository for MockArtifactRepository {
     fn list_rejected_for_policy(
         &self,
         policy_id: Uuid,
-    ) -> BoxFut<'_, DomainResult<LimitedList<Artifact>>> {
-        // Drives the post-exclusion-add
-        // re-evaluation pass. The mock has no policy_projections wired
-        // in (each test seeds its own `MockPolicyProjectionRepository`),
-        // so the v1 mock semantics are: "return every rejected artifact
-        // whose `repository_id` is in the
-        // [`Self::rejected_policy_filter`] map for `policy_id`, or every
-        // rejected artifact when no filter has been seeded".
-        //
-        // Tests for `PolicyUseCase::add_exclusion` re-eval pass seed via
-        // [`Self::seed_rejected_for_policy`] so a single mock can back
-        // both the per-test policy_projections wiring and this method
-        // without re-implementing the SQL shadowing rule.
-        let filter = self
-            .rejected_policy_filter
-            .lock()
-            .unwrap()
-            .get(&policy_id)
-            .cloned();
-        use hort_domain::entities::artifact::QuarantineStatus;
-        let items: Vec<Artifact> = self
-            .artifacts
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|a| {
-                a.quarantine_status == QuarantineStatus::Rejected
-                    && match &filter {
-                        Some(repo_ids) => repo_ids.contains(&a.repository_id),
-                        // No filter seeded — return all rejected
-                        // artifacts. Useful for the "zero rejected"
-                        // pass-through test.
-                        None => true,
-                    }
-            })
-            .map(Self::projected)
-            .collect();
-        let cap = hort_domain::types::LIMIT_LIST_MAX_ITEMS as usize;
-        Box::pin(async move { Ok(LimitedList::from_overfetch(items, cap)) })
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> BoxFut<'_, DomainResult<Vec<Artifact>>> {
+        // The loosen direction's population. The mock has no
+        // policy_projections wired in, so the shadowing rule is
+        // approximated by the per-policy `repository_id` set seeded via
+        // [`Self::seed_rejected_for_policy`]; with none seeded, every
+        // rejected artifact matches. A live view: a row a commit moved out
+        // of `Rejected` is gone from the next page, as in the adapter.
+        let result = self.policy_population_page(PolicyPopulation::Rejected, policy_id, page);
+        Box::pin(async move { result })
     }
 
     fn list_active_for_policy(
         &self,
         policy_id: Uuid,
-        page: PageRequest,
-    ) -> BoxFut<'_, DomainResult<Page<Artifact>>> {
-        // Drives the ADR 0041 tighten direction. Mirror the SQL adapter's
-        // semantics: `Quarantined` / `Released`, not soft-deleted, whose
-        // active scan-policy resolves to `policy_id`. The shadowing rule is
-        // approximated by the per-policy `repository_id` filter seeded via
-        // [`Self::seed_active_for_policy`]; with no filter, every active
-        // artifact matches.
-        //
-        // Returns a real [`Page`] (NOT a capped `LimitedList`) so the pass's
-        // uncapped page walk is exercised end-to-end — the >10k pagination
-        // test seeds more than `LIMIT_LIST_MAX_ITEMS` rows and asserts every
-        // one is visited. `page.offset` / `page.limit` paginate; `total`
-        // reflects the full in-scope row count.
-        use hort_domain::entities::artifact::QuarantineStatus;
-        let filter = self
-            .active_policy_filter
-            .lock()
-            .unwrap()
-            .get(&policy_id)
-            .cloned();
-        let mut items: Vec<Artifact> = self
-            .artifacts
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|a| {
-                matches!(
-                    a.quarantine_status,
-                    QuarantineStatus::Quarantined | QuarantineStatus::Released
-                ) && match &filter {
-                    Some(repo_ids) => repo_ids.contains(&a.repository_id),
-                    None => true,
-                }
-            })
-            .map(Self::projected)
-            .collect();
-        // Stable order so the offset/limit window is deterministic across
-        // pages — the adapter does not guarantee order, but a stable order
-        // keeps the mock-backed pagination walk free of skips/dupes.
-        items.sort_by_key(|a| a.id);
-        let total = items.len() as u64;
-        let items: Vec<Artifact> = items
-            .into_iter()
-            .skip(page.offset as usize)
-            .take(page.limit as usize)
-            .collect();
-        Box::pin(async move { Ok(Page { items, total }) })
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> BoxFut<'_, DomainResult<Vec<Artifact>>> {
+        // The tighten direction's population, through the same keyset as
+        // the loosen read so the pass's uncapped walk is exercised end to
+        // end — the >10k pagination test seeds more than
+        // `LIMIT_LIST_MAX_ITEMS` rows and asserts every one is visited.
+        // Shadowing approximated by [`Self::seed_active_for_policy`].
+        let result = self.policy_population_page(PolicyPopulation::Active, policy_id, page);
+        Box::pin(async move { result })
     }
 
     fn package_version_status(
@@ -4051,8 +4104,11 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
         Box::pin(async move {
             require_paired_artifact_stream(artifact, &events)?;
             validate_batch_for_append(&events)?;
-            // Replicate the failure check up front (mirrors the
-            // legacy `commit_transition` path).
+            // Replicate the failure checks up front (mirrors the
+            // legacy `commit_transition` path), the content-keyed one
+            // included, so a fixture can fail one artifact's commit
+            // whichever of the two methods the code under test calls.
+            self.check_content_failure(artifact, &events, &[], &[])?;
             if let Some(err) = self.next_error.lock().unwrap().pop_front() {
                 return Err(err);
             }
@@ -12078,10 +12134,12 @@ mod tests {
         ));
         reads.push((
             "list_rejected_for_policy",
-            repo.list_rejected_for_policy(policy_id)
-                .await
-                .unwrap()
-                .items,
+            repo.list_rejected_for_policy(
+                policy_id,
+                hort_domain::types::IdKeysetRequest::new(None, 10),
+            )
+            .await
+            .unwrap(),
         ));
         reads.push((
             "find_oci_image_manifests_without_kind",
@@ -12124,10 +12182,12 @@ mod tests {
             assert_eq!(row.rejection_reason, None, "list_active_for_repo");
         }
         for row in repo
-            .list_active_for_policy(policy_id, page())
+            .list_active_for_policy(
+                policy_id,
+                hort_domain::types::IdKeysetRequest::new(None, 10),
+            )
             .await
             .unwrap()
-            .items
         {
             assert_eq!(row.rejection_reason, None, "list_active_for_policy");
         }

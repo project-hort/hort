@@ -136,11 +136,17 @@ pub enum TaskCommand {
     ///
     /// v1 allowlist: noop, staging-sweep, cron-rescan-tick,
     /// advisory-watch-tick, retention-evaluate, retention-purge,
-    /// eventstore-archive.
+    /// eventstore-archive, policy-reevaluation.
     ///
     /// A scan is not one of them: the server enqueues a scan per
     /// artifact, never as a bare kind, so reach for
     /// `hort-cli admin rescan <ARTIFACT_ID>` instead.
+    ///
+    /// policy-reevaluation runs a scan policy's re-evaluation pass without
+    /// changing the policy — how to recover a pass that was lost, since
+    /// re-applying an unchanged policy enqueues nothing. It needs the
+    /// policy's id: `--params-file` holding `{"policy_id": "<uuid>"}`
+    /// (the default `{}` is refused). Each invocation enqueues a new pass.
     ///
     /// Body defaults to `{}`. Use `--params-file <path>` to supply JSON
     /// params. `--param k=v` style is deferred post-v1.

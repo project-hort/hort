@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `POST /api/v1/admin/tasks/policy-reevaluation` (`hort-cli admin task invoke
+  policy-reevaluation`, params `{"policy_id": "<uuid>"}`) runs a scan policy's
+  re-evaluation pass without changing the policy, recorded under the invoking
+  operator; use it to recover a pass that never ran (#485).
+
 ### Changed
+
+- A scan-policy re-evaluation pass that could not judge every artifact now ends
+  its `policy-reevaluation` job `failed` (retried; the error names the
+  artifacts) instead of `completed`, and `hort_policy_reevaluation_artifacts_total`
+  gains `result="not_judged"` (#485).
 
 - A gitops apply that removes a repository still holding artifacts — live or
   soft-deleted — is now refused before it writes anything (the pod parks

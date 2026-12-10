@@ -99,8 +99,16 @@ Five invariants, each preserving a foundation:
    two directions cannot diverge or contradict.
 3. **Audited (ADR 0002).** Every transition *appends* a re-evaluation audit
    event plus the transition event; no past event is mutated. The audit names
-   the policy change (the `PolicyUpdated` / `ExclusionAdded` / `ExclusionRemoved`
-   event) that drove it.
+   the driver — the policy change (the `PolicyUpdated` / `ExclusionAdded` /
+   `ExclusionRemoved` event) where one drove it, the requesting operator where
+   none did.
+
+   *Clarified 2026-12-10 (issue #485): an operator can run the pass with no
+   policy change behind it — the fifth trigger under "Triggers and scope". Its
+   audit events carry `ReEvaluationTrigger::OperatorRequestedPass` and are
+   appended under the operator who invoked it (`Actor::Api`, from the
+   invocation's `jobs` row); a pass a policy change drove still names that
+   change and appends under the system actor.*
 4. **No evidence ⇒ no re-rejection.** An artifact with no stored findings
    evaluates clean and is **never** re-rejected by a scan-policy tighten — there
    is no evidence it violates. (A scope released by waiver — `scan_backends: []`
@@ -159,7 +167,11 @@ Gate-affecting `ScanPolicy` mutations run a bounded re-evaluation pass over the
 policy's in-scope population: `add_exclusion` (already), `remove_exclusion`,
 `update_policy` for the gate fields (severity thresholds, blocked classes,
 `negligible_action`, and — since the field was added — `enforcement`), and
-`reactivate_policy`. The pass generalises today's
+`reactivate_policy`. The fifth trigger is no mutation at all: an operator's
+explicit invocation (`POST /api/v1/admin/tasks/policy-reevaluation`, gated by
+`admin_task_invoke`), which runs the same pass over the policy as it stands so
+that a pass that was lost can be recovered without changing the gate. The pass
+generalises today's
 `list_rejected_for_policy` (un-reject only) to the full active set
 (`Rejected` **and** `Released` / `Quarantined` scanned artifacts).
 

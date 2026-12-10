@@ -776,16 +776,17 @@ mod tests {
         }
         fn list_rejected_for_policy(
             &self,
-            _policy_id: Uuid,
-        ) -> BoxFuture<'_, DomainResult<hort_domain::types::LimitedList<Artifact>>> {
-            Box::pin(async { Ok(hort_domain::types::LimitedList::empty()) })
+            _p: Uuid,
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn list_active_for_policy(
             &self,
-            _policy_id: Uuid,
-            _page: hort_domain::types::PageRequest,
-        ) -> BoxFuture<'_, DomainResult<hort_domain::types::Page<Artifact>>> {
-            Box::pin(async { Ok(hort_domain::types::Page::empty()) })
+            _p: Uuid,
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn package_version_status(
             &self,

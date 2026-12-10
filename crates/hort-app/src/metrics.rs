@@ -4005,8 +4005,9 @@ pub fn set_cron_rescan_composite_unassessed_artifacts(count: u64) {
 /// `policy-reevaluation` worker task — ADR 0041).
 ///
 /// Drives the `result` label on `hort_policy_reevaluation_artifacts_total`.
-/// Closed taxonomy of three — `result` is a low-cardinality enum label;
-/// no high-cardinality labels (`policy_id`, `artifact_id`, …) are emitted.
+/// Closed taxonomy of four, one per walked row, so the four sum to the
+/// pass's population — `result` is a low-cardinality enum label; no
+/// high-cardinality labels (`policy_id`, `artifact_id`, …) are emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyReEvaluationResult {
     /// A `Rejected` artifact's stored findings now pass the bumped policy
@@ -4024,6 +4025,14 @@ pub enum PolicyReEvaluationResult {
     /// was; the dedicated `released` / `re_held` labels carry the
     /// download-status-changing transitions.
     Unchanged,
+    /// The pass reached the artifact and reached no verdict about it:
+    /// skipped (the pass still owes it one), superseded (another writer
+    /// judged it during the walk — measured by a re-read after a lost
+    /// version race that found it outside the population, never inferred
+    /// from the race) or undecidable (no scan evidence to re-derive from). The three kinds are reported separately in the
+    /// job's `result_summary`; the label folds them so the per-`result`
+    /// sum stays equal to the population without three more series.
+    NotJudged,
 }
 
 impl PolicyReEvaluationResult {
@@ -4033,13 +4042,15 @@ impl PolicyReEvaluationResult {
             Self::Released => "released",
             Self::ReHeld => "re_held",
             Self::Unchanged => "unchanged",
+            Self::NotJudged => "not_judged",
         }
     }
 }
 
 /// Emit `hort_policy_reevaluation_artifacts_total{result}` — one
-/// increment per in-scope artifact the pass reached a terminal verdict
-/// for, labelled by the [`PolicyReEvaluationResult`] outcome.
+/// increment per in-scope artifact a pass execution walked, labelled by
+/// the [`PolicyReEvaluationResult`] it came to. A retried pass re-walks,
+/// so the count is per execution, not per pass.
 ///
 /// `count` lets a caller fold a whole tally bucket into one call
 /// (e.g. `released = reset_released`); pass `1` for a per-artifact
@@ -4056,19 +4067,18 @@ pub fn emit_policy_reevaluation_result(result: PolicyReEvaluationResult, count: 
     .increment(count);
 }
 
-/// Set `hort_policy_reevaluation_population` — the **completeness**
-/// signal: the total number of in-scope artifacts a single
-/// `policy-reevaluation` pass observed (loosen population + tighten
-/// population), set once at pass completion.
+/// Set `hort_policy_reevaluation_population` — the number of in-scope
+/// artifacts the last `policy-reevaluation` pass execution walked (loosen
+/// population + tighten population), set once when it ends.
 ///
-/// A pass that aborts a direction early (loosen-list truncation, a
-/// tighten-page read failure) reports the population it *actually*
-/// walked, so a partial pass is observable on the gauge rather than
-/// silently under-counted: operators correlate this against the sum of
-/// the per-`result` counter increments for the same window — a gap means
-/// some artifacts were skipped (best-effort per-artifact failures) and a
-/// follow-up pass is warranted. No labels (population is policy-pass-
-/// scoped, not per-policy — `policy_id` would be high-cardinality).
+/// Every walked artifact carries exactly one `result` label, so this
+/// equals the sum of that execution's per-`result` increments. A pass that
+/// stopped a direction on a failed page read reports what it actually
+/// walked, and a pass that walked nothing — a missing policy or a failed
+/// pre-flight read — sets 0 rather than leaving the previous pass's value
+/// standing. Whether a pass was complete is read off its `jobs` row, not
+/// inferred from this gauge. No labels (`policy_id` would be
+/// high-cardinality).
 pub fn set_policy_reevaluation_population(count: u64) {
     metrics::gauge!("hort_policy_reevaluation_population").set(count as f64);
 }
@@ -4083,8 +4093,10 @@ pub fn set_policy_reevaluation_population(count: u64) {
 /// only at pass completion, so a swallowed enqueue is otherwise invisible.
 /// For a TIGHTEN that fails to enqueue, the now-non-compliant population
 /// stays downloadable until the next gate-affecting mutation re-enqueues or
-/// the operator re-applies the policy — operators alert on a non-zero rate
-/// of this counter. A bare counter: no labels (the `policy_id` / `trigger`
+/// an operator invokes the pass (`POST /api/v1/admin/tasks/policy-reevaluation`
+/// with the `policy_id` from the log line) — re-applying an unchanged
+/// policy enqueues nothing. Operators alert on a non-zero rate of this
+/// counter. A bare counter: no labels (the `policy_id` / `trigger`
 /// that failed is high-cardinality and already on the warn-level log line at
 /// the swallow site).
 pub fn increment_policy_reevaluation_enqueue_failed() {

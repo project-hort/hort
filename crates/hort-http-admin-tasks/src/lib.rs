@@ -18,6 +18,7 @@
 //! POST   /eventstore-checkpoint      → invoke::<EventstoreCheckpointRawParams>
 //! POST   /replay-seen-prune          → invoke::<ReplaySeenPruneRawParams>
 //! POST   /scanner-registry-prune     → invoke::<ScannerRegistryPruneRawParams>
+//! POST   /policy-reevaluation        → invoke::<PolicyReEvaluationInvokeParams>
 //! GET    /                           → list_tasks
 //! GET    /{id}                       → get_task
 //! ```
@@ -29,11 +30,14 @@
 //!
 //! # The invoke routes are a strict subset of `ADMIN_INVOKABLE_TASK_KINDS`
 //!
-//! Those eleven `POST` routes are the whole invoke surface. Every other
+//! Those twelve `POST` routes are the whole invoke surface. Every other
 //! member of `hort_domain::events::ADMIN_INVOKABLE_TASK_KINDS` — the
 //! three row-retention sweeps, `quarantine-release-sweep`,
 //! `prefetch-tick`, `wheel-metadata-backfill`, and the rest — answers
-//! **404** here. That is not a gap to be closed by widening this list:
+//! **405 Method Not Allowed** here, not 404: `POST /<kind>` matches the
+//! `GET /{id}` pattern's path, which has no `POST`, so the router refuses
+//! the method rather than the path (`invoke_unknown_kind_is_not_mounted`
+//! pins it). That is not a gap to be closed by widening this list:
 //! `ADMIN_INVOKABLE_TASK_KINDS` is the set of kinds an admin may enqueue
 //! *at all* (it also gates the DSN-direct `hort-server enqueue-*`
 //! subcommands, event validation, and two handler-level assertions), so
@@ -66,9 +70,9 @@ use handlers::invoke::invoke;
 use handlers::list::list_tasks;
 use params::{
     AdvisoryWatchTickRawParams, CronRescanTickRawParams, EventstoreArchiveRawParams,
-    EventstoreCheckpointRawParams, NoopParams, ReplaySeenPruneRawParams, RetentionEvaluateParams,
-    RetentionPurgeRawParams, ScannerRegistryPruneRawParams, ServiceAccountRotationRawParams,
-    StagingSweepParams,
+    EventstoreCheckpointRawParams, NoopParams, PolicyReEvaluationInvokeParams,
+    ReplaySeenPruneRawParams, RetentionEvaluateParams, RetentionPurgeRawParams,
+    ScannerRegistryPruneRawParams, ServiceAccountRotationRawParams, StagingSweepParams,
 };
 
 pub mod dto;
@@ -116,6 +120,14 @@ pub fn router() -> Router<Arc<AppContext>> {
         .route(
             "/scanner-registry-prune",
             post(invoke::<ScannerRegistryPruneRawParams>),
+        )
+        // An operator-requested re-evaluation pass over one policy, with
+        // nothing about the policy changed — the instrument for recovering
+        // a pass that was lost. Typed, never raw: the struct stamps the
+        // trigger the pass records, so the request body cannot choose it.
+        .route(
+            "/policy-reevaluation",
+            post(invoke::<PolicyReEvaluationInvokeParams>),
         )
         // --- list + get ---
         .route("/", get(list_tasks))

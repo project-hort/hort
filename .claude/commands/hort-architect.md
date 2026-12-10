@@ -327,7 +327,7 @@ cannot.
 | `ProvenanceRejected` | A provenance check rejected the artifact (ADR 0027) — terminal on its own axis, like `ScanCompleted(findings)` |
 | `ArtifactReleased` | Quarantine period expired; artifact available for download and promotion |
 | `ArtifactRejected` | Scanner found disqualifying findings; permanently blocked |
-| `ArtifactReEvaluated` | Audit record for a re-evaluation pass decision after a gate-affecting `ScanPolicy` change (ADR 0041) |
+| `ArtifactReEvaluated` | Audit record for a re-evaluation decision (ADR 0041); its `trigger` names the driver — a gate-affecting `ScanPolicy` change, a curator's single-artifact re-evaluation, an operator's provenance-misrejection repair, or an operator-requested pass over a policy's population |
 | `ArtifactCorrupted` | The CAS integrity scrubber found a stored blob whose computed SHA-256 disagrees with its CAS key, under `HORT_CAS_SCRUB_ACTION_ON_MISMATCH=tombstone` |
 | `PromotionRequested` | User or policy requests promotion to target repository |
 | `PolicyEvaluated` | Quality gate result recorded |

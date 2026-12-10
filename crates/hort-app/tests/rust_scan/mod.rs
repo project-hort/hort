@@ -74,6 +74,35 @@ pub fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// True when `path` lies in a crate's own `src` tree —
+/// `crates/<crate>/src/…` **relative to `root`** — which is where this
+/// workspace keeps production code.
+///
+/// Anchored at the workspace root on purpose. Asking whether *any*
+/// component of the absolute path is `src` also asks about the directories
+/// the checkout happens to sit under: a checkout below some `…/src/` reads
+/// every `tests/` file as production, and a guard over production code
+/// then fails on test fixtures — or, for a guard that only counts, passes
+/// over a corpus that is not the one it was reviewed against.
+///
+/// Panics on a path outside `root`, which a walk rooted under `root`
+/// cannot produce: answering `false` there would shrink a guard's corpus
+/// without a word, and an empty corpus is exactly what a guard's main
+/// assertion is vacuously green over.
+pub fn in_crate_src_tree(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or_else(|_| {
+        panic!(
+            "{} is not under the workspace root {}",
+            path.display(),
+            root.display()
+        )
+    });
+    let mut parts = rel.components().map(std::path::Component::as_os_str);
+    parts.next() == Some("crates".as_ref())
+        && parts.next().is_some()
+        && parts.next() == Some("src".as_ref())
+}
+
 /// Walk `dir` recursively, calling `visit` on every `.rs` file.
 pub fn walk_rust(dir: &Path, visit: &mut dyn FnMut(&Path)) {
     let Ok(entries) = fs::read_dir(dir) else {

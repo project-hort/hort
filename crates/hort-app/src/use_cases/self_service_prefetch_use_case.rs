@@ -2992,25 +2992,22 @@ mod tests {
         fn list_rejected_for_policy(
             &self,
             _p: Uuid,
+            _page: hort_domain::types::IdKeysetRequest,
         ) -> hort_domain::ports::BoxFuture<
             '_,
-            hort_domain::error::DomainResult<
-                hort_domain::types::LimitedList<hort_domain::entities::artifact::Artifact>,
-            >,
+            hort_domain::error::DomainResult<Vec<hort_domain::entities::artifact::Artifact>>,
         > {
-            Box::pin(async { Ok(hort_domain::types::LimitedList::empty()) })
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn list_active_for_policy(
             &self,
             _p: Uuid,
-            _page: hort_domain::types::PageRequest,
+            _page: hort_domain::types::IdKeysetRequest,
         ) -> hort_domain::ports::BoxFuture<
             '_,
-            hort_domain::error::DomainResult<
-                hort_domain::types::Page<hort_domain::entities::artifact::Artifact>,
-            >,
+            hort_domain::error::DomainResult<Vec<hort_domain::entities::artifact::Artifact>>,
         > {
-            Box::pin(async { Ok(hort_domain::types::Page::empty()) })
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn package_version_status(
             &self,

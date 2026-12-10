@@ -1828,19 +1828,15 @@ mod tests {
         fn list_rejected_for_policy(
             &self,
             _p: Uuid,
-        ) -> BoxFuture<
-            '_,
-            DomainResult<
-                hort_domain::types::LimitedList<hort_domain::entities::artifact::Artifact>,
-            >,
-        > {
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> BoxFuture<'_, DomainResult<Vec<hort_domain::entities::artifact::Artifact>>> {
             panic!("list_rejected_for_policy should not be called by the prefetch-tick handler")
         }
         fn list_active_for_policy(
             &self,
             _p: Uuid,
-            _page: PageRequest,
-        ) -> BoxFuture<'_, DomainResult<Page<hort_domain::entities::artifact::Artifact>>> {
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> BoxFuture<'_, DomainResult<Vec<hort_domain::entities::artifact::Artifact>>> {
             panic!("list_active_for_policy should not be called by the prefetch-tick handler")
         }
         fn package_version_status(
