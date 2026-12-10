@@ -1939,6 +1939,21 @@ mod tests {
     // Empty + disabled-everywhere config yields zero counters.
     // =====================================================================
 
+    /// `RepositoryRepository::count_artifact_rows`'s default fails closed:
+    /// a port that does not answer it makes every repository deletion
+    /// refuse, rather than reading as an empty repository. `MockRepoRepo`
+    /// is a double that does not override it, which is the case the
+    /// default exists for.
+    #[tokio::test]
+    async fn the_artifact_row_count_default_fails_closed() {
+        let repos = MockRepoRepo::returning(Vec::new());
+        let err = repos
+            .count_artifact_rows(Uuid::new_v4())
+            .await
+            .expect_err("an unimplemented count must not read as zero");
+        assert!(matches!(err, DomainError::Invariant(_)), "{err:?}");
+    }
+
     #[tokio::test]
     async fn empty_repo_list_yields_all_zero_summary() {
         let repos = Arc::new(MockRepoRepo::returning(Vec::new()));

@@ -520,6 +520,19 @@ async fn apply_inner(
                 );
                 Err(GitopsBootError::PreflightValidate(msg))
             }
+            // The configuration removes a repository that still holds
+            // artifacts. Refused before any write, and only the operator
+            // can resolve it (restore the repository to the
+            // configuration) — a config error, so it parks like one.
+            AppError::Domain(e @ hort_domain::error::DomainError::RepositoryNotEmpty { .. }) => {
+                let msg = e.to_string();
+                tracing::error!(
+                    error = %msg,
+                    "gitops boot: configuration removes a repository that still holds \
+                     artifacts (pre-write — parking not-ready)"
+                );
+                Err(GitopsBootError::PreflightValidate(msg))
+            }
             // A non-validation error from preflight is infrastructure (snapshot
             // build read) — NOT provably benign, so crash.
             other => {

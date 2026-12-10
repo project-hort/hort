@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A gitops apply that removes a repository still holding artifacts — live or
+  soft-deleted — is now refused before it writes anything (the pod parks
+  not-ready) instead of deleting those artifacts with it. Restore the repository
+  to the configuration to recover; a repository that has ever held an artifact
+  currently cannot be removed (#483).
+
 - Chunked uploads remain available across multiple server replicas. Outside Helm,
   multi-process deployments require shared storage and a shared session store (#475).
 

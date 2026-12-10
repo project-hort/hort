@@ -18,7 +18,100 @@ impl PgRepositoryRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Delete the repository row `lock_sql` selects, unless it still holds
+    /// any `artifacts` row.
+    ///
+    /// `lock_sql` takes `$1 = id`, returns the row's `key`, and must end in
+    /// `FOR UPDATE`; it is where the two callers differ (`delete_managed`
+    /// additionally requires `managed_by = 'gitops'`). No row selected
+    /// maps to `NotFound`, exactly as the bare `DELETE`'s
+    /// `rows_affected() == 0` did before the guard.
+    ///
+    /// # Why the check and the delete are one transaction, in this order
+    ///
+    /// The repository row's delete cascades every `artifacts` row through
+    /// `artifacts.repository_id … ON DELETE CASCADE`, with no
+    /// `ArtifactDeleted` event and taking the purge worklist along — see
+    /// [`DomainError::RepositoryNotEmpty`]. A count followed by an
+    /// unqualified `DELETE` is not atomic: an ingest whose artifact insert
+    /// is in flight when the count runs is invisible to it, and the cascade
+    /// then removes that row once the ingest commits. Folding the count
+    /// into the `DELETE`'s own `WHERE` does not close that either — one
+    /// statement evaluates its predicate against one snapshot, and the
+    /// row lock it then waits on does not make it re-read `artifacts`.
+    ///
+    /// What does close it is the row lock the foreign key already takes.
+    /// Every `artifacts` insert's foreign-key check holds `FOR KEY SHARE`
+    /// on the referenced `repositories` row until its transaction ends,
+    /// and `FOR UPDATE` conflicts with it. So:
+    ///
+    /// 1. `FOR UPDATE` on the repository row waits out every in-flight
+    ///    artifact insert into it;
+    /// 2. the count is a **separate statement** under `READ COMMITTED`,
+    ///    so it takes a fresh snapshot after the lock is granted and sees
+    ///    every insert that committed while step 1 waited;
+    /// 3. an insert arriving after step 1 blocks on its own foreign-key
+    ///    check until this transaction ends, then fails it, because the
+    ///    row it references is gone.
+    ///
+    /// The isolation level is pinned rather than inherited because step 2
+    /// depends on it: under `REPEATABLE READ` the count would reuse the
+    /// transaction's first snapshot and miss the very insert step 1
+    /// waited for.
+    async fn delete_unpopulated(&self, id: Uuid, lock_sql: &'static str) -> DomainResult<()> {
+        let map = |e: sqlx::Error| map_sqlx_error(&e, "Repository", &id.to_string());
+        let mut tx = self.pool.begin().await.map_err(map)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(map)?;
+        let Some(key) = sqlx::query_scalar::<_, String>(lock_sql)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map)?
+        else {
+            return Err(DomainError::NotFound {
+                entity: "Repository",
+                id: id.to_string(),
+            });
+        };
+        let artifact_rows: i64 = sqlx::query_scalar(COUNT_ARTIFACT_ROWS_SQL)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map)?;
+        if artifact_rows > 0 {
+            // Dropping `tx` rolls back and releases the row lock; nothing
+            // was written.
+            return Err(DomainError::RepositoryNotEmpty {
+                name: key,
+                artifact_rows: artifact_rows.unsigned_abs(),
+            });
+        }
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map)?;
+        tx.commit().await.map_err(map)
+    }
 }
+
+/// Every `artifacts` row a repository holds — the rows deleting the
+/// repository row would cascade away.
+const COUNT_ARTIFACT_ROWS_SQL: &str = r#"
+    SELECT COUNT(*)
+    -- DELETED-INCLUSIVE: this decides whether deleting the repository row
+    -- may cascade its artifact rows away. A soft-deleted artifact is still
+    -- a physical row and cascades exactly like a live one, with no
+    -- ArtifactDeleted event and taking its purge-worklist entries along,
+    -- so a liveness predicate here would permit the very deletion this
+    -- count exists to refuse.
+      FROM artifacts
+     WHERE repository_id = $1
+"#;
 
 /// SQL fragment for selecting all repository columns with enum casts.
 ///
@@ -320,19 +413,8 @@ impl RepositoryRepository for PgRepositoryRepository {
     fn delete(&self, id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
         Box::pin(async move {
             tracing::debug!(entity = "Repository", %id, "delete");
-            let result = sqlx::query("DELETE FROM repositories WHERE id = $1")
-                .bind(id)
-                .execute(&self.pool)
+            self.delete_unpopulated(id, "SELECT key FROM repositories WHERE id = $1 FOR UPDATE")
                 .await
-                .map_err(|e| map_sqlx_error(&e, "Repository", &id.to_string()))?;
-
-            if result.rows_affected() == 0 {
-                return Err(DomainError::NotFound {
-                    entity: "Repository",
-                    id: id.to_string(),
-                });
-            }
-            Ok(())
         })
     }
 
@@ -497,6 +579,18 @@ impl RepositoryRepository for PgRepositoryRepository {
         })
     }
 
+    fn count_artifact_rows(&self, repo_id: Uuid) -> BoxFuture<'_, DomainResult<u64>> {
+        Box::pin(async move {
+            tracing::debug!(entity = "Repository", %repo_id, "count_artifact_rows");
+            let artifact_rows: i64 = sqlx::query_scalar(COUNT_ARTIFACT_ROWS_SQL)
+                .bind(repo_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| map_sqlx_error(&e, "Repository", &repo_id.to_string()))?;
+            Ok(artifact_rows.unsigned_abs())
+        })
+    }
+
     fn save_managed(
         &self,
         repository: &Repository,
@@ -642,22 +736,13 @@ impl RepositoryRepository for PgRepositoryRepository {
             tracing::info!(entity = "Repository", %id, "delete_managed (gitops apply)");
             // Defence in depth: refuse to delete non-gitops rows even
             // though the diff layer never schedules such a delete. The
-            // WHERE clause does the filtering; rows_affected == 0 maps
+            // lock's WHERE clause does the filtering; no row selected maps
             // to NotFound (the row didn't exist or wasn't managed).
-            let result =
-                sqlx::query("DELETE FROM repositories WHERE id = $1 AND managed_by = 'gitops'")
-                    .bind(id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| map_sqlx_error(&e, "Repository", &id.to_string()))?;
-
-            if result.rows_affected() == 0 {
-                return Err(DomainError::NotFound {
-                    entity: "Repository",
-                    id: id.to_string(),
-                });
-            }
-            Ok(())
+            self.delete_unpopulated(
+                id,
+                "SELECT key FROM repositories WHERE id = $1 AND managed_by = 'gitops' FOR UPDATE",
+            )
+            .await
         })
     }
 }
@@ -1301,8 +1386,246 @@ mod tests {
         let _ = live;
     }
 
+    // -- a repository that holds artifact rows is not deletable --------------
+
+    /// A freshly saved repository: through the managed path when `managed`,
+    /// through the local `save` otherwise.
+    async fn saved_repository(adapter: &PgRepositoryRepository, managed: bool) -> Repository {
+        let key = format!("it-del-{}", Uuid::new_v4().simple());
+        let mut repo = sample_repository(&key, IndexMode::ReleasedOnly);
+        if managed {
+            adapter
+                .save_managed(&repo, &[0x51u8; 32])
+                .await
+                .expect("save_managed");
+        } else {
+            repo.managed_by = ManagedBy::Local;
+            repo.managed_by_digest = None;
+            adapter.save(&repo).await.expect("save");
+        }
+        repo
+    }
+
+    #[track_caller]
+    fn assert_not_empty(result: DomainResult<()>, repo: &Repository, rows: u64) {
+        match result {
+            Err(DomainError::RepositoryNotEmpty {
+                name,
+                artifact_rows,
+            }) => {
+                assert_eq!(name, repo.key, "the refusal names the repository");
+                assert_eq!(
+                    artifact_rows, rows,
+                    "the refusal carries the blocking count"
+                );
+            }
+            other => panic!("expected RepositoryNotEmpty, got {other:?}"),
+        }
+    }
+
+    /// Physical `artifacts` rows of `repo`, deleted or not.
+    async fn physical_rows(pool: &PgPool, repo: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            .bind(repo)
+            .fetch_one(pool)
+            .await
+            .expect("count artifact rows")
+    }
+
+    /// Both deletion paths refuse a repository holding a live artifact,
+    /// and the repository row and the artifact row both survive.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn both_deletes_refuse_a_repository_holding_a_live_artifact() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let adapter = PgRepositoryRepository::new(pool.clone());
+        for managed in [true, false] {
+            let repo = saved_repository(&adapter, managed).await;
+            seed_sized_artifact(&pool, repo.id, 10).await;
+
+            let result = if managed {
+                adapter.delete_managed(repo.id).await
+            } else {
+                adapter.delete(repo.id).await
+            };
+
+            assert_not_empty(result, &repo, 1);
+            adapter
+                .find_by_id(repo.id)
+                .await
+                .expect("the refused repository is still there");
+            assert_eq!(physical_rows(&pool, repo.id).await, 1);
+        }
+    }
+
+    /// A soft-deleted artifact is still a physical row and would cascade
+    /// like a live one, so a repository holding only soft-deleted
+    /// artifacts is refused on both paths too. `get_storage_usage` reading
+    /// zero beside it is the point: the catalog says empty, the table
+    /// does not.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn both_deletes_refuse_a_repository_holding_only_soft_deleted_artifacts() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let adapter = PgRepositoryRepository::new(pool.clone());
+        for managed in [true, false] {
+            let repo = saved_repository(&adapter, managed).await;
+            let artifact = seed_sized_artifact(&pool, repo.id, 10).await;
+            crate::test_support::soft_delete_artifact(&pool, artifact).await;
+            assert_eq!(
+                adapter.get_storage_usage(repo.id).await.expect("usage"),
+                0,
+                "the baseline: the catalog holds nothing"
+            );
+
+            let result = if managed {
+                adapter.delete_managed(repo.id).await
+            } else {
+                adapter.delete(repo.id).await
+            };
+
+            assert_not_empty(result, &repo, 1);
+            assert_eq!(physical_rows(&pool, repo.id).await, 1);
+        }
+    }
+
+    /// The guard leaves an empty repository deletable on both paths, and
+    /// leaves the existing `NotFound` outcomes where they were: an unknown
+    /// id, and a local row handed to the managed delete.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn both_deletes_still_delete_an_empty_repository() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let adapter = PgRepositoryRepository::new(pool.clone());
+
+        let managed = saved_repository(&adapter, true).await;
+        adapter
+            .delete_managed(managed.id)
+            .await
+            .expect("an empty managed repository deletes");
+        let local = saved_repository(&adapter, false).await;
+        assert!(
+            matches!(
+                adapter.delete_managed(local.id).await,
+                Err(DomainError::NotFound { .. })
+            ),
+            "the managed delete still refuses a local row as NotFound"
+        );
+        adapter
+            .delete(local.id)
+            .await
+            .expect("an empty local repository deletes");
+
+        for gone in [managed.id, local.id] {
+            assert!(matches!(
+                adapter.find_by_id(gone).await,
+                Err(DomainError::NotFound { .. })
+            ));
+            assert!(matches!(
+                adapter.delete(gone).await,
+                Err(DomainError::NotFound { .. })
+            ));
+        }
+    }
+
+    /// `count_artifact_rows` is the physical row count: soft-deleted rows
+    /// are in it, another repository's rows are not.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn count_artifact_rows_counts_live_and_soft_deleted_rows() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let adapter = PgRepositoryRepository::new(pool.clone());
+        let repo = saved_repository(&adapter, true).await;
+        let other = saved_repository(&adapter, true).await;
+        assert_eq!(
+            adapter.count_artifact_rows(repo.id).await.expect("count"),
+            0
+        );
+
+        seed_sized_artifact(&pool, repo.id, 10).await;
+        let deleted = seed_sized_artifact(&pool, repo.id, 10).await;
+        crate::test_support::soft_delete_artifact(&pool, deleted).await;
+        seed_sized_artifact(&pool, other.id, 10).await;
+
+        assert_eq!(
+            adapter.count_artifact_rows(repo.id).await.expect("count"),
+            2
+        );
+    }
+
+    /// On both deletion paths the check and the delete are atomic against
+    /// an ingest whose artifact insert is still uncommitted when the delete
+    /// starts: the delete waits for it on the repository row lock, then
+    /// counts the committed row and refuses. The two paths pass separate
+    /// lock statements, so each needs its own pin.
+    ///
+    /// Without the `FOR UPDATE` the count misses the uncommitted row, the
+    /// `DELETE` waits on the foreign-key lock instead, and once the insert
+    /// commits the cascade removes the row it never counted — data loss.
+    ///
+    /// With the count reading the transaction's first snapshot instead
+    /// (`REPEATABLE READ`), the row is not lost: the cascade reaches a row
+    /// committed after that snapshot, PostgreSQL refuses the delete with a
+    /// serialization failure (SQLSTATE `40001`), and the artifact survives.
+    /// The pinned `READ COMMITTED` still earns its place there, because
+    /// that failure surfaces as `Contended` rather than the named
+    /// `RepositoryNotEmpty` — the operator is told to retry, not which
+    /// repository is populated or by how much.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn both_deletes_wait_out_an_in_flight_artifact_insert_and_refuse() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let adapter = PgRepositoryRepository::new(pool.clone());
+        for managed in [true, false] {
+            let repo = saved_repository(&adapter, managed).await;
+
+            let mut ingest = pool.begin().await.expect("begin ingest");
+            seed_sized_artifact(&mut *ingest, repo.id, 10).await;
+
+            let deleter = PgRepositoryRepository::new(pool.clone());
+            let repo_id = repo.id;
+            let delete = tokio::spawn(async move {
+                if managed {
+                    deleter.delete_managed(repo_id).await
+                } else {
+                    deleter.delete(repo_id).await
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                !delete.is_finished(),
+                "the delete must wait for the in-flight insert, not decide without it \
+                 (managed: {managed})"
+            );
+
+            ingest.commit().await.expect("commit ingest");
+            let result = delete.await.expect("delete task");
+
+            assert_not_empty(result, &repo, 1);
+            assert_eq!(
+                physical_rows(&pool, repo.id).await,
+                1,
+                "the concurrently ingested artifact survives (managed: {managed})"
+            );
+        }
+    }
+
     /// Seed an artifact of the requested `size_bytes` and return its id.
-    async fn seed_sized_artifact(pool: &PgPool, repo: Uuid, size_bytes: i64) -> Uuid {
+    async fn seed_sized_artifact<'e>(
+        exec: impl sqlx::PgExecutor<'e>,
+        repo: Uuid,
+        size_bytes: i64,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let hex = id.simple().to_string();
         let sha256 = format!("{hex}{hex}");
@@ -1323,7 +1646,7 @@ mod tests {
         .bind(format!("usage-pkg/{hex}.tgz"))
         .bind(size_bytes)
         .bind(&sha256)
-        .execute(pool)
+        .execute(exec)
         .await
         .expect("seed artifact row");
         id

@@ -190,6 +190,13 @@ impl FailedBlockEntryDto {
             AppError::Domain(DomainError::StagingChunkLimitExceeded { .. }) => {
                 ("staging_chunk_limit_exceeded", err.to_string())
             }
+            // Raised only by a repository deletion; unreachable on this
+            // path (curation-block acts on artifacts, never deletes a
+            // repository), and the arm exists for exhaustive matching. The
+            // message is the repository key and a count.
+            AppError::Domain(DomainError::RepositoryNotEmpty { .. }) => {
+                ("repository_not_empty", err.to_string())
+            }
             AppError::CurationAmbiguous { message, .. } => ("curation_ambiguous", message.clone()),
             AppError::Repository(_) => ("repository", "internal error".into()),
             AppError::Storage(_) => ("storage", "internal error".into()),
@@ -656,5 +663,15 @@ mod tests {
         assert_eq!(dto.error_kind, "external");
         assert_eq!(dto.message, "upstream unavailable");
         assert!(!dto.message.contains("postgres"));
+
+        let dto = FailedBlockEntryDto::from_app_error(
+            id,
+            &AppError::Domain(DomainError::RepositoryNotEmpty {
+                name: "npm-internal".into(),
+                artifact_rows: 2,
+            }),
+        );
+        assert_eq!(dto.error_kind, "repository_not_empty");
+        assert!(dto.message.contains("npm-internal"), "{}", dto.message);
     }
 }

@@ -2014,6 +2014,12 @@ pub struct MockRepositoryRepository {
     next_find_by_id_error: Mutex<Option<DomainError>>,
     /// One-shot failure injection for `get_virtual_members`.
     next_get_virtual_members_error: Mutex<Option<DomainError>>,
+    /// Artifact rows per repository, live and soft-deleted alike — what
+    /// `count_artifact_rows` answers, and what `delete` / `delete_managed`
+    /// refuse on with `RepositoryNotEmpty`, as the adapter does. A double
+    /// that deleted a populated repository would accept a write production
+    /// refuses.
+    artifact_rows: Mutex<HashMap<Uuid, u64>>,
 }
 
 /// One entry in `MockRepositoryRepository::call_log`.
@@ -2038,7 +2044,43 @@ impl MockRepositoryRepository {
             next_save_managed_error: Mutex::new(None),
             next_find_by_id_error: Mutex::new(None),
             next_get_virtual_members_error: Mutex::new(None),
+            artifact_rows: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record that `repo_id` holds `rows` artifact rows (live or
+    /// soft-deleted — the port does not distinguish).
+    pub fn seed_artifact_rows(&self, repo_id: Uuid, rows: u64) {
+        self.artifact_rows.lock().unwrap().insert(repo_id, rows);
+    }
+
+    fn artifact_rows_of(&self, repo_id: Uuid) -> u64 {
+        self.artifact_rows
+            .lock()
+            .unwrap()
+            .get(&repo_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `Err(RepositoryNotEmpty)` when `id` still holds artifact rows —
+    /// the refusal both delete methods share with the adapter.
+    fn refuse_populated(&self, id: Uuid) -> DomainResult<()> {
+        let artifact_rows = self.artifact_rows_of(id);
+        if artifact_rows == 0 {
+            return Ok(());
+        }
+        let name = self
+            .repositories
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|r| r.key.clone())
+            .unwrap_or_default();
+        Err(DomainError::RepositoryNotEmpty {
+            name,
+            artifact_rows,
+        })
     }
 
     pub fn insert(&self, repo: Repository) {
@@ -2169,6 +2211,9 @@ impl RepositoryRepository for MockRepositoryRepository {
 
     fn delete(&self, id: Uuid) -> BoxFut<'_, DomainResult<()>> {
         self.call_log.lock().unwrap().push(MockCall::Delete(id));
+        if let Err(err) = self.refuse_populated(id) {
+            return Box::pin(async move { Err(err) });
+        }
         self.repositories.lock().unwrap().remove(&id);
         Box::pin(async { Ok(()) })
     }
@@ -2256,6 +2301,11 @@ impl RepositoryRepository for MockRepositoryRepository {
         Box::pin(async { Ok(0) })
     }
 
+    fn count_artifact_rows(&self, repo_id: Uuid) -> BoxFut<'_, DomainResult<u64>> {
+        let rows = self.artifact_rows_of(repo_id);
+        Box::pin(async move { Ok(rows) })
+    }
+
     fn save_managed(
         &self,
         repository: &Repository,
@@ -2280,6 +2330,9 @@ impl RepositoryRepository for MockRepositoryRepository {
             .lock()
             .unwrap()
             .push(MockCall::DeleteManaged(id));
+        if let Err(err) = self.refuse_populated(id) {
+            return Box::pin(async move { Err(err) });
+        }
         // Defence-in-depth check on the mock too: only delete a row
         // whose managed_by is GitOps. Otherwise NotFound (matches the
         // Postgres adapter's WHERE-clause behaviour).

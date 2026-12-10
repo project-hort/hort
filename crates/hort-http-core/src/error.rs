@@ -256,6 +256,12 @@ impl IntoResponse for ApiError {
                 DomainError::StagingChunkLimitExceeded { .. } => {
                     (StatusCode::CONFLICT, domain_err.to_string())
                 }
+                // ADR 0025 — the repository still holds artifact rows, so
+                // deleting it is refused for the resource's state. The
+                // caller can act on it, and the message carries the count.
+                DomainError::RepositoryNotEmpty { .. } => {
+                    (StatusCode::CONFLICT, domain_err.to_string())
+                }
                 // Caught by the early-return at the top of this function.
                 // Match arm exists so the inner match stays exhaustive —
                 // fail loudly if a future edit removes the early return
@@ -490,6 +496,20 @@ mod tests {
             let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
             (status, body)
         })
+    }
+
+    /// A refused repository deletion is a 409 whose body carries the
+    /// repository and the blocking count, never an opaque 500.
+    #[test]
+    fn repository_not_empty_is_409_with_name_and_count() {
+        let (status, body) = response_of(AppError::Domain(DomainError::RepositoryNotEmpty {
+            name: "maven-hosted".into(),
+            artifact_rows: 12,
+        }));
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("maven-hosted"), "{body}");
+        assert!(body.contains("12 artifact row(s)"), "{body}");
     }
 
     #[test]
