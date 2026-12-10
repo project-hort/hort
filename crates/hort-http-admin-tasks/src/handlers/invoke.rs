@@ -8,8 +8,11 @@
 //!
 //! 1. Extract the authenticated caller via `AuthenticatedCaller`.
 //!    Under `AuthContext::Disabled` (or anonymous Enabled) → respond 401.
-//! 2. Deserialise the request body into `P`.
-//! 3. Call `params.validate()` → 422 on failure.
+//! 2. Deserialise the request body into `P` — the `Json` extractor,
+//!    which answers 422 for a body that does not deserialise, before
+//!    any authorization.
+//! 3. Authorize the caller for `P::KIND` (403 on refusal), then call
+//!    `params.validate()` → `DomainError::Validation` → 400 on failure.
 //! 4. Check the `Idempotency-Key` header. If present and already cached
 //!    for the same kind and params in `ctx.ephemeral_durable` → respond 200
 //!    with the cached `task_job_id`.
@@ -189,7 +192,8 @@ pub async fn invoke<P: TaskParams>(
     // calls the same `authorize_kind` internally (defense-in-depth — a
     // direct use-case caller stays gated); sharing the method enforces it
     // first at the HTTP boundary too. An unknown `kind` never reaches here
-    // — the route is not mounted (404 at the router).
+    // — the route is not mounted, and the router answers 405 because the
+    // path matches `GET /{id}`.
     if let Err(err) = ctx
         .task_use_case
         .authorize_kind(&principal, P::KIND, &params_value)

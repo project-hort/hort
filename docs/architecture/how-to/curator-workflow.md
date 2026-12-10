@@ -832,13 +832,47 @@ returns; the pass runs as a worker task over the whole in-scope
 population, fully paginated (no fixed cap), and is idempotent
 (re-running yields the same verdict). Expect the population to settle
 shortly after the change, not synchronously with the apply. Each
-transition appends its own audit event naming the policy change that
-drove it, and the pass surfaces an outcome breakdown
-(`released` / `re_held` / `unchanged`) plus a completeness signal —
-see `hort_policy_reevaluation_artifacts_total` /
+transition appends its own audit event naming what drove it — the policy
+change where one did, the requesting operator where an operator invoked
+the pass (below) — and the pass surfaces an outcome breakdown
+(`released` / `re_held` / `unchanged` / `not_judged`, which together
+equal the population it walked) — see
+`hort_policy_reevaluation_artifacts_total` /
 `hort_policy_reevaluation_population` in the
-[metrics catalog](../../metrics-catalog.md) — so a partial pass is
-observable, never silent.
+[metrics catalog](../../metrics-catalog.md).
+
+**A partial pass is visible on its `policy-reevaluation` job.** A pass
+that could not walk its whole population, or still owes a verdict to an
+artifact it reached, ends that job `failed` and is retried; the job's
+error names the counts and the first artifact ids it could not judge. An
+artifact whose event stream is at the cap cannot be judged by any pass,
+so its policy's passes keep failing until it is dealt with. A pass that
+completes writes every count — including the artifacts another writer
+judged mid-walk (`superseded`: the pass's commit lost a version race and a
+re-read found the artifact no longer in the population it was walking) and
+those with no scan to re-derive from (`undecidable`) — to the job's
+`result_summary`.
+
+**Running a pass without changing the policy.** A pass can be lost: its
+enqueue can fail after the policy change committed
+(`hort_policy_reevaluation_enqueue_failed_total`; the warning names the
+`policy_id`), or its job can end `failed` once its retries are spent.
+Re-applying the policy does not recover it — an unchanged policy enqueues
+nothing. Invoke the pass directly instead, with `admin_task_invoke`:
+
+```sh
+echo '{"policy_id": "<policy-uuid>"}' > pass.json
+hort-cli admin task invoke policy-reevaluation --params-file pass.json
+```
+
+It runs the same pass over the policy as it stands, in both directions.
+Its audit events carry the `OperatorRequestedPass` trigger and are
+appended under your identity; the request cannot choose another trigger.
+A `policy_id` naming no policy is accepted and its pass records
+`policy_absent: true`. Each invocation enqueues a new pass, which can
+overlap one already running for the same policy; an `Idempotency-Key`
+header folds a retried request into the first, not a deliberate second
+one.
 
 ---
 

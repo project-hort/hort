@@ -577,8 +577,15 @@ pub const ADMIN_INVOKABLE_TASK_KINDS: &[&str] = &[
     // occurs (`update_policy` gate fields, `add_exclusion`,
     // `remove_exclusion`, `reactivate_policy`); a multi-field
     // `update_policy` coalesces to ONE enqueue, not one per
-    // `PolicyUpdated` event. Params carry the `policy_id` + the driving
-    // `ReEvaluationTrigger`. The handler delegates to
+    // `PolicyUpdated` event. Also invoked by an operator through
+    // `POST /api/v1/admin/tasks/policy-reevaluation`, which enqueues a pass
+    // with no policy change behind it — the instrument for recovering a
+    // pass that was lost, since re-applying an unchanged policy enqueues
+    // nothing. Params carry the `policy_id` + the driving
+    // `ReEvaluationTrigger`; the route stamps `OperatorRequestedPass`
+    // server-side, and the pass appends under the invoking operator
+    // (`Actor::Api` from the row's `actor_id`) rather than the system
+    // actor a mutation-driven pass uses. The handler delegates to
     // `PolicyUseCase::run_policy_re_evaluation_pass`, which re-derives
     // every in-scope artifact's verdict from its **stored findings**
     // under the bumped policy and transitions in both directions
@@ -586,14 +593,32 @@ pub const ADMIN_INVOKABLE_TASK_KINDS: &[&str] = &[
     // destructive** — it re-runs the same fail-closed release gate over
     // the artifact's own stored evidence (ADR 0007 preserved); it
     // carries no release authority of its own, mints no new authority,
-    // and is NOT in `DESTRUCTIVE_TASK_KINDS` (ADR 0028): the pass is
-    // verdict-idempotent and `commit_transition` carries event-version
-    // optimistic concurrency, so concurrent passes are safe (a stale
-    // transition fails its version check and is skipped) — no per-UTC-day
-    // idempotency key / seal-pool single-flight is required. Run summary:
-    // `{ loosen_population, reset_released, reset_quarantined,
-    // still_rejected, held_cross_axis, tighten_population, re_held,
-    // tighten_unchanged }`.
+    // and is NOT in `DESTRUCTIVE_TASK_KINDS` (ADR 0028). It carries no
+    // per-UTC-day idempotency key, because the pass is verdict-idempotent:
+    // run again after a pass has finished, over the same stored evidence
+    // and policy at the same `now`, it reaches the same verdicts and
+    // appends nothing (a later `now` can still move what exclusion expiry
+    // or the observation window moved). It is not single-flighted either,
+    // and the version check is no substitute for that. Each commit
+    // carries the event version its own pairing read, so an append that
+    // reached the stream after the pairing fails it; the pass then
+    // re-reads the row once and judges it a second time unless the row
+    // has left the population. That check does not reach a transition
+    // committed between the page read and the pairing — it is inside the
+    // version the pairing reads — so it does not show two passes racing
+    // over one population to be safe. Run summary
+    // (`WalkedPass::result_summary`, the same names as the log line
+    // that ends the pass): `{ policy_id, trigger, policy_absent,
+    // population, released, re_held, unchanged, not_judged, skipped,
+    // superseded, undecidable, loosen_population, reset_released,
+    // reset_quarantined, still_rejected, held_cross_axis,
+    // tighten_population, tighten_unchanged }` — `population` equals
+    // `released + re_held + unchanged + not_judged`, and `not_judged` is
+    // `skipped + superseded + undecidable`. A pass that could not reach its
+    // whole population (a failed pre-flight or page read) or still owes a
+    // verdict to a `skipped` artifact writes no summary: it fails
+    // retryably, with the counts and the first skipped artifact ids in the
+    // job's `last_error`.
     "policy-reevaluation",
     // OCI membership-edge backfill — consumed by
     // `OciMembershipEdgeBackfillHandler` in the worker. One-shot retrofit

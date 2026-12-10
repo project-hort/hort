@@ -1277,8 +1277,8 @@ const INVENTORY: &[Decision] = &[
         hort-app/src/use_cases/curation_use_case.rs
             CurationUseCase::reevaluate: RepositoryFormat::Generic
         hort-app/src/use_cases/policy_use_case.rs
-            PolicyUseCase::re_evaluate_one_active: RepositoryFormat::Generic
-            PolicyUseCase::re_evaluate_one_rejected: RepositoryFormat::Generic
+            PolicyUseCase::judge_active: RepositoryFormat::Generic
+            PolicyUseCase::judge_rejected: RepositoryFormat::Generic
         hort-app/src/use_cases/release_clearance.rs
             resolve_curation_clearance: RepositoryFormat::Generic
         "#,

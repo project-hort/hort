@@ -969,6 +969,27 @@ pub enum ReEvaluationTrigger {
     /// repaired a structurally invalid rejection"; the operator's
     /// identity rides the append envelope's `actor`.
     ProvenanceMisrejectionRepair,
+    /// An operator asked for a **population pass** over one policy —
+    /// `POST /api/v1/admin/tasks/policy-reevaluation` — with nothing about
+    /// the policy or its exclusions having moved. It exists so a pass that
+    /// was lost (its enqueue failed after the mutation committed, or its
+    /// job ended `failed`) can be run again without changing the gate:
+    /// re-applying an unchanged policy enqueues nothing.
+    ///
+    /// Distinct from the three policy-change variants, which name the
+    /// change that drove the pass — here none did, and naming one would
+    /// put a false cause on every transition the pass writes. Distinct
+    /// from [`Self::CuratorRequested`], which is the **single-artifact**
+    /// verb: this one walks the policy's whole in-scope population in
+    /// both directions, exactly as a policy-change-driven pass does. The
+    /// requesting operator rides the append envelope's `actor`
+    /// (`Actor::Api`), threaded from the `jobs` row the invocation wrote;
+    /// the policy is the event's own `policy_id`. Unit variant for that
+    /// reason — both facts already have a home.
+    ///
+    /// The route stamps this variant server-side; a request body cannot
+    /// choose another.
+    OperatorRequestedPass,
 }
 
 impl ReEvaluationTrigger {
@@ -990,6 +1011,12 @@ impl ReEvaluationTrigger {
     ///   stored findings under the changed policy.
     /// - [`Self::CuratorRequested`] re-ran the same evaluator under the
     ///   current policy, on a curator's request.
+    /// - [`Self::OperatorRequestedPass`] is the policy-change pass with no
+    ///   policy change behind it: the same evaluator over the same stored
+    ///   findings under the current policy, on an operator's request. Who
+    ///   asked does not change what the pass did, and a `false` here would
+    ///   leave an operator-driven pass unable to re-judge a scan-axis
+    ///   rejection — the one thing it exists to recover.
     /// - [`Self::ProvenanceMisrejectionRepair`] withdrew a structurally
     ///   invalid rejection; no verdict was reached.
     ///
@@ -1001,7 +1028,8 @@ impl ReEvaluationTrigger {
             ReEvaluationTrigger::ExclusionAdded { .. }
             | ReEvaluationTrigger::ExclusionRemoved { .. }
             | ReEvaluationTrigger::PolicyUpdated { .. }
-            | ReEvaluationTrigger::CuratorRequested => true,
+            | ReEvaluationTrigger::CuratorRequested
+            | ReEvaluationTrigger::OperatorRequestedPass => true,
             ReEvaluationTrigger::ProvenanceMisrejectionRepair => false,
         }
     }
@@ -1019,20 +1047,26 @@ impl ReEvaluationTrigger {
 /// [`ArtifactQuarantined`] / [`ArtifactReleased`] / [`ArtifactRejected`]
 /// events on the same stream.
 ///
-/// Also emitted for the two **operator-invoked** transitions that have no
-/// policy-side change to name — the curator's single-artifact
-/// re-evaluation ([`ReEvaluationTrigger::CuratorRequested`]) and the
+/// Also emitted for the three **operator-invoked** transitions that have
+/// no policy-side change to name — the curator's single-artifact
+/// re-evaluation ([`ReEvaluationTrigger::CuratorRequested`]), the
 /// corrective path out of D6's illegal state
-/// ([`ReEvaluationTrigger::ProvenanceMisrejectionRepair`]) — so the
-/// "every transition that happened" audit projection stays complete
-/// whatever drove the transition.
+/// ([`ReEvaluationTrigger::ProvenanceMisrejectionRepair`]), and an
+/// operator-requested population pass
+/// ([`ReEvaluationTrigger::OperatorRequestedPass`]) — so the "every
+/// transition that happened" audit projection stays complete whatever
+/// drove the transition.
 ///
 /// `trigger` is the [`ReEvaluationTrigger`] discriminator naming what
-/// drove the pass (invariant #3) — answers "what loosened/tightened this
-/// artifact?" without re-running the evaluator.
+/// drove the pass (invariant #3: the policy change where one drove it,
+/// the requesting operator — on the append envelope's `actor` — where
+/// none did) — answers "what loosened/tightened this artifact?" without
+/// re-running the evaluator.
 /// `policy_id` is the policy the pass evaluated against, for symmetry
-/// with [`PolicyEvaluated`]; the operator-invoked triggers carry
-/// [`NO_POLICY`] since no policy was consulted.
+/// with [`PolicyEvaluated`]. The provenance repair carries [`NO_POLICY`]
+/// since no policy was consulted, and so does a curator's re-evaluation
+/// of an artifact no policy covers; an operator-requested pass always
+/// names the policy it walked.
 ///
 /// # Schema evolution (ADR 0002, append-only)
 ///
@@ -2377,6 +2411,9 @@ mod re_evaluated_event_tests {
             ReEvaluationTrigger::PolicyUpdated {
                 policy_id: Uuid::from_u128(12),
             },
+            ReEvaluationTrigger::CuratorRequested,
+            ReEvaluationTrigger::ProvenanceMisrejectionRepair,
+            ReEvaluationTrigger::OperatorRequestedPass,
         ];
         for trigger in triggers {
             let ev = sample(trigger);
@@ -2554,6 +2591,7 @@ mod re_evaluated_event_tests {
                 true,
             ),
             (ReEvaluationTrigger::CuratorRequested, true),
+            (ReEvaluationTrigger::OperatorRequestedPass, true),
             (ReEvaluationTrigger::ProvenanceMisrejectionRepair, false),
         ] {
             assert_eq!(

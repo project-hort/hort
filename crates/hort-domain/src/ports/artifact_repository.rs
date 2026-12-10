@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::entities::artifact::{Artifact, QuarantineStatus};
 use crate::error::{DomainError, DomainResult};
 use crate::events::Actor;
-use crate::types::{ContentHash, LimitedList, Page, PageRequest};
+use crate::types::{ContentHash, IdKeysetRequest, LimitedList, Page, PageRequest};
 
 use super::BoxFuture;
 
@@ -363,64 +363,57 @@ pub trait ArtifactRepository: Send + Sync {
         repository_id: Uuid,
     ) -> BoxFuture<'_, DomainResult<LimitedList<Artifact>>>;
 
-    /// List rejected artifacts whose active scan-policy resolves to
-    /// `policy_id`. Used by the post-exclusion-add re-evaluation pass
-    /// to find the artifacts a newly-
-    /// added exclusion may unblock.
+    /// One keyset page of the **rejected** artifacts whose active
+    /// scan-policy resolves to `policy_id` — the population a policy
+    /// *loosen* may re-release (ADR 0041, the loosen direction of
+    /// continuous enforcement). The complement of
+    /// [`Self::list_active_for_policy`].
     ///
     /// "Active scan-policy" is a runtime resolution rather than a
     /// denormalized column on `artifacts` — repo-scoped policies win
     /// over global, mirroring
-    /// `QuarantineUseCase::resolve_active_policy_for_repo`. The v1
-    /// adapter implements this by fetching rejected rows and
-    /// filtering in-memory (the rejected set is expected ≪ 1k); a
-    /// future per-policy denormalised column can replace the
-    /// in-memory filter without changing this signature.
+    /// `QuarantineUseCase::resolve_active_policy_for_repo`. Only
+    /// `Rejected`, not soft-deleted rows are returned.
     ///
-    /// Already-released or quarantined artifacts are excluded —
-    /// only `Rejected` rows can be unblocked by a new exclusion.
-    ///
-    /// Wrapped in
-    /// [`LimitedList`] with a hard `LIMIT_LIST_MAX_ITEMS` cap; truncation
-    /// is logged at `warn!` for the same reason as `list_active_for_repo`.
+    /// **Keyset-paged by `id`, and the caller walks the whole population
+    /// with no fixed cap.** A cap here is not fail-safe: a rejected
+    /// artifact past it is one the pass says nothing about, and the pass
+    /// would report itself complete. Rows come back ascending by `id`,
+    /// strictly after `page.after_id`; the walk ends on a page shorter
+    /// than `page.limit`. No total is computed — nothing reads one.
     fn list_rejected_for_policy(
         &self,
         policy_id: Uuid,
-    ) -> BoxFuture<'_, DomainResult<LimitedList<Artifact>>>;
+        page: IdKeysetRequest,
+    ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>>;
 
-    /// List **active scanned** artifacts whose active scan-policy resolves
-    /// to `policy_id`, **paginated** — the `Released` / `Quarantined` set a
-    /// policy *tighten* may have to re-hold (ADR 0041, the tighten
-    /// direction of continuous enforcement). The complement of
-    /// [`Self::list_rejected_for_policy`]: that lists the `Rejected`
-    /// population a *loosen* may re-release; this lists the active
-    /// population a tighten may re-reject.
+    /// One keyset page of the **active scanned** artifacts whose active
+    /// scan-policy resolves to `policy_id` — the `Released` /
+    /// `Quarantined` set a policy *tighten* may have to re-hold (ADR 0041,
+    /// the tighten direction of continuous enforcement). The complement
+    /// of [`Self::list_rejected_for_policy`].
     ///
     /// "Active scan-policy" is the same runtime resolution
     /// [`Self::list_rejected_for_policy`] encodes — repo-scoped policies win
-    /// over global, mirroring
-    /// `QuarantineUseCase::resolve_active_policy_for_repo`. Only
-    /// `Quarantined` / `Released` rows are returned (`Rejected` /
-    /// `ScanIndeterminate` / `None` are excluded — a tighten never re-holds
-    /// a never-held, already-blocked, or terminal-failure artifact).
+    /// over global. Only `Quarantined` / `Released`, not soft-deleted rows
+    /// are returned (`Rejected` / `ScanIndeterminate` / `None` are excluded
+    /// — a tighten never re-holds a never-held, already-blocked, or
+    /// terminal-failure artifact).
     ///
-    /// **Returns a [`Page`], NOT a [`LimitedList`] — and the caller pages
-    /// through the *whole* population with no fixed cap.** Unlike the
-    /// loosen direction (where a `LimitedList` truncation merely defers a
-    /// few would-be releases — fail-safe, the artifact stays `Rejected`), a
-    /// `LimitedList` cap on the tighten direction is **fail-open**: a
-    /// now-failing artifact past the cap would silently keep serving. The
-    /// re-evaluation pass therefore iterates pages until exhaustion (ADR
-    /// 0041 invariant: a tighten covers the entire in-scope population).
-    ///
-    /// `page.total` reflects the full in-scope row count so the pass can
-    /// surface a completeness signal; callers detect the last page by
-    /// `items.len() < page.limit`.
+    /// **Keyset-paged by `id`, and the caller walks the whole population
+    /// with no fixed cap** — a cap here is fail-OPEN: a now-failing
+    /// artifact past it would silently keep serving. The keyset (rather
+    /// than an offset) is what keeps the walk whole while other writers
+    /// move rows **out** of the set: a row removed behind the cursor
+    /// shifts nothing ahead of it. A row that enters the set behind the
+    /// cursor is not walked. Rows come back ascending by `id`, strictly
+    /// after `page.after_id`; the walk ends on a page shorter than
+    /// `page.limit`.
     fn list_active_for_policy(
         &self,
         policy_id: Uuid,
-        page: PageRequest,
-    ) -> BoxFuture<'_, DomainResult<Page<Artifact>>>;
+        page: IdKeysetRequest,
+    ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>>;
 
     /// Per-`(package, version)` servability query — the hot serve-path
     /// read used by the quarantine-aware index-serve filter (the
@@ -795,15 +788,16 @@ mod tests {
         fn list_rejected_for_policy(
             &self,
             _policy_id: Uuid,
-        ) -> BoxFuture<'_, DomainResult<LimitedList<Artifact>>> {
-            Box::pin(async { Ok(LimitedList::empty()) })
+            _page: IdKeysetRequest,
+        ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn list_active_for_policy(
             &self,
             _policy_id: Uuid,
-            _page: PageRequest,
-        ) -> BoxFuture<'_, DomainResult<Page<Artifact>>> {
-            Box::pin(async { Ok(Page::empty()) })
+            _page: IdKeysetRequest,
+        ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn package_version_status(
             &self,

@@ -2556,16 +2556,17 @@ mod tests {
         }
         fn list_rejected_for_policy(
             &self,
-            _policy_id: Uuid,
-        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<LimitedList<Artifact>>> {
-            Box::pin(async { Ok(LimitedList::empty()) })
+            _p: Uuid,
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn list_active_for_policy(
             &self,
-            _policy_id: Uuid,
-            _page: PageRequest,
-        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<Page<Artifact>>> {
-            Box::pin(async { Ok(Page::empty()) })
+            _p: Uuid,
+            _page: hort_domain::types::IdKeysetRequest,
+        ) -> hort_domain::ports::BoxFuture<'_, DomainResult<Vec<Artifact>>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn package_version_status(
             &self,
@@ -2683,7 +2684,10 @@ mod tests {
                 .unwrap()
                 .is_empty());
             assert!(repo
-                .list_rejected_for_policy(Uuid::nil())
+                .list_rejected_for_policy(
+                    Uuid::nil(),
+                    hort_domain::types::IdKeysetRequest::new(None, 10),
+                )
                 .await
                 .unwrap()
                 .is_empty());
@@ -5363,20 +5367,19 @@ mod visibility_extension_tests {
             }
             fn list_rejected_for_policy(
                 &self,
-                _policy_id: Uuid,
-            ) -> hort_domain::ports::BoxFuture<
-                '_,
-                hort_domain::error::DomainResult<LimitedList<Artifact>>,
-            > {
-                Box::pin(async { Ok(LimitedList::empty()) })
+                _p: Uuid,
+                _page: hort_domain::types::IdKeysetRequest,
+            ) -> hort_domain::ports::BoxFuture<'_, hort_domain::error::DomainResult<Vec<Artifact>>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
             }
             fn list_active_for_policy(
                 &self,
-                _policy_id: Uuid,
-                _page: PageRequest,
-            ) -> hort_domain::ports::BoxFuture<'_, hort_domain::error::DomainResult<Page<Artifact>>>
+                _p: Uuid,
+                _page: hort_domain::types::IdKeysetRequest,
+            ) -> hort_domain::ports::BoxFuture<'_, hort_domain::error::DomainResult<Vec<Artifact>>>
             {
-                Box::pin(async { Ok(Page::empty()) })
+                Box::pin(async { Ok(Vec::new()) })
             }
             fn package_version_status(
                 &self,

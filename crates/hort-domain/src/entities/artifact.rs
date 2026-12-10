@@ -1240,10 +1240,20 @@ impl Artifact {
     /// re-evaluation pass) computes it via
     /// [`crate::policy::evaluate_scan_result`] over the artifact's stored
     /// findings and threads the [`ScanOutcome`] in; the domain stays pure
-    /// (no I/O, no re-scan). Both the loosen direction
+    /// (no I/O, no re-scan). When the loosen direction
     /// ([`Self::re_evaluate`]) and this tighten direction read the same
-    /// `evaluate_scan_result` outcome, so the two cannot diverge
-    /// (invariant #2).
+    /// findings, both take the same `evaluate_scan_result` outcome and the
+    /// two cannot diverge (invariant #2).
+    ///
+    /// They do not always read the same findings, and that residual is
+    /// open. Each direction fetches the findings blob for itself, so a blob
+    /// the loosen walk read and the tighten walk could not sends the
+    /// tighten side to `evaluate_scan_summary` over the recorded severity
+    /// counts instead — and a count names no CVE, so no exclusion applies
+    /// to it. An artifact the loosen direction released in a pass can then
+    /// reach this method with [`ScanOutcome::Reject`] in the same pass and
+    /// be re-held. It is fail-closed — the artifact is held, not served —
+    /// and nothing here closes it.
     ///
     /// - [`ScanOutcome::Reject`] (now-failing) → transition to
     ///   [`QuarantineStatus::Rejected`], emit [`ArtifactRejected`] with
