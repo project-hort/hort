@@ -780,8 +780,13 @@ pub struct Config {
     /// is set to `1` at boot. Operators with legitimate internal
     /// webhook receivers flip this deliberately.
     pub allow_nonroutable_webhook_targets: bool,
-    /// When `Some(url)`, composition opens an
-    /// async-nats client and exposes a `NatsNotifier` to the dispatcher.
+    /// When `Some(url)`, composition registers a
+    /// `NatsNotifier` with the dispatcher, whose async-nats client opens on
+    /// the first delivery to a NATS target.
+    /// A `Some` has passed `hort_notifier_nats::parse_nats_url` at boot: a
+    /// URL whose userinfo, path, query, fragment or scheme hort cannot
+    /// honour, or which contains a control character, fails the start
+    /// rather than being connected without it.
     /// When `None`, the NATS adapter is not constructed (subscriptions
     /// with `SubscriptionTarget::NatsJetStream { ... }` will fail
     /// delivery with no notifier supporting that target_kind).
@@ -1923,7 +1928,7 @@ pub enum ConfigError {
 /// `helm install`, ~10s later. The serve pod fails loud either way;
 /// no silent failure mode is introduced. Do NOT add a "validation
 /// parity" mode.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MinimalConfig {
     pub database_url: String,
     pub log_format: LogFormat,
@@ -1942,6 +1947,35 @@ pub struct MinimalConfig {
     /// matching `Config` field; one bool is the cheaper diff than
     /// reading the var directly in the CLI module.
     pub allow_admin_tokens: bool,
+}
+
+impl std::fmt::Debug for MinimalConfig {
+    /// Hand-rolled to redact `database_url` — a DSN with an inline
+    /// password whose value would otherwise leak through any `{:?}`
+    /// expansion. Mirrors [`Config`]'s redacting `Debug` and the
+    /// [`StorageConfig`] `<redacted>` placeholder spelling, and the
+    /// worker's `MinimalConfig` of the same shape. Every other field is
+    /// non-secret and passes through verbatim. The exhaustive destructure
+    /// forces this impl to stay in sync with the struct — a new field is a
+    /// compile error here.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            database_url: _,
+            log_format,
+            include_repository_label,
+            pg_statement_timeout_ms,
+            pg_acquire_timeout_secs,
+            allow_admin_tokens,
+        } = self;
+        f.debug_struct("MinimalConfig")
+            .field("database_url", &"<redacted>")
+            .field("log_format", log_format)
+            .field("include_repository_label", include_repository_label)
+            .field("pg_statement_timeout_ms", pg_statement_timeout_ms)
+            .field("pg_acquire_timeout_secs", pg_acquire_timeout_secs)
+            .field("allow_admin_tokens", allow_admin_tokens)
+            .finish()
+    }
 }
 
 impl MinimalConfig {
@@ -2294,13 +2328,25 @@ impl Config {
         let allow_plaintext_webhooks = parse_bool("HORT_WEBHOOK_ALLOW_PLAINTEXT", false)?;
         let allow_nonroutable_webhook_targets =
             parse_bool("HORT_WEBHOOK_ALLOW_NONROUTABLE_TARGETS", false)?;
-        // Optional NATS adapter. `Some(url)`
-        // opens an async-nats client; `None` skips the adapter.
-        // Subscriptions targeting NATS will fail delivery if this is
-        // unset.
+        // Optional NATS adapter. `Some(url)` registers a NATS notifier at
+        // composition, from configuration alone — nothing connects at
+        // config time or at boot; the client opens on the first delivery
+        // to a NATS target. `None` skips the adapter, and a delivery to a
+        // NATS target then fails for want of a notifier.
         let nats_url = std::env::var("HORT_NATS_URL")
             .ok()
             .filter(|v| !v.is_empty());
+        // Refuse at boot a URL the NATS client cannot honour as written —
+        // a credential that would be dropped or guessed, a query that looks
+        // like an nkey or credential-file setting. `InvalidValue`, not
+        // `InvalidUrlShape`: the latter echoes the input, and this one may
+        // hold a password. The parse error names the rule, never the value.
+        if let Some(url) = nats_url.as_deref() {
+            hort_notifier_nats::parse_nats_url(url).map_err(|e| ConfigError::InvalidValue {
+                var: "HORT_NATS_URL",
+                reason: e.to_string(),
+            })?;
+        }
         let allow_pat_over_http = parse_bool("HORT_BEARER_ALLOW_OVER_HTTP", false)?;
         // Hard-fail a self-contradictory "bearer over plaintext HTTP" + TLS
         // posture (INFRA-13) — see `enforce_pat_over_http_tls_contradiction`.
@@ -4524,6 +4570,32 @@ mod tests {
     }
 
     #[test]
+    fn minimal_config_debug_does_not_leak_database_url() {
+        let minimal = MinimalConfig {
+            database_url: format!("postgres://user:{SENSITIVE_DATABASE_PASSWORD}@localhost/db"),
+            log_format: LogFormat::Json,
+            include_repository_label: true,
+            pg_statement_timeout_ms: Some(4321),
+            pg_acquire_timeout_secs: 30,
+            allow_admin_tokens: false,
+        };
+        assert!(minimal.database_url.contains(SENSITIVE_DATABASE_PASSWORD));
+        let debug_repr = format!("{minimal:?}");
+        assert!(
+            !debug_repr.contains(SENSITIVE_DATABASE_PASSWORD),
+            "MinimalConfig Debug leaked database_url password: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("database_url: \"<redacted>\""),
+            "MinimalConfig Debug missing `<redacted>` placeholder: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("pg_statement_timeout_ms: Some(4321)"),
+            "MinimalConfig Debug dropped a non-secret field: {debug_repr}"
+        );
+    }
+
+    #[test]
     fn config_debug_does_not_leak_redis_url() {
         let cfg = cfg_with_sensitive_dsns();
         let debug_repr = format!("{cfg:?}");
@@ -4953,6 +5025,72 @@ mod tests {
                 "expected Missing(HORT_DATABASE_URL|DATABASE_URL), got {err:?}"
             );
         });
+    }
+
+    fn with_nats_url(value: &'static str) -> Vec<(&'static str, Option<&'static str>)> {
+        let mut env = fs_env();
+        let slot = env
+            .iter_mut()
+            .find(|(k, _)| *k == "HORT_NATS_URL")
+            .expect("fs_env pins HORT_NATS_URL");
+        slot.1 = Some(value);
+        env
+    }
+
+    /// Every userinfo form the NATS client can honour boots, and the URL
+    /// is kept as written for composition to connect with.
+    #[test]
+    fn nats_url_accepted_forms_boot() {
+        for url in [
+            "nats://broker:4222",
+            "broker:4222",
+            "nats://hort:s3cret@broker:4222",
+            "nats://t0ken@broker:4222",
+            "tls://hort:pw%2540x@broker:4222",
+        ] {
+            temp_env::with_vars(with_nats_url(url), || {
+                let cfg =
+                    Config::from_env().unwrap_or_else(|e| panic!("{url:?} must boot, got: {e}"));
+                assert_eq!(cfg.nats_url.as_deref(), Some(url));
+            });
+        }
+    }
+
+    /// A URL hort cannot honour fails the boot with `InvalidValue` naming
+    /// the variable and the rule — and carrying neither the raw nor the
+    /// encoded spelling of the secret.
+    #[test]
+    fn nats_url_unhonourable_forms_fail_the_boot_without_the_secret() {
+        for (url, rule) in [
+            ("nats://topsecretuser:@broker", "empty password"),
+            ("nats://:topsecretpass@broker", "empty username"),
+            ("nats://@broker", "empty"),
+            ("nats://topsecretuser:topsecretpass%FF@broker", "UTF-8"),
+            ("nats://topsecretuser:topsecretpass@broker?creds=x", "nkeys"),
+            (
+                "nats://topsecretuser:top%73ecretpass@broker#f",
+                "credential files",
+            ),
+            ("wss://topsecretuser:topsecretpass@broker", "WebSocket"),
+            ("nats://topsecret/token@broker:4222", "%2F"),
+            ("nats://topsecretuser:topsecretpass@broker:4222/x", "path"),
+            ("nats://topsecrettoken\n@broker:4222", "control character"),
+        ] {
+            temp_env::with_vars(with_nats_url(url), || {
+                let err = Config::from_env().expect_err(url);
+                assert!(
+                    matches!(&err, ConfigError::InvalidValue { var: "HORT_NATS_URL", reason }
+                        if reason.contains(rule)),
+                    "{url:?}: expected InvalidValue naming {rule:?}, got {err:?}"
+                );
+                for text in [err.to_string(), format!("{err:?}")] {
+                    assert!(
+                        !text.contains("topsecret") && !text.contains("top%73ecret"),
+                        "{url:?}: the secret leaked into {text:?}"
+                    );
+                }
+            });
+        }
     }
 
     #[test]

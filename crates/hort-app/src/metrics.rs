@@ -4193,7 +4193,8 @@ pub fn notify_outcome_label(
 /// `hort_notify_delivery_duration_seconds{target_kind, result}` for a
 /// single per-event delivery attempt. Cardinality is fixed
 /// (`target_kind ∈ {webhook, nats_jetstream}`,
-/// `result ∈ {delivered, downstream_rejected, failed}`).
+/// `result ∈ {delivered, downstream_rejected, failed}` here, plus
+/// [`NOTIFY_RESULT_NO_NOTIFIER`] from [`emit_notify_no_notifier`]).
 pub fn emit_notify_delivery(target_kind: &'static str, result: &'static str, elapsed_secs: f64) {
     metrics::counter!(
         "hort_notify_delivery_total",
@@ -4207,6 +4208,32 @@ pub fn emit_notify_delivery(target_kind: &'static str, result: &'static str, ela
         labels::RESULT => result,
     )
     .record(elapsed_secs);
+}
+
+/// `result` value of `hort_notify_delivery_total` for an event whose
+/// subscription target no registered notifier supports.
+///
+/// Its own closed value rather than `failed`, because `failed` states
+/// that a transport attempt was made and did not succeed, and here none
+/// was made. Without it the incident is invisible to anyone watching
+/// deliveries: the failure row on the subscription is per-subscription
+/// state, not a time series.
+pub const NOTIFY_RESULT_NO_NOTIFIER: &str = "no_notifier";
+
+/// Increment `hort_notify_delivery_total{target_kind,
+/// result="no_notifier"}` — the dispatcher held an event because no
+/// registered notifier supports the subscription's target.
+///
+/// Counter only: `hort_notify_delivery_duration_seconds` times an
+/// `EventNotifier::notify` call, and there was none, so observing a
+/// duration would record a send that never happened.
+pub fn emit_notify_no_notifier(target_kind: &'static str) {
+    metrics::counter!(
+        "hort_notify_delivery_total",
+        TARGET_KIND_LABEL => target_kind,
+        labels::RESULT => NOTIFY_RESULT_NO_NOTIFIER,
+    )
+    .increment(1);
 }
 
 /// Increment `hort_notify_broadcast_lagged_total` (no labels) — emitted
@@ -8006,6 +8033,40 @@ mod tests {
             }
             other => panic!("expected Histogram, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn emit_notify_no_notifier_counts_under_its_own_result_without_a_duration() {
+        let snap = capture_metrics(|| {
+            super::emit_notify_no_notifier("nats_jetstream");
+        });
+        let entries = snap.into_vec();
+        let delivery: Vec<_> = entries
+            .iter()
+            .filter(|(k, _, _, _)| k.key().name().starts_with("hort_notify_delivery"))
+            .collect();
+        assert_eq!(
+            delivery.len(),
+            1,
+            "the counter alone — no duration sample for a send that never happened"
+        );
+        let (key, _, _, value) = delivery[0];
+        assert_eq!(key.key().name(), "hort_notify_delivery_total");
+        let lbls: std::collections::HashMap<&str, &str> =
+            key.key().labels().map(|l| (l.key(), l.value())).collect();
+        assert_eq!(
+            lbls,
+            std::collections::HashMap::from([
+                ("target_kind", "nats_jetstream"),
+                ("result", "no_notifier"),
+            ]),
+            "closed labels only, and never `failed`"
+        );
+        assert_eq!(super::NOTIFY_RESULT_NO_NOTIFIER, "no_notifier");
+        assert!(matches!(
+            value,
+            metrics_util::debugging::DebugValue::Counter(1)
+        ));
     }
 
     #[test]

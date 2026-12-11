@@ -3033,6 +3033,7 @@ dependencies = [
  "chrono",
  "hort-config",
  "hort-domain",
+ "percent-encoding",
  "rcgen",
  "rustls-native-certs",
  "serde",

@@ -70,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- NATS credentials in `HORT_NATS_URL` now reach the broker and the CA bundle no
+  longer forces TLS (use `tls://`); a URL with a path, a control character or an
+  unencoded `/` in a credential now fails the start (#494).
+- The NATS connection opens on the first delivery rather than at boot, and an
+  event whose notifier is missing is retried and counted (`no_notifier`) instead
+  of silently dropped (#494).
 - A non-blocking scan verdict for an artifact held `scan_indeterminate` now
   stores the quarantine window it stamps, and the release sweep measures a held
   artifact carrying no stored window from its creation time — such an artifact

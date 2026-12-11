@@ -534,6 +534,10 @@ clap = { version = "4.5", features = ["derive", "env"] }
 
 # URL parsing and resolution
 url = "2.5"
+# Percent-decoding of URL components `url` hands back still encoded (the
+# NATS adapter decodes `HORT_NATS_URL`'s userinfo exactly once). Already in
+# the graph as `url`'s own dependency.
+percent-encoding = "2.3"
 
 # IP CIDR parsing (HORT_TRUSTED_PROXY_CIDRS allowlist)
 ipnet = "2.11"

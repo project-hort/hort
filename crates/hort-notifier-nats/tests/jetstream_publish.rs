@@ -18,6 +18,34 @@
 //! HORT_TEST_NATS=1 HORT_TEST_NATS_URL=nats://127.0.0.1:4222 \
 //!     cargo test -p hort-notifier-nats --test jetstream_publish
 //! ```
+//!
+//! **URL credentials against a broker that checks them.** A loopback
+//! listener can show what the client writes into `CONNECT`
+//! (`tests/connect_wire.rs`); only a broker can show that a broker accepts
+//! it. Three more variables, each read only under `HORT_TEST_NATS=1`, and
+//! each test self-skips with a note naming what it is missing:
+//!
+//! - `HORT_TEST_NATS_USER_URL` — `nats://<user>:<password>@host:port` of a
+//!   broker configured with `authorization { user: <user>, password:
+//!   <password> }`.
+//! - `HORT_TEST_NATS_TOKEN_URL` — `nats://<token>@host:port` of a broker
+//!   configured with `authorization { token: <token> }`.
+//! - `HORT_TEST_NATS_USER_LOG` — the log file of the user/password broker.
+//!   The wrong-password counter-proof reads what the broker appended to it,
+//!   because a refused connect alone cannot tell "credentials sent and
+//!   wrong" from "no credentials sent": both are an authorization
+//!   violation to the client, and only the broker's own line names the
+//!   user it was offered.
+//!
+//! ```bash
+//! nats-server -p 4223 --user hort --pass s3cret -l /tmp/nats-user.log &
+//! nats-server -p 4224 --auth t0ken &
+//! HORT_TEST_NATS=1 \
+//!     HORT_TEST_NATS_USER_URL=nats://hort:s3cret@127.0.0.1:4223 \
+//!     HORT_TEST_NATS_TOKEN_URL=nats://t0ken@127.0.0.1:4224 \
+//!     HORT_TEST_NATS_USER_LOG=/tmp/nats-user.log \
+//!     cargo test -p hort-notifier-nats --test jetstream_publish -- url_
+//! ```
 
 #![allow(clippy::expect_used)]
 
@@ -25,7 +53,7 @@ use std::env;
 
 use hort_domain::entities::subscription::{SubscriptionId, SubscriptionTarget};
 use hort_domain::ports::event_notifier::{EventNotifier, NotifyFailureReason, NotifyOutcome};
-use hort_notifier_nats::NatsNotifier;
+use hort_notifier_nats::{NatsNotifier, NatsTransport};
 use uuid::Uuid;
 
 /// Sentinel env var. Mirrors the `DATABASE_URL` early-return pattern
@@ -53,10 +81,12 @@ fn broker_url() -> Option<String> {
     }
 }
 
-/// Open an async-nats client + JetStream context against the given
+/// Open a raw async-nats client + JetStream context against the given
 /// broker URL, create a stream catching `subject`, and return both the
 /// adapter under test and the raw JetStream context (so tests can poke at
-/// stream state if needed).
+/// stream state if needed). The raw client exists only to create the
+/// stream: the adapter is built from a prepared transport, as production
+/// builds it, and opens its own connection on its first `notify`.
 ///
 /// Every test names its own stream and its own subject, so the two tests
 /// below share one broker without interfering, and re-running them
@@ -81,7 +111,7 @@ async fn setup_adapter_with_stream(
     })
     .await
     .expect("stream creates");
-    let adapter = NatsNotifier::new(client);
+    let adapter = NatsNotifier::new(NatsTransport::prepare(url, None).expect("url prepares"));
     (adapter, js)
 }
 
@@ -156,3 +186,111 @@ async fn publish_to_subject_with_no_stream_returns_failed() {
 // The route is a deterministic TCP intercept or an in-process broker
 // stub, not a container.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// URL credentials against a broker that checks them.
+// ---------------------------------------------------------------------------
+
+/// `prepare` + the one connect attempt the notifier's first delivery makes.
+/// These tests assert the *connect*, so they call it directly; a failure is
+/// the reason text an operator reads in `last_failure.reason`.
+async fn connect(url: &str) -> Result<async_nats::Client, String> {
+    let transport = NatsTransport::prepare(url, None).map_err(|e| e.to_string())?;
+    transport.connect().await.map_err(|reason| match reason {
+        NotifyFailureReason::Other(text) => text,
+        other => format!("{other:?}"),
+    })
+}
+
+/// The gated variable `name`, or a skip note naming it.
+fn gated_var(name: &str) -> Option<String> {
+    if !nats_gate_enabled() {
+        return None;
+    }
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Some(value),
+        _ => {
+            eprintln!("SKIP jetstream_publish: HORT_TEST_NATS=1 but {name} is unset or empty.");
+            None
+        }
+    }
+}
+
+/// `user:password@` in the URL authenticates against a broker with
+/// `authorization { user, password }`.
+#[tokio::test(flavor = "multi_thread")]
+async fn url_user_and_password_authenticate() {
+    let Some(url) = gated_var("HORT_TEST_NATS_USER_URL") else {
+        return;
+    };
+    if let Err(e) = connect(&url).await {
+        panic!("user:password@ must authenticate, got: {e}");
+    }
+}
+
+/// `token@` in the URL authenticates against a broker with
+/// `authorization { token }`.
+#[tokio::test(flavor = "multi_thread")]
+async fn url_token_authenticates() {
+    let Some(url) = gated_var("HORT_TEST_NATS_TOKEN_URL") else {
+        return;
+    };
+    if let Err(e) = connect(&url).await {
+        panic!("token@ must authenticate, got: {e}");
+    }
+}
+
+/// Counter-proof: the same URL with a wrong password is refused, and the
+/// broker's own log line names the user it was offered — `authentication
+/// error - User "<user>"`, not the bare `authentication error` a broker
+/// logs when no credentials arrived at all. That line is what shows the
+/// credentials are mapped onto `CONNECT`, rather than the positive case
+/// passing for a reason unrelated to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn url_wrong_password_is_refused_and_the_broker_names_the_user() {
+    let Some(url) = gated_var("HORT_TEST_NATS_USER_URL") else {
+        return;
+    };
+    let Some(log_path) = gated_var("HORT_TEST_NATS_USER_LOG") else {
+        return;
+    };
+    let mut wrong = url::Url::parse(&url).expect("HORT_TEST_NATS_USER_URL is a URL");
+    let user = wrong.username().to_string();
+    assert!(
+        !user.is_empty(),
+        "HORT_TEST_NATS_USER_URL must carry user:password@"
+    );
+    wrong
+        .set_password(Some("certainly-not-the-password"))
+        .expect("the URL has a host");
+
+    let log_before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
+    let Err(err) = connect(wrong.as_str()).await else {
+        panic!("a wrong password must be refused")
+    };
+    assert!(
+        err.contains("authorization violation"),
+        "the refusal must be the broker's, got: {err}"
+    );
+    assert!(
+        !err.contains("certainly-not-the-password"),
+        "the password must not reach the error, got: {err}"
+    );
+
+    // The broker writes its line as it closes the connection; give it a
+    // moment rather than racing it.
+    let wanted = format!("authentication error - User \"{user}\"");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let log = std::fs::read(&log_path).expect("HORT_TEST_NATS_USER_LOG is readable");
+        let appended = String::from_utf8_lossy(&log[log_before.min(log.len() as u64) as usize..]);
+        if appended.contains(&wanted) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the broker must log {wanted:?} for this attempt; it appended: {appended:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
