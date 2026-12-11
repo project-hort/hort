@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use hort_domain::entities::artifact::{is_scan_clearable, ProvenanceClearance};
+use hort_domain::entities::artifact::ProvenanceClearance;
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::entities::scan_policy::{ExclusionProjection, ScanPolicyProjection};
-use hort_domain::events::RejectionReason;
 use hort_domain::policy::{
     decide_rejected_transition, effective_quarantine_deadline, DefaultPolicy, ReEvaluationOutcome,
 };
@@ -33,11 +33,14 @@ use crate::use_cases::{scan_history, ArtifactAtVersion};
 /// or the reason a verdict could not be derived (both are terminal,
 /// non-error results: the artifact stays `Rejected` untouched).
 pub(crate) enum RejectedDerivation {
-    /// The artifact's current rejection reason is not scan-clearable
-    /// (ADR 0041 invariant #6(a)): a scan re-judgement does not apply to
-    /// a provenance-, curation-, or admin-rejected artifact. No scan
-    /// evidence is consulted.
-    Ineligible { reason: Option<RejectionReason> },
+    /// The rejections in force on the artifact are not all scan-clearable,
+    /// or nothing is in force (ADR 0041 invariant #6(a)): a scan
+    /// re-judgement does not apply to an artifact with a provenance-,
+    /// curation-, admin- or corruption-rejection in force, whatever landed
+    /// after it. Decided by
+    /// [`CondemnationsInForce::check_re_judgement`], the same answer
+    /// `Artifact::re_evaluate` gives. No scan evidence is consulted.
+    Ineligible { condemnations: CondemnationsInForce },
     /// No `ScanCompleted` event exists on the artifact's stream — there
     /// is no scan evidence to recompute a verdict from.
     NoScanCompleted,
@@ -45,14 +48,15 @@ pub(crate) enum RejectedDerivation {
     /// is the **computed** deadline (never the bare anchor) the caller
     /// must hydrate onto the artifact before invoking
     /// [`Artifact::re_evaluate`](hort_domain::entities::artifact::Artifact::re_evaluate)
-    /// so the two decisions agree on boundary semantics; `rejection_reason`
-    /// is the hydrated reason the caller must likewise set on the
-    /// artifact before that call (the entity's own eligibility guard
-    /// reads it, and `find_by_id` never populates it).
+    /// so the two decisions agree on boundary semantics; `condemnations`
+    /// is the evidence the caller must hand that call — the rejections in
+    /// force, folded once from the paired stream the eligibility above was
+    /// decided on, so the entity's guard and this derivation read one
+    /// value rather than two derivations that could disagree.
     Determined {
         outcome: ReEvaluationOutcome,
         quarantine_deadline: Option<DateTime<Utc>>,
-        rejection_reason: Option<RejectionReason>,
+        condemnations: CondemnationsInForce,
         /// The provenance leg of the cross-axis release conjunction
         /// (ADR 0041 invariant #6), resolved from the same evidence as
         /// the verdict.
@@ -102,9 +106,9 @@ pub(crate) async fn derive_rejected_outcome(
     let artifact = paired.artifact();
     let stream = paired.evidence()?;
 
-    let reason = scan_history::last_rejection_reason(stream);
-    if !is_scan_clearable(reason.as_ref()) {
-        return Ok(RejectedDerivation::Ineligible { reason });
+    let condemnations = scan_history::condemnations_in_force(stream);
+    if condemnations.check_re_judgement().is_err() {
+        return Ok(RejectedDerivation::Ineligible { condemnations });
     }
 
     let Some(last_snapshot) = scan_history::last_scan_completed(stream) else {
@@ -162,7 +166,7 @@ pub(crate) async fn derive_rejected_outcome(
     Ok(RejectedDerivation::Determined {
         outcome,
         quarantine_deadline,
-        rejection_reason: reason,
+        condemnations,
         provenance: provenance_clearance_from(
             stream,
             policy.map(|p| p.provenance_mode).unwrap_or_default(),
@@ -182,7 +186,7 @@ mod tests {
     use hort_domain::entities::scan_policy::{
         NegligibleAction, ProvenanceMode, ScanEnforcement, SeverityThreshold,
     };
-    use hort_domain::events::{PolicyScope, StreamId};
+    use hort_domain::events::{PolicyScope, RejectionReason, StreamId};
     use uuid::Uuid;
 
     async fn clean_rejection_at(
@@ -290,5 +294,55 @@ mod tests {
             clean_rejection_at(Some(anchor), Some(&policy(0)), now).await,
             (ReEvaluationOutcome::ResetToReleased, Some(anchor))
         );
+    }
+
+    /// A scan-axis rejection landing over one that is not scan-clearable
+    /// does not make the artifact re-judgeable: the derivation reads every
+    /// rejection in force, not the latest, so a clean scan cannot carry a
+    /// corruption tombstone — or an admin rejection, or a provenance or
+    /// curator one — back into the hold or out of it.
+    #[tokio::test]
+    async fn a_scan_rejection_over_another_axis_is_ineligible() {
+        for first in [
+            RejectionReason::Corruption,
+            RejectionReason::Admin,
+            RejectionReason::Provenance,
+            RejectionReason::Curator {
+                curator_id: Uuid::from_u128(0xB10C),
+            },
+        ] {
+            let artifact = sample_artifact(QuarantineStatus::Rejected);
+            let events = MockEventStore::new();
+            events.set_stream(
+                &StreamId::artifact(artifact.id),
+                vec![
+                    persisted_artifact_rejected(artifact.id, first.clone(), 0),
+                    persisted_scan_completed(artifact.id, 0, 1),
+                    persisted_artifact_rejected(artifact.id, RejectionReason::Scanner, 2),
+                ],
+            );
+            let paired = ArtifactAtVersion::pair(&events, artifact, OverCapStream::Refuse)
+                .await
+                .expect("pair");
+            let storage: Arc<dyn StoragePort> = Arc::new(MockStoragePort::new());
+            let derived = derive_rejected_outcome(
+                &paired,
+                &storage,
+                None,
+                &[],
+                CompositionRole::Neither,
+                Utc::now(),
+            )
+            .await
+            .expect("derive");
+            let RejectedDerivation::Ineligible { condemnations } = derived else {
+                panic!("{first:?} under a scanner rejection must be ineligible, got a verdict");
+            };
+            assert_eq!(
+                condemnations.in_force(),
+                &[first.clone(), RejectionReason::Scanner][..],
+                "{first:?}"
+            );
+        }
     }
 }

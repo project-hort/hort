@@ -26,13 +26,19 @@ use super::BoxFuture;
 /// Per-tick outcome of [`QuarantineReleasePort::release_expired`]:
 /// what was released, and *why* the rest was not.
 ///
-/// The three hold counters exist because "candidates − released" is not
-/// a diagnosis. A candidate can be held back by two independent gates —
-/// the ADR 0007 scan-authority gate and the ADR 0027 provenance
-/// clearance — and an operator staring at a non-draining backlog needs
-/// to know which one is holding it, and whether anything can move it at
-/// all. The three answers demand three different responses:
+/// The four hold counters exist because "candidates − released" is not
+/// a diagnosis. A candidate can be held back by three independent gates —
+/// the rejections in force on its stream (ADR 0007's axis boundary), the
+/// ADR 0007 scan-authority gate and the ADR 0027 provenance clearance —
+/// and an operator staring at a non-draining backlog needs to know which
+/// one is holding it, and whether anything can move it at all. The four
+/// answers demand four different responses:
 ///
+/// - `held_rejection_in_force` — a candidate still carrying a rejection
+///   nothing has lifted. No unattended release lifts one, so no tick,
+///   no scan and no signature ever releases it; the one exit is a
+///   curator's waive, and only where every rejection in force is one the
+///   waive reaches (not `corruption`, not `admin`). It never drains;
 /// - `skipped_no_scan_authority` — drains on its own once the scanners
 ///   catch up;
 /// - `skipped_provenance_pending` — resolves per artifact, as its own
@@ -46,20 +52,38 @@ use super::BoxFuture;
 /// Collapsing these into one number hides the distinction that decides
 /// what the operator should do.
 ///
-/// The counters are **mutually exclusive and order-stable**: a candidate
-/// whose provenance is `Pending` counts on the provenance side whatever
-/// the scan side says (provenance alone already denies the timer arm) —
-/// as `held_parent_gated` if it is a parent-gated blob constituent, else
-/// as `skipped_provenance_pending` — and only a provenance-cleared
-/// candidate that then fails the authority check counts as
-/// `skipped_no_scan_authority`. Candidates refused by the domain
-/// source-state guard (already released, not in a releasable state)
-/// count towards none of the three — they are not held, they are simply
-/// no longer releasable.
+/// The counters are **mutually exclusive and order-stable**, and they
+/// attribute only — no gate is reordered by them:
+///
+/// 1. a candidate with a rejection in force counts as
+///    `held_rejection_in_force` whatever the other two gates say. It is
+///    the one hold that outlasts every other: a signature landing or a
+///    scan catching up leaves it exactly where it was, and its exit — a
+///    curator's waive — ignores provenance and scan standing alike, so
+///    counting it on either of those sides would point the operator at a
+///    remediation that cannot move it;
+/// 2. otherwise a candidate whose provenance is `Pending` counts on the
+///    provenance side whatever the scan side says (provenance alone
+///    already denies the timer arm) — as `held_parent_gated` if it is a
+///    parent-gated blob constituent, else as `skipped_provenance_pending`;
+/// 3. only a provenance-cleared candidate that then fails the authority
+///    check counts as `skipped_no_scan_authority`.
+///
+/// Candidates refused by the domain source-state guard (already
+/// released, not in a releasable state) count towards none of the four —
+/// they are not held, they are simply no longer releasable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReleaseExpiredSummary {
     /// Ids that were actually released — a subset of the input.
     pub released: Vec<Uuid>,
+    /// Candidates held by a rejection still in force on their stream —
+    /// one a re-evaluation moved back into the hold without being entitled
+    /// to lift it. Residue of a re-evaluation that decided on the latest
+    /// rejection alone; no current producer writes the shape, so the population
+    /// does not grow, and it never drains on its own either: only a
+    /// curator's waive releases such a candidate, and only where every
+    /// rejection in force is curator-waivable.
+    pub held_rejection_in_force: u32,
     /// Candidates whose provenance cleared but for which no release
     /// authority (`ScanSucceeded` / `ScanWaived`) was constructible.
     pub skipped_no_scan_authority: u32,
@@ -141,12 +165,13 @@ mod tests {
     fn release_expired_summary_default_is_all_zero() {
         let s = ReleaseExpiredSummary::default();
         assert!(s.released.is_empty());
+        assert_eq!(s.held_rejection_in_force, 0);
         assert_eq!(s.skipped_no_scan_authority, 0);
         assert_eq!(s.skipped_provenance_pending, 0);
         assert_eq!(s.held_parent_gated, 0);
     }
 
-    /// The three hold counters are distinct fields, not aliases: a
+    /// The hold counters are distinct fields, not aliases: a
     /// summary carrying only a provenance hold must not read as a
     /// scan-authority skip, and a structural parent-gated hold must not
     /// read as an actionable pending one (that conflation is exactly
@@ -165,9 +190,16 @@ mod tests {
             held_parent_gated: 7,
             ..Default::default()
         };
+        let rejection_only = ReleaseExpiredSummary {
+            held_rejection_in_force: 7,
+            ..Default::default()
+        };
         assert_ne!(provenance_only, authority_only);
         assert_ne!(provenance_only, parent_gated_only);
         assert_ne!(authority_only, parent_gated_only);
+        for other in [&provenance_only, &authority_only, &parent_gated_only] {
+            assert_ne!(&rejection_only, other);
+        }
         assert_eq!(provenance_only.clone(), provenance_only);
     }
 }

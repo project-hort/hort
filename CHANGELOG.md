@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares no scan backends now releases on the sweep once its quarantine window
   has elapsed, instead of waiting for a curator's waive (#480).
 
+- A request refused because an artifact's event stream is past its event cap now
+  answers `409` naming the cap instead of an opaque `500` (#492).
+
 ### Fixed
 
 - An artifact un-rejected by a policy change while its quarantine window was
@@ -125,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A policy re-evaluation can no longer release a rejected artifact whose
   observation window ends while the pass runs without its `provenanceMode:
   required` signature verified; its audit record now names the status reached (#487).
+- A rejection a curator's waive cannot reach — a corruption tombstone, an admin
+  rejection, or one with no recorded reason — now stays in force under a later
+  waivable rejection, so no waive, timer release or re-judgement lifts it, and a
+  bulk waive holding such an entry releases nothing. Corruption tombstones
+  written before 0.14.0 carry no rejection event of their own and are covered
+  only once a CAS scrub re-records them; the release sweep counts an artifact
+  held this way as `held_rejection_in_force` (#492).
 
 ## [0.19.0] - 2026-12-04
 
