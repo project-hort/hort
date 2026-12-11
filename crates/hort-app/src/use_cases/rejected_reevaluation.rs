@@ -106,7 +106,9 @@ pub(crate) async fn derive_rejected_outcome(
     let artifact = paired.artifact();
     let stream = paired.evidence()?;
 
-    let condemnations = scan_history::condemnations_in_force(stream);
+    // The pairing's own fold — the value its row check read, when the
+    // pairing was taken with one — not a second fold of the same stream.
+    let condemnations = paired.condemnations()?.clone();
     if condemnations.check_re_judgement().is_err() {
         return Ok(RejectedDerivation::Ineligible { condemnations });
     }
@@ -181,7 +183,7 @@ mod tests {
         persisted_artifact_rejected, persisted_scan_completed, sample_artifact, MockEventStore,
         MockStoragePort,
     };
-    use crate::use_cases::OverCapStream;
+    use crate::use_cases::{OverCapStream, RowExpectation};
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::scan_policy::{
         NegligibleAction, ProvenanceMode, ScanEnforcement, SeverityThreshold,
@@ -204,9 +206,16 @@ mod tests {
                 persisted_artifact_rejected(artifact.id, RejectionReason::Scanner, 1),
             ],
         );
-        let paired = ArtifactAtVersion::pair(&events, artifact, OverCapStream::Refuse)
-            .await
-            .expect("pair clean scan and rejection");
+        // Unchecked: the derivation is under test, over a row and stream
+        // this test seeded together.
+        let paired = ArtifactAtVersion::pair(
+            &events,
+            artifact,
+            OverCapStream::Refuse,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .expect("pair clean scan and rejection");
         let storage: Arc<dyn StoragePort> = Arc::new(MockStoragePort::new());
         match derive_rejected_outcome(
             &paired,
@@ -321,9 +330,16 @@ mod tests {
                     persisted_artifact_rejected(artifact.id, RejectionReason::Scanner, 2),
                 ],
             );
-            let paired = ArtifactAtVersion::pair(&events, artifact, OverCapStream::Refuse)
-                .await
-                .expect("pair");
+            // Unchecked: the derivation is under test, over a row and
+            // stream this test seeded together.
+            let paired = ArtifactAtVersion::pair(
+                &events,
+                artifact,
+                OverCapStream::Refuse,
+                RowExpectation::Unchecked,
+            )
+            .await
+            .expect("pair");
             let storage: Arc<dyn StoragePort> = Arc::new(MockStoragePort::new());
             let derived = derive_rejected_outcome(
                 &paired,

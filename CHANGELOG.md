@@ -131,10 +131,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rejection a curator's waive cannot reach — a corruption tombstone, an admin
   rejection, or one with no recorded reason — now stays in force under a later
   waivable rejection, so no waive, timer release or re-judgement lifts it, and a
-  bulk waive holding such an entry releases nothing. Corruption tombstones
-  written before 0.14.0 carry no rejection event of their own and are covered
-  only once a CAS scrub re-records them; the release sweep counts an artifact
-  held this way as `held_rejection_in_force` (#492).
+  bulk waive holding such an entry releases nothing. A corruption tombstone
+  written before 0.14.0 carries no rejection event of its own and is outside
+  this; the release sweep counts an artifact held this way as
+  `held_rejection_in_force` (#492).
+- A scan-policy re-evaluation no longer judges an artifact whose status changed
+  while the pass ran — it re-rejected one a curator had just blocked. A row whose
+  status contradicts its event history is refused instead, so its
+  `policy-reevaluation` job fails naming it; the stranded-artifacts how-to says
+  what to do about each shape (#491).
 
 ## [0.19.0] - 2026-12-04
 

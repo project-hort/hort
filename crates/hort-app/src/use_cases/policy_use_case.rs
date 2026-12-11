@@ -98,6 +98,7 @@ use crate::use_cases::repository_access::RepositoryAccessUseCase;
 use crate::use_cases::scan_kind_resolution::composition_role_of;
 use crate::use_cases::{
     refuse_append_past_cap, rejected_reevaluation, scan_history, ArtifactAtVersion, OverCapStream,
+    RowExpectation,
 };
 
 // ---------------------------------------------------------------------------
@@ -1567,6 +1568,20 @@ impl PolicyUseCase {
     /// pairing reads, so it does not make this append conflict — two
     /// concurrent passes over one population are not shown safe by it.
     ///
+    /// **A row its paired stream contradicts is refused, not judged.** The
+    /// pairing is told what the walk selected each row as
+    /// ([`RowExpectation`]): uncondemned for the tighten walk, condemned for
+    /// the loosen walk. A condemnation landing under a tighten row in that
+    /// window — a curator's block, a corruption tombstone, another pass's
+    /// re-hold — or a waive or re-judgement lifting everything under a
+    /// loosen row, makes the stream disagree with the row, and the row is
+    /// `skipped`: the job fails retryably and the next pass pages the row
+    /// as it now is. A row that disagrees with its stream on every pass is
+    /// refused on every pass and ends at the attempt budget as a terminal
+    /// failure naming it. A transition that does not cross the
+    /// condemnation line — a timer release of a row paged `Quarantined` —
+    /// is not detected this way and is judged from the page's status.
+    ///
     /// The returned [`ReEvaluationPass`] is what the handler turns into
     /// the `jobs` row's result: what was walked, what each row came to,
     /// and what could not be reached.
@@ -1812,21 +1827,39 @@ impl PolicyUseCase {
         // the re-hold would not conflict and would overwrite a NEWER
         // clean verdict with an older failing one. A read failure skips
         // this artifact — best-effort, one bad row never aborts the pass.
-        let paired =
-            match ArtifactAtVersion::pair(&*self.events, artifact, OverCapStream::Tolerate).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::error!(
-                        artifact_id = %artifact_id,
-                        policy_id = %policy_id,
-                        trigger = ?trigger,
-                        error = %e,
-                        "re-evaluation (tighten): failed to pair the artifact with its \
-                         stream version and evidence; skipping artifact",
-                    );
-                    return TightenRow::NotJudged(NotJudged::Skipped);
-                }
-            };
+        //
+        // The row was paged as uncondemned, and the pairing refuses it if
+        // its stream has anything in force. A condemnation that committed
+        // between the page read and this pairing is inside the version
+        // read here, so the re-hold would not conflict: the entity would
+        // admit the retroactive rejection from the row's stale status and
+        // append a second `ArtifactRejected` over one nothing lifted,
+        // displacing it as the stream's latest reason. Skipped, the row is
+        // owed and the job fails retryably; the next pass pages the row as
+        // it now is. A row whose stream contradicts it on every pass ends
+        // at the attempt budget as a terminal failure naming it.
+        let paired = match ArtifactAtVersion::pair(
+            &*self.events,
+            artifact,
+            OverCapStream::Tolerate,
+            RowExpectation::Uncondemned,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(
+                    artifact_id = %artifact_id,
+                    policy_id = %policy_id,
+                    trigger = ?trigger,
+                    error = %e,
+                    "re-evaluation (tighten): the artifact could not be paired with its \
+                     stream version and evidence, or the paired stream contradicts the row the \
+                     page read; skipping artifact",
+                );
+                return TightenRow::NotJudged(NotJudged::Skipped);
+            }
+        };
 
         let first = self
             .judge_active(paired, policy_id, trigger, policy, exclusions, now, actor)
@@ -2295,21 +2328,38 @@ impl PolicyUseCase {
         // otherwise be contained in a version read afterwards, so the
         // release would not conflict and would commit over it. A read
         // failure skips this artifact (best-effort pass).
-        let paired =
-            match ArtifactAtVersion::pair(&*self.events, artifact, OverCapStream::Tolerate).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::error!(
-                        artifact_id = %artifact_id,
-                        policy_id = %policy_id,
-                        trigger = ?trigger,
-                        error = %e,
-                        "re-evaluation (loosen): failed to pair the artifact with its \
-                         stream version and evidence; skipping artifact",
-                    );
-                    return LoosenRow::NotJudged(NotJudged::Skipped);
-                }
-            };
+        //
+        // The row was paged as condemned, and the pairing refuses it if
+        // its stream has nothing in force: a curator's waive (or another
+        // re-judgement) that committed between the page read and this
+        // pairing lifted what the row still claims, and the artifact may
+        // already be `Released`. Judging the stale `Rejected` row would at
+        // best count a row nobody judged as held, and at worst append a
+        // re-evaluation of a status the artifact has left. Skipped, as in
+        // the tighten direction; so is a `Rejected` row whose stream never
+        // recorded a reason in force, which is incoherent on every pass.
+        let paired = match ArtifactAtVersion::pair(
+            &*self.events,
+            artifact,
+            OverCapStream::Tolerate,
+            RowExpectation::Condemned,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(
+                    artifact_id = %artifact_id,
+                    policy_id = %policy_id,
+                    trigger = ?trigger,
+                    error = %e,
+                    "re-evaluation (loosen): the artifact could not be paired with its \
+                     stream version and evidence, or the paired stream contradicts the row the \
+                     page read; skipping artifact",
+                );
+                return LoosenRow::NotJudged(NotJudged::Skipped);
+            }
+        };
 
         let first = self
             .judge_rejected(
@@ -4805,14 +4855,41 @@ mod tests {
         curation_rules: Arc<crate::use_cases::test_support::MockCurationRuleRepository>,
         jobs: Arc<crate::use_cases::test_support::MockJobsRepository>,
     ) -> FullReEvalHarness {
+        build_full_re_eval_harness(repositories, curation_rules, jobs, false)
+    }
+
+    /// [`make_full_re_eval_harness`] with a lifecycle double that honours
+    /// every commit's `ExpectedVersion` against the paired store — so a
+    /// test about an append the version check does **not** stop shows the
+    /// check running and passing, rather than not running at all.
+    fn make_versioned_re_eval_harness() -> FullReEvalHarness {
+        build_full_re_eval_harness(
+            Arc::new(crate::use_cases::test_support::MockRepositoryRepository::new()),
+            Arc::new(crate::use_cases::test_support::MockCurationRuleRepository::new()),
+            Arc::new(crate::use_cases::test_support::MockJobsRepository::default()),
+            true,
+        )
+    }
+
+    fn build_full_re_eval_harness(
+        repositories: Arc<crate::use_cases::test_support::MockRepositoryRepository>,
+        curation_rules: Arc<crate::use_cases::test_support::MockCurationRuleRepository>,
+        jobs: Arc<crate::use_cases::test_support::MockJobsRepository>,
+        optimistic_concurrency: bool,
+    ) -> FullReEvalHarness {
         use crate::use_cases::repository_access::RbacAccess;
         let events = Arc::new(MockEventStore::new());
         let projections = Arc::new(MockPolicyProjections::new());
         let artifacts = Arc::new(crate::use_cases::test_support::MockArtifactRepository::new());
-        let lifecycle = Arc::new(crate::use_cases::test_support::MockArtifactLifecycle::new(
+        let lifecycle = crate::use_cases::test_support::MockArtifactLifecycle::new(
             artifacts.clone(),
             events.clone(),
-        ));
+        );
+        let lifecycle = Arc::new(if optimistic_concurrency {
+            lifecycle.with_optimistic_concurrency()
+        } else {
+            lifecycle
+        });
         let storage = Arc::new(crate::use_cases::test_support::MockStoragePort::new());
         let uc = PolicyUseCase::new(
             crate::event_store_publisher::wrap_for_test(events.clone()),
@@ -7732,18 +7809,21 @@ mod tests {
         assert_eq!(authority.as_deref(), Some("policy_re_evaluation"));
     }
 
-    /// **A curator's block under a later scan-axis rejection, end to
-    /// end through the real producers.** A curator's block commits after
-    /// the tighten pass read its page and before it paired this artifact:
-    /// the row the pass holds still says `Quarantined`, the stream it
-    /// pairs with already carries `ArtifactRejected(Curator)`. The tighten
-    /// re-holds it anyway and appends `ArtifactRejected(ScanPolicyRetroactive)`
-    /// on top of the block — that producer defect is outside this
-    /// test's reach and is not what it pins. What it pins is the rest:
-    /// an in-window loosen reads every rejection in force, not the latest
-    /// scan-axis one, so it does **not** reverse the scan-axis rejection
-    /// over the curator's block — the artifact stays `Rejected`, nothing
-    /// is appended — and the timer sweep holds it, because the curator's
+    /// **A curator's block under a later scan-axis rejection.** A
+    /// curator's block commits after the tighten pass read its page and
+    /// before it paired this artifact: the row the pass holds still says
+    /// `Quarantined`, the stream it pairs with already carries
+    /// `ArtifactRejected(Curator)`. The tighten now refuses that row
+    /// rather than re-holding it, so it appends nothing over the block.
+    ///
+    /// A tighten that did not refuse it appended
+    /// `ArtifactRejected(ScanPolicyRetroactive)` on top of the block, and
+    /// such streams exist wherever one ran — so the test then commits that
+    /// stream as that producer wrote it and pins the rest: an in-window
+    /// loosen reads every rejection in force, not the latest scan-axis
+    /// one, so it does **not** reverse the scan-axis rejection over the
+    /// curator's block — the artifact stays `Rejected`, nothing is
+    /// appended — and the timer sweep holds it, because the curator's
     /// block was never lifted by anything entitled to lift it.
     #[test]
     fn a_curator_block_under_a_later_scan_axis_rejection_is_held_by_the_timer_sweep() {
@@ -7799,6 +7879,43 @@ mod tests {
             ReEvaluationTrigger::PolicyUpdated { policy_id },
             hort_domain::events::system_actor(),
         ));
+        assert_eq!(
+            events.seeded_stream(&stream_id).len(),
+            3,
+            "the tighten refuses the stale row and appends nothing over the block"
+        );
+
+        // The stream a tighten that did not refuse the stale row wrote:
+        // the re-hold's audit event and a scan-axis rejection on top of
+        // the curator's block, committed with the row it moved.
+        let mut re_held = artifacts.get(artifact_id).unwrap();
+        re_held.quarantine_status = QuarantineStatus::Rejected;
+        rt.block_on(lifecycle.commit_transition(
+            &re_held,
+            AppendEvents {
+                stream_id: stream_id.clone(),
+                expected_version: ExpectedVersion::Exact(2),
+                events: vec![
+                    EventToAppend::new(DomainEvent::ArtifactReEvaluated(ArtifactReEvaluated {
+                        artifact_id,
+                        policy_id,
+                        trigger: ReEvaluationTrigger::PolicyUpdated { policy_id },
+                        previous_status: QuarantineStatus::Quarantined,
+                        new_status: QuarantineStatus::Rejected,
+                    })),
+                    EventToAppend::new(DomainEvent::ArtifactRejected(ArtifactRejected {
+                        artifact_id,
+                        rejected_by: RejectionReason::ScanPolicyRetroactive,
+                        reason: "scan-policy tighten".into(),
+                    })),
+                ],
+                correlation_id: Uuid::new_v4(),
+                causation_id: None,
+                actor: hort_domain::events::system_actor(),
+            },
+            None,
+        ))
+        .expect("the historical re-hold commits");
         assert_eq!(
             scan_history::last_rejection_reason(&events.seeded_stream(&stream_id)),
             Some(RejectionReason::ScanPolicyRetroactive),
@@ -12678,9 +12795,16 @@ mod tests {
             StreamId::artifact(artifact_id),
             vec![persisted_scan_completed(artifact_id, 0, 0)],
         );
-        let paired = ArtifactAtVersion::pair(&*events, artifact, OverCapStream::Tolerate)
-            .await
-            .unwrap();
+        // Unchecked: this test hands the commit a row the population read
+        // cannot produce, on purpose, to reach the entity's own refusal.
+        let paired = ArtifactAtVersion::pair(
+            &*events,
+            artifact,
+            OverCapStream::Tolerate,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .unwrap();
         let policy_id = Uuid::new_v4();
 
         let committed = uc
@@ -13981,6 +14105,479 @@ mod tests {
             gauge,
             Some(by_result.values().sum::<u64>() as f64),
             "{by_result:?}"
+        );
+    }
+
+    // =====================================================================
+    // A stale page row never justifies a decision its stream contradicts.
+    // =====================================================================
+    //
+    // Both walks pair a row from a page read earlier with a stream read
+    // now. A condemnation — or a waive lifting one — that commits in
+    // between is in the stream and in the version the pairing fixes, but
+    // not in the row, and the append does not conflict.
+    //
+    // The race is produced at the seam itself, not by the scheduler: the
+    // artifact repository's page-read hook runs after the page is cut and
+    // before the walk pairs any of its rows, and commits the foreign
+    // transition there as the adapter would — the row and its events
+    // together, the events through the production validator.
+
+    /// Commit one foreign transition on `artifact_id` from inside the
+    /// page-read hook: `transition` moves the stored row through the
+    /// domain and returns the events it produced, which are validated as
+    /// the event store would validate them and published onto the stream
+    /// the walk is about to pair, at its current tail.
+    fn commit_foreign(
+        rows: &mut HashMap<Uuid, Artifact>,
+        events: &MockEventStore,
+        artifact_id: Uuid,
+        transition: impl FnOnce(&mut Artifact) -> Vec<DomainEvent>,
+    ) {
+        use crate::use_cases::test_support::{validate_batch_for_append, PairedEventStore};
+        let row = rows.get_mut(&artifact_id).expect("the row is stored");
+        let produced = transition(row);
+        let stream_id = StreamId::artifact(artifact_id);
+        let batch = AppendEvents {
+            expected_version: events.current_expected_version(&stream_id),
+            stream_id,
+            events: produced.into_iter().map(EventToAppend::new).collect(),
+            correlation_id: Uuid::new_v4(),
+            causation_id: None,
+            actor: api_actor(),
+        };
+        validate_batch_for_append(&batch).expect("a foreign write a producer could make");
+        events.publish_committed(&batch);
+    }
+
+    /// A curator's block, through the domain's own transition.
+    fn block_by_curator(curator_id: Uuid) -> impl FnOnce(&mut Artifact) -> Vec<DomainEvent> {
+        move |row| {
+            vec![DomainEvent::ArtifactRejected(
+                row.block_by_curator(curator_id, "curator block".into())
+                    .expect("a curator may block an active artifact"),
+            )]
+        }
+    }
+
+    fn rejections(events: &MockEventStore, artifact_id: Uuid) -> Vec<RejectionReason> {
+        events
+            .seeded_stream(&StreamId::artifact(artifact_id))
+            .iter()
+            .filter_map(|e| match &e.event {
+                DomainEvent::ArtifactRejected(r) => Some(r.rejected_by.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn re_evaluations(events: &MockEventStore, artifact_id: Uuid) -> usize {
+        events
+            .seeded_stream(&StreamId::artifact(artifact_id))
+            .iter()
+            .filter(|e| matches!(e.event, DomainEvent::ArtifactReEvaluated(_)))
+            .count()
+    }
+
+    /// **The tighten walk takes a curator's block under its row and
+    /// appends no second `ArtifactRejected`.** Two rows fail the tightened
+    /// policy on the same page; a curator blocks one of them between the
+    /// page read and the pairing. The blocked row is refused — its stream
+    /// keeps exactly the curator's rejection, which stays the latest reason
+    /// the curator's worklist shows, and the projection keeps the status
+    /// the block set — and is owed: `skipped`, the job fails retryably
+    /// naming it. The other row, which nothing touched, is re-held in the
+    /// same pass, so a refusal that fired on every row fails this test as
+    /// surely as one that fired on none.
+    ///
+    /// The lifecycle double checks every commit's version, and the blocked
+    /// row's re-hold would have passed that check: the version the pairing
+    /// read already contains the block.
+    #[tokio::test]
+    async fn tighten_appends_no_second_rejection_over_a_curator_block_under_its_row() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p);
+        let critical = vec![sample_finding("CVE-2024-3094", SeverityThreshold::Critical)];
+        let blocked = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Quarantined,
+            &critical,
+        );
+        let ordinary = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Released,
+            &critical,
+        );
+        artifacts.seed_rejected_for_policy(policy_id, vec![]);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+
+        let curator_id = Uuid::new_v4();
+        let foreign = events.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = fired.clone();
+        artifacts.on_policy_page_read(Box::new(move |population, call, rows| {
+            if population != PolicyPopulation::Active || call != 0 {
+                return;
+            }
+            assert_eq!(
+                rows[&blocked].quarantine_status,
+                QuarantineStatus::Quarantined,
+                "premise: the page was cut with the row uncondemned"
+            );
+            commit_foreign(rows, &foreign, blocked, block_by_curator(curator_id));
+            hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+        let w = walked(pass);
+
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the block landed between the page read and the pairing"
+        );
+        assert_eq!(w.tighten.population, 2, "premise: both rows were paged");
+
+        // The blocked row: one rejection on its stream, the curator's.
+        assert_eq!(
+            rejections(&events, blocked),
+            vec![RejectionReason::Curator { curator_id }],
+            "no second ArtifactRejected over the curator's block"
+        );
+        assert_eq!(re_evaluations(&events, blocked), 0);
+        assert_eq!(
+            scan_history::last_rejection_reason(
+                &events.seeded_stream(&StreamId::artifact(blocked))
+            ),
+            Some(RejectionReason::Curator { curator_id }),
+            "the stream's latest reason — the curator's worklist — is still the block"
+        );
+        assert_eq!(
+            artifacts.get(blocked).unwrap().quarantine_status,
+            QuarantineStatus::Rejected,
+            "the projection carries the curator's block"
+        );
+
+        // The ordinary row: re-held by the same pass.
+        assert_eq!(
+            rejections(&events, ordinary),
+            vec![RejectionReason::ScanPolicyRetroactive]
+        );
+        assert_eq!(
+            artifacts.get(ordinary).unwrap().quarantine_status,
+            QuarantineStatus::Rejected
+        );
+        assert_eq!(
+            lifecycle
+                .committed_transitions()
+                .iter()
+                .map(|(a, _, _)| a.id)
+                .collect::<Vec<_>>(),
+            vec![ordinary],
+            "exactly one commit, the ordinary row's"
+        );
+
+        assert_eq!(w.tighten.re_held, 1, "{:?}", w.tighten);
+        assert_eq!(w.tighten.not_judged.skipped, 1, "{:?}", w.tighten);
+        assert_eq!(w.skipped_ids, vec![blocked]);
+        let reason = failed_reason(outcome);
+        assert!(reason.contains(&blocked.to_string()), "{reason}");
+        assert_every_row_labelled(&w);
+    }
+
+    /// Same seam, a corruption tombstone under a `Released` row: the
+    /// condemnation the curator's waive cannot reach. Refused alike.
+    #[tokio::test]
+    async fn tighten_appends_no_second_rejection_over_a_tombstone_under_its_row() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p);
+        let critical = vec![sample_finding("CVE-2024-3094", SeverityThreshold::Critical)];
+        let tombstoned = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Released,
+            &critical,
+        );
+        artifacts.seed_rejected_for_policy(policy_id, vec![]);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+        let foreign = events.clone();
+        artifacts.on_policy_page_read(Box::new(move |population, call, rows| {
+            if population == PolicyPopulation::Active && call == 0 {
+                commit_foreign(rows, &foreign, tombstoned, |row| {
+                    let other: ContentHash = "0".repeat(64).parse().unwrap();
+                    row.tombstone_from_corruption(other, Utc::now())
+                        .expect("a released artifact can be tombstoned")
+                });
+            }
+        }));
+
+        let (pass, _outcome) = pass_and_outcome(&uc, policy_id).await;
+        let w = walked(pass);
+
+        assert_eq!(
+            rejections(&events, tombstoned),
+            vec![RejectionReason::Corruption]
+        );
+        assert_eq!(re_evaluations(&events, tombstoned), 0);
+        assert!(lifecycle.committed_transitions().is_empty());
+        assert_eq!(w.tighten.not_judged.skipped, 1, "{:?}", w.tighten);
+    }
+
+    /// **The loosen walk takes a curator's waive under its row and does
+    /// not judge the stale `Rejected` row.** Two scan-rejected rows pass
+    /// the loosened policy; a curator waives one of them between the page
+    /// read and the pairing, releasing it. The waived row is refused: no
+    /// re-evaluation is appended, the artifact stays `Released` — never
+    /// pulled back into the hold over a waive the pass did not see — and
+    /// it is owed rather than counted as judged. The other row is released
+    /// by the same pass, so a refusal on every row fails this test too.
+    ///
+    /// What the refusal adds in this direction is the label and the job's
+    /// outcome, and the test pins exactly that: the stream behind the
+    /// stale row has nothing in force, and a scan re-judgement of an empty
+    /// set is ineligible on its own, so without the refusal the row is
+    /// counted `held_cross_axis` — judged, by a pass that never judged
+    /// it — and the job completes green.
+    #[tokio::test]
+    async fn loosen_does_not_judge_a_row_a_curator_waive_released_under_its_page() {
+        use hort_domain::entities::artifact::ReleaseAuthorization;
+        use hort_domain::entities::condemnations::CondemnationsInForce;
+        use hort_domain::events::ReleaseReason;
+
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        projections.insert(sample_projection(policy_id, 4));
+        let waived = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 0);
+        // In-window, so judging the stale row would return it to the hold.
+        open_window(&artifacts, waived);
+        let ordinary = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 0);
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![]);
+
+        let foreign = events.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired = fired.clone();
+        artifacts.on_policy_page_read(Box::new(move |population, call, rows| {
+            if population != PolicyPopulation::Rejected || call != 0 {
+                return;
+            }
+            assert_eq!(
+                rows[&waived].quarantine_status,
+                QuarantineStatus::Rejected,
+                "premise: the page was cut with the row condemned"
+            );
+            let stream = foreign.seeded_stream(&StreamId::artifact(waived));
+            let condemnations = CondemnationsInForce::from_events(stream.iter().map(|e| &e.event));
+            commit_foreign(rows, &foreign, waived, |row| {
+                let mut released = row
+                    .release(
+                        ReleaseReason::Curator,
+                        ReleaseAuthorization::CuratorWaiver,
+                        ProvenanceClearance::NotRequired,
+                        &condemnations,
+                    )
+                    .expect("a curator may waive a scan rejection");
+                released.released_by_user_id = Some(Uuid::new_v4());
+                released.justification = Some("reviewed upstream".into());
+                vec![DomainEvent::ArtifactReleased(released)]
+            });
+            hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+        let w = walked(pass);
+
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the waive landed between the page read and the pairing"
+        );
+        assert_eq!(w.loosen.population, 2, "premise: both rows were paged");
+
+        // The waived row: the waive is the stream's last word.
+        assert_eq!(
+            events.seeded_stream(&StreamId::artifact(waived)).len(),
+            4,
+            "the three seeded events and the waive, nothing after it"
+        );
+        assert!(matches!(
+            events
+                .seeded_stream(&StreamId::artifact(waived))
+                .last()
+                .map(|e| &e.event),
+            Some(DomainEvent::ArtifactReleased(r)) if r.released_by == ReleaseReason::Curator
+        ));
+        assert_eq!(re_evaluations(&events, waived), 0);
+        assert_eq!(
+            artifacts.get(waived).unwrap().quarantine_status,
+            QuarantineStatus::Released,
+            "not pulled back into the hold"
+        );
+
+        // The ordinary row: released by the same pass.
+        assert_eq!(re_evaluations(&events, ordinary), 1);
+        assert_eq!(
+            artifacts.get(ordinary).unwrap().quarantine_status,
+            QuarantineStatus::Released
+        );
+        assert_eq!(
+            lifecycle
+                .committed_transitions()
+                .iter()
+                .map(|(a, _, _)| a.id)
+                .collect::<Vec<_>>(),
+            vec![ordinary]
+        );
+
+        assert_eq!(w.loosen.reset_released, 1, "{:?}", w.loosen);
+        assert_eq!(
+            w.loosen.held_cross_axis, 0,
+            "a stale row is not a judged one: {:?}",
+            w.loosen
+        );
+        assert_eq!(w.loosen.not_judged.skipped, 1, "{:?}", w.loosen);
+        assert_eq!(w.skipped_ids, vec![waived]);
+        let reason = failed_reason(outcome);
+        assert!(reason.contains(&waived.to_string()), "{reason}");
+        assert_every_row_labelled(&w);
+    }
+
+    /// The race heals on retry: the next pass pages the row as it now is.
+    /// After the curator's block, the tighten population no longer holds
+    /// the row and the loosen walk pairs it as the coherent `Rejected` row
+    /// it is — held, because a curator's block is not scan-clearable — and
+    /// the job completes.
+    #[tokio::test]
+    async fn the_next_pass_over_a_refused_stale_row_completes() {
+        let (uc, events, projections, artifacts, _lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p);
+        let critical = vec![sample_finding("CVE-2024-3094", SeverityThreshold::Critical)];
+        let blocked = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Quarantined,
+            &critical,
+        );
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+        let curator_id = Uuid::new_v4();
+        let foreign = events.clone();
+        let mut once = Some(block_by_curator(curator_id));
+        artifacts.on_policy_page_read(Box::new(move |population, _call, rows| {
+            if population == PolicyPopulation::Active {
+                if let Some(block) = once.take() {
+                    commit_foreign(rows, &foreign, blocked, block);
+                }
+            }
+        }));
+
+        let (_, first) = pass_and_outcome(&uc, policy_id).await;
+        assert!(failed_reason(first).contains(&blocked.to_string()));
+
+        let (pass, second) = pass_and_outcome(&uc, policy_id).await;
+        let w = walked(pass);
+        assert_eq!(w.tighten.population, 0, "{:?}", w.tighten);
+        assert_eq!(w.loosen.held_cross_axis, 1, "{:?}", w.loosen);
+        assert!(
+            matches!(second, TaskOutcome::Completed { .. }),
+            "{second:?}"
+        );
+        assert_eq!(
+            rejections(&events, blocked),
+            vec![RejectionReason::Curator { curator_id }]
+        );
+    }
+
+    /// **A historically incoherent row is refused on every pass**, not
+    /// once: a `Released` row over a corruption tombstone a curator's waive
+    /// was never entitled to lift — the stream a waive that read only the
+    /// latest rejection reason could leave. Nothing about the row changes
+    /// between passes, so each pass skips it and fails naming it; the
+    /// attempt budget is what ends that (see the dispatcher's test of the
+    /// same row).
+    #[tokio::test]
+    async fn a_historically_incoherent_row_is_refused_on_every_pass() {
+        use hort_domain::events::ReleaseReason;
+
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let mut p = sample_projection(policy_id, 4);
+        p.severity_threshold = SeverityThreshold::Low;
+        projections.insert(p);
+        let critical = vec![sample_finding("CVE-2024-3094", SeverityThreshold::Critical)];
+        let incoherent = seed_active_with_findings(
+            &artifacts,
+            &events,
+            &storage,
+            repo_id,
+            QuarantineStatus::Released,
+            &critical,
+        );
+        let stream_id = StreamId::artifact(incoherent);
+        let mut stream = events.seeded_stream(&stream_id);
+        stream.push(persisted_artifact_rejected(
+            incoherent,
+            RejectionReason::Corruption,
+            1,
+        ));
+        stream.push(persisted_artifact_rejected(
+            incoherent,
+            RejectionReason::Provenance,
+            2,
+        ));
+        stream.push(crate::use_cases::test_support::persisted_artifact_released(
+            incoherent,
+            ReleaseReason::Curator,
+            3,
+        ));
+        for e in &stream {
+            e.event
+                .validate_for_storage()
+                .expect("premise: writable events");
+        }
+        events.seed_stream(stream_id.clone(), stream);
+        artifacts.seed_rejected_for_policy(policy_id, vec![]);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+
+        for attempt in 1..=3 {
+            let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+            let w = walked(pass);
+            assert_eq!(w.tighten.not_judged.skipped, 1, "attempt {attempt}");
+            assert!(
+                failed_reason(outcome).contains(&incoherent.to_string()),
+                "attempt {attempt}"
+            );
+        }
+        assert!(lifecycle.committed_transitions().is_empty());
+        assert_eq!(
+            rejections(&events, incoherent),
+            vec![RejectionReason::Corruption, RejectionReason::Provenance]
         );
     }
 

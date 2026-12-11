@@ -319,7 +319,7 @@ use crate::use_cases::{
     AddExclusionCommand, CreatePolicyCommand, FieldChange, PolicyUseCase, RemoveExclusionCommand,
     UpdatePolicyCommand,
 };
-use crate::use_cases::{ArtifactAtVersion, OverCapStream};
+use crate::use_cases::{ArtifactAtVersion, OverCapStream, RowExpectation};
 
 /// One per-object outcome counter rolled up after an apply.
 ///

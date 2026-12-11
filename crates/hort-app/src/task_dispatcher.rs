@@ -3868,6 +3868,167 @@ mod tests {
         assert_eq!(counters.failed_terminal, 1);
     }
 
+    /// **A row whose stream contradicts it on every pass ends as a
+    /// terminal `failed` job that names it — at the configured attempt
+    /// budget, not by retrying forever.** The real policy re-evaluation
+    /// handler, the real dispatcher, and one `Released` row over a
+    /// corruption tombstone that nothing entitled to lift it ever lifted
+    /// (a curator's waive that read only the latest rejection left it so).
+    /// Re-reading never makes that row fresh, so every pass refuses it and
+    /// fails retryably; the dispatcher reschedules below the cap and fails
+    /// the job terminally at it, keeping the reason that names the row.
+    ///
+    /// The cap is configured here, and deliberately not the default: the
+    /// claim is about the operator's budget, whatever it is set to.
+    #[test]
+    fn a_permanently_incoherent_row_fails_the_policy_reevaluation_job_at_the_configured_cap() {
+        use crate::task_handlers::PolicyReEvaluationHandler;
+        use crate::use_cases::policy_use_case::PolicyUseCase;
+        use crate::use_cases::repository_access::{RbacAccess, RepositoryAccessUseCase};
+        use crate::use_cases::test_support as ts;
+        use hort_domain::entities::artifact::QuarantineStatus;
+        use hort_domain::entities::scan_policy::{
+            NegligibleAction, ProvenanceMode, ScanEnforcement, ScanPolicyProjection,
+            SeverityThreshold,
+        };
+        use hort_domain::events::{
+            PolicyScope, ReEvaluationTrigger, RejectionReason, ReleaseReason,
+        };
+
+        const CONFIGURED: u32 = 3;
+        const _: () = assert!(CONFIGURED != DEFAULT_MAX_ATTEMPTS);
+
+        let events = Arc::new(ts::MockEventStore::new());
+        let artifacts = Arc::new(ts::MockArtifactRepository::new());
+        let lifecycle = Arc::new(ts::MockArtifactLifecycle::new(
+            artifacts.clone(),
+            events.clone(),
+        ));
+        let projections = Arc::new(ts::MockPolicyProjectionRepository::new());
+        let policy_id = Uuid::new_v4();
+        let now = Utc::now();
+        projections.insert(ScanPolicyProjection {
+            policy_id,
+            name: "tightened".into(),
+            scope: PolicyScope::Global,
+            severity_threshold: SeverityThreshold::Low,
+            quarantine_duration_secs: 24 * 3600,
+            require_approval: false,
+            provenance_mode: ProvenanceMode::VerifyIfPresent,
+            provenance_backends: Vec::new(),
+            provenance_identities: Vec::new(),
+            max_artifact_age_secs: None,
+            license_policy: serde_json::Value::Null,
+            archived: false,
+            scan_backends: vec!["trivy".to_string()],
+            rescan_interval_hours: 24,
+            negligible_action: NegligibleAction::Ignore,
+            enforcement: ScanEnforcement::Reject,
+            stream_version: 1,
+            created_at: now,
+            updated_at: now,
+        });
+
+        let artifact = ts::sample_artifact(QuarantineStatus::Released);
+        let artifact_id = artifact.id;
+        artifacts.insert(artifact);
+        let stream = vec![
+            ts::persisted_scan_completed(artifact_id, 1, 0),
+            ts::persisted_artifact_rejected(artifact_id, RejectionReason::Corruption, 1),
+            ts::persisted_artifact_rejected(artifact_id, RejectionReason::Provenance, 2),
+            ts::persisted_artifact_released(artifact_id, ReleaseReason::Curator, 3),
+        ];
+        for e in &stream {
+            e.event
+                .validate_for_storage()
+                .expect("premise: events a producer could have written");
+        }
+        events.set_stream(&StreamId::artifact(artifact_id), stream);
+
+        let use_case = PolicyUseCase::new(
+            crate::event_store_publisher::wrap_for_test(events.clone()),
+            projections,
+            artifacts.clone(),
+            lifecycle.clone(),
+            Arc::new(ts::MockStoragePort::new()),
+            Arc::new(RepositoryAccessUseCase::new(
+                Arc::new(ts::MockRepositoryRepository::new()),
+                RbacAccess::Disabled,
+                true,
+            )),
+            Arc::new(ts::MockCurationRuleRepository::new()),
+            Arc::new(ts::MockJobsRepository::default()),
+            HashMap::new(),
+            ts::anchor_resolver_without_evidence(),
+        );
+        let handler: Arc<dyn TaskHandler> =
+            Arc::new(PolicyReEvaluationHandler::new(Arc::new(use_case)));
+
+        let repo = Arc::new(DispatcherMockRepo::new());
+        let dispatcher = Arc::new(TaskDispatcher::new(
+            repo.clone() as Arc<dyn JobsRepository>,
+            crate::event_store_publisher::wrap_for_test(Arc::new(NoopEventStore)),
+            authorizing_reauthorizer(),
+            "test-worker",
+            Duration::from_secs(60),
+            999_999,
+            16,
+            CONFIGURED,
+            TEST_RESERVED_SLOTS_PER_CLASS,
+            TEST_CLASS_SERVICE_THRESHOLD,
+        ));
+        assert_eq!(dispatcher.attempt_cap(), CONFIGURED);
+
+        let job = make_job_row(handler.kind());
+        let job_id = job.id;
+        let params = serde_json::json!({
+            "policy_id": policy_id,
+            "trigger": ReEvaluationTrigger::PolicyUpdated { policy_id },
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for attempts in 1..=CONFIGURED {
+            let mut row = job.clone();
+            row.attempts = attempts;
+            row.params = Some(params.clone());
+            rt.block_on(dispatch_one_with_lease(&dispatcher, row, handler.clone()));
+
+            let rescheduled = repo.reschedule_calls();
+            let failed = repo.mark_failed_calls();
+            if attempts < CONFIGURED {
+                assert_eq!(
+                    rescheduled.len(),
+                    attempts as usize,
+                    "attempt {attempts} is below the cap and is rescheduled"
+                );
+                assert!(failed.is_empty(), "attempt {attempts}: {failed:?}");
+                let (id, reason) = rescheduled.last().unwrap();
+                assert_eq!(*id, job_id);
+                assert!(reason.contains(&artifact_id.to_string()), "{reason}");
+            } else {
+                assert_eq!(
+                    rescheduled.len(),
+                    (CONFIGURED - 1) as usize,
+                    "the attempt at the cap is not rescheduled"
+                );
+                assert_eq!(failed.len(), 1, "one terminal write: {failed:?}");
+                let (id, reason) = &failed[0];
+                assert_eq!(*id, job_id);
+                assert!(
+                    reason.contains(&artifact_id.to_string()),
+                    "the terminal reason names the artifact: {reason}"
+                );
+                assert!(reason.contains("still owed a verdict"), "{reason}");
+            }
+        }
+        assert!(
+            lifecycle.committed_transitions().is_empty(),
+            "no pass decided anything from the row its stream contradicts"
+        );
+    }
+
     /// Every result write carries the attempt the claim charged the
     /// row — the identity the adapter fences on.
     ///

@@ -653,3 +653,142 @@ The tick is the `quarantine-release-sweep` CronJob
 schedule `*/5 * * * *`). It has no admin-task HTTP route, so draining
 once off-schedule means running its own command against the runtime DSN:
 `hort-server enqueue-quarantine-release-sweep`.
+
+## 7. A fourth strand: a `policy-reevaluation` job that keeps failing and names artifacts
+
+The three strands above are about an artifact waiting for a verdict, a
+window or a signature. This one is about an artifact a re-evaluation pass
+will not judge at all — and the symptom is not on the artifact, it is on
+the job.
+
+**What you see.** The `policy-reevaluation` job for a policy ends
+`failed`, and its reason starts with the count:
+
+```
+3 artifacts could not be judged and are still owed a verdict: <id>, <id>, <id>
+```
+
+Past ten ids the list is truncated and says so (`(first 10 shown)`), so
+with more than ten such rows the same ten recur and a new one shows only
+as a changed count. The job is retried on the ordinary backoff and, if
+every attempt ends the same way, reaches a terminal `failed` at the
+configured attempt budget (`HORT_SCANNER_MAX_ATTEMPTS`, default 6
+executions over about 156 minutes).
+
+**What it does not mean.** The pass is not lost. Every other row on the
+policy was judged, every transition it decided was committed, the cursor
+advanced, and `result_summary`'s counts are of rows actually judged. The
+failure is the pass refusing to decide about the *named* rows, and saying
+so rather than counting them as held.
+
+**The reason text does not say why**, and neither does the `skipped`
+count: an over-cap event stream is skipped by the same label and is also
+permanent. The surface that distinguishes them is the per-artifact
+`tracing::error!` the pass writes for each skipped row, whose `error`
+field carries the refusal. Read that before working from the id alone.
+
+**Why a row is refused.** A pass pages artifact rows and then pairs each
+one with its event stream read now. If the stream contradicts the row the
+page produced, the pass takes no decision from it. There are two
+contradictions, one per direction:
+
+- a row paged as **rejected** whose stream records no rejection in force;
+- a row paged as **active** (`released` / `quarantined`) whose stream
+  carries one.
+
+Judging the first would re-judge a status the artifact has left; judging
+the second is what used to append a second rejection on top of a
+curator's block and displace it as the stream's latest reason.
+
+### Which shape you have
+
+**The transient shape heals itself.** A curator's block or waive that
+commits between the page read and the pairing is exactly this
+contradiction, and the next pass pages the row as it now is. The
+discriminating fact is whether the **same** artifact ids come back in the
+reason of the next pass — a race names different rows each time, or none.
+
+**A row that comes back on every pass is a projection that contradicts
+its own history.** Which shape it is decides whether there is a remedy,
+and the row's own status says which half to read.
+
+#### An active row (`released` / `quarantined`) carrying a rejection in force
+
+Legacy residue: a rejection nothing lifted, under a status that says
+otherwise. The curation queue shows the reason; the artifact is **served**
+while it reads `released`, and it stays served — before this behaviour a
+tightening policy re-held such a row as a side effect, and a pass no
+longer takes that decision from a row it cannot trust.
+
+**The exit exists and is a curator's decision**: block the artifact
+(`hort-cli curation block artifact <id> --justification <text>`), which is
+admitted from
+`released` and `quarantined` and records the rejection the row's status
+should have had. The row then pairs coherently and the pass judges it
+again.
+
+#### A `rejected` row with nothing in force
+
+Read the artifact's stream (`stream_id` is `'artifact-' || the artifact
+uuid`):
+
+```sql
+SELECT event_type, count(*)
+  FROM events
+ WHERE stream_id = 'artifact-<artifact-uuid>'
+   AND event_type IN ('ArtifactRejected', 'ArtifactCorrupted')
+ GROUP BY event_type;
+```
+
+- **`ArtifactCorrupted` and no `ArtifactRejected`** — a corruption
+  tombstone written before 0.14.0, when the tombstone had no companion
+  rejection. The stored bytes disagreed with the hash naming them. **No
+  repair exists for this shape**, and that is a census rather than an
+  oversight: a re-scrub writes nothing (`TombstoneFromCorruption` is
+  refused from `rejected`, so `hort-server scrub` logs `tombstone
+  skipped`), §5's repair refuses it by name because repairing it would
+  hand corrupt bytes back to the release sweep, a curator's block is
+  recorded as `already_rejected` on a row that is already `rejected`, and
+  a waive does not reach the corruption axis. **Retention does not reach
+  it either, by design** — the row has no held-state entry event, so the
+  retention evaluator answers "nothing may expire it"; opting
+  `held_states: [rejected]` in to chase this row expires your genuine
+  rejections and leaves the tombstone exactly where it was.
+- **Neither event** — run §5's repair as a **dry run narrowed to the
+  artifact** (`{"artifact_id": "<uuid>"}`). The `affected` list is the
+  answer: a row the repair will touch leaves this population as soon as
+  you run it for real. A row it does not is one it refuses by design — a
+  positive provenance disproof (signature present and wrong) or a stream
+  with no provenance verdict at all — and that row is in the same
+  no-remedy class as the tombstone above.
+- **`ArtifactRejected` present** — every rejection the stream recorded was
+  lifted (a waive, or an accepted re-judgement) while the row still reads
+  `rejected`. A waive attempt answers `409` with *"a rejection with no
+  recorded reason in force — every rejection its stream records has been
+  lifted, so the row's status and its stream disagree"*, which is the same
+  diagnosis from the other end. If it recurs, the projection did not
+  follow its stream; the stream is the authority and the row is the thing
+  to explain.
+
+### Removing such a row, where that is possible at all
+
+For an **OCI manifest** the registry API deletes it whatever its
+quarantine status — `DELETE /v2/<name>/manifests/<digest>` — which
+soft-retires the row and takes it out of the population. The CAS bytes
+stay; a soft delete retires the row, not the evidence. There is no
+equivalent surface for any other format, nor for an OCI blob row.
+
+One path does move such a row out without being a remedy: a **disproving
+provenance verification** completing over it appends a rejection of its
+own, after which the row is coherent again — and, where it was a
+corruption tombstone, carries only a curator-waivable reason. That is the
+interaction the fold's event-set boundary is about
+([ADR 0007](../../adr/0007-fail-closed-quarantine-release-predicate.md),
+"what the fold holds"), not a recovery to aim for.
+
+### What not to do about it
+
+Do not quiet the job. The named ids are the only place the system reports
+a projection that disagrees with its own history, and the pass that would
+"succeed" instead is the one that takes a decision from a row it cannot
+trust.
