@@ -5861,20 +5861,56 @@ pub fn persisted_artifact_requarantined(artifact_id: Uuid, stream_position: u64)
 /// refuses it ([`DomainEvent::validate_for_storage`]) — so a stream a test
 /// seeds with [`MockEventStore::set_stream`] from it holds only events a
 /// producer could have written.
+///
+/// **Each event is its own append** here, with its own correlation id.
+/// That is the right shape for a list of independent writes and the
+/// wrong one for a producer's multi-event batch: a reader that recognises
+/// two events as one write by their shared id and adjacent positions —
+/// the provenance-misrejection repair's disproof/companion pairing — reads
+/// a producer's pair seeded through this function as **unpaired**. Seed a
+/// batch a producer returned through [`persisted_artifact_batches`].
 pub fn persisted_artifact_stream(
     artifact_id: Uuid,
     produced: Vec<DomainEvent>,
 ) -> Vec<PersistedEvent> {
-    produced
-        .into_iter()
-        .enumerate()
-        .map(|(position, event)| {
+    persisted_artifact_batches(
+        artifact_id,
+        produced.into_iter().map(|event| vec![event]).collect(),
+    )
+}
+
+/// `batches` as the artifact stream it would be once each batch was
+/// appended in order, from position 0 — each batch **one append**, laid
+/// down the way the production adapter writes an `AppendEvents`: its
+/// events at consecutive stream positions, every one of them carrying the
+/// batch's single correlation id, and each refused exactly as the adapter
+/// refuses it ([`DomainEvent::validate_for_storage`]).
+///
+/// This is the one way this file expresses "these events are one write",
+/// and it can express only what the adapter accepts: a batch is a list of
+/// individually valid events, which is all the adapter checks, and each
+/// batch mints its own id, as every production writer does per append.
+/// Hand it the `Vec<DomainEvent>` a producer returned (an entity
+/// transition's batch) and the seeded stream holds that write as the store
+/// would.
+pub fn persisted_artifact_batches(
+    artifact_id: Uuid,
+    batches: Vec<Vec<DomainEvent>>,
+) -> Vec<PersistedEvent> {
+    let mut stream = Vec::new();
+    for batch in batches {
+        let correlation_id = Uuid::new_v4();
+        for event in batch {
             event
                 .validate_for_storage()
                 .unwrap_or_else(|e| panic!("a fixture seeded an event no producer writes: {e}"));
-            persisted_on_artifact_stream(artifact_id, position as u64, event)
-        })
-        .collect()
+            let mut persisted =
+                persisted_on_artifact_stream(artifact_id, stream.len() as u64, event);
+            persisted.correlation_id = correlation_id;
+            stream.push(persisted);
+        }
+    }
+    stream
 }
 
 /// The stream of an artifact a re-evaluation moved back into the hold

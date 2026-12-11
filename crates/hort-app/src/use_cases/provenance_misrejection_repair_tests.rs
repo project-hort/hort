@@ -16,6 +16,7 @@ use crate::use_cases::STREAM_EVENT_CAP;
 
 use chrono::{DateTime, Duration, Utc};
 use hort_domain::entities::artifact::Artifact;
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::entities::scan_policy::{
     NegligibleAction, ScanEnforcement, ScanPolicyProjection, SeverityThreshold,
 };
@@ -34,9 +35,9 @@ use crate::use_cases::quarantine_anchor_assembly::QuarantineAnchorResolver;
 use crate::use_cases::quarantine_use_case::QuarantineUseCase;
 use crate::use_cases::test_support::MockRepositoryUpstreamMappingRepository;
 use crate::use_cases::test_support::{
-    api_actor, persisted_artifact_rejected, persisted_scan_completed, queue_entry_for,
-    sample_artifact, MockArtifactLifecycle, MockArtifactRepository, MockContentReferenceIndex,
-    MockCurationQueueRepository, MockEventStore, MockJobsRepository,
+    api_actor, persisted_artifact_batches, persisted_artifact_rejected, persisted_scan_completed,
+    queue_entry_for, sample_artifact, MockArtifactLifecycle, MockArtifactRepository,
+    MockContentReferenceIndex, MockCurationQueueRepository, MockEventStore, MockJobsRepository,
     MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
 };
 
@@ -167,6 +168,86 @@ fn policy_unsigned_rejected(artifact_id: Uuid, position: u64) -> PersistedEvent 
             reason: ProvenanceRejectReason::Unsigned,
         }),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Batch builders — for streams whose fixtures depend on which events were
+// one write
+// ---------------------------------------------------------------------------
+//
+// The `persisted` builder above mints a fresh correlation id per event, so
+// every event it builds is its own append. That is right for independent
+// writes and wrong for a producer's batch: the repair recognises a
+// disproof's companion as the next event carrying the disproof's
+// correlation id, so a pair built event-by-event reads as **unpaired**, and
+// a refusal test seeded that way would go green for the wrong reason. The
+// builders below return `DomainEvent`s; a fixture groups them into appends
+// and seeds them through `persisted_artifact_batches`, which lays each
+// batch down the way the adapter writes one — consecutive positions, one
+// correlation id, every event validated.
+
+fn quarantined_event(artifact_id: Uuid, anchor: DateTime<Utc>) -> DomainEvent {
+    quarantined(artifact_id, 0, anchor).event
+}
+
+fn verified_event(artifact_id: Uuid) -> DomainEvent {
+    verified(artifact_id, 0).event
+}
+
+fn clean_scan_event(artifact_id: Uuid) -> DomainEvent {
+    persisted_scan_completed(artifact_id, 0, 0).event
+}
+
+/// A `ProvenanceRejected` with `reason` and nothing beside it — the shape a
+/// pre-D6 disproof left on its stream.
+fn disproof_event(artifact_id: Uuid, reason: ProvenanceRejectReason) -> DomainEvent {
+    provenance_rejected(artifact_id, 0, reason).event
+}
+
+fn unsigned_event(artifact_id: Uuid) -> DomainEvent {
+    policy_unsigned_rejected(artifact_id, 0).event
+}
+
+/// An `ArtifactRejected` on `axis`, on its own.
+fn rejection_event(artifact_id: Uuid, axis: RejectionReason) -> DomainEvent {
+    persisted_artifact_rejected(artifact_id, axis, 0).event
+}
+
+/// A curator's waive — the release that lifts every reason it reaches,
+/// the provenance axis included.
+fn curator_waive_event(artifact_id: Uuid) -> DomainEvent {
+    DomainEvent::ArtifactReleased(hort_domain::events::ArtifactReleased {
+        artifact_id,
+        released_by: hort_domain::events::ReleaseReason::Curator,
+        released_by_user_id: Some(Uuid::from_u128(0xC0_2A)),
+        justification: Some("reviewed against the publisher's release page".into()),
+    })
+}
+
+/// **The pair the one production writer returns for a positive disproof**
+/// — `Artifact::complete_provenance`'s `Rejected` arm, called, not
+/// re-typed — as one batch. Seeded as one append it is a genuine pair; a
+/// fixture that needs anything else (an unpaired disproof, a lone or
+/// impostor companion) builds it from the single-event builders and says
+/// so.
+fn disproof_pair(artifact_id: Uuid, reason: ProvenanceRejectReason) -> Vec<DomainEvent> {
+    use hort_domain::ports::provenance::ProvenanceVerdict;
+    let mut artifact = sample_artifact(QuarantineStatus::Quarantined);
+    artifact.id = artifact_id;
+    let produced = artifact
+        .complete_provenance(ProvenanceVerdict::rejected(reason), "cosign")
+        .expect("a held artifact takes a disproof");
+    assert!(
+        matches!(
+            produced.as_slice(),
+            [
+                DomainEvent::ProvenanceRejected(_),
+                DomainEvent::ArtifactRejected(_)
+            ]
+        ),
+        "premise: the producer writes the disproof and then its companion"
+    );
+    produced
 }
 
 // ---------------------------------------------------------------------------
@@ -661,18 +742,21 @@ async fn dry_run_and_real_run_agree_on_the_affected_set() {
 
 /// **A genuinely disproven artifact.** Present-but-invalid signature:
 /// since the amendment it carries BOTH `ProvenanceRejected` and the
-/// `ArtifactRejected` companion. Conjunct 2 fails. This is the test that
+/// `ArtifactRejected` companion, written as one batch by the producer —
+/// and that rejection is in force. Conjunct 2 fails. This is the test that
 /// matters most — a repair that can reach a real rejection is worse than
 /// no repair.
 #[tokio::test]
 async fn leaves_a_disproof_rejected_artifact_untouched() {
     let f = build();
     let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            provenance_rejected(id, 1, ProvenanceRejectReason::UntrustedIdentity),
-            persisted_artifact_rejected(id, RejectionReason::Provenance, 2),
-        ]
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            ],
+        )
     });
     f.queue.set_entries(vec![entry]);
 
@@ -693,18 +777,21 @@ async fn leaves_a_disproof_rejected_artifact_untouched() {
 
 /// The same shape with a `ProvenanceVerified` ALSO on the stream (a
 /// constituent cleared by cascade before its own signature was later
-/// disproven). Conjunct 3 holds; conjunct 2 still refuses. This pins that
-/// the conjuncts are an AND, not a "verified wins".
+/// disproven). The pair is genuine and its rejection is in force, so the
+/// fold refuses it before the evidence is read. This pins that the
+/// conjuncts are an AND, not a "verified wins".
 #[tokio::test]
 async fn leaves_a_disproof_rejected_artifact_untouched_even_with_a_verified_event() {
     let f = build();
     let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            verified(id, 1),
-            provenance_rejected(id, 2, ProvenanceRejectReason::UntrustedIdentity),
-            persisted_artifact_rejected(id, RejectionReason::Provenance, 3),
-        ]
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                vec![verified_event(id)],
+                disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            ],
+        )
     });
     f.queue.set_entries(vec![entry]);
 
@@ -720,19 +807,16 @@ async fn leaves_a_disproof_rejected_artifact_untouched_even_with_a_verified_even
 /// **A HISTORICAL CAS-corruption tombstone — the important one.**
 ///
 /// `tombstone_from_corruption` now appends an `ArtifactRejected{Corruption}`
-/// beside its `ArtifactCorrupted` (ADR 0039's 2026-09-12 amendment, D6),
-/// which makes a *new* tombstone classify `Present` and look as though
-/// `TerminalRejectionRecord::CorruptionTombstone` had become redundant.
-///
-/// It has not. The event store is append-only: no change can add a
-/// companion to a stream written before it, so every tombstone predating
-/// that fix still carries `ArtifactCorrupted` **alone** — the shape seeded
-/// here. Without the separate classification it would read as `Absent`,
-/// satisfy all three repair conjuncts (it carries a `ProvenanceVerified`
-/// from before the corruption was found) and hand bytes that do not match
-/// their content hash back to the release sweep. That is the exact hole the
-/// variant was added to close, and this test is what proves the fix did not
-/// re-open it for the data most likely to be in it. Refused.
+/// beside its `ArtifactCorrupted` (ADR 0039's 2026-09-12 amendment, D6).
+/// The event store is append-only: no change can add a companion to a
+/// stream written before it, so every tombstone predating that fix still
+/// carries `ArtifactCorrupted` **alone** — the shape seeded here, with no
+/// `ArtifactRejected` anywhere on the stream. The repair refuses it because
+/// the fold reads the corruption axis off the axis event itself, so
+/// corruption is **in force**; without that it would satisfy all three
+/// conjuncts (it carries a `ProvenanceVerified` from before the corruption
+/// was found) and hand bytes that do not match their content hash back to
+/// the release sweep. Refused, in the dry run and the commit alike.
 #[tokio::test]
 async fn leaves_a_historical_corruption_tombstoned_artifact_untouched() {
     let f = build();
@@ -755,6 +839,11 @@ async fn leaves_a_historical_corruption_tombstoned_artifact_untouched() {
     });
     f.queue.set_entries(vec![entry]);
 
+    let dry = f.uc.run(repair_request(true), api_actor()).await.unwrap();
+    assert!(
+        dry.affected.is_empty(),
+        "the dry run must not list it either"
+    );
     let report = f.uc.run(repair_request(false), api_actor()).await.unwrap();
     assert!(
         report.affected.is_empty(),
@@ -768,31 +857,28 @@ async fn leaves_a_historical_corruption_tombstoned_artifact_untouched() {
     );
 }
 
-/// **A CURRENT CAS-corruption tombstone** — both events, the shape the
-/// entity emits today. Refused too, on conjunct 2's `Present` arm rather
-/// than its `CorruptionTombstone` one: the companion makes the rejection a
-/// real recorded verdict, which is exactly what `Present` means. The
-/// outcome is what matters and it is identical — corrupt bytes stay
+/// **A CURRENT CAS-corruption tombstone** — both events, the batch the
+/// entity emits today. Refused too: corruption is in force, recorded once
+/// by the axis event and once by its companion, which are one fact. The
+/// outcome is identical to the historical shape — corrupt bytes stay
 /// condemned however the stream spells it.
 #[tokio::test]
 async fn leaves_a_current_corruption_tombstoned_artifact_untouched() {
     let f = build();
     let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            verified(id, 1),
-            persisted(
-                id,
-                2,
-                DomainEvent::ArtifactCorrupted(hort_domain::events::ArtifactCorrupted {
-                    artifact_id: id,
-                    computed_hash: VALID_SHA256.parse::<ContentHash>().unwrap(),
-                    expected_hash: VALID_SHA256.parse::<ContentHash>().unwrap(),
-                    detected_at: Utc::now(),
-                }),
-            ),
-            persisted_artifact_rejected(id, RejectionReason::Corruption, 3),
-        ]
+        let mut held = sample_artifact(QuarantineStatus::Quarantined);
+        held.id = id;
+        let tombstone = held
+            .tombstone_from_corruption(VALID_SHA256.parse::<ContentHash>().unwrap(), Utc::now())
+            .expect("a held artifact can be tombstoned");
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                vec![verified_event(id)],
+                tombstone,
+            ],
+        )
     });
     f.queue.set_entries(vec![entry]);
 
@@ -809,8 +895,8 @@ async fn leaves_a_current_corruption_tombstoned_artifact_untouched() {
     );
 }
 
-/// **A scan-rejected artifact.** Carries `ArtifactRejected{Scanner}`;
-/// conjunct 2 fails. Its exit is `re_evaluate`, which is exactly the
+/// **A scan-rejected artifact.** Carries `ArtifactRejected{Scanner}`,
+/// in force; conjunct 2 fails. Its exit is `re_evaluate`, which is exactly the
 /// check this path must not duplicate.
 #[tokio::test]
 async fn leaves_a_scan_rejected_artifact_untouched() {
@@ -858,7 +944,7 @@ async fn leaves_a_never_signed_held_artifact_untouched() {
     );
 }
 
-/// **A `Rejected` artifact with no terminal event and no provenance
+/// **A `Rejected` artifact with nothing in force and no provenance
 /// verdict at all.** The shape that passes conjunct 2 but fails both
 /// arms of conjunct 3: no `ProvenanceVerified` contradicts the
 /// rejection, and no `ProvenanceRejected` is there to be classified
@@ -913,11 +999,13 @@ async fn a_mixed_batch_repairs_only_the_stranded_artifact() {
     let f = build();
     let (stranded, stranded_entry) = seed_stranded(&f);
     let (_, disproof) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            provenance_rejected(id, 1, ProvenanceRejectReason::UntrustedIdentity),
-            persisted_artifact_rejected(id, RejectionReason::Provenance, 2),
-        ]
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            ],
+        )
     });
     let (_, scan) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
         vec![
@@ -1353,21 +1441,32 @@ async fn dry_run_lists_a_never_terminal_rejection_without_mutating() {
     );
 }
 
-/// **The counter-assertion.** The second arm keys on the `reason`, not
-/// on a `ProvenanceRejected` merely being present.
+/// **A historical positive disproof with no companion is never
+/// repaired — whatever verification its stream carries.**
 ///
-/// Every reason other than `Unsigned` is a positive disproof — a
-/// signature that is present and wrong — and ADR 0039 D1/D4 permit
-/// exactly those to be terminal. The shape seeded here is the one that
-/// reaches conjunct 3: a disproof written **before** the D6 companion
-/// existed carries its `ProvenanceRejected` alone, so conjunct 2
-/// classifies it `Absent`.
+/// Every reason except `Unsigned` is a positive disproof — a signature
+/// that is present and wrong — and ADR 0039 D1/D4 permit exactly those to
+/// be terminal. A disproof written **before** the D6 companion existed
+/// carries its `ProvenanceRejected` alone, so nothing was ever in force to
+/// lift and the fold is empty. With no verification it is refused; with a
+/// verification **before** or **after** it, it is refused all the same —
+/// the companion-less refusal outranks the contradiction. Testing the
+/// verification first is what made this stream repairable: the repair
+/// returned it to `Quarantined` and the sweep read the same verification
+/// as `Cleared`.
 ///
-/// Without this test the arm silently becomes a pass-through — a
-/// historical forged-signature rejection walked back into the release
-/// path — while every other test in this file stays green.
+/// Dry run and commit both refuse. Without this test the arm silently
+/// becomes a pass-through — a historical forged-signature rejection walked
+/// back into the release path — while every other test in this file stays
+/// green.
 #[tokio::test]
 async fn leaves_a_historical_disproof_with_no_companion_untouched() {
+    #[derive(Debug, Clone, Copy)]
+    enum Verification {
+        None,
+        Before,
+        After,
+    }
     let f = build();
     for reason in [
         ProvenanceRejectReason::UntrustedIdentity,
@@ -1376,26 +1475,44 @@ async fn leaves_a_historical_disproof_with_no_companion_untouched() {
         ProvenanceRejectReason::BundleMalformed,
         ProvenanceRejectReason::DigestMismatch,
     ] {
-        let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-            vec![
-                quarantined(id, 0, anchor),
-                persisted_scan_completed(id, 0, 1),
-                provenance_rejected(id, 2, reason),
-            ]
-        });
-        f.queue.set_entries(vec![entry]);
+        for verification in [
+            Verification::None,
+            Verification::Before,
+            Verification::After,
+        ] {
+            let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
+                let mut batches = vec![
+                    vec![quarantined_event(id, anchor)],
+                    vec![clean_scan_event(id)],
+                ];
+                if matches!(verification, Verification::Before) {
+                    batches.push(vec![verified_event(id)]);
+                }
+                batches.push(vec![disproof_event(id, reason)]);
+                if matches!(verification, Verification::After) {
+                    batches.push(vec![verified_event(id)]);
+                }
+                persisted_artifact_batches(id, batches)
+            });
+            f.queue.set_entries(vec![entry]);
 
-        let report = f.uc.run(repair_request(false), api_actor()).await.unwrap();
-
-        assert!(
-            report.affected.is_empty(),
-            "{reason:?} is a positive disproof and must stay terminal"
-        );
-        assert!(report.failed.is_empty(), "not matching is not a failure");
-        assert_eq!(
-            f.artifacts.get(artifact.id).unwrap().quarantine_status,
-            QuarantineStatus::Rejected
-        );
+            for dry_run in [true, false] {
+                let report =
+                    f.uc.run(repair_request(dry_run), api_actor())
+                        .await
+                        .unwrap();
+                assert!(
+                    report.affected.is_empty(),
+                    "{reason:?} with verification {verification:?} (dry_run={dry_run}) is a \
+                     positive disproof with no companion and must stay terminal"
+                );
+                assert!(report.failed.is_empty(), "not matching is not a failure");
+            }
+            assert_eq!(
+                f.artifacts.get(artifact.id).unwrap().quarantine_status,
+                QuarantineStatus::Rejected
+            );
+        }
     }
     assert!(
         f.lifecycle.committed_transitions().is_empty(),
@@ -1403,11 +1520,11 @@ async fn leaves_a_historical_disproof_with_no_companion_untouched() {
     );
 
     // The discriminating half, in the same test so the two cannot drift.
-    // The stream is byte-for-byte the loop's shape with one field
-    // changed — same events, same positions, same backend, only
-    // `reason` differs — and it IS repaired. That single-dimension
-    // difference is what proves the refusals above come from the reason
-    // and not from some other property of the fixture.
+    // The stream is the loop's no-verification shape with one field
+    // changed — same events, same positions, same backend, only `reason`
+    // differs — and it IS repaired. That single-dimension difference is
+    // what proves the refusals above come from the reason and not from
+    // some other property of the fixture.
     let (unsigned, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
         vec![
             quarantined(id, 0, anchor),
@@ -1432,6 +1549,52 @@ async fn leaves_a_historical_disproof_with_no_companion_untouched() {
     );
 }
 
+/// **The end-to-end consequence of the companion-less refusal, and only
+/// that.** A historical disproof with no companion and a verification
+/// after it, a clean scan, an elapsed anchor and a `provenance_mode:
+/// required` repository: the repair runs first, then the ordinary sweep.
+/// With the refusal the row stays `Rejected` and the timer cannot release
+/// it; without it the repair returns the row to `Quarantined` and the
+/// sweep reads the verification as `Cleared` and releases it.
+///
+/// This proves the chain end to end and nothing more: it does **not**
+/// show the sweep recognises an unpaired disproof — the row is safe here
+/// only because the repair refused it. It is not a second, independent
+/// guard.
+#[tokio::test]
+async fn an_unpaired_disproof_left_alone_is_not_released_by_the_sweep() {
+    let f = build();
+    let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                vec![clean_scan_event(id)],
+                vec![disproof_event(
+                    id,
+                    ProvenanceRejectReason::UntrustedIdentity,
+                )],
+                vec![verified_event(id)],
+            ],
+        )
+    });
+    f.queue.set_entries(vec![entry]);
+
+    let report = f.uc.run(repair_request(false), api_actor()).await.unwrap();
+    assert!(report.affected.is_empty(), "{report:?}");
+
+    let sweep = ordinary_sweep(&f, required_provenance_projections(artifact.repository_id));
+    let summary = sweep
+        .release_expired(vec![artifact.id])
+        .await
+        .expect("release_expired must not error");
+    assert!(summary.released.is_empty(), "{summary:?}");
+    assert_eq!(
+        f.artifacts.get(artifact.id).unwrap().quarantine_status,
+        QuarantineStatus::Rejected
+    );
+}
+
 /// **The "only provenance verdict" narrowing.** An `Unsigned` followed by
 /// a later disproof is a disproven artifact, not a misrejected one — the
 /// later verdict is a statement about the artifact and it stands.
@@ -1443,19 +1606,30 @@ async fn leaves_a_historical_disproof_with_no_companion_untouched() {
 async fn leaves_an_unsigned_followed_by_a_disproof_untouched() {
     let f = build();
 
+    // Each disproof is a genuine pair whose rejection a curator waived,
+    // so nothing is in force and nothing is unpaired: the evidence's own
+    // ordering is what refuses here (case 3, no verification).
     let (later, later_entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            policy_unsigned_rejected(id, 1),
-            provenance_rejected(id, 2, ProvenanceRejectReason::DigestMismatch),
-        ]
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                vec![unsigned_event(id)],
+                disproof_pair(id, ProvenanceRejectReason::DigestMismatch),
+                vec![curator_waive_event(id)],
+            ],
+        )
     });
     let (earlier, earlier_entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
-        vec![
-            quarantined(id, 0, anchor),
-            provenance_rejected(id, 1, ProvenanceRejectReason::DigestMismatch),
-            policy_unsigned_rejected(id, 2),
-        ]
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                disproof_pair(id, ProvenanceRejectReason::DigestMismatch),
+                vec![curator_waive_event(id)],
+                vec![unsigned_event(id)],
+            ],
+        )
     });
     f.queue.set_entries(vec![later_entry, earlier_entry]);
 
@@ -1520,9 +1694,10 @@ async fn an_unsigned_rejection_contradicted_by_a_later_verification_is_repaired(
 fn provenance_rejection_evidence_classifies_every_shape() {
     let id = Uuid::new_v4();
     let anchor = Utc::now() - Duration::hours(2);
+    let batches = |b: Vec<Vec<DomainEvent>>| persisted_artifact_batches(id, b);
 
     // A `ProvenanceVerified` anywhere ⇒ the contradiction, whatever else
-    // the stream carries.
+    // the stream carries — every positive disproof on it paired.
     for stream in [
         vec![quarantined(id, 0, anchor), verified(id, 1)],
         vec![
@@ -1530,11 +1705,12 @@ fn provenance_rejection_evidence_classifies_every_shape() {
             policy_unsigned_rejected(id, 1),
             verified(id, 2),
         ],
-        vec![
-            quarantined(id, 0, anchor),
-            provenance_rejected(id, 1, ProvenanceRejectReason::DigestMismatch),
-            verified(id, 2),
-        ],
+        batches(vec![
+            vec![quarantined_event(id, anchor)],
+            disproof_pair(id, ProvenanceRejectReason::DigestMismatch),
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]),
     ] {
         assert_eq!(
             provenance_rejection_evidence(&stream),
@@ -1543,7 +1719,8 @@ fn provenance_rejection_evidence_classifies_every_shape() {
     }
 
     // `Unsigned` alone ⇒ never-terminal. More than one of them is still
-    // "only `Unsigned`".
+    // "only `Unsigned`", and an `Unsigned` is never a disproof that needs
+    // a companion.
     assert_eq!(
         provenance_rejection_evidence(&[
             quarantined(id, 0, anchor),
@@ -1560,7 +1737,6 @@ fn provenance_rejection_evidence_classifies_every_shape() {
         ProvenanceRejectionEvidence::NeverTerminal
     );
 
-    // Any positive disproof ⇒ refused, carrying the reason it read.
     for reason in [
         ProvenanceRejectReason::UntrustedIdentity,
         ProvenanceRejectReason::RekorNotFound,
@@ -1568,28 +1744,48 @@ fn provenance_rejection_evidence_classifies_every_shape() {
         ProvenanceRejectReason::BundleMalformed,
         ProvenanceRejectReason::DigestMismatch,
     ] {
+        // A paired positive disproof with no verification ⇒ refused,
+        // carrying the reason it read.
         assert_eq!(
-            provenance_rejection_evidence(&[
-                quarantined(id, 0, anchor),
-                provenance_rejected(id, 1, reason),
-            ]),
+            provenance_rejection_evidence(&batches(vec![
+                vec![quarantined_event(id, anchor)],
+                disproof_pair(id, reason),
+            ])),
             ProvenanceRejectionEvidence::Disproved(reason)
         );
         // Mixed with an `Unsigned`, in both orders: the disproof wins.
         assert_eq!(
-            provenance_rejection_evidence(&[
-                policy_unsigned_rejected(id, 0),
-                provenance_rejected(id, 1, reason),
-            ]),
+            provenance_rejection_evidence(&batches(vec![
+                vec![unsigned_event(id)],
+                disproof_pair(id, reason),
+            ])),
             ProvenanceRejectionEvidence::Disproved(reason)
         );
         assert_eq!(
-            provenance_rejection_evidence(&[
-                provenance_rejected(id, 0, reason),
-                policy_unsigned_rejected(id, 1),
-            ]),
+            provenance_rejection_evidence(&batches(vec![
+                disproof_pair(id, reason),
+                vec![unsigned_event(id)],
+            ])),
             ProvenanceRejectionEvidence::Disproved(reason)
         );
+        // An unpaired positive disproof ⇒ refused as unpaired, with or
+        // without a verification, which it outranks.
+        for stream in [
+            batches(vec![vec![disproof_event(id, reason)]]),
+            batches(vec![
+                vec![verified_event(id)],
+                vec![disproof_event(id, reason)],
+            ]),
+            batches(vec![
+                vec![disproof_event(id, reason)],
+                vec![verified_event(id)],
+            ]),
+        ] {
+            assert_eq!(
+                provenance_rejection_evidence(&stream),
+                ProvenanceRejectionEvidence::UnpairedDisproof(reason)
+            );
+        }
     }
 
     // No provenance event at all ⇒ no verdict, and an empty stream is the
@@ -1601,5 +1797,582 @@ fn provenance_rejection_evidence_classifies_every_shape() {
     assert_eq!(
         provenance_rejection_evidence(&[]),
         ProvenanceRejectionEvidence::NoVerdict
+    );
+}
+
+/// The pairing rule itself, over the shapes each half of it exists for:
+/// the producer's pair pairs; a disproof last on the stream, an impostor
+/// with another correlation id, a same-id companion further along, and an
+/// adjacent same-id rejection on another axis do not; and the position
+/// reported is the unpaired disproof's own.
+#[test]
+fn unpaired_positive_disproof_reads_both_halves_and_the_axis() {
+    let id = Uuid::new_v4();
+    let reason = ProvenanceRejectReason::CertChainInvalid;
+
+    let paired = persisted_artifact_batches(id, vec![disproof_pair(id, reason)]);
+    assert_eq!(unpaired_positive_disproof(&paired), None);
+    assert_eq!(unpaired_positive_disproof(&[]), None);
+
+    let last = persisted_artifact_batches(
+        id,
+        vec![vec![verified_event(id)], vec![disproof_event(id, reason)]],
+    );
+    assert_eq!(unpaired_positive_disproof(&last), Some((1, reason)));
+
+    let impostor = persisted_artifact_batches(
+        id,
+        vec![
+            vec![disproof_event(id, reason)],
+            vec![rejection_event(id, RejectionReason::Provenance)],
+        ],
+    );
+    assert_eq!(impostor[0].stream_position + 1, impostor[1].stream_position);
+    assert_ne!(impostor[0].correlation_id, impostor[1].correlation_id);
+    assert_eq!(unpaired_positive_disproof(&impostor), Some((0, reason)));
+
+    let separated = persisted_artifact_batches(
+        id,
+        vec![vec![
+            disproof_event(id, reason),
+            clean_scan_event(id),
+            rejection_event(id, RejectionReason::Provenance),
+        ]],
+    );
+    assert_eq!(separated[0].correlation_id, separated[2].correlation_id);
+    assert_eq!(unpaired_positive_disproof(&separated), Some((0, reason)));
+
+    let off_axis = persisted_artifact_batches(
+        id,
+        vec![vec![
+            disproof_event(id, reason),
+            rejection_event(id, RejectionReason::Scanner),
+        ]],
+    );
+    assert_eq!(unpaired_positive_disproof(&off_axis), Some((0, reason)));
+
+    // The first unpaired one is named, after a paired one.
+    let second = persisted_artifact_batches(
+        id,
+        vec![
+            disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            vec![disproof_event(id, reason)],
+        ],
+    );
+    assert_eq!(unpaired_positive_disproof(&second), Some((2, reason)));
+}
+
+// ---------------------------------------------------------------------------
+// The pairing rule, through the use case — six streams, each the only
+// discriminator of one defective implementation
+// ---------------------------------------------------------------------------
+//
+// Every refused stream below carries a curator's waive (so nothing is in
+// force and case 1 cannot refuse it) and a verification (so case 3 cannot
+// refuse it): the premise each asserts before it runs. Without both, the
+// stream is refused for an unrelated reason and the fixture proves nothing
+// about pairing. Each stream is run as a dry run and then for real.
+
+/// What one dry run and one real run did with one seeded artifact.
+struct DryThenReal {
+    listed_by_dry_run: bool,
+    repaired: bool,
+    status: QuarantineStatus,
+    /// Every transition committed, as `(artifact, batch)`.
+    commits: Vec<(Artifact, AppendEvents)>,
+}
+
+/// Seed `batches` behind a `Rejected` row, assert the premise that only the
+/// pairing rule can refuse it — nothing in force, a verification present —
+/// and run the repair as a dry run and then for real.
+async fn dry_then_real(
+    batches: impl FnOnce(Uuid, DateTime<Utc>) -> Vec<Vec<DomainEvent>>,
+) -> DryThenReal {
+    let f = build();
+    let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
+        persisted_artifact_batches(id, batches(id, anchor))
+    });
+    let stream = f.events.stream_snapshot(&StreamId::artifact(artifact.id));
+    assert!(
+        !CondemnationsInForce::from_events(stream.iter().map(|p| &p.event)).any_in_force(),
+        "premise: nothing in force, so case 1 does not refuse"
+    );
+    assert_eq!(
+        provenance_clearance_from(&stream, ProvenanceMode::Required),
+        ProvenanceClearance::Cleared,
+        "premise: a verification is on the stream, so case 3 does not refuse"
+    );
+    f.queue.set_entries(vec![entry]);
+
+    let dry = f.uc.run(repair_request(true), api_actor()).await.unwrap();
+    assert!(dry.failed.is_empty(), "{:?}", dry.failed);
+    let real = f.uc.run(repair_request(false), api_actor()).await.unwrap();
+    assert!(real.failed.is_empty(), "{:?}", real.failed);
+    DryThenReal {
+        listed_by_dry_run: dry.affected.iter().any(|a| a.artifact_id == artifact.id),
+        repaired: real.affected.iter().any(|a| a.artifact_id == artifact.id),
+        status: f.artifacts.get(artifact.id).unwrap().quarantine_status,
+        commits: f
+            .lifecycle
+            .committed_transitions()
+            .into_iter()
+            .map(|(artifact, append, _)| (artifact, append))
+            .collect(),
+    }
+}
+
+fn assert_refused(outcome: &DryThenReal, what: &str) {
+    assert!(!outcome.listed_by_dry_run, "{what}: the dry run listed it");
+    assert!(!outcome.repaired, "{what}: the real run repaired it");
+    assert_eq!(outcome.status, QuarantineStatus::Rejected, "{what}");
+    assert!(
+        outcome.commits.is_empty(),
+        "{what}: something was committed"
+    );
+}
+
+/// **(a)** A paired disproof, a curator's waive, then a second **unpaired**
+/// disproof, plus a verification. The fold is empty and a provenance
+/// rejection is in the history, and the stream is refused: the earlier
+/// waive lifted the earlier disproof's rejection and nothing lifted the
+/// later one, which was never recorded.
+///
+/// *Kills:* a checker that, once a paired disproof has been
+/// curator-waived, treats every later positive disproof as covered. Every
+/// other stream here carries its unpaired disproof before any waive, so
+/// this one is that checker's only discriminator.
+#[tokio::test]
+async fn pairing_a_later_unpaired_disproof_after_a_waived_pair_is_refused() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            vec![curator_waive_event(id)],
+            vec![disproof_event(id, ProvenanceRejectReason::DigestMismatch)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert_refused(
+        &outcome,
+        "(a) a later unpaired disproof after a waived pair",
+    );
+}
+
+/// **(b)** Two positive disproofs and one companion, paired to the first,
+/// **both disproofs before the curator's waive**, plus a verification.
+/// Refused: one companion cannot cover two disproofs.
+///
+/// *Kills:* a checker that validates only the first positive disproof in
+/// each waiver interval. The placement is the whole point — with the
+/// second disproof after the waive this would be (a) in different clothes.
+#[tokio::test]
+async fn pairing_one_companion_never_covers_two_disproofs() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            vec![disproof_event(id, ProvenanceRejectReason::DigestMismatch)],
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert_refused(&outcome, "(b) two disproofs, one companion");
+}
+
+/// **(c)** A positive disproof with an `ArtifactRejected` on **another
+/// axis** adjacent to it and carrying the **same correlation id**, that
+/// off-axis rejection curator-waived, plus a verification. Refused: an
+/// off-axis rejection never pairs, whatever its position.
+///
+/// *Kills:* a per-disproof adjacency-and-correlation matcher that omits the
+/// axis check. The adjacency and the shared id are what give this stream
+/// its own target — seeded any other way it is refused for an unrelated
+/// reason.
+#[tokio::test]
+async fn pairing_an_adjacent_same_id_rejection_on_another_axis_never_pairs() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            vec![
+                disproof_event(id, ProvenanceRejectReason::UntrustedIdentity),
+                rejection_event(
+                    id,
+                    RejectionReason::Curator {
+                        curator_id: Uuid::from_u128(0xB10C),
+                    },
+                ),
+            ],
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert_refused(&outcome, "(c) an adjacent same-id off-axis rejection");
+}
+
+/// **(d)** A positive disproof and an `ArtifactRejected{Provenance}`
+/// carrying the **same** correlation id but **separated by an intervening
+/// event**, plus a curator's waive and a verification. Refused: adjacency
+/// is half the rule, not a tie-breaker.
+///
+/// *Kills:* a matcher that checks the provenance axis and correlation
+/// equality and ignores `stream_position` — every other stream here gives
+/// its unpaired disproof an id nothing else carries, so this is that
+/// matcher's only discriminator. The store can hold this order: a batch's
+/// events are validated one by one and a read is an unfiltered scan by
+/// position.
+#[tokio::test]
+async fn pairing_a_same_id_companion_that_is_not_adjacent_is_refused() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            vec![
+                disproof_event(id, ProvenanceRejectReason::UntrustedIdentity),
+                clean_scan_event(id),
+                rejection_event(id, RejectionReason::Provenance),
+            ],
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert_refused(&outcome, "(d) a same-id companion one event too far");
+}
+
+/// **The impostor.** An `ArtifactRejected{Provenance}` adjacent to the
+/// disproof but written by a **different** append — another correlation
+/// id — plus a curator's waive and a verification. Refused: adjacency
+/// alone is not a pair.
+///
+/// *Kills:* a matcher that checks adjacency and the axis and ignores the
+/// correlation id — and with it the stream-wide "some
+/// `ArtifactRejected{Provenance}` exists" shortcut.
+#[tokio::test]
+async fn pairing_an_adjacent_companion_from_another_append_is_refused() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            vec![disproof_event(
+                id,
+                ProvenanceRejectReason::UntrustedIdentity,
+            )],
+            vec![rejection_event(id, RejectionReason::Provenance)],
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert_refused(&outcome, "the impostor");
+}
+
+/// **The positive control — case 4.** The producer's own pair, its
+/// rejection lifted by a curator's waive, and a verification: admitted by
+/// the dry run and repaired for real, returned to `Quarantined` with the
+/// repair's event pair.
+///
+/// *Kills:* a blanket refusal of every stream carrying a positive
+/// disproof, which every refusal above would otherwise accept.
+#[tokio::test]
+async fn pairing_the_producers_pair_waived_and_verified_is_repaired() {
+    let outcome = dry_then_real(|id, anchor| {
+        vec![
+            vec![quarantined_event(id, anchor)],
+            disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+            vec![curator_waive_event(id)],
+            vec![verified_event(id)],
+        ]
+    })
+    .await;
+    assert!(outcome.listed_by_dry_run, "the dry run must list case 4");
+    assert!(outcome.repaired, "the real run must repair case 4");
+    assert_eq!(outcome.status, QuarantineStatus::Quarantined);
+    assert_eq!(outcome.commits.len(), 1);
+    assert_repair_pair(&outcome.commits[0].1);
+}
+
+/// The repair's own event pair, in order.
+fn assert_repair_pair(append: &AppendEvents) {
+    assert_eq!(append.events.len(), 2, "{append:?}");
+    match &append.events[0].event {
+        DomainEvent::ArtifactReEvaluated(e) => {
+            assert_eq!(e.trigger, ReEvaluationTrigger::ProvenanceMisrejectionRepair);
+            assert_eq!(e.previous_status, QuarantineStatus::Rejected);
+            assert_eq!(e.new_status, QuarantineStatus::Quarantined);
+        }
+        other => panic!("expected ArtifactReEvaluated first, got {other:?}"),
+    }
+    assert!(
+        matches!(append.events[1].event, DomainEvent::ArtifactQuarantined(_)),
+        "expected ArtifactQuarantined second, got {:?}",
+        append.events[1].event
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The question is what is in force: a rejection a competent authority has
+// since lifted is in the history and no longer refuses the repair
+// ---------------------------------------------------------------------------
+
+/// A row whose stream recorded a **curator's block, since waived**, and
+/// then the stranded shape: a pre-D1 `ProvenanceRejected{Unsigned}` with no
+/// companion. `verified_after` decides the stream's provenance tail — a
+/// verification (contradicted) or nothing more (never-terminal).
+fn seed_lifted_then_stranded(f: &Fixture, verified_after: bool) -> (Artifact, CurationQueueEntry) {
+    seed(f, QuarantineStatus::Rejected, |id, anchor| {
+        // The clean scan lands after the waive (a rescan), so it is the
+        // latest scan and no rejection is recorded since it — the scan
+        // authority the sweep reads.
+        let mut batches = vec![
+            vec![quarantined_event(id, anchor)],
+            vec![rejection_event(
+                id,
+                RejectionReason::Curator {
+                    curator_id: Uuid::from_u128(0xB10C),
+                },
+            )],
+            vec![curator_waive_event(id)],
+            vec![clean_scan_event(id)],
+            vec![unsigned_event(id)],
+        ];
+        if verified_after {
+            batches.push(vec![verified_event(id)]);
+        }
+        persisted_artifact_batches(id, batches)
+    })
+}
+
+/// **The population the repair newly reaches.** The stream carries an
+/// `ArtifactRejected` — the curator's block — that the curator's own
+/// waive has since lifted, so nothing is in force and the row is judged on
+/// its provenance evidence. Reached through `repair_one`: the dry run lists
+/// it, the commit repairs it, and the committed batch is the repair's pair.
+/// An `ArtifactRejected`-shaped preflight refused this row on every run.
+#[tokio::test]
+async fn repairs_a_row_whose_recorded_rejection_was_lifted_dry_run_and_commit() {
+    let f = build();
+    let (artifact, entry) = seed_lifted_then_stranded(&f, true);
+    let anchor = artifact.quarantine_window_start.unwrap();
+    f.queue.set_entries(vec![entry]);
+
+    let dry = f.uc.run(repair_request(true), api_actor()).await.unwrap();
+    assert_eq!(
+        dry.affected
+            .iter()
+            .map(|a| a.artifact_id)
+            .collect::<Vec<_>>(),
+        vec![artifact.id],
+        "the dry run lists the lifted-rejection row"
+    );
+    assert!(
+        f.lifecycle.committed_transitions().is_empty(),
+        "a dry run writes nothing"
+    );
+
+    let real = f.uc.run(repair_request(false), api_actor()).await.unwrap();
+    assert_eq!(
+        real.affected
+            .iter()
+            .map(|a| a.artifact_id)
+            .collect::<Vec<_>>(),
+        vec![artifact.id]
+    );
+    let transitions = f.lifecycle.committed_transitions();
+    assert_eq!(transitions.len(), 1);
+    assert_eq!(
+        transitions[0].0.quarantine_status,
+        QuarantineStatus::Quarantined
+    );
+    assert_repair_pair(&transitions[0].1);
+    match &transitions[0].1.events[1].event {
+        DomainEvent::ArtifactQuarantined(e) => assert_eq!(e.quarantine_window_start, anchor),
+        other => panic!("expected ArtifactQuarantined, got {other:?}"),
+    }
+    assert_eq!(
+        f.artifacts.get(artifact.id).unwrap().quarantine_status,
+        QuarantineStatus::Quarantined
+    );
+}
+
+/// **What the sweep then does with it is conditional on the live gates,
+/// and both outcomes are pinned.** From the lifted-rejection row, under a
+/// `provenance_mode: required` repository with a clean scan and an elapsed
+/// window: with a verification the provenance leg reads `Cleared` and the
+/// sweep releases it; with only the `Unsigned` rejection it reads
+/// `Pending`, and the sweep holds it at `Quarantined` — neither released
+/// nor re-rejected. The repair's own `ArtifactReEvaluated` is not a scan
+/// re-judgement and nothing was in force to lift, so the sweep reads the
+/// same empty fold the repair did.
+#[tokio::test]
+async fn a_repaired_lifted_rejection_is_released_or_held_by_the_live_gates() {
+    for verified_after in [true, false] {
+        let f = build();
+        let (artifact, entry) = seed_lifted_then_stranded(&f, verified_after);
+        f.queue.set_entries(vec![entry]);
+
+        let report = f.uc.run(repair_request(false), api_actor()).await.unwrap();
+        assert_eq!(report.affected.len(), 1, "verified_after={verified_after}");
+
+        let sweep = ordinary_sweep(&f, required_provenance_projections(artifact.repository_id));
+        let summary = sweep
+            .release_expired(vec![artifact.id])
+            .await
+            .expect("release_expired must not error");
+        let status = f.artifacts.get(artifact.id).unwrap().quarantine_status;
+        if verified_after {
+            assert_eq!(summary.released, vec![artifact.id], "{summary:?}");
+            assert_eq!(status, QuarantineStatus::Released);
+        } else {
+            assert!(summary.released.is_empty(), "{summary:?}");
+            assert_eq!(
+                status,
+                QuarantineStatus::Quarantined,
+                "Pending under Required holds — neither released nor re-rejected"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The listing: the queue's kind is a historical discriminator, not a verdict
+// ---------------------------------------------------------------------------
+
+/// A curation-queue double that **applies** the filter the adapter applies
+/// — status, artifact, repository, and the rejection-reason kind by
+/// equality — over rows whose kind is seeded independently of the artifact
+/// row. [`MockCurationQueueRepository`] returns its rows verbatim, so a
+/// test over it cannot tell whether the repair narrowed the listing.
+struct FilteringQueue {
+    rows: Vec<CurationQueueEntry>,
+}
+
+impl CurationQueueRepository for FilteringQueue {
+    fn list_queue<'a>(
+        &'a self,
+        filter: CurationQueueFilter,
+    ) -> futures::future::BoxFuture<'a, hort_domain::error::DomainResult<Vec<CurationQueueEntry>>>
+    {
+        let rows = self
+            .rows
+            .iter()
+            .filter(|row| filter.status.is_none_or(|s| s == row.quarantine_status))
+            .filter(|row| filter.artifact_id.is_none_or(|a| a == row.artifact_id))
+            .filter(|row| filter.repository_id.is_none_or(|r| r == row.repository_id))
+            .filter(|row| {
+                filter
+                    .rejection_reason_kind
+                    .as_deref()
+                    .is_none_or(|kind| row.rejection_reason_kind.as_deref() == Some(kind))
+            })
+            .take(filter.limit as usize)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(rows) })
+    }
+}
+
+/// **A non-null queue kind does not preclude the repair.** The queue
+/// projects the kind of the artifact's latest *recorded* `ArtifactRejected`
+/// — a historical discriminator, not what is in force — so a repairable
+/// row can carry `provenance` (a paired disproof since waived, case 4) as
+/// well as nothing at all (the classic stranded row). Over a double that
+/// applies the reason filter as the adapter does, both are repaired: a
+/// repair that narrowed its listing by kind — to either value — loses one
+/// of them.
+#[tokio::test]
+async fn a_row_whose_queue_kind_names_a_lifted_rejection_is_still_a_candidate() {
+    let f = build();
+    let (lifted, mut lifted_entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
+        persisted_artifact_batches(
+            id,
+            vec![
+                vec![quarantined_event(id, anchor)],
+                disproof_pair(id, ProvenanceRejectReason::UntrustedIdentity),
+                vec![curator_waive_event(id)],
+                vec![verified_event(id)],
+            ],
+        )
+    });
+    // Seeded independently of the artifact row, as the adapter derives it
+    // from the latest ArtifactRejected event.
+    lifted_entry.rejection_reason_kind = Some("provenance".into());
+    let (stranded, stranded_entry) = seed_stranded(&f);
+    assert_eq!(stranded_entry.rejection_reason_kind, None);
+
+    let uc = ProvenanceMisrejectionRepairUseCase::new(
+        crate::event_store_publisher::wrap_for_test(f.events.clone()),
+        f.artifacts.clone(),
+        f.lifecycle.clone(),
+        Arc::new(FilteringQueue {
+            rows: vec![lifted_entry, stranded_entry],
+        }),
+        Arc::new(QuarantineAnchorResolver::new(
+            f.artifacts.clone(),
+            Arc::new(MockContentReferenceIndex::new()),
+            Arc::new(MockPolicyProjectionRepository::new()),
+            Arc::new(MockRepositoryUpstreamMappingRepository::new()),
+        )),
+    );
+    let report = uc.run(repair_request(false), api_actor()).await.unwrap();
+
+    let mut repaired: Vec<Uuid> = report.affected.iter().map(|a| a.artifact_id).collect();
+    repaired.sort();
+    let mut expected = vec![lifted.id, stranded.id];
+    expected.sort();
+    assert_eq!(repaired, expected, "{report:?}");
+}
+
+/// **The refusal is visible where it is taken.** A row left alone for a
+/// disproof with no companion is otherwise silent in the report — it is
+/// simply absent from `affected` — so the one line the pass writes for it
+/// names the artifact, the disproof's position and reason, and says what
+/// the pairing rests on: an observation, not a proof of one append.
+#[test]
+fn an_unpaired_disproof_refusal_is_logged_with_what_the_pairing_rests_on() {
+    use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+
+    let (artifact_id, captured) = capture_audit_events(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let f = build();
+            let (artifact, entry) = seed(&f, QuarantineStatus::Rejected, |id, anchor| {
+                persisted_artifact_batches(
+                    id,
+                    vec![
+                        vec![quarantined_event(id, anchor)],
+                        vec![disproof_event(id, ProvenanceRejectReason::DigestMismatch)],
+                        vec![verified_event(id)],
+                    ],
+                )
+            });
+            f.queue.set_entries(vec![entry]);
+            let report = f.uc.run(repair_request(true), api_actor()).await.unwrap();
+            assert!(report.affected.is_empty());
+            artifact.id
+        })
+    });
+
+    let id = artifact_id.to_string();
+    let lines: Vec<_> = captured
+        .iter()
+        .filter(|e| e.level == tracing::Level::INFO && e.field("artifact_id") == Some(id.as_str()))
+        .filter(|e| {
+            e.message()
+                .starts_with("provenance-misrejection repair left an artifact alone")
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "{captured:#?}");
+    assert_eq!(lines[0].field("disproof_position"), Some("Some(1)"));
+    assert_eq!(lines[0].field("reason"), Some("DigestMismatch"));
+    assert!(
+        lines[0]
+            .message()
+            .contains("The pairing is an observation, not a proof of one append"),
+        "{}",
+        lines[0].message()
     );
 }

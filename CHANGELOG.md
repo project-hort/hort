@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The provenance-misrejection repair now refuses a provenance disproof recorded
+  without its rejection, even beside a verification, and reaches a row whose
+  earlier rejection was lifted; a pre-0.14 corruption tombstone is now held as
+  rejected, so `policy-reevaluation` stops reporting it skipped (#496).
+
 - A scan-policy re-evaluation pass that could not judge every artifact now ends
   its `policy-reevaluation` job `failed` (retried; the error names the
   artifacts) instead of `completed`, and `hort_policy_reevaluation_artifacts_total`

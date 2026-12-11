@@ -106,8 +106,9 @@
 //! corruption tombstone: before D6 the tombstone appended
 //! `ArtifactCorrupted` alone, the event store is append-only so those
 //! streams cannot gain the companion, and they are `Rejected` with no
-//! `ArtifactRejected`
-//! ([`TerminalRejectionRecord::CorruptionTombstone`](crate::entities::artifact::TerminalRejectionRecord::CorruptionTombstone)).
+//! `ArtifactRejected` (the fold still holds them condemned on the
+//! corruption axis — see
+//! [`CondemnationsInForce`](crate::entities::condemnations::CondemnationsInForce)).
 //! Each of them is a genuine terminal condemnation of bytes that do not
 //! match their hash; answering `None` keeps them exactly where they are.
 //!

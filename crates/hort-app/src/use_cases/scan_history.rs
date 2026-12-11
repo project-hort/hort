@@ -512,16 +512,22 @@ impl StreamEvidence {
     ///    that one; the curator's block is still in force, and leg 3 is
     ///    decided from the events, not from the producer's read of them.
     ///
-    /// Condemnations are read from `ArtifactRejected` events and nothing
-    /// else. Every current producer of a transition into `Rejected` appends
-    /// one, the corruption tombstone and a disproving provenance
-    /// verification included, so a condemnation never recorded that way is
-    /// invisible here: a legacy stream carrying an `ArtifactCorrupted` or
-    /// `ProvenanceRejected` with no companion `ArtifactRejected`, under a
-    /// later scan-axis rejection, has only the scan-axis one in force, and
-    /// a re-judgement reversing it is accepted. Such a stream is outside
-    /// what this fold holds. With no `ArtifactRejected` on the stream at
-    /// all, nothing is in force and leg 3 fails.
+    /// Condemnations are read from `ArtifactRejected` events and, on the
+    /// corruption axis, from `ArtifactCorrupted` too: a legacy tombstone
+    /// that carries the axis event alone holds corruption in force, so a
+    /// re-judgement over it — under a later scan-axis rejection included —
+    /// is refused, and this answers `Superseded` where a fold blind to the
+    /// event answered `ReJudged`. (The `ArtifactCorrupted` itself does not
+    /// set "a rejection since"; release stays fail-closed either way.)
+    /// Corruption is a measured fact about the bytes with one production
+    /// transition emitter. The provenance axis is not reconstructed: a
+    /// legacy `ProvenanceRejected` can record an unsigned, point-in-time
+    /// finding whose terminal effect depended on the historical mode and
+    /// window, so a legacy stream carrying one with no companion
+    /// `ArtifactRejected`, under a later scan-axis rejection, has only the
+    /// scan-axis one in force, and a re-judgement reversing it is accepted.
+    /// Such a stream is outside what this fold holds. With nothing on the
+    /// rejection axis at all, nothing is in force and leg 3 fails.
     ///
     /// Only the `ReJudged` answer consults the condemnations in force. The
     /// verdict-based answers are read off the latest scan alone, so a later

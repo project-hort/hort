@@ -1331,8 +1331,16 @@ async fn never_signed_required_artifact_is_never_released() {
 /// illegal state the amendment outlaws — it cannot be audited or
 /// re-derived, and (as the field evidence showed) it is invisible to anyone
 /// reading the stream to find out what happened.
+///
+/// **Committed as one batch, the companion immediately after the disproof
+/// — and a reader depends on that.** The provenance-misrejection repair
+/// recognises a disproof's companion by observation: the next event on the
+/// stream, an `ArtifactRejected{Provenance}` sharing the disproof's
+/// correlation id, which is what one committed batch becomes in the store.
+/// Split the pair across two commits, or put an event between the two, and
+/// every disproof this path writes reads as unpaired to that repair.
 #[tokio::test]
-async fn positive_disproof_is_terminal_and_appends_the_artifact_rejected_companion() {
+async fn positive_disproof_is_terminal_and_commits_its_companion_adjacent_in_one_batch() {
     let port = Arc::new(MockProvenancePort::cosign_returning(
         ProvenanceVerdict::rejected(ProvenanceRejectReason::UntrustedIdentity),
     ));
@@ -1361,12 +1369,19 @@ async fn positive_disproof_is_terminal_and_appends_the_artifact_rejected_compani
     );
 
     let transitions = f.lifecycle.committed_transitions();
-    assert_eq!(transitions.len(), 1, "one batch, committed atomically");
+    assert_eq!(
+        transitions.len(),
+        1,
+        "one batch, committed atomically — one append, one correlation id, which is \
+         half of what the misrejection repair reads as the disproof's companion"
+    );
     let events: Vec<&DomainEvent> = transitions[0].1.events.iter().map(|e| &e.event).collect();
     assert_eq!(
         events.len(),
         2,
-        "the terminal status needs a terminal event"
+        "the terminal status needs a terminal event — and nothing between the two, \
+         because the misrejection repair reads the event after a disproof as its \
+         companion"
     );
     let DomainEvent::ProvenanceRejected(axis) = events[0] else {
         panic!("expected ProvenanceRejected first, got {:?}", events[0]);

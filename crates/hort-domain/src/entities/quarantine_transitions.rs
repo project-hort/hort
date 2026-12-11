@@ -538,16 +538,19 @@ pub const QUARANTINE_TRANSITIONS: &[QuarantineTransitionRow] = &[
         from: QuarantineStatus::Rejected,
         to: &[QuarantineStatus::Quarantined],
         required_triggers: &[
-            "TerminalRejectionRecord::Absent — no ArtifactRejected anywhere on the \
-             stream (ADR 0039's 2026-09-12 amendment, D6's illegal state); a Present \
-             record is a genuine terminal rejection and is refused",
+            "nothing in force — CondemnationsInForce over the complete paired stream \
+             holds no rejection; a rejection still in force (a legacy corruption \
+             tombstone included) is a genuine condemnation and is refused, while one a \
+             competent authority has since lifted no longer condemns",
             "ProvenanceRejectionEvidence::{Contradicted, NeverTerminal} — the stream's \
              provenance evidence establishes that this terminalisation was never valid: \
              either a ProvenanceVerified contradicts the rejection, or the only \
              provenance verdict on the stream is a ProvenanceRejected{Unsigned}, which \
              is a statement about a point in time and may never be terminal (ADR 0039 \
-             D1). A positive disproof, and a stream with no provenance verdict at all, \
-             are refused",
+             D1). A positive disproof with no adjacent, same-correlation \
+             ArtifactRejected{Provenance} companion of its own is refused whatever \
+             verification the stream carries; so are a paired disproof with no \
+             verification, and a stream with no provenance verdict at all",
         ],
     },
     QuarantineTransitionRow {
