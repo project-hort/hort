@@ -806,11 +806,20 @@ fn run_walk(actions: &[Action]) {
         );
     }
 
-    // --- invariant (a): anti-stranding liveness closer ---
-    // Drive whatever additional preconditions a real sweep/orchestrator
-    // would eventually supply, then prove the artifact is NOT permanently
-    // stuck — unless it is being held for a documented, intentional
-    // fail-closed reason (a non-scan-clearable Rejected reason).
+    // Invariant (a) is answered once, at the end, by the closer below.
+    assert_not_stranded(&mut artifact, &mut aux, &evidence);
+}
+
+/// **Invariant (a): the anti-stranding liveness closer.** Drive whatever
+/// additional preconditions a real sweep or orchestrator would eventually
+/// supply, then prove the artifact is NOT permanently stuck — unless it is
+/// being held for a documented, intentional fail-closed reason (a Rejected
+/// row whose rejections in force are not scan-clearable).
+///
+/// Taken out of [`run_walk`] so the walk reads as what it is — interpret the
+/// actions, check (c) and (d) per step — and the closer as the separate
+/// question it answers once, at the end.
+fn assert_not_stranded(artifact: &mut Artifact, aux: &mut Aux, evidence: &CondemnationsInForce) {
     match artifact.quarantine_status {
         QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
             // Eventually the signature arrives, if one was pending.
@@ -851,7 +860,7 @@ fn run_walk(actions: &[Action]) {
                     ReleaseReason::Timer,
                     ReleaseAuthorization::ScanSucceeded,
                     aux.provenance_clearance(),
-                    &evidence,
+                    evidence,
                 )
                 .is_ok();
             assert!(
@@ -887,7 +896,7 @@ fn run_walk(actions: &[Action]) {
                         // Deliberately the worst case: an explicit
                         // override is never blocked by the provenance gate.
                         ProvenanceClearance::Pending,
-                        &evidence,
+                        evidence,
                     )
                     .is_ok();
                 assert_eq!(
@@ -938,7 +947,7 @@ fn run_walk(actions: &[Action]) {
                         aux.provenance_clearance(),
                         aux.curation_clearance(),
                         mint_anchor(),
-                        &evidence,
+                        evidence,
                     )
                     .is_ok();
                 assert!(
@@ -961,7 +970,7 @@ fn run_walk(actions: &[Action]) {
                         ProvenanceClearance::NotRequired,
                         aux.curation_clearance(),
                         mint_anchor(),
-                        &evidence,
+                        evidence,
                     )
                     .is_ok();
                 assert!(
