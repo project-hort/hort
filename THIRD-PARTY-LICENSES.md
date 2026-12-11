@@ -350,7 +350,7 @@ the result instead.
 | rustls-platform-verifier | 0.7.0 | MIT | https://github.com/rustls/rustls-platform-verifier |
 | matchit | 0.8.4 | MIT | https://github.com/ibraheemdev/matchit |
 | web-time | 1.1.0 | MIT | https://github.com/daxpedda/web-time |
-| chrono | 0.4.45 | MIT | https://github.com/chronotope/chrono |
+| chrono | 0.4.46 | MIT | https://github.com/chronotope/chrono |
 | governor | 0.10.4 | MIT | https://github.com/boinkor-net/governor.git |
 | granit-parser | 0.0.7 | MIT | https://github.com/bourumir-wyngs/granit-parser |
 | granit-parser | 2.2.0 | MIT | https://github.com/bourumir-wyngs/granit-parser |
@@ -424,9 +424,9 @@ the result instead.
 | semver | 1.0.28 | MIT | https://github.com/dtolnay/semver |
 | serde-saphyr | 0.0.29 | MIT | https://github.com/bourumir-wyngs/serde-saphyr |
 | serde-saphyr | 2.2.0 | MIT | https://github.com/bourumir-wyngs/serde-saphyr |
-| serde | 1.0.229 | MIT | https://github.com/serde-rs/serde |
-| serde_core | 1.0.229 | MIT | https://github.com/serde-rs/serde |
-| serde_derive | 1.0.229 | MIT | https://github.com/serde-rs/serde |
+| serde | 1.0.230 | MIT | https://github.com/serde-rs/serde |
+| serde_core | 1.0.230 | MIT | https://github.com/serde-rs/serde |
+| serde_derive | 1.0.230 | MIT | https://github.com/serde-rs/serde |
 | serde_html_form | 0.2.8 | MIT | https://github.com/jplatte/serde_html_form |
 | serde_json | 1.0.157 | MIT | https://github.com/serde-rs/json |
 | serde_nanos | 0.1.4 | MIT | https://github.com/caspervonb/serde_nanos |
@@ -13656,7 +13656,7 @@ SOFTWARE.
 
 ```
 
-### chrono 0.4.45 — MIT
+### chrono 0.4.46 — MIT
 
 Repository: https://github.com/chronotope/chrono
 
@@ -15765,7 +15765,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### serde 1.0.229 — MIT
+### serde 1.0.230 — MIT
 
 Repository: https://github.com/serde-rs/serde
 
@@ -15796,7 +15796,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### serde_core 1.0.229 — MIT
+### serde_core 1.0.230 — MIT
 
 Repository: https://github.com/serde-rs/serde
 
@@ -15827,7 +15827,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### serde_derive 1.0.229 — MIT
+### serde_derive 1.0.230 — MIT
 
 Repository: https://github.com/serde-rs/serde
 
