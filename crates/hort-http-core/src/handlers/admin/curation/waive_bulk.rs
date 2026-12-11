@@ -543,7 +543,7 @@ mod tests {
     /// apart from a full apply, and the failed entry named.
     ///
     /// Driven through the use case (the moved row is armed on the
-    /// resolver's own read) rather than by handing the handler a
+    /// pre-flight's own `find_by_id`) rather than by handing the handler a
     /// constructed variant, so this test fails if the apply loop stops
     /// producing the outcome.
     #[tokio::test]
@@ -564,12 +564,13 @@ mod tests {
             "blobs/b",
             QuarantineStatus::Quarantined,
         );
-        // The state changes between pre-validation's resolver read and
-        // the apply step's own load — the validate→apply race, which is
-        // the only way a partial apply is reachable.
+        // The state changes between pre-validation's own load of the row
+        // (its first `find_by_id`) and the apply step's — the
+        // validate→apply race, which is the only way a partial apply is
+        // reachable.
         mocks
             .artifacts
-            .set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+            .set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
 
         let body = format!(
             r#"{{"repository":"{REPO_KEY}","digests":["{DIGEST_A}","{DIGEST_B}"],"justification":"reviewed"}}"#
@@ -650,7 +651,7 @@ mod tests {
         );
         mocks
             .artifacts
-            .set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+            .set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
         let body = format!(
             r#"{{"repository":"{REPO_KEY}","digests":["{DIGEST_A}","{DIGEST_B}"],"justification":"reviewed"}}"#
         );

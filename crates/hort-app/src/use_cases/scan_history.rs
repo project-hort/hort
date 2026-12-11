@@ -19,13 +19,16 @@
 //! could not be read" are different facts and no caller can be correct
 //! while they share one answer.
 //!
-//! Beside that, [`latest_scan_standing`] answers the one question the
-//! release gate asks of the same evidence — "does the latest scan
-//! verdict block?" — for both the `release_expired` sweep and the
-//! scan-time inline fast path. It takes an event *iterator* rather than
-//! a `&[PersistedEvent]` slice precisely so the fast path can ask it of
-//! the batch it is about to append, which is the same evidence one
-//! commit later.
+//! Beside that, [`StreamEvidence`] is the one walk over the same
+//! evidence that answers both questions a release decision asks of it —
+//! "does the latest scan verdict block?" ([`StreamEvidence::standing`])
+//! for both the `release_expired` sweep and the scan-time inline fast
+//! path, and "which rejections are in force?"
+//! ([`StreamEvidence::condemnations`]) for every decision that admits a
+//! release or a scan re-judgement. It folds an event *iterator* one event
+//! at a time, precisely so the fast path can observe the batch it is
+//! about to append on top of the prior stream's walk, which is the same
+//! evidence one commit later.
 //!
 //! **These readers take the stream, they do not read it.** The stream a
 //! decision rests on arrives from
@@ -41,11 +44,10 @@ use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-use hort_domain::entities::artifact::{
-    is_curator_overridable, is_scan_clearable, QuarantineStatus, ReleaseOrigin,
-};
+use hort_domain::entities::artifact::ReleaseOrigin;
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::events::{
-    DomainEvent, PersistedEvent, PolicyResult, RejectionReason, ReleaseReason, SeveritySummary,
+    DomainEvent, PersistedEvent, PolicyResult, RejectionReason, SeveritySummary,
 };
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::types::{ContentHash, Finding};
@@ -112,13 +114,13 @@ pub(crate) fn last_scan_completed(stream: &[PersistedEvent]) -> Option<ScanCompl
 /// `ArtifactRejected.rejected_by` reason, `None` if the artifact has
 /// never been rejected.
 ///
-/// Shared by every caller that re-derives a `Rejected` artifact's
-/// verdict — the eligibility guard downstream
-/// ([`hort_domain::entities::artifact::is_scan_clearable`]) reads this
-/// value, and the artifact entity loaded via
-/// `ArtifactRepository::find_by_id` does not carry it (rejection reason
-/// is not a stored column; it is reconstructed from the event log on
-/// demand).
+/// **Display only — never an authority decision.** The latest reason is
+/// one member of the set of rejections in force, and a decision that reads
+/// it alone lets a waivable rejection that landed over an unwaivable one
+/// stand in for both. Every decision that admits a release or a scan
+/// re-judgement reads [`condemnations_in_force`] / [`StreamEvidence`]
+/// instead. What this serves is the artifact detail's "rejected by" field,
+/// which the projection row does not persist.
 pub(crate) fn last_rejection_reason(stream: &[PersistedEvent]) -> Option<RejectionReason> {
     stream.iter().rev().find_map(|e| match &e.event {
         DomainEvent::ArtifactRejected(r) => Some(r.rejected_by.clone()),
@@ -164,7 +166,7 @@ pub(crate) fn latest_release_origin(stream: &[PersistedEvent]) -> ReleaseOrigin 
 
 /// What the artifact's **latest** scan observation says about releasing
 /// it on the scan axis of the release gate (ADR 0007). Produced by
-/// [`latest_scan_standing`].
+/// [`StreamEvidence::standing`].
 ///
 /// Five answers rather than a boolean, because the release ladder has to
 /// tell "the verdict blocked" apart from the two reasons there is no
@@ -200,7 +202,7 @@ pub(crate) enum ScanStanding {
     /// and `previous_status == Rejected` lies later in the evidence than
     /// the latest `ScanCompleted`; when it was appended at least one
     /// condemnation was in force and every condemnation in force was
-    /// scan-clearable (see [`latest_scan_standing`] for when a
+    /// scan-clearable (see [`StreamEvidence::standing`] for when a
     /// condemnation is in force); and no `ArtifactRejected` is later
     /// than it. That the re-derived verdict no longer holds the artifact
     /// is the producer's statement — the event does not carry it, and
@@ -279,285 +281,125 @@ impl ScanStanding {
     }
 }
 
-/// The condemnations in force on an artifact, as the facts the
-/// re-judgement leg of [`latest_scan_standing`] reads.
-///
-/// A condemnation is **in force** from the `ArtifactRejected` that
-/// recorded it until an event lifts it on its own axis. The census of
-/// what lifts one is every transition out of `Rejected` the domain has,
-/// each decided here from the event that records it and not from the
-/// entity guard that admitted it:
-///
-/// - **`ArtifactReleased { released_by: Curator }`** — the manual waive.
-///   It lifts every condemnation the curator's instrument reaches
-///   ([`is_curator_overridable`]) and no other: a condemnation it is not
-///   entitled to lift stays in force even if a release event names it,
-///   because the fold does not take the entity's admission of the waive
-///   as evidence that the waive was entitled.
-/// - **An accepted re-judgement** (`ArtifactReEvaluated`, legs 1–3 of
-///   [`latest_scan_standing`]) — lifts them all, which is only ever
-///   scan-clearable ones, because leg 3 refuses otherwise. Decided on
-///   the set as of just before it.
-/// - **Everything else lifts nothing.** That covers the other release
-///   origins — `Timer` and `Admin` are refused from `Rejected`, and a
-///   `PolicyReEvaluation` release is the companion of an
-///   `ArtifactReEvaluated` that carries the decision itself — and every
-///   refused `ArtifactReEvaluated`, the provenance-misrejection repair's
-///   included: it is only valid where no `ArtifactRejected` is on the
-///   stream, so there is nothing in force for it to lift, and where one
-///   is, holding is the fail-closed answer.
-///
-/// Three facts rather than the reasons themselves, because the questions
-/// asked of the set are three: is anything in force, is anything in
-/// force that a re-judgement may not clear, and is anything in force
-/// that a curator's waive may not lift. Every fact is **sticky across
-/// `ScanCompleted`** — a rescan of a rejected artifact appends a
-/// `ScanCompleted` and withholds the `ArtifactRejected`, so a
-/// condemnation older than the latest scan can be the one in force.
-#[derive(Clone, Copy, Default)]
-struct CondemnationsInForce {
-    /// At least one condemnation is in force.
-    any: bool,
-    /// A condemnation in force is not scan-clearable.
-    unclearable: bool,
-    /// A condemnation in force is not one a curator's waive may lift.
-    unwaivable: bool,
-}
-
-impl CondemnationsInForce {
-    /// An `ArtifactRejected` recorded `reason`.
-    fn condemn(&mut self, reason: &RejectionReason) {
-        self.any = true;
-        self.unclearable |= !is_scan_clearable(Some(reason));
-        self.unwaivable |= !is_curator_overridable(Some(reason));
-    }
-
-    /// Leg 3: something is in force, and all of it is scan-clearable.
-    fn re_judgeable(self) -> bool {
-        self.any && !self.unclearable
-    }
-
-    /// An accepted re-judgement lifted what was in force.
-    fn lift_all(&mut self) {
-        *self = Self::default();
-    }
-
-    /// An `ArtifactReleased` with origin `released_by`. Wildcard-free,
-    /// so a fifth [`ReleaseReason`] is a compile error here and has to
-    /// be classified as lifting or not.
-    fn release(&mut self, released_by: &ReleaseReason) {
-        match released_by {
-            // What survives a waive is exactly what it was not entitled
-            // to lift. Whether those leftovers are scan-clearable is not
-            // tracked separately; treating them as unclearable is the
-            // fail-closed reading, and today every reason a curator may
-            // not lift is also one a re-judgement may not clear.
-            ReleaseReason::Curator => {
-                self.any = self.unwaivable;
-                self.unclearable = self.unwaivable;
-            }
-            ReleaseReason::Timer | ReleaseReason::Admin | ReleaseReason::PolicyReEvaluation => {}
-        }
-    }
-}
-
-/// Where the artifact's latest scan leaves the scan axis of the release
-/// gate — **the one definition of "does the latest scan verdict block?"**
-///
-/// `events` is the artifact's domain events in stream order. Both release
-/// paths call this, which is the whole reason it exists, and the
-/// scan-time path can call it twice:
-///
-/// - the `release_expired` sweep passes the candidate's complete
-///   persisted stream;
-/// - `record_scan_result` always passes the complete prior stream it
-///   paired, before appending anything — the standing the inline fast path
-///   uses when the scan's verdict is unchanged and so the batch appends
-///   no new scan evidence. This is the call that lets the fast path
-///   answer [`ScanStanding::ReJudged`];
-/// - the inline fast path passes the batch it is about to append when
-///   the verdict changed, which after the commit IS the tail of that
-///   stream.
-///
-/// They used to derive the answer from two different facts — the sweep
-/// from `ScanCompleted.finding_count == 0` ("did the scanner find
-/// anything?"), the fast path from its own `violations` ("did the policy
-/// block?") — so one artifact released or stayed quarantined
-/// indefinitely depending on whether its scan finished after or inside
-/// its observation window. No document described that, because it was
-/// not a rule; it was the arithmetic of a divergence.
-///
-/// **Completeness is load-bearing**, for the same reason it is in
-/// [`last_scan_completed`]: over an oldest-prefix of a stream that
-/// breached the event cap, "the latest `ScanCompleted`" is a superseded
-/// verdict and the `ArtifactRejected` that condemned the artifact sits
-/// past the end of the slice. Callers pass evidence from
-/// [`ArtifactAtVersion::evidence`](crate::use_cases::ArtifactAtVersion::evidence),
-/// which refuses to fake it.
-///
-/// **Which `PolicyEvaluated` is the scan's verdict:** the FIRST one
-/// after the latest `ScanCompleted`. The scan path appends its verdict
-/// in the same atomic batch as the `ScanCompleted` it was reached on, so
-/// nothing can be interposed between the two; the promotion gate — the
-/// only other producer of `PolicyEvaluated` on an artifact stream — can
-/// only land in a later append. Taking the first one is therefore what
-/// keeps a promotion verdict from being read as a scan verdict, and
-/// position is the only thing that can: the event carries no
-/// decision-point discriminator, and a promotion `Warn` /
-/// `RequireApproval` is recorded as `Pass`.
-///
-/// On a `ScanCompleted` that recorded no verdict of its own — the
-/// pre-verdict-event population — "the first one after it" can reach a
-/// promotion verdict instead, and that borrowing is sound rather than
-/// merely harmless: **a BLOCKING scan verdict has always written its
-/// `PolicyEvaluated(Fail)` beside its own `ScanCompleted`.** The
-/// rejecting path appended that `Fail` unconditionally (and still
-/// appends it when the artifact was already terminal and the
-/// `ArtifactRejected` is withheld), and `enforcement: record` appended
-/// the identical `Fail` for the verdict it declined to act on. Only the
-/// NON-blocking verdict went unrecorded. So a legacy `ScanCompleted`
-/// with no verdict adjacent to it cannot be a blocking one, and nothing
-/// a later append says about it can open a gate that the true verdict
-/// would have held shut.
-///
-/// Passing the fast path's batch rather than the whole post-commit
-/// stream is sound for the same reason the suffix check is: the batch
-/// carries the latest `ScanCompleted` and everything after it, and an
-/// `ArtifactRejected` already on the stream is EARLIER than that scan —
-/// exactly the case the "later than" clause excludes. For the same
-/// reason the batch call can never answer [`ScanStanding::ReJudged`],
-/// and need not: a re-judgement earlier than the scan the batch carries
-/// is one that scan has already replaced. A re-judgement the fast path
-/// does release on is read by the prior-stream call above, on the
-/// unchanged-verdict path, where no new `ScanCompleted` replaces it.
-///
-/// # A re-judgement since the latest scan
-///
-/// A policy loosen that lands while the observation window is still
-/// open returns a scan-rejected artifact to `Quarantined` and leaves the
-/// stream reading `ScanCompleted`, `PolicyEvaluated(Fail)`,
-/// `ArtifactRejected(Scanner)`, `ArtifactReEvaluated`,
-/// `ArtifactQuarantined`. Read for the scan alone that is a rejection
-/// later than the latest scan, and the artifact would be held for a
-/// verdict no one will ever re-derive. So the walk also keeps *the
-/// condemnations in force* ([`CondemnationsInForce`]) and *what has
-/// decided since the latest scan*: nothing, a rejection, or a
-/// re-judgement. An `ArtifactReEvaluated` counts as a re-judgement only
-/// when all three hold:
-///
-/// 1. its trigger re-derived a scan verdict — the
-///    provenance-misrejection repair appends the identical event pair
-///    and judged nothing;
-/// 2. it returned the artifact from `Rejected` — a tighten, or a
-///    re-evaluation of an artifact already held, lifted nothing;
-/// 3. at least one condemnation is in force, and **every** condemnation
-///    in force is scan-clearable ([`is_scan_clearable`]) — so a
-///    curation, provenance, corruption or admin condemnation recorded
-///    as an `ArtifactRejected`, that nothing entitled to lift it has
-///    lifted, is never cleared by a re-judgement, **whatever the
-///    producer of the event believed and whichever `ArtifactRejected`
-///    it read**. A producer that paired a stale row can append a
-///    scan-axis rejection on top of a curator's block and then reverse
-///    that one; the curator's block is still in force, and leg 3 is
-///    decided from the events, not from the producer's read of them.
-///
-/// Condemnations are read from `ArtifactRejected` events and nothing
-/// else. Every current producer of a transition into `Rejected` appends
-/// one, the corruption tombstone and a disproving provenance
-/// verification included, so a condemnation never recorded that way is
-/// invisible here: a legacy stream carrying an `ArtifactCorrupted` or
-/// `ProvenanceRejected` with no companion `ArtifactRejected`, under a
-/// later scan-axis rejection, has only the scan-axis one in force, and
-/// a re-judgement reversing it is accepted. Such a stream is outside
-/// what this fold holds. With no `ArtifactRejected` on the stream at
-/// all, nothing is in force and leg 3 fails.
-///
-/// Only the `ReJudged` answer consults the condemnations in force. The
-/// verdict-based answers are read off the latest scan alone, so a later
-/// `ScanCompleted` carrying new evidence answers `Clears` or `Holds`
-/// whatever is still in force: the hold leg 3 adds lasts until the next
-/// scan evidence on the stream, not until the block is lifted.
-///
-/// Any other `ArtifactReEvaluated` has no effect. Leg 3 is decided on
-/// the condemnations in force as of just before the event; only an
-/// accepted re-judgement then lifts them, so a refused one leaves them
-/// standing and two consecutive re-judgements each answer for the
-/// episode they close.
-///
-/// The answer resolves in this order: no `ScanCompleted` ⇒ `Unobserved`;
-/// a rejection since ⇒ `Superseded`; a re-judgement since ⇒ `ReJudged`;
-/// otherwise the verdict-based answers. A later `ArtifactRejected`
-/// therefore still supersedes a re-judgement, a later `ScanCompleted`
-/// replaces it with that scan's own verdict, and a re-judgement since
-/// the latest scan is answered as `ReJudged` whatever that scan's
-/// verdict was — the fold reads no verdict when it answers it.
+/// Where the latest scan in `events` leaves the scan axis of the release
+/// gate — [`StreamEvidence::standing`] over a fresh walk, for tests that
+/// ask the standing of a hand-built stream. Production callers keep the
+/// walk ([`StreamEvidence::fold`]), because the release they decide also
+/// needs its rejections in force.
+#[cfg(test)]
 pub(crate) fn latest_scan_standing<'a>(
     events: impl IntoIterator<Item = &'a DomainEvent>,
 ) -> ScanStanding {
-    /// What has decided the artifact since the latest scan.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DecidedSince {
-        Nothing,
-        Rejection,
-        ReJudgement,
+    StreamEvidence::fold(events).standing()
+}
+
+/// The rejections **in force** at the tail of `stream`, for a decision
+/// that needs no scan standing beside them — the curator's waive, the
+/// bulk waive's pre-flight and apply, a re-evaluation's eligibility.
+///
+/// The same walk the release gate's scan axis reads —
+/// [`StreamEvidence::fold`] — read for its other half, so the condemnation a re-judgement is decided
+/// on and the one a waive is decided on cannot come from two derivations
+/// that disagree. `stream` must be the complete stream, from
+/// [`ArtifactAtVersion::evidence`](crate::use_cases::ArtifactAtVersion::evidence):
+/// over an oldest-prefix the condemnation that matters can sit past the
+/// end of the slice.
+pub(crate) fn condemnations_in_force(stream: &[PersistedEvent]) -> CondemnationsInForce {
+    StreamEvidence::fold(stream.iter().map(|e| &e.event)).into_condemnations()
+}
+
+/// What has decided the artifact since the latest scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecidedSince {
+    Nothing,
+    Rejection,
+    ReJudgement,
+}
+
+/// The latest `ScanCompleted` seen so far by the walk, and what has landed
+/// since it.
+#[derive(Debug, Clone)]
+struct LatestScan {
+    /// `ScanCompleted.finding_count == 0` — the legacy satisfier's only
+    /// input.
+    clean_count: bool,
+    /// The verdict reached on this scan; `None` until one is seen.
+    verdict: Option<PolicyResult>,
+    /// The last decision about the artifact taken after this scan.
+    decided_since: DecidedSince,
+}
+
+/// **The one walk over an artifact's stream** that both the scan axis of
+/// the release gate and every decision on the rejection axis read — the
+/// fold [`Self::standing`] documents, holding both of its results:
+/// the latest scan's [`ScanStanding`] and the domain's
+/// [`CondemnationsInForce`].
+///
+/// Resumable on purpose. The scan path pairs the complete prior stream,
+/// folds it once, and then appends a batch; the inline release decision in
+/// that batch needs the evidence *of the stream as it will stand after the
+/// append*. A fold over the new batch alone would lose a condemnation older
+/// than it — a corruption tombstone under a later rescan — and a second
+/// fold over the whole stream is the second derivation this type exists to
+/// prevent. So the caller keeps this value and [`Self::observe`]s the batch
+/// on top of it, in order.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamEvidence {
+    latest: Option<LatestScan>,
+    condemnations: CondemnationsInForce,
+}
+
+impl StreamEvidence {
+    /// Fold `events`, in stream order.
+    pub(crate) fn fold<'a>(events: impl IntoIterator<Item = &'a DomainEvent>) -> Self {
+        let mut evidence = Self {
+            latest: None,
+            condemnations: CondemnationsInForce::from_events(std::iter::empty()),
+        };
+        for event in events {
+            evidence.observe(event);
+        }
+        evidence
     }
 
-    /// The latest `ScanCompleted` seen so far by the pass below, and
-    /// what has landed since it.
-    struct LatestScan {
-        /// `ScanCompleted.finding_count == 0` — the legacy satisfier's
-        /// only input.
-        clean_count: bool,
-        /// The verdict reached on this scan; `None` until one is seen.
-        verdict: Option<PolicyResult>,
-        /// The last decision about the artifact taken after this scan.
-        decided_since: DecidedSince,
-    }
-
-    // Forward pass. Every `ScanCompleted` discards whatever the previous
-    // one established, so what survives the walk describes the LATEST
-    // scan and only the events after it — which is what makes "no
-    // rejection later than the latest scan" fall out without a second
-    // pass over a suffix. `in_force` is the one fact the walk carries
-    // ACROSS scans: a rescan of a rejected artifact appends a
-    // `ScanCompleted` and withholds the `ArtifactRejected`, so a
-    // condemnation older than the latest scan can still be in force.
-    let mut latest: Option<LatestScan> = None;
-    let mut in_force = CondemnationsInForce::default();
-    for event in events {
+    /// Apply one more event, in stream order.
+    ///
+    /// Every `ScanCompleted` discards whatever the previous one
+    /// established, so what survives the walk describes the LATEST scan and
+    /// only the events after it — which is what makes "no rejection later
+    /// than the latest scan" fall out without a second pass over a suffix.
+    /// The condemnations are the one fact the walk carries ACROSS scans: a
+    /// rescan of a rejected artifact appends a `ScanCompleted` and
+    /// withholds the `ArtifactRejected`, so a condemnation older than the
+    /// latest scan can still be in force. Whether an `ArtifactReEvaluated`
+    /// is an accepted re-judgement is the domain type's answer, decided on
+    /// the condemnations in force as of just before it.
+    pub(crate) fn observe(&mut self, event: &DomainEvent) {
+        let re_judgement = self.condemnations.observe(event);
         match event {
             DomainEvent::ScanCompleted(sc) => {
-                latest = Some(LatestScan {
+                self.latest = Some(LatestScan {
                     clean_count: sc.finding_count == 0,
                     verdict: None,
                     decided_since: DecidedSince::Nothing,
                 });
             }
             DomainEvent::PolicyEvaluated(p) => {
-                if let Some(scan) = latest.as_mut() {
+                if let Some(scan) = self.latest.as_mut() {
                     // First verdict after the scan wins — see the
-                    // promotion-gate note above.
+                    // promotion-gate note on `Self::standing`.
                     if scan.verdict.is_none() {
                         scan.verdict = Some(p.result);
                     }
                 }
             }
-            DomainEvent::ArtifactRejected(r) => {
-                in_force.condemn(&r.rejected_by);
-                if let Some(scan) = latest.as_mut() {
+            DomainEvent::ArtifactRejected(_) => {
+                if let Some(scan) = self.latest.as_mut() {
                     scan.decided_since = DecidedSince::Rejection;
                 }
             }
-            DomainEvent::ArtifactReleased(r) => in_force.release(&r.released_by),
-            // Decided on the condemnations in force as of just before
-            // this event; only an accepted re-judgement lifts them.
-            DomainEvent::ArtifactReEvaluated(re)
-                if re.trigger.re_derives_scan_verdict()
-                    && re.previous_status == QuarantineStatus::Rejected
-                    && in_force.re_judgeable() =>
-            {
-                in_force.lift_all();
-                if let Some(scan) = latest.as_mut() {
+            DomainEvent::ArtifactReEvaluated(_) if re_judgement => {
+                if let Some(scan) = self.latest.as_mut() {
                     scan.decided_since = DecidedSince::ReJudgement;
                 }
             }
@@ -565,50 +407,192 @@ pub(crate) fn latest_scan_standing<'a>(
         }
     }
 
-    match latest {
-        None => ScanStanding::Unobserved,
-        Some(LatestScan {
-            decided_since: DecidedSince::Rejection,
-            ..
-        }) => ScanStanding::Superseded,
-        Some(LatestScan {
-            decided_since: DecidedSince::ReJudgement,
-            ..
-        }) => ScanStanding::ReJudged,
-        Some(LatestScan {
-            verdict: Some(PolicyResult::Pass),
-            clean_count,
-            ..
-        }) => ScanStanding::Clears {
-            findings_present: !clean_count,
-        },
-        Some(LatestScan {
-            verdict: Some(PolicyResult::Fail),
-            ..
-        }) => ScanStanding::Holds,
-        // SECOND SATISFIER — for the pre-verdict-event population ONLY.
-        // A `ScanCompleted` with no verdict beside it was written before
-        // the scan path appended one unconditionally. A zero finding
-        // count is then the only evidence left that nothing blocked, and
-        // it is sufficient evidence: no threshold in any policy blocks on
-        // an empty finding list. There is no backfill and none is needed
-        // — the leg retires itself as those artifacts are rescanned.
-        //
-        // Checked AFTER the verdict, deliberately, so a recorded verdict
-        // always beats the count. That ordering is what keeps a
-        // zero-finding `Fail` — a license rule can produce one — from
-        // reading as a pass, which is how the count alone would have
-        // read it.
-        //
-        // `findings_present: false` is not a choice here — this leg
-        // fires only on a zero finding count, so the clearing authority
-        // it justifies is the finding-free one by construction.
-        Some(LatestScan {
-            clean_count: true, ..
-        }) => ScanStanding::Clears {
-            findings_present: false,
-        },
-        Some(_) => ScanStanding::Holds,
+    /// The rejections in force at the tail of what has been observed.
+    pub(crate) fn condemnations(&self) -> &CondemnationsInForce {
+        &self.condemnations
+    }
+
+    /// The rejections in force, taking them out of the walk.
+    pub(crate) fn into_condemnations(self) -> CondemnationsInForce {
+        self.condemnations
+    }
+
+    /// Where the artifact's latest scan leaves the scan axis of the release
+    /// gate — **the one definition of "does the latest scan verdict block?"**
+    ///
+    /// Read off the walk over the artifact's domain events in stream order.
+    /// Both release paths ask it, which is the whole reason it exists:
+    ///
+    /// - the `release_expired` sweep walks the candidate's complete persisted
+    ///   stream;
+    /// - `record_scan_result` walks the complete prior stream it paired,
+    ///   before appending anything, and the inline fast path observes the
+    ///   batch it is about to append on top of that walk — so it asks the
+    ///   stream as it will stand after the commit, which is what the sweep
+    ///   would read one commit later.
+    ///
+    /// They used to derive the answer from two different facts — the sweep
+    /// from `ScanCompleted.finding_count == 0` ("did the scanner find
+    /// anything?"), the fast path from its own `violations` ("did the policy
+    /// block?") — so one artifact released or stayed quarantined
+    /// indefinitely depending on whether its scan finished after or inside
+    /// its observation window. No document described that, because it was
+    /// not a rule; it was the arithmetic of a divergence.
+    ///
+    /// **Completeness is load-bearing**, for the same reason it is in
+    /// [`last_scan_completed`]: over an oldest-prefix of a stream that
+    /// breached the event cap, "the latest `ScanCompleted`" is a superseded
+    /// verdict and the `ArtifactRejected` that condemned the artifact sits
+    /// past the end of the slice. Callers pass evidence from
+    /// [`ArtifactAtVersion::evidence`](crate::use_cases::ArtifactAtVersion::evidence),
+    /// which refuses to fake it.
+    ///
+    /// **Which `PolicyEvaluated` is the scan's verdict:** the FIRST one
+    /// after the latest `ScanCompleted`. The scan path appends its verdict
+    /// in the same atomic batch as the `ScanCompleted` it was reached on, so
+    /// nothing can be interposed between the two; the promotion gate — the
+    /// only other producer of `PolicyEvaluated` on an artifact stream — can
+    /// only land in a later append. Taking the first one is therefore what
+    /// keeps a promotion verdict from being read as a scan verdict, and
+    /// position is the only thing that can: the event carries no
+    /// decision-point discriminator, and a promotion `Warn` /
+    /// `RequireApproval` is recorded as `Pass`.
+    ///
+    /// On a `ScanCompleted` that recorded no verdict of its own — the
+    /// pre-verdict-event population — "the first one after it" can reach a
+    /// promotion verdict instead, and that borrowing is sound rather than
+    /// merely harmless: **a BLOCKING scan verdict has always written its
+    /// `PolicyEvaluated(Fail)` beside its own `ScanCompleted`.** The
+    /// rejecting path appended that `Fail` unconditionally (and still
+    /// appends it when the artifact was already terminal and the
+    /// `ArtifactRejected` is withheld), and `enforcement: record` appended
+    /// the identical `Fail` for the verdict it declined to act on. Only the
+    /// NON-blocking verdict went unrecorded. So a legacy `ScanCompleted`
+    /// with no verdict adjacent to it cannot be a blocking one, and nothing
+    /// a later append says about it can open a gate that the true verdict
+    /// would have held shut.
+    ///
+    /// On a changed verdict the batch carries the newer `ScanCompleted`, which
+    /// replaces whatever the prior stream's latest scan established, so an
+    /// `ArtifactRejected` already on the stream is EARLIER than that scan —
+    /// exactly the case the "later than" clause excludes — and a re-judgement
+    /// earlier than it is one that scan has already replaced. On an unchanged
+    /// verdict the batch carries no scan evidence and the prior standing,
+    /// [`ScanStanding::ReJudged`] included, stands.
+    ///
+    /// # A re-judgement since the latest scan
+    ///
+    /// A policy loosen that lands while the observation window is still
+    /// open returns a scan-rejected artifact to `Quarantined` and leaves the
+    /// stream reading `ScanCompleted`, `PolicyEvaluated(Fail)`,
+    /// `ArtifactRejected(Scanner)`, `ArtifactReEvaluated`,
+    /// `ArtifactQuarantined`. Read for the scan alone that is a rejection
+    /// later than the latest scan, and the artifact would be held for a
+    /// verdict no one will ever re-derive. So the walk also keeps *the
+    /// condemnations in force* ([`CondemnationsInForce`], the domain's
+    /// evidence type, which owns what condemns and what lifts) and *what has
+    /// decided since the latest scan*: nothing, a rejection, or a
+    /// re-judgement. An `ArtifactReEvaluated` counts as a re-judgement only
+    /// when all three hold:
+    ///
+    /// 1. its trigger re-derived a scan verdict — the
+    ///    provenance-misrejection repair appends the identical event pair
+    ///    and judged nothing;
+    /// 2. it returned the artifact from `Rejected` — a tighten, or a
+    ///    re-evaluation of an artifact already held, lifted nothing;
+    /// 3. at least one condemnation is in force, and **every** condemnation
+    ///    in force is scan-clearable
+    ///    ([`is_scan_clearable`](hort_domain::entities::artifact::is_scan_clearable)) — so a
+    ///    curation, provenance, corruption or admin condemnation recorded
+    ///    as an `ArtifactRejected`, that nothing entitled to lift it has
+    ///    lifted, is never cleared by a re-judgement, **whatever the
+    ///    producer of the event believed and whichever `ArtifactRejected`
+    ///    it read**. A producer that paired a stale row can append a
+    ///    scan-axis rejection on top of a curator's block and then reverse
+    ///    that one; the curator's block is still in force, and leg 3 is
+    ///    decided from the events, not from the producer's read of them.
+    ///
+    /// Condemnations are read from `ArtifactRejected` events and nothing
+    /// else. Every current producer of a transition into `Rejected` appends
+    /// one, the corruption tombstone and a disproving provenance
+    /// verification included, so a condemnation never recorded that way is
+    /// invisible here: a legacy stream carrying an `ArtifactCorrupted` or
+    /// `ProvenanceRejected` with no companion `ArtifactRejected`, under a
+    /// later scan-axis rejection, has only the scan-axis one in force, and
+    /// a re-judgement reversing it is accepted. Such a stream is outside
+    /// what this fold holds. With no `ArtifactRejected` on the stream at
+    /// all, nothing is in force and leg 3 fails.
+    ///
+    /// Only the `ReJudged` answer consults the condemnations in force. The
+    /// verdict-based answers are read off the latest scan alone, so a later
+    /// `ScanCompleted` carrying new evidence answers `Clears` or `Holds`
+    /// whatever is still in force: the hold leg 3 adds lasts until the next
+    /// scan evidence on the stream, not until the block is lifted. **That is
+    /// why this standing is not the guard against releasing over a
+    /// condemnation** — the release itself is: `Artifact::release` takes the
+    /// rejections in force ([`StreamEvidence::condemnations`]) as a mandatory
+    /// parameter and refuses every release they do not admit, from every
+    /// source state.
+    ///
+    /// Any other `ArtifactReEvaluated` has no effect. Leg 3 is decided on
+    /// the condemnations in force as of just before the event; only an
+    /// accepted re-judgement then lifts them, so a refused one leaves them
+    /// standing and two consecutive re-judgements each answer for the
+    /// episode they close.
+    ///
+    /// The answer resolves in this order: no `ScanCompleted` ⇒ `Unobserved`;
+    /// a rejection since ⇒ `Superseded`; a re-judgement since ⇒ `ReJudged`;
+    /// otherwise the verdict-based answers. A later `ArtifactRejected`
+    /// therefore still supersedes a re-judgement, a later `ScanCompleted`
+    /// replaces it with that scan's own verdict, and a re-judgement since
+    /// the latest scan is answered as `ReJudged` whatever that scan's
+    /// verdict was — the fold reads no verdict when it answers it.
+    pub(crate) fn standing(&self) -> ScanStanding {
+        match &self.latest {
+            None => ScanStanding::Unobserved,
+            Some(LatestScan {
+                decided_since: DecidedSince::Rejection,
+                ..
+            }) => ScanStanding::Superseded,
+            Some(LatestScan {
+                decided_since: DecidedSince::ReJudgement,
+                ..
+            }) => ScanStanding::ReJudged,
+            Some(LatestScan {
+                verdict: Some(PolicyResult::Pass),
+                clean_count,
+                ..
+            }) => ScanStanding::Clears {
+                findings_present: !clean_count,
+            },
+            Some(LatestScan {
+                verdict: Some(PolicyResult::Fail),
+                ..
+            }) => ScanStanding::Holds,
+            // SECOND SATISFIER — for the pre-verdict-event population ONLY.
+            // A `ScanCompleted` with no verdict beside it was written before
+            // the scan path appended one unconditionally. A zero finding
+            // count is then the only evidence left that nothing blocked, and
+            // it is sufficient evidence: no threshold in any policy blocks on
+            // an empty finding list. There is no backfill and none is needed
+            // — the leg retires itself as those artifacts are rescanned.
+            //
+            // Checked AFTER the verdict, deliberately, so a recorded verdict
+            // always beats the count. That ordering is what keeps a
+            // zero-finding `Fail` — a license rule can produce one — from
+            // reading as a pass, which is how the count alone would have
+            // read it.
+            //
+            // `findings_present: false` is not a choice here — this leg
+            // fires only on a zero finding count, so the clearing authority
+            // it justifies is the finding-free one by construction.
+            Some(LatestScan {
+                clean_count: true, ..
+            }) => ScanStanding::Clears {
+                findings_present: false,
+            },
+            Some(_) => ScanStanding::Holds,
+        }
     }
 }
 
@@ -774,6 +758,9 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::Utc;
+    use hort_domain::entities::artifact::{
+        is_curator_overridable, is_scan_clearable, QuarantineStatus,
+    };
     use hort_domain::entities::scan_policy::SeverityThreshold;
     use hort_domain::events::{
         Actor, ApprovalDecided, ApprovalDecision, ArtifactQuarantined, ArtifactRejected,

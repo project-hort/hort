@@ -224,7 +224,12 @@ pub struct MockArtifactRepository {
     /// Seeded via
     /// [`set_status_after_next_find_by_id`](Self::set_status_after_next_find_by_id)
     /// and [`remove_after_next_find_by_id`](Self::remove_after_next_find_by_id).
-    row_after_next_find_by_id: Mutex<HashMap<Uuid, Option<QuarantineStatus>>>,
+    ///
+    /// Keyed by artifact id to `(reads still to serve untouched,
+    /// replacement)`: the plain setters arm the very next read, and the
+    /// `_at` setters skip that many reads of the id first — for a caller
+    /// that reads one row once in a pre-flight and again at apply time.
+    row_after_next_find_by_id: Mutex<HashMap<Uuid, (usize, Option<QuarantineStatus>)>>,
     /// The same one-shot, hooked to the digest-set read
     /// ([`find_live_rows_by_repo_and_checksums`](ArtifactRepository::find_live_rows_by_repo_and_checksums))
     /// instead.
@@ -461,20 +466,39 @@ impl MockArtifactRepository {
     /// read-decide-append window: the decision is made on the row as it
     /// was, and a re-read after a lost append sees the row as it now is.
     pub fn set_status_after_next_find_by_id(&self, artifact_id: Uuid, status: QuarantineStatus) {
+        self.set_status_after_find_by_id_at(artifact_id, 0, status);
+    }
+
+    /// [`Self::set_status_after_next_find_by_id`], fired after the
+    /// `find_by_id(artifact_id)` at 0-based index `n` among that id's
+    /// reads from now on — `0` is the next one.
+    pub fn set_status_after_find_by_id_at(
+        &self,
+        artifact_id: Uuid,
+        n: usize,
+        status: QuarantineStatus,
+    ) {
         self.row_after_next_find_by_id
             .lock()
             .unwrap()
-            .insert(artifact_id, Some(status));
+            .insert(artifact_id, (n, Some(status)));
     }
 
     /// After the next `find_by_id(artifact_id)` serves the current row,
     /// remove it — so a caller's own re-read answers `NotFound` rather
     /// than a state it can classify.
     pub fn remove_after_next_find_by_id(&self, artifact_id: Uuid) {
+        self.remove_after_find_by_id_at(artifact_id, 0);
+    }
+
+    /// [`Self::remove_after_next_find_by_id`], fired after the
+    /// `find_by_id(artifact_id)` at 0-based index `n` among that id's
+    /// reads from now on — `0` is the next one.
+    pub fn remove_after_find_by_id_at(&self, artifact_id: Uuid, n: usize) {
         self.row_after_next_find_by_id
             .lock()
             .unwrap()
-            .insert(artifact_id, None);
+            .insert(artifact_id, (n, None));
     }
 
     /// After the next `find_by_path` that resolves to `artifact_id`
@@ -860,7 +884,18 @@ impl ArtifactRepository for MockArtifactRepository {
             });
         // The current row has been served; apply any armed one-shot
         // replacement so a *second* read of the same id sees the change.
-        if let Some(replacement) = self.row_after_next_find_by_id.lock().unwrap().remove(&id) {
+        let fired = {
+            let mut armed = self.row_after_next_find_by_id.lock().unwrap();
+            match armed.get_mut(&id) {
+                Some((0, _)) => armed.remove(&id).map(|(_, replacement)| replacement),
+                Some((skips, _)) => {
+                    *skips -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(replacement) = fired {
             match replacement {
                 Some(status) => {
                     if let Some(row) = artifacts.get_mut(&id) {
@@ -5570,9 +5605,11 @@ pub fn persisted_scan_completed(
 }
 
 /// Build an `ArtifactRejected` `PersistedEvent` carrying `rejected_by`.
-/// Every `Rejected`-artifact re-evaluation caller re-hydrates the
-/// rejection reason from this event shape (ADR 0041 invariant #6(a)) via
-/// `scan_history::last_rejection_reason`.
+/// Every decision on the rejection axis — the curator's waive, the bulk
+/// waive's pre-flight, a re-evaluation's eligibility, the timer release —
+/// folds the rejections in force from this event shape via
+/// `scan_history::condemnations_in_force` / `StreamEvidence` (ADR 0041
+/// invariant #6(a), ADR 0007's axis boundary).
 pub fn persisted_artifact_rejected(
     artifact_id: Uuid,
     rejected_by: RejectionReason,
@@ -5586,6 +5623,82 @@ pub fn persisted_artifact_rejected(
             rejected_by,
             reason: "seeded rejection".into(),
         }),
+    )
+}
+
+/// Build an `ArtifactReleased` `PersistedEvent` with origin `released_by`,
+/// attributed the way that origin's validator requires (`Curator` and
+/// `Admin` carry a user and a justification; the system origins carry
+/// neither) — so a seeded stream holds only a release a producer could
+/// have written.
+pub fn persisted_artifact_released(
+    artifact_id: Uuid,
+    released_by: hort_domain::events::ReleaseReason,
+    stream_position: u64,
+) -> PersistedEvent {
+    use hort_domain::events::{ArtifactReleased, ReleaseReason};
+    let attributed = matches!(released_by, ReleaseReason::Curator | ReleaseReason::Admin);
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactReleased(ArtifactReleased {
+            artifact_id,
+            released_by,
+            released_by_user_id: attributed.then(|| api_actor().user_id),
+            justification: attributed.then(|| "seeded release".to_string()),
+        }),
+    )
+}
+
+/// Build the `ArtifactReEvaluated` + `ArtifactQuarantined` pair a policy
+/// loosen appends when it re-judges a scan-axis rejection and returns the
+/// artifact to the hold while its window is still open — the accepted
+/// re-judgement that lifts every condemnation in force, at positions
+/// `position` and `position + 1`.
+pub fn persisted_in_window_re_judgement(artifact_id: Uuid, position: u64) -> [PersistedEvent; 2] {
+    use hort_domain::events::{ArtifactReEvaluated, ReEvaluationTrigger};
+    [
+        persisted_on_artifact_stream(
+            artifact_id,
+            position,
+            DomainEvent::ArtifactReEvaluated(ArtifactReEvaluated {
+                artifact_id,
+                policy_id: Uuid::nil(),
+                trigger: ReEvaluationTrigger::PolicyUpdated {
+                    policy_id: Uuid::nil(),
+                },
+                previous_status: QuarantineStatus::Rejected,
+                new_status: QuarantineStatus::Quarantined,
+            }),
+        ),
+        persisted_on_artifact_stream(
+            artifact_id,
+            position + 1,
+            DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+                artifact_id,
+                quarantine_window_start: Utc::now(),
+            }),
+        ),
+    ]
+}
+
+/// The rejections in force on a stream that recorded `reasons` as
+/// `ArtifactRejected` events, in order, with nothing lifting them — the
+/// evidence a decision folds from such a stream, built through the same
+/// domain fold rather than re-stated.
+pub fn condemnations_recording(
+    reasons: &[RejectionReason],
+) -> hort_domain::entities::condemnations::CondemnationsInForce {
+    let artifact_id = Uuid::nil();
+    let stream: Vec<PersistedEvent> = reasons
+        .iter()
+        .enumerate()
+        .map(|(position, reason)| {
+            persisted_artifact_rejected(artifact_id, reason.clone(), position as u64)
+        })
+        .collect();
+    hort_domain::entities::condemnations::CondemnationsInForce::from_events(
+        stream.iter().map(|e| &e.event),
     )
 }
 
@@ -5652,6 +5765,59 @@ pub fn persisted_artifact_requarantined(artifact_id: Uuid, stream_position: u64)
             quarantine_window_start: Utc::now() - chrono::Duration::days(3),
         }),
     )
+}
+
+/// `produced` as the artifact stream it would be once appended, from
+/// position 0, each event refused exactly as the production adapter
+/// refuses it ([`DomainEvent::validate_for_storage`]) — so a stream a test
+/// seeds with [`MockEventStore::set_stream`] from it holds only events a
+/// producer could have written.
+pub fn persisted_artifact_stream(
+    artifact_id: Uuid,
+    produced: Vec<DomainEvent>,
+) -> Vec<PersistedEvent> {
+    produced
+        .into_iter()
+        .enumerate()
+        .map(|(position, event)| {
+            event
+                .validate_for_storage()
+                .unwrap_or_else(|e| panic!("a fixture seeded an event no producer writes: {e}"));
+            persisted_on_artifact_stream(artifact_id, position as u64, event)
+        })
+        .collect()
+}
+
+/// The stream of an artifact a re-evaluation moved back into the hold
+/// **without lifting** what was in force: ingested, rejected on
+/// `beneath`, rejected again by the scanner on top, then re-judged back
+/// to `Quarantined` by a pass that read only the latest reason — the shape
+/// a re-evaluation guarded on the latest reason alone left behind. Ends at
+/// position 4, the `ArtifactQuarantined` the re-judgement appended.
+///
+/// The row such a stream belongs to is `Quarantined`, and for any
+/// `beneath` that is not scan-clearable the re-judgement is **not** an
+/// accepted one: a set holding such a reason is not re-judgeable, so both
+/// rejections stay in force.
+pub fn persisted_moved_into_hold_over(
+    artifact_id: Uuid,
+    beneath: RejectionReason,
+) -> Vec<PersistedEvent> {
+    let [re_evaluated, quarantined] = persisted_in_window_re_judgement(artifact_id, 3);
+    vec![
+        persisted_on_artifact_stream(
+            artifact_id,
+            0,
+            DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+                artifact_id,
+                quarantine_window_start: Utc::now(),
+            }),
+        ),
+        persisted_artifact_rejected(artifact_id, beneath, 1),
+        persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+        re_evaluated,
+        quarantined,
+    ]
 }
 
 /// The envelope every `persisted_*` artifact-stream builder above shares.
@@ -10861,6 +11027,37 @@ mod tests {
     use super::*;
 
     use tokio::io::AsyncReadExt;
+
+    /// The rejection-axis fixtures seed streams directly, which no
+    /// validation reaches — so every event they build is checked here
+    /// against the adapter's own refusal, `validate_for_storage`. A
+    /// fixture building an event no producer can write would let a
+    /// decision over it prove a behaviour production cannot show.
+    #[test]
+    fn the_rejection_axis_fixtures_seed_only_events_a_producer_can_write() {
+        use hort_domain::events::ReleaseReason;
+        let id = Uuid::new_v4();
+        let mut seeded: Vec<PersistedEvent> = Vec::new();
+        for reason in RejectionReason::ALL_KIND_SAMPLES.iter().cloned() {
+            seeded.push(persisted_artifact_rejected(id, reason.clone(), 0));
+            seeded.extend(persisted_moved_into_hold_over(id, reason));
+        }
+        for released_by in [
+            ReleaseReason::Curator,
+            ReleaseReason::Admin,
+            ReleaseReason::Timer,
+            ReleaseReason::PolicyReEvaluation,
+        ] {
+            seeded.push(persisted_artifact_released(id, released_by, 0));
+        }
+        seeded.extend(persisted_in_window_re_judgement(id, 0));
+        for persisted in &seeded {
+            persisted
+                .event
+                .validate_for_storage()
+                .unwrap_or_else(|e| panic!("{:?} is not writable: {e}", persisted.event));
+        }
+    }
 
     const VALID_SHA256_A: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const VALID_SHA256_B: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";

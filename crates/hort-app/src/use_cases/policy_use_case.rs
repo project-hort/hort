@@ -54,6 +54,7 @@ use uuid::Uuid;
 use hort_domain::entities::artifact::{
     Artifact, CurationClearance, ProvenanceClearance, QuarantineStatus,
 };
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::entities::scan_policy::{
     ExclusionProjection, NegligibleAction, ProvenanceMode, ScanEnforcement, ScanPolicyProjection,
     SeverityThreshold, SignerIdentityPattern,
@@ -2419,16 +2420,17 @@ impl PolicyUseCase {
             }
         };
 
-        let (outcome, quarantine_deadline, reason, derived_provenance) = match derivation {
-            // (a) Eligibility guard: a provenance- / curation- / admin-
-            // rejected artifact is NOT a candidate for a scan
-            // re-judgement (the pre-ADR-0041 pass released it
-            // irrespective of reason — the live fail-open).
-            rejected_reevaluation::RejectedDerivation::Ineligible { reason } => {
+        let (outcome, quarantine_deadline, condemnations, derived_provenance) = match derivation {
+            // (a) Eligibility guard: an artifact with a provenance- /
+            // curation- / admin- / corruption-rejection in force — whatever
+            // landed after it — is NOT a candidate for a scan re-judgement
+            // (the pre-ADR-0041 pass released it irrespective of reason —
+            // the live fail-open).
+            rejected_reevaluation::RejectedDerivation::Ineligible { condemnations } => {
                 tracing::info!(
                     artifact_id = %artifact_id,
                     policy_id = %policy_id,
-                    reason = ?reason,
+                    in_force = ?condemnations.in_force_kinds(),
                     outcome = "ineligible_non_scanner",
                     "artifact re-evaluation held: rejection reason is not scan-clearable \
                      (ADR 0041 invariant #6)",
@@ -2457,11 +2459,10 @@ impl PolicyUseCase {
             rejected_reevaluation::RejectedDerivation::Determined {
                 outcome,
                 quarantine_deadline,
-                rejection_reason,
+                condemnations,
                 provenance,
-            } => (outcome, quarantine_deadline, rejection_reason, provenance),
+            } => (outcome, quarantine_deadline, condemnations, provenance),
         };
-        paired.artifact_mut().rejection_reason = reason;
         // Hydrate the transient computed deadline onto the artifact so
         // `Artifact::re_evaluate` (invoked inside `commit_re_evaluation`)
         // branches on the same computed deadline the pure helper decided
@@ -2530,6 +2531,7 @@ impl PolicyUseCase {
                 // and counted it.
                 self.commit_re_evaluation(
                     paired,
+                    &condemnations,
                     policy_id,
                     trigger,
                     derived_provenance,
@@ -2583,9 +2585,17 @@ impl PolicyUseCase {
                     return Attempt::Labelled(LoosenRow::HeldCrossAxis);
                 }
 
-                self.commit_re_evaluation(paired, policy_id, trigger, provenance, curation, actor)
-                    .await
-                    .into_attempt(artifact_id)
+                self.commit_re_evaluation(
+                    paired,
+                    &condemnations,
+                    policy_id,
+                    trigger,
+                    provenance,
+                    curation,
+                    actor,
+                )
+                .await
+                .into_attempt(artifact_id)
             }
         }
     }
@@ -2673,9 +2683,11 @@ impl PolicyUseCase {
     /// the verdict was derived from, not by a read taken here. A
     /// rejection or release that committed in between therefore fails
     /// this append instead of being overwritten by it.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_re_evaluation(
         &self,
         mut paired: ArtifactAtVersion,
+        condemnations: &CondemnationsInForce,
         policy_id: Uuid,
         trigger: ReEvaluationTrigger,
         provenance: ProvenanceClearance,
@@ -2721,10 +2733,13 @@ impl PolicyUseCase {
             .derive_for_re_entry(paired.artifact())
             .await;
         let entity_now = Utc::now();
-        let companion_event = match paired
-            .artifact_mut()
-            .re_evaluate(entity_now, provenance, curation, derived)
-        {
+        let companion_event = match paired.artifact_mut().re_evaluate(
+            entity_now,
+            provenance,
+            curation,
+            derived,
+            condemnations,
+        ) {
             Ok(e) => e,
             Err(e) => {
                 // Was provenance the only conjunct that refused? Ask
@@ -2746,6 +2761,7 @@ impl PolicyUseCase {
                         ProvenanceClearance::NotRequired,
                         curation,
                         derived,
+                        condemnations,
                     )
                     .is_ok();
                 if held_by_provenance {
@@ -7723,11 +7739,12 @@ mod tests {
     /// pairs with already carries `ArtifactRejected(Curator)`. The tighten
     /// re-holds it anyway and appends `ArtifactRejected(ScanPolicyRetroactive)`
     /// on top of the block — that producer defect is outside this
-    /// fold's reach and is not what this test pins. What it pins is the
-    /// rest: an in-window loosen reverses the scan-axis rejection, which
-    /// is the only one the pass reads, and the timer sweep must still
-    /// hold the artifact, because the curator's block was never lifted by
-    /// anything entitled to lift it.
+    /// test's reach and is not what it pins. What it pins is the rest:
+    /// an in-window loosen reads every rejection in force, not the latest
+    /// scan-axis one, so it does **not** reverse the scan-axis rejection
+    /// over the curator's block — the artifact stays `Rejected`, nothing
+    /// is appended — and the timer sweep holds it, because the curator's
+    /// block was never lifted by anything entitled to lift it.
     #[test]
     fn a_curator_block_under_a_later_scan_axis_rejection_is_held_by_the_timer_sweep() {
         let (uc, events, projections, artifacts, lifecycle, storage) =
@@ -7793,6 +7810,7 @@ mod tests {
         projections.insert(p);
         artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
         artifacts.seed_active_for_policy(policy_id, vec![]);
+        let before_loosen = events.seeded_stream(&stream_id).len();
         rt.block_on(uc.run_policy_re_evaluation_pass(
             policy_id,
             ReEvaluationTrigger::PolicyUpdated { policy_id },
@@ -7801,8 +7819,14 @@ mod tests {
         drop(rt);
         assert_eq!(
             artifacts.get(artifact_id).unwrap().quarantine_status,
-            QuarantineStatus::Quarantined,
-            "premise: the loosen reversed the scan-axis rejection in-window"
+            QuarantineStatus::Rejected,
+            "the loosen must not reverse a scan-axis rejection while the curator's \
+             block beneath it is in force"
+        );
+        assert_eq!(
+            events.seeded_stream(&stream_id).len(),
+            before_loosen,
+            "an ineligible re-evaluation appends nothing"
         );
 
         assert_eq!(
@@ -7822,7 +7846,7 @@ mod tests {
         assert_eq!(summary.skipped_no_scan_authority, 1);
         assert_eq!(
             artifacts.get(artifact_id).unwrap().quarantine_status,
-            QuarantineStatus::Quarantined
+            QuarantineStatus::Rejected
         );
     }
 
@@ -9805,6 +9829,70 @@ mod tests {
                 assert_eq!(e.new_status, QuarantineStatus::Released);
             }
             other => panic!("expected ArtifactReEvaluated, got {other:?}"),
+        }
+    }
+
+    /// The same loosen as [`run_pass_loosen_releases_clean_artifact`] —
+    /// the findings now clear — over a stream whose scanner rejection sits
+    /// on top of a rejection no re-judgement lifts. The pass reads every
+    /// rejection in force, not the latest, so the artifact stays `Rejected`
+    /// and nothing is appended: a corruption tombstone is not released by
+    /// an exclusion, and neither is an admin rejection.
+    #[tokio::test]
+    async fn run_pass_loosen_does_not_reverse_a_scan_rejection_over_an_unwaivable_one() {
+        for beneath in [RejectionReason::Corruption, RejectionReason::Admin] {
+            let (uc, events, projections, artifacts, lifecycle, storage) =
+                make_full_re_eval_harness();
+            let policy_id = Uuid::new_v4();
+            let repo_id = Uuid::new_v4();
+            let mut p = sample_projection(policy_id, 4);
+            p.severity_threshold = SeverityThreshold::Low;
+            projections.insert(p);
+            projections.insert_exclusion(ExclusionProjection {
+                exclusion_id: Uuid::new_v4(),
+                policy_id,
+                cve_id: "CVE-2024-3094".into(),
+                package_pattern: None,
+                scope: PolicyScope::Global,
+                reason: "cleared".into(),
+                added_by_actor_id: None,
+                expires_at: None,
+            });
+
+            let artifact_id = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+            // The unwaivable rejection first, the scan's own over it.
+            let stream_id = StreamId::artifact(artifact_id);
+            let mut stream = vec![persisted_artifact_rejected(artifact_id, beneath.clone(), 0)];
+            stream.extend(
+                rejected_with_scan_stream(artifact_id, 1)
+                    .into_iter()
+                    .map(|mut e| {
+                        e.stream_position += 1;
+                        e.global_position += 1;
+                        e
+                    }),
+            );
+            events.seed_stream(stream_id.clone(), stream);
+            let before = events.seeded_stream(&stream_id).len();
+            artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+            artifacts.seed_active_for_policy(policy_id, vec![]);
+
+            uc.run_policy_re_evaluation_pass(
+                policy_id,
+                policy_updated_trigger(policy_id),
+                hort_domain::events::system_actor(),
+            )
+            .await;
+
+            assert!(
+                lifecycle.committed_transitions().is_empty(),
+                "{beneath:?} is in force beneath the scanner rejection"
+            );
+            assert_eq!(events.seeded_stream(&stream_id).len(), before);
+            assert_eq!(
+                artifacts.get(artifact_id).unwrap().quarantine_status,
+                QuarantineStatus::Rejected
+            );
         }
     }
 
@@ -12598,6 +12686,8 @@ mod tests {
         let committed = uc
             .commit_re_evaluation(
                 paired,
+                // The seeded stream records no rejection.
+                &CondemnationsInForce::from_events(std::iter::empty()),
                 policy_id,
                 policy_updated_trigger(policy_id),
                 ProvenanceClearance::Pending,

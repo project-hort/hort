@@ -37,9 +37,9 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use hort_domain::entities::artifact::{
-    is_curator_overridable, CurationClearance, ProvenanceClearance, QuarantineStatus,
-    ReleaseAuthorization,
+    CurationClearance, ProvenanceClearance, QuarantineStatus, ReleaseAuthorization,
 };
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::error::DomainError;
 use hort_domain::events::{
     Actor, ApiActor, ArtifactReEvaluated, DomainEvent, ReEvaluationTrigger, ReleaseReason,
@@ -78,8 +78,8 @@ use crate::use_cases::repository_access::RepositoryAccessUseCase;
 use crate::use_cases::scan_kind_resolution::composition_role_of;
 use crate::use_cases::upstream_index_cache_invalidator::invalidate_after_reject;
 use crate::use_cases::{
-    observed_artifact_stream_len, refuse_append_past_cap, rejected_reevaluation, scan_history,
-    ArtifactAtVersion, CallerPrivileges, OverCapStream,
+    refuse_append_past_cap, rejected_reevaluation, scan_history, ArtifactAtVersion,
+    CallerPrivileges, OverCapStream,
 };
 
 /// Maximum justification length in BYTES.
@@ -251,7 +251,8 @@ impl WaiveTarget {
 /// otherwise fine, or the only way to find out is to bisect the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaiveEntryVerdict {
-    /// Resolved with a releasable state and rejection axis, if needed.
+    /// Resolved with a releasable state, and every rejection in force on it
+    /// one the waive reaches.
     Releasable,
     /// Resolved and already `Released` — the intent is already true.
     /// An idempotent success with no event, mirroring block's
@@ -266,7 +267,8 @@ pub enum WaiveEntryVerdict {
     /// candidate artifact ids so the curator can re-address the decision
     /// at the row they mean.
     Ambiguous(Vec<Uuid>),
-    /// Resolved, but the state or latest rejection reason is not releasable.
+    /// Resolved, but the state — or a rejection in force on it — is not one
+    /// a waive releases. Carries the status the row was in.
     StateNotReleasable(QuarantineStatus),
     /// Resolved and releasable, but the artifact's event stream has no
     /// room for the `ArtifactReleased` this entry would append: it would
@@ -325,30 +327,6 @@ impl WaiveEntryReport {
         match (self.artifact_id, &self.verdict) {
             (Some(id), WaiveEntryVerdict::Releasable) => Some((id, false)),
             (Some(id), WaiveEntryVerdict::AlreadyReleased) => Some((id, true)),
-            _ => None,
-        }
-    }
-
-    /// The row this entry would **append** to, when it is one that
-    /// appends at all.
-    ///
-    /// Narrower than [`Self::applicable_row`] by exactly the
-    /// `AlreadyReleased` case, and the difference is what the stream-cap
-    /// pre-flight asks about: an entry whose intent is already true
-    /// appends nothing, so it needs no room on its stream. Refusing the
-    /// batch over such an entry's length would make an idempotent
-    /// re-apply of a decision file fail forever on an artifact the batch
-    /// never writes to.
-    ///
-    /// Both this match and [`Self::applicable_row`] end in `_ => None`, so
-    /// a future `WaiveEntryVerdict` lands here as non-appending rather than
-    /// as a compile error. That is the fail-closed direction — an unknown
-    /// verdict refuses the batch instead of releasing over it — but it is
-    /// also the one place in this path the compiler will not point at, so a
-    /// verdict that *should* append has to name itself in both.
-    fn appending_row(&self) -> Option<Uuid> {
-        match (self.artifact_id, &self.verdict) {
-            (Some(id), WaiveEntryVerdict::Releasable) => Some(id),
             _ => None,
         }
     }
@@ -962,21 +940,20 @@ impl CurationUseCase {
     /// sibling of `is_scan_clearable` rather than a widening of it, so an
     /// unattended policy re-evaluation still cannot clear a curator's own
     /// block (ADR 0041 invariant #6(a)). A refused axis answers 409 with
-    /// the axis named in the message.
+    /// every refused axis in force named in the message.
     ///
-    /// `Artifact::release` reads the axis off `Artifact::rejection_reason`,
-    /// which the projection row does **not** persist (the Postgres mapper
-    /// hydrates it `None`) — so this method re-derives it from the latest
-    /// `ArtifactRejected` on the artifact's stream before calling in,
-    /// exactly as the re-evaluation path does for the same field and the
-    /// same reason. The derivation is read off the SAME stream read that
-    /// fixed the `ExpectedVersion` this call's append carries, so a verdict
-    /// committed since the pairing fails the append rather than being
-    /// overridden on a stale reason; and it insists on a complete stream
-    /// (`ArtifactAtVersion::evidence`), because a reverse scan over a
-    /// truncated prefix would answer about the *oldest* rejection — a
-    /// corruption tombstone that scrolled out of the window would read as
-    /// the scan rejection that preceded it.
+    /// The axis is asked of **every rejection in force**, not of the latest
+    /// one, and from **every** source state: a provenance rejection that
+    /// landed over a corruption tombstone leaves the tombstone in force,
+    /// and a held row can carry a condemnation as surely as a rejected one.
+    /// `Artifact::release` takes the set as a mandatory
+    /// `CondemnationsInForce`, which this method folds from the SAME stream
+    /// read that fixed the `ExpectedVersion` this call's append carries —
+    /// so a verdict committed since the pairing fails the append rather
+    /// than being overridden on stale evidence — and it insists on a
+    /// complete stream (`ArtifactAtVersion::evidence`), because a fold over
+    /// a truncated prefix would miss whatever condemnation sits past its
+    /// end.
     ///
     /// Audit: emits `ArtifactReleased { authority: CuratorWaiver,
     /// released_by_user_id: Some(actor.user_id), justification:
@@ -1090,42 +1067,39 @@ impl CurationUseCase {
             return Err(e);
         }
 
-        // 3) Re-hydrate the rejection reason for a `Rejected` artifact —
-        //    the axis `Artifact::release` decides the override on. The
-        //    projection row does not carry the column (the Postgres
-        //    mapper hydrates it `None`), so an un-hydrated entity would
-        //    read as the illegal reason-less rejection and refuse every
-        //    override. Only for `Rejected`: it is the one source state
-        //    whose verdict depends on it, and `evidence()` refuses an
-        //    over-cap stream, which the ordinary `Quarantined` waive has
-        //    no reason to be exposed to.
-        if prior_status == QuarantineStatus::Rejected {
-            let reason = match paired.evidence() {
-                Ok(stream) => scan_history::last_rejection_reason(stream),
-                Err(e) => {
-                    let result = classify_append_error(&e);
-                    tracing::info!(
-                        artifact_id = %artifact_id,
-                        actor_id = %user_id,
-                        outcome = result.as_str(),
-                        "curation waive rejected: the artifact's stream cannot be read to \
-                         its tail, so the rejection axis the override is decided on cannot \
-                         be established"
-                    );
-                    emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
-                    return Err(e);
-                }
-            };
-            paired.artifact_mut().rejection_reason = reason;
-        }
+        // 3) Fold the rejections in force from the paired stream — the
+        //    axis evidence `Artifact::release` decides the override on, from
+        //    EVERY source state: a held row can carry a condemnation no
+        //    waive lifts as surely as a rejected one can, and a waivable
+        //    rejection landing over an unwaivable one must not make the
+        //    unwaivable one waivable. `evidence()` refuses an over-cap
+        //    stream: the axis cannot be established from a prefix, and that
+        //    append would lose its version race against the true tail
+        //    regardless.
+        let condemnations = match paired.evidence() {
+            Ok(stream) => scan_history::condemnations_in_force(stream),
+            Err(e) => {
+                let result = classify_append_error(&e);
+                tracing::info!(
+                    artifact_id = %artifact_id,
+                    actor_id = %user_id,
+                    outcome = result.as_str(),
+                    "curation waive rejected: the artifact's stream cannot be read to \
+                     its tail, so the rejections in force the waive is decided on cannot \
+                     be established"
+                );
+                emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
+                return Err(e);
+            }
+        };
 
         // 4) Domain transition. The source-state guard inside
         //    `Artifact::release` accepts `Quarantined`,
         //    `ScanIndeterminate` and `Rejected` (the last one for this
-        //    pairing alone, and only on an overridable axis) and refuses
-        //    every other state. The deny-by-default release predicate
-        //    (ADR 0007) accepts only `(Curator, CuratorWaiver)` for this
-        //    authority.
+        //    pairing alone) and refuses every other state; from each of
+        //    them the rejections in force must all be ones the waive
+        //    reaches. The deny-by-default release predicate (ADR 0007)
+        //    accepts only `(Curator, CuratorWaiver)` for this authority.
         let mut event_payload = match paired.artifact_mut().release(
             ReleaseReason::Curator,
             ReleaseAuthorization::CuratorWaiver,
@@ -1134,15 +1108,26 @@ impl CurationUseCase {
             // real per-candidate clearance computation lives in the
             // release-gate sweep (ADR 0027).
             ProvenanceClearance::NotRequired,
+            &condemnations,
         ) {
             Ok(p) => p,
             Err(e) => {
                 let app_err = AppError::Domain(e);
                 let result = classify_append_error(&app_err);
+                // The rejection kinds in force ride on the line, because the
+                // refusal they decide is otherwise readable only in the 409
+                // body the curator received: `outcome` is `conflict` for a
+                // wrong-state waive and an axis refusal alike. Kinds only —
+                // the same wire kinds the refusal names, never a curator or
+                // rule id. Not a metric label: the decision metric keeps its
+                // bounded `outcome`.
                 tracing::info!(
                     artifact_id = %artifact_id,
                     actor_id = %user_id,
                     outcome = result.as_str(),
+                    status = %prior_status,
+                    in_force = ?condemnations.in_force_kinds(),
+                    unwaivable = ?condemnations.unwaivable_kinds(),
                     "curation waive rejected by domain"
                 );
                 emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
@@ -1389,14 +1374,14 @@ impl CurationUseCase {
             new_status: QuarantineStatus::Rejected,
         };
 
-        let (outcome, quarantine_deadline, reason, derived_provenance) = match derivation {
+        let (outcome, quarantine_deadline, condemnations, derived_provenance) = match derivation {
             // Not scan-clearable: the verdict, from a scan-evidence
             // perspective, is unchanged. No event; no state churn.
-            rejected_reevaluation::RejectedDerivation::Ineligible { reason } => {
+            rejected_reevaluation::RejectedDerivation::Ineligible { condemnations } => {
                 tracing::info!(
                     artifact_id = %artifact_id,
                     actor_id = %actor.user_id,
-                    reason = ?reason,
+                    in_force = ?condemnations.in_force_kinds(),
                     outcome = "ineligible_non_scanner",
                     "curator reevaluate: rejection reason is not scan-clearable \
                      (ADR 0041 invariant #6); artifact stays Rejected"
@@ -1423,9 +1408,9 @@ impl CurationUseCase {
             rejected_reevaluation::RejectedDerivation::Determined {
                 outcome,
                 quarantine_deadline,
-                rejection_reason,
+                condemnations,
                 provenance,
-            } => (outcome, quarantine_deadline, rejection_reason, provenance),
+            } => (outcome, quarantine_deadline, condemnations, provenance),
         };
 
         if matches!(outcome, ReEvaluationOutcome::StillRejected) {
@@ -1443,7 +1428,6 @@ impl CurationUseCase {
             return Ok(still_rejected_noop());
         }
 
-        paired.artifact_mut().rejection_reason = reason;
         // Hydrate the transient computed deadline so `Artifact::re_evaluate`
         // below branches on the same computed deadline the pure helper
         // decided against — the two MUST agree on boundary semantics.
@@ -1566,10 +1550,13 @@ impl CurationUseCase {
             .anchor_resolver
             .derive_for_re_entry(paired.artifact())
             .await;
-        let companion_event = match paired
-            .artifact_mut()
-            .re_evaluate(now, provenance, curation, derived)
-        {
+        let companion_event = match paired.artifact_mut().re_evaluate(
+            now,
+            provenance,
+            curation,
+            derived,
+            &condemnations,
+        ) {
             Ok(ev) => ev,
             Err(e) => {
                 let app_err = AppError::Domain(e);
@@ -2066,10 +2053,13 @@ impl CurationUseCase {
             }
         };
 
-        // 5) Pre-validation, first pass: what each entry resolved to and
-        //    what state it is in.
+        // 5) Pre-validation: what each entry resolved to, then — from one
+        //    paired read per releasing row — the rejections in force on it
+        //    and the room on its stream. A read failure here is not a
+        //    per-entry verdict: the precondition could not be established,
+        //    and a batch that cannot establish it releases nothing.
         let mut entries = reduce_waive_entries(resolved);
-        if let Err(e) = self.classify_rejected_waive_entries(&mut entries).await {
+        if let Err(e) = self.prevalidate_releasing_entries(&mut entries).await {
             let result = classify_append_error(&e);
             let repo_label = self.repository_access.metric_label(repository_id).await;
             emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
@@ -2078,37 +2068,13 @@ impl CurationUseCase {
                 correlation_id = %correlation_id,
                 mode,
                 outcome = result.as_str(),
-                "curation bulk waive: rejection axis could not be established; nothing released"
+                "curation bulk waive: pre-validation could not be established; nothing \
+                 released"
             );
             return Err(e);
         }
 
-        // 6) Pre-validation, second pass: room on the stream for the one
-        //    event each releasing entry would append. Runs over the whole
-        //    list even when the first pass already doomed the batch —
-        //    one refusal has to name every entry the curator must change,
-        //    or fixing the first one earns them a second refusal and the
-        //    bisecting this report exists to spare them.
-        //
-        //    A read failure here is not a per-entry verdict: the
-        //    precondition could not be established, and a batch that
-        //    cannot establish it releases nothing.
-        if let Err(e) = self.refuse_entries_without_stream_room(&mut entries).await {
-            let result = classify_append_error(&e);
-            let repo_label = self.repository_access.metric_label(repository_id).await;
-            emit_curation_decision(CurationDecisionLabel::Waive, Some(&repo_label), result);
-            tracing::info!(
-                actor_id = %user_id,
-                correlation_id = %correlation_id,
-                mode,
-                outcome = result.as_str(),
-                "curation bulk waive: stream-room pre-validation could not be \
-                 established, so nothing was released"
-            );
-            return Err(e);
-        }
-
-        // 7) The verdict on the batch. `applicable_row` answers both
+        // 6) The verdict on the batch. `applicable_row` answers both
         //    halves at once, so the apply loop below receives rows and not
         //    verdicts to re-interpret.
         let applicable: Vec<(Uuid, bool)> = entries
@@ -2138,7 +2104,7 @@ impl CurationUseCase {
             return Ok(WaiveOutcome::Aborted { entries });
         }
 
-        // 8) Apply. Sequential, one artifact at a time, deduplicated by
+        // 7) Apply. Sequential, one artifact at a time, deduplicated by
         //    resolved row: two entries spelling one digest two ways name
         //    one artifact and release it once.
         let mut tally = WaiveTally::new(correlation_id);
@@ -2193,42 +2159,24 @@ impl CurationUseCase {
         Ok(outcome)
     }
 
-    /// A rejected row is releasable only when its latest complete-stream
-    /// rejection identifies an axis the curator may override.
-    async fn classify_rejected_waive_entries(
-        &self,
-        entries: &mut [WaiveEntryReport],
-    ) -> AppResult<()> {
-        for entry in entries.iter_mut() {
-            if entry.verdict != WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected) {
-                continue;
-            }
-            let artifact_id = entry
-                .artifact_id
-                .expect("resolved rejection has an artifact id");
-            let paired = ArtifactAtVersion::load(
-                &*self.artifacts,
-                &*self.events,
-                artifact_id,
-                OverCapStream::Tolerate,
-            )
-            .await?;
-            let reason = scan_history::last_rejection_reason(paired.evidence()?);
-            if paired.artifact().quarantine_status == QuarantineStatus::Rejected
-                && is_curator_overridable(reason.as_ref())
-            {
-                entry.verdict = WaiveEntryVerdict::Releasable;
-            }
-        }
-        Ok(())
-    }
-
-    /// Establish, per entry that would append, that the artifact's stream
-    /// has room for the one `ArtifactReleased` the entry carries —
-    /// rewriting the verdict of any entry that does not to
-    /// [`WaiveEntryVerdict::StreamFull`].
+    /// Decide every entry in a releasing state from one paired read of its
+    /// row and stream: the rejections **in force** on the complete stream
+    /// (the answer `Artifact::release` gives at apply time, asked in
+    /// advance) and the room on that stream for the one `ArtifactReleased`
+    /// the entry would append.
     ///
-    /// # Why this belongs in pre-validation
+    /// # Every releasing state, not only `Rejected`
+    ///
+    /// A held row can carry a condemnation no waive lifts (one a
+    /// re-evaluation moved into the hold without lifting it), and the
+    /// domain refuses that release from `Quarantined` as surely as from
+    /// `Rejected`. A pre-flight that let such an entry through would
+    /// release its siblings and then fail mid-apply on it — the partial
+    /// apply the all-or-nothing contract exists to rule out. The verdict
+    /// comes from [`bulk_waive_applicability`] over the freshly paired row,
+    /// the same function the apply step asks.
+    ///
+    /// # Why the stream room belongs in pre-validation too
     ///
     /// The cap refusal also lives at the append site
     /// ([`Self::waive_one`]), where it has to: the stream can grow between
@@ -2237,52 +2185,87 @@ impl CurationUseCase {
     /// history. A stream's length is readable before anything is applied,
     /// so an all-or-nothing batch reads it and refuses whole — which is
     /// the difference between "this list cannot be applied" and "this list
-    /// was applied in part".
+    /// was applied in part". It is asked with [`refuse_append_past_cap`],
+    /// the same predicate the append site asks.
     ///
-    /// The question is asked with [`refuse_append_past_cap`], the same
-    /// predicate the append site asks, so the pre-flight and the append
-    /// cannot disagree about where the cap is. Everything that predicate
-    /// declines to refuse it declines to refuse here too — notably a
-    /// stream *already* past the cap, which stays the appending function's
-    /// question for the reason that function documents.
+    /// A stream already **past** the cap is [`WaiveEntryVerdict::StreamFull`]
+    /// as well: its rejections in force cannot be read off a truncated
+    /// prefix, so no release over it can be authorised, and naming the
+    /// entry beats aborting the whole call on an error that names none.
     ///
     /// # What it reads, and what it deliberately does not keep
     ///
-    /// One capped stream read per distinct releasing row, and the
-    /// **length only** ([`observed_artifact_stream_len`]). It keeps no
-    /// version: `waive_one`'s `expected_version` is what turns a
-    /// concurrent append into a conflict, and applying with a version
-    /// taken at pre-validation time would convert a benign race into a
-    /// failure — the opposite of this pass's purpose. The apply loop
-    /// loads fresh.
-    async fn refuse_entries_without_stream_room(
+    /// One pairing per distinct releasing row: two entries spelling one
+    /// digest two ways name one artifact, so asking twice would spend a
+    /// second read and could hand the two entries different verdicts. It
+    /// keeps no version: `waive_one`'s `expected_version` is what turns a
+    /// concurrent append into a conflict, and applying with a version taken
+    /// at pre-validation time would convert a benign race into a failure.
+    /// The apply loop pairs fresh, and re-decides from what it paired.
+    ///
+    /// Only an entry that would **append** is asked about room. An entry
+    /// already `Released` appends nothing — it is not re-read at all — and
+    /// refusing the batch over such an entry's length would make an
+    /// idempotent re-apply of a decision file fail forever on an artifact
+    /// the batch never writes to.
+    ///
+    /// The pass runs over the whole list even when an earlier entry already
+    /// doomed the batch — one refusal has to name every entry the curator
+    /// must change. A read failure is not a per-entry verdict: the
+    /// precondition could not be established, and the caller releases
+    /// nothing.
+    async fn prevalidate_releasing_entries(
         &self,
         entries: &mut [WaiveEntryReport],
     ) -> AppResult<()> {
-        // One row, one answer. Two entries spelling one digest two ways
-        // name one artifact, so asking twice would spend a second read
-        // and could hand the two entries different verdicts.
-        let mut answered: Vec<(Uuid, bool)> = Vec::with_capacity(entries.len());
+        let mut answered: Vec<(Uuid, WaiveEntryVerdict)> = Vec::with_capacity(entries.len());
         for entry in entries.iter_mut() {
-            let Some(artifact_id) = entry.appending_row() else {
+            let (
+                WaiveEntryVerdict::Releasable
+                | WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected),
+                Some(artifact_id),
+            ) = (&entry.verdict, entry.artifact_id)
+            else {
                 continue;
             };
-            let has_room = match answered.iter().find(|(id, _)| *id == artifact_id) {
-                Some((_, has_room)) => *has_room,
+            let verdict = match answered.iter().find(|(id, _)| *id == artifact_id) {
+                Some((_, verdict)) => verdict.clone(),
                 None => {
-                    let stream_id = StreamId::artifact(artifact_id);
-                    let stream_len =
-                        observed_artifact_stream_len(&*self.events, &stream_id).await?;
-                    let has_room = refuse_append_past_cap(&stream_id, stream_len, 1).is_ok();
-                    answered.push((artifact_id, has_room));
-                    has_room
+                    let verdict = self.prevalidate_releasing_row(artifact_id).await?;
+                    answered.push((artifact_id, verdict.clone()));
+                    verdict
                 }
             };
-            if !has_room {
-                entry.verdict = WaiveEntryVerdict::StreamFull;
-            }
+            entry.verdict = verdict;
         }
         Ok(())
+    }
+
+    /// The pre-flight verdict for one releasing row, from one pairing.
+    async fn prevalidate_releasing_row(&self, artifact_id: Uuid) -> AppResult<WaiveEntryVerdict> {
+        let paired = ArtifactAtVersion::load(
+            &*self.artifacts,
+            &*self.events,
+            artifact_id,
+            OverCapStream::Tolerate,
+        )
+        .await?;
+        // `evidence` refuses exactly a stream past the cap.
+        let Ok(evidence) = paired.evidence() else {
+            return Ok(WaiveEntryVerdict::StreamFull);
+        };
+        let condemnations = scan_history::condemnations_in_force(evidence);
+        let status = paired.artifact().quarantine_status;
+        Ok(match bulk_waive_applicability(status, &condemnations) {
+            WaiveApplicability::Release
+                if refuse_append_past_cap(paired.stream_id(), paired.stream_len(), 1).is_err() =>
+            {
+                WaiveEntryVerdict::StreamFull
+            }
+            WaiveApplicability::Release => WaiveEntryVerdict::Releasable,
+            WaiveApplicability::AlreadyTrue => WaiveEntryVerdict::AlreadyReleased,
+            WaiveApplicability::OutOfReach => WaiveEntryVerdict::StateNotReleasable(status),
+        })
     }
 
     /// Release one pre-validated artifact as part of a bulk waive, and
@@ -2298,8 +2281,9 @@ impl CurationUseCase {
     ///
     /// The source-state set is re-checked here against
     /// [`bulk_waive_applicability`] rather than left to
-    /// `Artifact::release` alone. A rejected row's reason is re-read from
-    /// the complete stream so a changed axis cannot inherit preflight's
+    /// `Artifact::release` alone. The rejections in force are re-folded
+    /// from the complete stream this append is paired with, so a
+    /// condemnation that landed since pre-flight cannot inherit its
     /// eligibility.
     async fn waive_one(
         &self,
@@ -2330,23 +2314,19 @@ impl CurationUseCase {
         let repository_id = paired.artifact().repository_id;
         let repo_label = self.repository_access.metric_label(repository_id).await;
 
-        if prior_status == QuarantineStatus::Rejected {
-            let reason = match paired.evidence() {
-                Ok(stream) => scan_history::last_rejection_reason(stream),
-                Err(e) => {
-                    emit_curation_decision(
-                        CurationDecisionLabel::Waive,
-                        Some(&repo_label),
-                        classify_append_error(&e),
-                    );
-                    tally.failed.push((artifact_id, e));
-                    return;
-                }
-            };
-            paired.artifact_mut().rejection_reason = reason;
-        }
-        let applicability =
-            bulk_waive_applicability(prior_status, paired.artifact().rejection_reason.as_ref());
+        let condemnations = match paired.evidence() {
+            Ok(stream) => scan_history::condemnations_in_force(stream),
+            Err(e) => {
+                emit_curation_decision(
+                    CurationDecisionLabel::Waive,
+                    Some(&repo_label),
+                    classify_append_error(&e),
+                );
+                tally.failed.push((artifact_id, e));
+                return;
+            }
+        };
+        let applicability = bulk_waive_applicability(prior_status, &condemnations);
         if applicability == WaiveApplicability::AlreadyTrue {
             // ADR 0060 (b) ahead of the append: the intent is already
             // true, so this is an idempotent success with no event.
@@ -2393,9 +2373,10 @@ impl CurationUseCase {
                     // clearance computation lives in the release-gate
                     // sweep (ADR 0027).
                     ProvenanceClearance::NotRequired,
+                    &condemnations,
                 )
                 .map_err(AppError::Domain),
-            // The state or rejection axis moved inside the
+            // The state or the rejections in force moved inside the
             // validate→apply window. `None` is excluded by the domain.
             // `AlreadyTrue` already returned above and is
             // grouped in rather than swept under a `_`: a sixth
@@ -2498,7 +2479,7 @@ impl CurationUseCase {
         if matches!(app_err, AppError::Domain(DomainError::Conflict(_))) {
             match self.artifacts.find_by_id(artifact_id).await {
                 Ok(fresh)
-                    if bulk_waive_applicability(fresh.quarantine_status, None)
+                    if provisional_waive_applicability(fresh.quarantine_status)
                         == WaiveApplicability::AlreadyTrue =>
                 {
                     tracing::info!(
@@ -2925,39 +2906,66 @@ impl SingleWaiveOutcome {
 ///
 /// A waive is an operator repair path: refusing unknown scan risk while
 /// permitting a waive of known critical findings is not a risk boundary.
-/// `Rejected` is reached only when the latest complete-stream reason is
-/// overridable; the status alone cannot establish that axis.
+/// From every releasing state the rejections **in force** decide, through
+/// [`CondemnationsInForce::check_release`] — the very predicate
+/// `Artifact::release` applies, so pre-flight, apply and domain read one
+/// answer and a batch is refused whole rather than split mid-apply. The
+/// status alone cannot establish the axis, and the latest reason alone
+/// cannot either.
 ///
 /// Wildcard-free, so a sixth [`QuarantineStatus`] is a compile error here
 /// rather than a state that silently becomes bulk-releasable.
 fn bulk_waive_applicability(
     status: QuarantineStatus,
-    reason: Option<&hort_domain::events::RejectionReason>,
+    condemnations: &CondemnationsInForce,
 ) -> WaiveApplicability {
     match status {
-        QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
-            WaiveApplicability::Release
-        }
-        QuarantineStatus::Released => WaiveApplicability::AlreadyTrue,
-        QuarantineStatus::Rejected => {
-            if is_curator_overridable(reason) {
+        QuarantineStatus::Quarantined
+        | QuarantineStatus::ScanIndeterminate
+        | QuarantineStatus::Rejected => {
+            // The curator's waive is the manual authority.
+            if condemnations.check_release(status, true).is_ok() {
                 WaiveApplicability::Release
             } else {
                 WaiveApplicability::OutOfReach
             }
         }
+        QuarantineStatus::Released => WaiveApplicability::AlreadyTrue,
         QuarantineStatus::None => WaiveApplicability::OutOfReach,
+    }
+}
+
+/// The status-only half of [`bulk_waive_applicability`], for the report
+/// built at resolution time — before any stream is read — and for the
+/// lost-append convergence check, which asks only whether the intent is
+/// already true (`AlreadyTrue` depends on the status alone in both).
+///
+/// Provisional by design: a releasing state answers `Release` here and is
+/// then re-decided from its rejections in force by
+/// `CurationUseCase::prevalidate_releasing_entries`
+/// before anything is applied, so no entry reaches the apply loop on this
+/// answer alone. `Rejected` answers `OutOfReach` until that pass proves
+/// otherwise, which keeps a batch the pass could not complete refused.
+fn provisional_waive_applicability(status: QuarantineStatus) -> WaiveApplicability {
+    match status {
+        QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
+            WaiveApplicability::Release
+        }
+        QuarantineStatus::Released => WaiveApplicability::AlreadyTrue,
+        QuarantineStatus::Rejected | QuarantineStatus::None => WaiveApplicability::OutOfReach,
     }
 }
 
 /// The three answers [`bulk_waive_applicability`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaiveApplicability {
-    /// `Quarantined`, `ScanIndeterminate`, or overridable `Rejected`.
+    /// `Quarantined`, `ScanIndeterminate` or `Rejected`, with every
+    /// rejection in force one the waive reaches.
     Release,
     /// `Released` — the intent is already true; idempotent success.
     AlreadyTrue,
-    /// `None`, or `Rejected` without an overridable latest reason.
+    /// `None`, or a releasing state with a rejection in force the waive
+    /// does not reach (or a `Rejected` row with none in force at all).
     OutOfReach,
 }
 
@@ -3088,9 +3096,11 @@ fn describe_ambiguous_entry(index: usize, ids: &[Uuid]) -> String {
 ///
 /// The waive side keeps every entry, with the row it resolved to and the
 /// verdict, because an aborted batch has to say which entry stopped it
-/// *and* that the others were fine. The state verdict comes from
-/// [`bulk_waive_applicability`], so the report and the apply step read
-/// one definition of the source-state set.
+/// *and* that the others were fine. The state verdict here is
+/// [`provisional_waive_applicability`]'s; every entry in a releasing state
+/// is re-decided from its rejections in force by [`bulk_waive_applicability`]
+/// before the batch is judged, so the report and the apply step read one
+/// definition of what is releasable.
 fn reduce_waive_entries(resolved: Vec<(String, EntryResolution)>) -> Vec<WaiveEntryReport> {
     resolved
         .into_iter()
@@ -3101,7 +3111,7 @@ fn reduce_waive_entries(resolved: Vec<(String, EntryResolution)>) -> Vec<WaiveEn
             } => WaiveEntryReport {
                 key,
                 artifact_id: Some(artifact_id),
-                verdict: match bulk_waive_applicability(status, None) {
+                verdict: match provisional_waive_applicability(status) {
                     WaiveApplicability::Release => WaiveEntryVerdict::Releasable,
                     WaiveApplicability::AlreadyTrue => WaiveEntryVerdict::AlreadyReleased,
                     WaiveApplicability::OutOfReach => WaiveEntryVerdict::StateNotReleasable(status),
@@ -3850,14 +3860,332 @@ mod tests {
         assert!(lifecycle.committed_transitions().is_empty());
     }
 
+    // -- every rejection in force, not the latest ------------------------
+
+    /// The production corruption chain, produced by the entity transitions
+    /// the CAS scrub and the provenance verifier call: a `Quarantined`
+    /// artifact found corrupt (`ArtifactCorrupted` + `ArtifactRejected
+    /// {Corruption}`), then rejected by its signature verification on top
+    /// (`ProvenanceRejected` + `ArtifactRejected{Provenance}`). The
+    /// projection is `Rejected` with no reason on the row, exactly as the
+    /// provenance arm leaves it.
+    ///
+    /// Returns the seeded artifact's id.
+    fn seed_corruption_then_provenance(
+        artifacts: &Arc<MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+    ) -> Uuid {
+        use hort_domain::ports::provenance::{
+            ProvenanceOutcome, ProvenanceRejectReason, ProvenanceVerdict,
+        };
+        let mut artifact = sample_artifact(QuarantineStatus::Quarantined);
+        let artifact_id = artifact.id;
+        let ingested = DomainEvent::ArtifactQuarantined(hort_domain::events::ArtifactQuarantined {
+            artifact_id,
+            quarantine_window_start: Utc::now(),
+        });
+        let computed = format!("{:064x}", 0xC0_22u32)
+            .parse::<ContentHash>()
+            .unwrap();
+        let mut produced = vec![ingested];
+        produced.extend(
+            artifact
+                .tombstone_from_corruption(computed, Utc::now())
+                .expect("a held artifact can be tombstoned"),
+        );
+        produced.extend(
+            artifact
+                .complete_provenance(
+                    ProvenanceVerdict {
+                        outcome: ProvenanceOutcome::Rejected(
+                            ProvenanceRejectReason::UntrustedIdentity,
+                        ),
+                        unreadable_skipped: 0,
+                    },
+                    "cosign",
+                )
+                .expect("a verdict lands on a tombstoned artifact"),
+        );
+        assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
+        assert_eq!(
+            artifact.rejection_reason, None,
+            "the provenance arm leaves no reason on the row"
+        );
+        events.set_stream(
+            &StreamId::artifact(artifact_id),
+            persisted_artifact_stream(artifact_id, produced),
+        );
+        artifacts.insert(artifact);
+        artifact_id
+    }
+
+    /// Seed a `status` artifact whose stream records `reasons` as
+    /// `ArtifactRejected` events after its ingest, in order, with nothing
+    /// lifting them — the synthetic counterpart for a reason no production
+    /// path mints today.
+    fn seed_rejections(
+        artifacts: &Arc<MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+        status: QuarantineStatus,
+        reasons: &[RejectionReason],
+    ) -> Uuid {
+        let artifact = sample_artifact(status);
+        let artifact_id = artifact.id;
+        let mut produced = vec![DomainEvent::ArtifactQuarantined(
+            hort_domain::events::ArtifactQuarantined {
+                artifact_id,
+                quarantine_window_start: Utc::now(),
+            },
+        )];
+        produced.extend(reasons.iter().map(|reason| {
+            DomainEvent::ArtifactRejected(hort_domain::events::ArtifactRejected {
+                artifact_id,
+                rejected_by: reason.clone(),
+                reason: "seeded rejection".into(),
+            })
+        }));
+        events.set_stream(
+            &StreamId::artifact(artifact_id),
+            persisted_artifact_stream(artifact_id, produced),
+        );
+        artifacts.insert(artifact);
+        artifact_id
+    }
+
+    async fn waive_refusal(uc: &CurationUseCase, artifact_id: Uuid) -> String {
+        match uc
+            .waive(
+                artifact_id,
+                api_actor(),
+                curator_privileges(),
+                sample_justification(),
+            )
+            .await
+        {
+            Err(AppError::Domain(DomainError::InvalidState(msg))) => msg,
+            other => panic!("expected an InvalidState (409) refusal, got: {other:?}"),
+        }
+    }
+
+    /// **The corruption tombstone under a later provenance rejection**, on
+    /// the stream the production producers write. The latest reason is
+    /// `Provenance` — curator-overridable — and reading it alone released
+    /// bytes that disagree with their hash. The refusal names the
+    /// corruption axis, the one in force that the waive does not reach.
+    #[tokio::test]
+    async fn waive_refuses_a_corruption_tombstone_under_a_later_provenance_rejection() {
+        let (uc, artifacts, events, lifecycle) = make_use_case();
+        let artifact_id = seed_corruption_then_provenance(&artifacts, &events);
+
+        let msg = waive_refusal(&uc, artifact_id).await;
+        assert!(
+            msg.contains("does not reach a corruption rejection in force"),
+            "the 409 names the axis in force, not the latest: {msg}"
+        );
+        assert!(lifecycle.committed_transitions().is_empty());
+    }
+
+    /// The refusal's axes reach the log as well as the 409 body: `outcome`
+    /// alone reads `conflict` for a wrong-state waive and an axis refusal
+    /// alike, so a log reader could not tell which a curator met.
+    #[test]
+    fn a_waive_refused_on_the_rejection_axis_logs_the_kinds_in_force() {
+        use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+
+        let (artifact_id, captured) = capture_audit_events(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (uc, artifacts, events, _lifecycle) = make_use_case();
+                let artifact_id = seed_corruption_then_provenance(&artifacts, &events);
+                waive_refusal(&uc, artifact_id).await;
+                artifact_id
+            })
+        });
+
+        let id = artifact_id.to_string();
+        let lines: Vec<_> = captured
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::INFO
+                    && e.message() == "curation waive rejected by domain"
+                    && e.field("artifact_id") == Some(id.as_str())
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{captured:#?}");
+        assert_eq!(lines[0].field("unwaivable"), Some(r#"["corruption"]"#));
+        let in_force = lines[0].field("in_force").unwrap();
+        assert!(
+            in_force.contains("corruption") && in_force.contains("provenance"),
+            "{in_force}"
+        );
+        assert_eq!(lines[0].field("status"), Some("rejected"));
+    }
+
+    /// Every unwaivable reason, under every waivable one landing later —
+    /// the unwaivable reason first, which is the order reading only the
+    /// latest reason got wrong. `Admin` has no production producer, so
+    /// this stream is synthetic; the corruption case is pinned on the
+    /// produced chain above as well.
+    ///
+    /// The refusal names the unwaivable axis **and nothing else**: the
+    /// later `Curator` and `CurationRetroactive` rejections carry a curator
+    /// id and a rule id, every seeded rejection carries free text, and the
+    /// waive carries a justification — none of which may reach a body every
+    /// caller holding the waive privilege can read. A `contains` on the
+    /// axis cannot fail on appended text, so the absence is asserted.
+    #[tokio::test]
+    async fn waive_refuses_an_unwaivable_rejection_under_any_later_waivable_one() {
+        let waivable = [
+            RejectionReason::Scanner,
+            RejectionReason::ScanPolicyRetroactive,
+            RejectionReason::Curator {
+                curator_id: Uuid::from_u128(0xB10C),
+            },
+            RejectionReason::CurationRetroactive {
+                rule_id: Uuid::from_u128(0xEE),
+            },
+            RejectionReason::Provenance,
+        ];
+        for unwaivable in [RejectionReason::Corruption, RejectionReason::Admin] {
+            for later in &waivable {
+                let (uc, artifacts, events, lifecycle) = make_use_case();
+                let artifact_id = seed_rejections(
+                    &artifacts,
+                    &events,
+                    QuarantineStatus::Rejected,
+                    &[unwaivable.clone(), later.clone()],
+                );
+                let msg = waive_refusal(&uc, artifact_id).await;
+                assert!(
+                    msg.contains(&format!(
+                        "does not reach a {} rejection in force",
+                        unwaivable.wire_kind()
+                    )),
+                    "{unwaivable:?} under {later:?}: {msg}"
+                );
+                let payload_id = match later {
+                    RejectionReason::Curator { curator_id } => Some(*curator_id),
+                    RejectionReason::CurationRetroactive { rule_id } => Some(*rule_id),
+                    _ => None,
+                };
+                let mut leaks = vec!["seeded rejection".to_string(), sample_justification()];
+                if let Some(id) = payload_id {
+                    leaks.push(id.to_string());
+                    leaks.push(id.simple().to_string());
+                }
+                for leaked in &leaks {
+                    assert!(
+                        !msg.contains(leaked.as_str()),
+                        "{unwaivable:?} under {later:?}: the refusal carries {leaked:?}: {msg}"
+                    );
+                }
+                assert!(lifecycle.committed_transitions().is_empty());
+            }
+        }
+    }
+
+    /// **Two unwaivable reasons in force at once** — a historical `Admin`
+    /// and a `Corruption`, with a `Provenance` rejection over both. The
+    /// refusal names each kind exactly once, in one stable order whatever
+    /// order they arrived in; a refusal naming only the first unwaivable
+    /// reason it met would pass every single-reason case.
+    #[tokio::test]
+    async fn waive_names_every_unwaivable_rejection_in_force_once_in_a_stable_order() {
+        let mut refusals = Vec::new();
+        for order in [
+            [RejectionReason::Admin, RejectionReason::Corruption],
+            [RejectionReason::Corruption, RejectionReason::Admin],
+        ] {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let mut reasons = order.to_vec();
+            reasons.push(RejectionReason::Provenance);
+            // Again on top of what is already in force: named once.
+            reasons.push(RejectionReason::Corruption);
+            let artifact_id =
+                seed_rejections(&artifacts, &events, QuarantineStatus::Rejected, &reasons);
+            let msg = waive_refusal(&uc, artifact_id).await;
+            assert!(
+                msg.contains("does not reach the admin and corruption rejections in force"),
+                "{order:?}: {msg}"
+            );
+            assert!(lifecycle.committed_transitions().is_empty());
+            refusals.push(msg);
+        }
+        assert_eq!(
+            refusals[0], refusals[1],
+            "the arrival order does not change the refusal"
+        );
+    }
+
+    /// The delayed path's single-waive half: a row a re-evaluation moved
+    /// back into the hold over a corruption rejection it did not lift is
+    /// `Quarantined`, and a waive of it is refused on the rejection in
+    /// force — the status alone does not establish the axis.
+    #[tokio::test]
+    async fn waive_refuses_a_held_row_over_a_rejection_in_force() {
+        for unwaivable in [RejectionReason::Corruption, RejectionReason::Admin] {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let artifact = sample_artifact(QuarantineStatus::Quarantined);
+            let artifact_id = artifact.id;
+            events.set_stream(
+                &StreamId::artifact(artifact_id),
+                persisted_moved_into_hold_over(artifact_id, unwaivable.clone()),
+            );
+            artifacts.insert(artifact);
+
+            let msg = waive_refusal(&uc, artifact_id).await;
+            assert!(
+                msg.contains(&format!(
+                    "does not reach a {} rejection in force",
+                    unwaivable.wire_kind()
+                )),
+                "{unwaivable:?}: {msg}"
+            );
+            assert!(lifecycle.committed_transitions().is_empty());
+        }
+    }
+
+    /// **A valid earlier waive is not a permanent block.** A provenance
+    /// rejection the curator waived, then a later scan-policy rejection
+    /// over the released artifact: the waive lifted the first, so only the
+    /// second is in force — and the curator may waive it in turn.
+    #[tokio::test]
+    async fn an_earlier_waive_does_not_block_a_later_waive() {
+        let (uc, artifacts, events, lifecycle) = make_use_case();
+        let artifact = sample_artifact(QuarantineStatus::Rejected);
+        let artifact_id = artifact.id;
+        let stream_id = StreamId::artifact(artifact_id);
+        events.set_stream(
+            &stream_id,
+            vec![
+                dummy_persisted_event(&stream_id, artifact_id, 0),
+                persisted_artifact_rejected(artifact_id, RejectionReason::Provenance, 1),
+                persisted_artifact_released(artifact_id, ReleaseReason::Curator, 2),
+                persisted_artifact_rejected(artifact_id, RejectionReason::ScanPolicyRetroactive, 3),
+            ],
+        );
+        artifacts.insert(artifact);
+
+        uc.waive(
+            artifact_id,
+            api_actor(),
+            curator_privileges(),
+            sample_justification(),
+        )
+        .await
+        .expect("the earlier waive lifted what it reached");
+        assert_eq!(lifecycle.committed_transitions().len(), 1);
+    }
+
     /// An over-cap stream refuses the override rather than overriding on
-    /// a guessed axis. The whole decision rests on the LATEST
-    /// `ArtifactRejected`, and over the oldest prefix of a breached
-    /// stream "the latest" is whichever one the read happened to reach —
-    /// a corruption tombstone that scrolled out of the window would read
-    /// as the scan rejection before it and release bytes that do not
-    /// match their hash. Only `Rejected` pays this cost; the ordinary
-    /// `Quarantined` waive reads no evidence and is unaffected.
+    /// a guessed axis. The whole decision rests on every `ArtifactRejected`
+    /// in force, and over the oldest prefix of a breached stream that set
+    /// is whatever the read happened to reach — a corruption tombstone
+    /// beyond the window would be invisible and the release would hand out
+    /// bytes that do not match their hash.
     #[tokio::test]
     async fn waive_from_rejected_refuses_a_stream_past_the_event_cap() {
         let (uc, artifacts, events, lifecycle) = make_use_case();
@@ -3879,19 +4207,22 @@ mod tests {
             )
             .await
             .unwrap_err();
+        let AppError::Domain(DomainError::InvalidState(msg)) = &err else {
+            panic!("expected the InvalidState (409) over-cap refusal, got {err:?}");
+        };
         assert!(
-            err.to_string()
-                .contains(&format!("{}-event cap", crate::use_cases::STREAM_EVENT_CAP)),
-            "the refusal must name the cap it is enforcing; got {err}"
+            msg.contains(&format!("{}-event cap", crate::use_cases::STREAM_EVENT_CAP)),
+            "the refusal must name the cap it is enforcing; got {msg}"
         );
         assert!(lifecycle.committed_transitions().is_empty());
     }
 
-    /// An over-cap stream does **not** refuse the ordinary waive: a
-    /// `Quarantined` artifact's release reads no evidence, so the cost of
-    /// the axis derivation falls only where the axis matters.
+    /// An over-cap stream refuses the waive from `Quarantined` too: a held
+    /// row can carry a condemnation no waive lifts, and the rejections in
+    /// force cannot be read off a truncated prefix — so the release has no
+    /// evidence to be authorised on, whatever the row's status.
     #[tokio::test]
-    async fn waive_from_quarantined_tolerates_a_stream_past_the_event_cap() {
+    async fn waive_from_quarantined_refuses_a_stream_past_the_event_cap() {
         let (uc, artifacts, events, lifecycle) = make_use_case();
         let artifact = sample_artifact(QuarantineStatus::Quarantined);
         let artifact_id = artifact.id;
@@ -3902,20 +4233,31 @@ mod tests {
         events.set_stream(&stream_id, over_cap);
         artifacts.insert(artifact);
 
-        uc.waive(
-            artifact_id,
-            api_actor(),
-            curator_privileges(),
-            sample_justification(),
-        )
-        .await
-        .expect("the ordinary waive derives nothing from the stream");
-        assert_eq!(lifecycle.committed_transitions().len(), 1);
+        let err = uc
+            .waive(
+                artifact_id,
+                api_actor(),
+                curator_privileges(),
+                sample_justification(),
+            )
+            .await
+            .expect_err("no evidence, no release");
+        // The variant is the status code: an over-cap stream is a state of
+        // the resource the curator can be told about (409, the same answer
+        // the bulk route gives as `stream_full`), not an opaque 500.
+        let AppError::Domain(DomainError::InvalidState(msg)) = &err else {
+            panic!("expected the InvalidState (409) over-cap refusal, got {err:?}");
+        };
+        assert!(
+            msg.contains(&format!("{}-event cap", crate::use_cases::STREAM_EVENT_CAP)),
+            "the refusal must name the cap it is enforcing; got {msg}"
+        );
+        assert!(lifecycle.committed_transitions().is_empty());
     }
 
     /// The ordinary waive still refuses the append that would **cross**
     /// the cap, which is the case `Tolerate` admits and the version check
-    /// lets through. Distinct from the two tests above: those are about
+    /// lets through. Distinct from the tests above: those are about
     /// an unprovable *prefix*, this is about a stream with no room left.
     #[tokio::test]
     async fn waive_refuses_the_event_that_would_cross_the_cap() {
@@ -4008,14 +4350,14 @@ mod tests {
         assert!(lifecycle.committed_transitions().is_empty());
     }
 
-    /// The reverse scan the axis is derived from must see the stream's
-    /// tail. A corruption tombstone *after* a scan rejection is what the
-    /// override must refuse — and reading a truncated oldest-prefix would
-    /// find the scan rejection and release corrupt bytes, which is why
-    /// the derivation goes through `ArtifactAtVersion::evidence` and the
-    /// latest `ArtifactRejected` wins.
+    /// The rejections in force are folded from the whole stream, tail
+    /// included. A corruption tombstone *after* a scan rejection is what
+    /// the override must refuse — and reading a truncated oldest-prefix,
+    /// or stopping at the first rejection, would find only the scan
+    /// rejection and release corrupt bytes, which is why the fold reads
+    /// `ArtifactAtVersion::evidence` to its tail.
     #[tokio::test]
-    async fn waive_reads_the_latest_rejection_not_the_first() {
+    async fn waive_reads_a_rejection_past_the_first() {
         let (uc, artifacts, events, lifecycle) = make_use_case();
         let artifact = sample_artifact(QuarantineStatus::Rejected);
         let artifact_id = artifact.id;
@@ -5992,11 +6334,48 @@ mod tests {
             }
         }
 
+        /// A clean stored scan under a scanner rejection that sits on top
+        /// of a rejection no re-judgement lifts: the curator's
+        /// re-evaluation reads every rejection in force, not the latest,
+        /// so it answers `StillRejected` and appends nothing — the clean
+        /// scan would otherwise carry the corruption tombstone (or the
+        /// admin rejection) out of `Rejected`.
+        #[tokio::test]
+        async fn reevaluate_leaves_a_scan_rejection_over_an_unwaivable_one_rejected() {
+            for beneath in [RejectionReason::Corruption, RejectionReason::Admin] {
+                let (uc, artifacts, events, lifecycle, _policies, _rules, _storage) =
+                    make_use_case_for_reevaluate();
+                let artifact = sample_artifact(QuarantineStatus::Rejected);
+                let artifact_id = artifact.id;
+                events.set_stream(
+                    &StreamId::artifact(artifact_id),
+                    vec![
+                        persisted_artifact_rejected(artifact_id, beneath.clone(), 0),
+                        persisted_scan_completed(artifact_id, 0, 1),
+                        persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+                    ],
+                );
+                artifacts.insert(artifact);
+
+                let outcome = uc
+                    .reevaluate(artifact_id, api_actor(), curator_privileges())
+                    .await
+                    .expect("an ineligible re-evaluation is a no-op, not an error");
+
+                assert_eq!(
+                    outcome.outcome,
+                    ReEvaluationOutcome::StillRejected,
+                    "{beneath:?}"
+                );
+                assert!(lifecycle.committed_transitions().is_empty(), "{beneath:?}");
+            }
+        }
+
         /// An over-cap stream refuses the re-evaluation. The verdict rests
-        /// on the latest `ScanCompleted` and the latest `ArtifactRejected`
-        /// reason, both read off the paired evidence — over the oldest
-        /// prefix of a breached stream "the latest" is whichever one the
-        /// read happened to reach, so no verdict is derived from it.
+        /// on the latest `ScanCompleted` and every `ArtifactRejected` in
+        /// force, all read off the paired evidence — over the oldest prefix
+        /// of a breached stream those are whatever the read happened to
+        /// reach, so no verdict is derived from it.
         #[tokio::test]
         async fn reevaluate_refuses_a_stream_past_the_event_cap() {
             let (uc, artifacts, events, lifecycle, _policies, _rules, _storage) =
@@ -6852,7 +7231,8 @@ mod tests {
             let over_cap = (0..=crate::use_cases::STREAM_EVENT_CAP)
                 .map(|n| dummy_persisted_event(&stream_id, id, n))
                 .collect();
-            events.set_stream_after_read_at(1, &stream_id, over_cap);
+            // Read 0 is the pre-flight's pairing; the growth lands after it.
+            events.set_stream_after_read_at(0, &stream_id, over_cap);
             let partial = expect_partial(
                 waive_digests(&uc, repo_id, &[DIGEST_A])
                     .await
@@ -6862,9 +7242,141 @@ mod tests {
             assert_eq!(partial.failed[0].0, id);
             assert!(matches!(
                 partial.failed[0].1,
-                AppError::Domain(DomainError::Invariant(_))
+                AppError::Domain(DomainError::InvalidState(_))
             ));
             assert!(lifecycle.committed_transitions().is_empty());
+        }
+
+        /// **The apply step's own cap refusal.** The pre-flight saw room
+        /// for the release event; between its read and the apply step's
+        /// pairing a concurrent writer filled the stream to exactly the
+        /// cap. The apply pairing then reads the whole stream — it is on
+        /// the cap, not past it, so the evidence is complete and the row is
+        /// releasable — and the one thing that stops the append is the
+        /// refusal in the function that appends. Without it the release
+        /// event lands and the stream crosses the cap, after which every
+        /// capped reader refuses it and the artifact can never be released,
+        /// re-scanned or re-evaluated again.
+        #[tokio::test]
+        async fn bulk_waive_refuses_the_append_when_the_stream_fills_to_the_cap_at_apply() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Quarantined,
+            );
+            let stream_id = StreamId::artifact(id);
+            events.set_stream(&stream_id, vec![dummy_persisted_event(&stream_id, id, 0)]);
+            let on_the_cap: Vec<_> = (0..crate::use_cases::STREAM_EVENT_CAP)
+                .map(|n| dummy_persisted_event(&stream_id, id, n))
+                .collect();
+            // Read 0 is the pre-flight's pairing; the growth lands after it,
+            // so the apply step's pairing (read 1) sees the full stream.
+            events.set_stream_after_read_at(0, &stream_id, on_the_cap);
+
+            let partial = expect_partial(
+                waive_digests(&uc, repo_id, &[DIGEST_A])
+                    .await
+                    .expect("the stream had room at pre-flight"),
+            );
+            assert_eq!(partial.failed.len(), 1);
+            assert_eq!(partial.failed[0].0, id);
+            let AppError::Domain(DomainError::Conflict(msg)) = &partial.failed[0].1 else {
+                panic!(
+                    "expected the append-cap refusal, got {:?}",
+                    partial.failed[0].1
+                );
+            };
+            assert!(
+                msg.contains(&format!(
+                    "would exceed the {}-event cap",
+                    crate::use_cases::STREAM_EVENT_CAP
+                )),
+                "{msg}"
+            );
+            assert!(partial.applied.released_artifact_ids.is_empty());
+            assert!(
+                lifecycle.committed_transitions().is_empty(),
+                "the release event that would cross the cap was not appended"
+            );
+            assert_eq!(
+                events.stream_snapshot(&stream_id).len() as u64,
+                crate::use_cases::STREAM_EVENT_CAP
+            );
+        }
+
+        /// **All or nothing over the rejections in force.** A valid sibling
+        /// beside one entry the waive cannot reach — an unwaivable reason
+        /// first and a waivable one over it, on a `Rejected` row, or a row
+        /// a re-evaluation moved back into the hold without lifting it —
+        /// releases **nothing**: the pre-flight asks the question the
+        /// domain asks at apply time, so the batch is refused whole instead
+        /// of releasing the sibling and failing mid-apply.
+        #[tokio::test]
+        async fn a_valid_sibling_is_not_released_beside_an_entry_the_waive_cannot_reach() {
+            type Stream = fn(Uuid) -> Vec<PersistedEvent>;
+            let cases: [(QuarantineStatus, Stream); 3] = [
+                (QuarantineStatus::Rejected, |id| {
+                    let stream_id = StreamId::artifact(id);
+                    vec![
+                        dummy_persisted_event(&stream_id, id, 0),
+                        persisted_artifact_rejected(id, RejectionReason::Corruption, 1),
+                        persisted_artifact_rejected(id, RejectionReason::Provenance, 2),
+                    ]
+                }),
+                (QuarantineStatus::Rejected, |id| {
+                    let stream_id = StreamId::artifact(id);
+                    vec![
+                        dummy_persisted_event(&stream_id, id, 0),
+                        persisted_artifact_rejected(id, RejectionReason::Admin, 1),
+                        persisted_artifact_rejected(id, RejectionReason::Scanner, 2),
+                    ]
+                }),
+                (QuarantineStatus::Quarantined, |id| {
+                    persisted_moved_into_hold_over(id, RejectionReason::Corruption)
+                }),
+            ];
+            for (status, stream) in cases {
+                let (uc, artifacts, events, lifecycle) = make_use_case();
+                let repo_id = Uuid::new_v4();
+                let sibling = seed_with_digest(
+                    &artifacts,
+                    &events,
+                    repo_id,
+                    DIGEST_A,
+                    "blobs/a",
+                    QuarantineStatus::Quarantined,
+                );
+                let condemned =
+                    seed_with_digest(&artifacts, &events, repo_id, DIGEST_B, "blobs/b", status);
+                events.set_stream(&StreamId::artifact(condemned), stream(condemned));
+
+                let entries = expect_aborted(
+                    waive_digests(&uc, repo_id, &[DIGEST_A, DIGEST_B])
+                        .await
+                        .expect("an unreachable entry is a verdict, not an error"),
+                );
+                assert_eq!(entries[0].artifact_id, Some(sibling));
+                assert_eq!(
+                    entries[0].verdict,
+                    WaiveEntryVerdict::Releasable,
+                    "the sibling was fine and the report says so"
+                );
+                assert_eq!(entries[1].artifact_id, Some(condemned));
+                assert_eq!(
+                    entries[1].verdict,
+                    WaiveEntryVerdict::StateNotReleasable(status),
+                    "{status:?}"
+                );
+                assert!(
+                    lifecycle.committed_transitions().is_empty(),
+                    "{status:?}: nothing released, the sibling included"
+                );
+            }
         }
 
         #[tokio::test]
@@ -6893,9 +7405,11 @@ mod tests {
                     .await
                     .expect("a stale resolution aborts before apply"),
             );
+            // The report names the state the pre-flight's own pairing
+            // observed, not the stale one resolution saw.
             assert_eq!(
                 entries[0].verdict,
-                WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected)
+                WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::None)
             );
             assert!(lifecycle.committed_transitions().is_empty());
         }
@@ -6920,42 +7434,82 @@ mod tests {
 
         // -- the source-state set -------------------------------------
 
-        /// The bulk route's source-state set, in one place, exhaustively.
+        /// The bulk route's source-state set, in one place, exhaustively —
+        /// and the rejections in force bind every releasing state, not
+        /// only `Rejected`.
         #[test]
         fn the_bulk_source_state_set_classifies_every_status() {
+            let nothing = CondemnationsInForce::from_events(std::iter::empty());
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::Quarantined, None),
+                bulk_waive_applicability(QuarantineStatus::Quarantined, &nothing),
                 WaiveApplicability::Release
             );
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::ScanIndeterminate, None),
+                bulk_waive_applicability(QuarantineStatus::ScanIndeterminate, &nothing),
                 WaiveApplicability::Release
             );
             assert_eq!(
-                bulk_waive_applicability(QuarantineStatus::Released, None),
+                bulk_waive_applicability(QuarantineStatus::Released, &nothing),
                 WaiveApplicability::AlreadyTrue
             );
             assert_eq!(
                 bulk_waive_applicability(
                     QuarantineStatus::Rejected,
-                    Some(&RejectionReason::Scanner),
+                    &condemnations_recording(&[RejectionReason::Scanner]),
                 ),
                 WaiveApplicability::Release,
             );
             assert_eq!(
                 bulk_waive_applicability(
                     QuarantineStatus::Rejected,
-                    Some(&RejectionReason::Corruption),
+                    &condemnations_recording(&[RejectionReason::Corruption]),
                 ),
                 WaiveApplicability::OutOfReach,
             );
+            // The mixed-axis chain a disproving provenance verification
+            // lands on a tombstone: the latest reason is waivable, the set
+            // in force is not.
+            let tombstone_then_provenance = condemnations_recording(&[
+                RejectionReason::Corruption,
+                RejectionReason::Provenance,
+            ]);
+            for releasing in [
+                QuarantineStatus::Quarantined,
+                QuarantineStatus::ScanIndeterminate,
+                QuarantineStatus::Rejected,
+            ] {
+                assert_eq!(
+                    bulk_waive_applicability(releasing, &tombstone_then_provenance),
+                    WaiveApplicability::OutOfReach,
+                    "{releasing} with a corruption tombstone in force"
+                );
+            }
             for out_of_reach in [QuarantineStatus::None, QuarantineStatus::Rejected] {
                 assert_eq!(
-                    bulk_waive_applicability(out_of_reach, None),
+                    bulk_waive_applicability(out_of_reach, &nothing),
                     WaiveApplicability::OutOfReach,
                     "{out_of_reach} must not be bulk-releasable"
                 );
             }
+            // The status-only half answers `AlreadyTrue` exactly where the
+            // full answer does, and never `Release` for `Rejected`.
+            for status in [
+                QuarantineStatus::None,
+                QuarantineStatus::Quarantined,
+                QuarantineStatus::Released,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::ScanIndeterminate,
+            ] {
+                assert_eq!(
+                    provisional_waive_applicability(status) == WaiveApplicability::AlreadyTrue,
+                    bulk_waive_applicability(status, &nothing) == WaiveApplicability::AlreadyTrue,
+                    "{status}"
+                );
+            }
+            assert_eq!(
+                provisional_waive_applicability(QuarantineStatus::Rejected),
+                WaiveApplicability::OutOfReach
+            );
         }
 
         // -- the entry-count cap --------------------------------------
@@ -8094,8 +8648,8 @@ mod tests {
                 "blobs/a",
                 QuarantineStatus::Quarantined,
             );
-            // Read 0 is pre-validation's own stream read (the cap
-            // pre-flight); read 1 is the apply step's pairing. Failing
+            // Read 0 is pre-validation's own pairing; read 1 is the apply
+            // step's pairing. Failing
             // the LATER one is what puts the failure inside the apply
             // stage rather than ahead of it — pre-validation reaching the
             // same error refuses the batch whole, which is the next test.
@@ -8130,7 +8684,9 @@ mod tests {
                 "blobs/a",
                 QuarantineStatus::Quarantined,
             );
-            artifacts.set_status_after_next_checksum_read(id, QuarantineStatus::Rejected);
+            // The pre-flight pairs the row itself, so the window opens
+            // after its load (the row's first `find_by_id`).
+            artifacts.set_status_after_find_by_id_at(id, 0, QuarantineStatus::Rejected);
 
             let partial = expect_partial(
                 waive_digests(&uc, repo_id, &[DIGEST_A])
@@ -8218,9 +8774,11 @@ mod tests {
                     dummy_persisted_event(&stream_id, artifact_id, 1),
                 ],
             );
+            // The row's first `find_by_id` is the pre-flight's pairing;
+            // the race lands after the apply step's own load, the second.
             match after_read {
-                Some(status) => artifacts.set_status_after_next_find_by_id(artifact_id, status),
-                None => artifacts.remove_after_next_find_by_id(artifact_id),
+                Some(status) => artifacts.set_status_after_find_by_id_at(artifact_id, 1, status),
+                None => artifacts.remove_after_find_by_id_at(artifact_id, 1),
             }
         }
 
@@ -8351,7 +8909,9 @@ mod tests {
             );
             // If a re-read were taken, it would observe this and
             // misreport the entry as converged.
-            artifacts.set_status_after_next_find_by_id(id, QuarantineStatus::Released);
+            // Armed after the apply step's own load — the row's second
+            // `find_by_id`, the first being the pre-flight's pairing.
+            artifacts.set_status_after_find_by_id_at(id, 1, QuarantineStatus::Released);
             lifecycle.fail_next_commit(DomainError::Invariant("event store down".into()));
 
             let partial = expect_partial(
@@ -8388,7 +8948,8 @@ mod tests {
                 "blobs/a",
                 QuarantineStatus::Quarantined,
             );
-            artifacts.set_status_after_next_checksum_read(id, QuarantineStatus::Released);
+            // After the pre-flight's own load, before the apply step's.
+            artifacts.set_status_after_find_by_id_at(id, 0, QuarantineStatus::Released);
 
             let applied = expect_applied(
                 waive_digests(&uc, repo_id, &[DIGEST_A])
@@ -8402,6 +8963,39 @@ mod tests {
                 "the intent was already true by the time the append ran"
             );
             assert!(lifecycle.committed_transitions().is_empty());
+        }
+
+        /// The artifact was released by somebody else between resolution
+        /// and the pre-flight's own pairing. The pre-flight decides from
+        /// that pairing, so the entry is already an idempotent success
+        /// there — no apply-time load, no event.
+        #[tokio::test]
+        async fn a_release_before_the_pre_flight_converges_at_the_pre_flight() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Quarantined,
+            );
+            artifacts.set_status_after_next_checksum_read(id, QuarantineStatus::Released);
+
+            let applied = expect_applied(
+                waive_digests(&uc, repo_id, &[DIGEST_A])
+                    .await
+                    .expect("resolution saw a releasable row"),
+            );
+            assert!(applied.released_artifact_ids.is_empty());
+            assert_eq!(applied.already_released_ids, vec![id]);
+            assert!(lifecycle.committed_transitions().is_empty());
+            assert_eq!(
+                events.read_stream_call_count(),
+                1,
+                "the pre-flight's pairing is the only read: the converged entry is not re-loaded"
+            );
         }
 
         // -- the cap pre-flight: a refusal before the first release ---
@@ -8620,14 +9214,14 @@ mod tests {
             assert_eq!(lifecycle.committed_transitions().len(), 1);
         }
 
-        /// A stream *already past* the cap is not a crossing, and the
-        /// pre-flight asks the append site's predicate rather than a
-        /// comparison of its own — so it refuses exactly what that
-        /// predicate refuses and no more. The entry proceeds to the apply
-        /// step, where the version its `Tolerate` pairing derives decides
-        /// the outcome, exactly as it did before the pre-flight existed.
+        /// A stream *already past* the cap cannot show the rejections in
+        /// force on it — a truncated prefix answers about the oldest
+        /// events — so no waive over it can be authorised, and the
+        /// pre-flight names the entry `StreamFull` rather than aborting
+        /// the whole call on an error that names none. Nothing is
+        /// released.
         #[tokio::test]
-        async fn a_stream_already_past_the_cap_is_not_refused_by_the_pre_flight() {
+        async fn a_stream_already_past_the_cap_is_stream_full_at_pre_flight() {
             let (uc, artifacts, events, lifecycle) = make_use_case();
             let repo_id = Uuid::new_v4();
             let id = seed_with_digest(
@@ -8644,13 +9238,14 @@ mod tests {
                 .collect();
             events.set_stream(&stream_id, over_cap);
 
-            let applied = expect_applied(
+            let entries = expect_aborted(
                 waive_digests(&uc, repo_id, &[DIGEST_A])
                     .await
-                    .expect("already past the cap is the append site's question"),
+                    .expect("a stream past the cap is a per-entry verdict"),
             );
-            assert_eq!(applied.released_artifact_ids, vec![id]);
-            assert_eq!(lifecycle.committed_transitions().len(), 1);
+            assert_eq!(entries[0].artifact_id, Some(id));
+            assert_eq!(entries[0].verdict, WaiveEntryVerdict::StreamFull);
+            assert!(lifecycle.committed_transitions().is_empty());
         }
 
         /// The pre-flight could not read a stream, so the precondition is
@@ -8767,7 +9362,7 @@ mod tests {
                 "blobs/b",
                 QuarantineStatus::Quarantined,
             );
-            artifacts.set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+            artifacts.set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
             let partial = waive_digests(&uc, repo_id, &[DIGEST_A, DIGEST_B])
                 .await
                 .expect("pre-validation passed");
@@ -8939,7 +9534,7 @@ mod tests {
                     "blobs/b",
                     QuarantineStatus::Quarantined,
                 );
-                artifacts.set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+                artifacts.set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
 
                 let fields = capture_completion_record(uc.waive_bulk(
                     digest_target(repo_id, &[DIGEST_A, DIGEST_B]),

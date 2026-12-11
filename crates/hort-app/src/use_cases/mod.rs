@@ -327,9 +327,10 @@ use crate::error::{AppError, AppResult};
 ///
 ///   A caller that has to refuse a **batch of appends across several
 ///   artifacts before the first one lands** asks the same question one
-///   step earlier, through [`observed_artifact_stream_len`] — which is a
-///   pre-flight and not a replacement: the refusal in the appending
-///   function still runs, because between the two the stream can grow.
+///   step earlier, over [`ArtifactAtVersion::stream_len`] of a pre-flight
+///   pairing — which is a pre-flight and not a replacement: the refusal in
+///   the appending function still runs, because between the two the
+///   stream can grow.
 /// - **Read side.** [`read_artifact_stream`] reads `STREAM_EVENT_CAP + 1`
 ///   events: a read that comes back with at most `STREAM_EVENT_CAP` has
 ///   provably seen the entire stream, and one that comes back with more
@@ -407,8 +408,8 @@ const STREAM_EVENT_CAP: u64 = 1000;
 ///
 /// A batch verb that must not apply part of itself establishes the cap
 /// precondition for every entry ahead of its loop, reading each length
-/// with [`observed_artifact_stream_len`] and asking **this** predicate
-/// about it. Re-deriving the comparison there would put a second
+/// off a pre-flight pairing ([`ArtifactAtVersion::stream_len`]) and asking
+/// **this** predicate about it. Re-deriving the comparison there would put a second
 /// definition of where the cap is next to a batch that refuses on it; the
 /// pre-flight and the appending function have to agree, so they call one
 /// function. The appending function's own refusal stays regardless — the
@@ -463,47 +464,6 @@ pub(crate) fn refuse_append_past_cap_at_version(
         }
     };
     refuse_append_past_cap(stream_id, stream_len, appended)
-}
-
-/// An artifact stream's length as one capped read observes it — the
-/// left-hand side of [`refuse_append_past_cap`] for a caller asking the
-/// cap question **before** it appends anything.
-///
-/// # Why a length and deliberately nothing else
-///
-/// A batch verb that refuses the whole batch rather than applying part of
-/// it has to establish, per entry and ahead of its loop, that the entry's
-/// append has somewhere to go. The cap is the one such precondition that
-/// is readable in advance, so the batch's pre-validation reads it — and
-/// this function hands back **only** the length, which is the whole
-/// design:
-///
-/// - **Not the [`ExpectedVersion`].** The version an append carries is
-///   what turns a concurrent append into a conflict. A version taken at
-///   pre-validation time and carried into the apply step would describe a
-///   stream the apply step never looked at, converting a benign
-///   concurrent append into a failure — the opposite of what a
-///   pre-flight is for. The apply step takes its own pairing
-///   ([`ArtifactAtVersion`]), and this function cannot be mistaken for
-///   one.
-/// - **Not the events.** A pre-flight decides nothing from the stream's
-///   content; a caller that did would be deriving a decision from one
-///   read and protecting it with another, which is what
-///   [`ArtifactAtVersion`] exists to prevent.
-///
-/// The returned length is the read's own observation, exactly as
-/// [`ArtifactAtVersion::stream_len`] is: on a stream past the cap it is
-/// the read's budget (`STREAM_EVENT_CAP + 1`) rather than the true
-/// length, which is the value that tells [`refuse_append_past_cap`] the
-/// stream has already crossed rather than is about to. See that function
-/// for why those are different answers, and why only the second is a
-/// refusal.
-pub(crate) async fn observed_artifact_stream_len(
-    events: &dyn EventStore,
-    stream_id: &StreamId,
-) -> AppResult<u64> {
-    let read = capped_artifact_read(events, stream_id).await?;
-    Ok(read.events.len() as u64)
 }
 
 /// One capped `ReadFrom::Start` read of a bounded artifact stream, plus
@@ -591,9 +551,28 @@ async fn capped_artifact_read(
 }
 
 /// The refusal an over-cap artifact stream earns when a decision was
-/// going to be derived from it.
+/// going to be derived from it — the **one** refusal for that state,
+/// whichever read meets it: [`read_artifact_stream`],
+/// [`read_artifact_stream_at_version`], [`ArtifactAtVersion::evidence`]
+/// and an [`OverCapStream::Refuse`] pairing all return this value.
+///
+/// # The error kind
+///
+/// [`DomainError::InvalidState`]. A stream past the cap is a reachable
+/// state of the resource — nothing in the system shortens a stream, and a
+/// caller can POST a verb against such an artifact — not a broken
+/// invariant, so ADR 0025's criterion applies: 409 with the real message,
+/// which names the cap. As [`DomainError::Invariant`] it was an opaque
+/// 500 `internal error` on the single waive while the bulk waive reported
+/// the same situation as `stream_full`; as [`DomainError::Conflict`], the
+/// shape the `Refuse` pairing used to return, it would be both a misuse of
+/// the variant the HTTP boundary reserves for optimistic-concurrency
+/// version conflicts and a trap: [`append_any_with_conflict_retry`]
+/// retries `Conflict` and nothing else, and re-reading never changes this
+/// answer, so a retry-wrapped caller would spend its whole budget waiting
+/// for a stream to get shorter.
 fn over_cap_refusal(stream_id: &StreamId) -> AppError {
-    DomainError::Invariant(format!(
+    DomainError::InvalidState(format!(
         "stream {stream_id} exceeds the {STREAM_EVENT_CAP}-event cap — \
          a capped read cannot prove it reached the tail, so no decision \
          is derived from it"
@@ -626,12 +605,12 @@ fn over_cap_refusal(stream_id: &StreamId) -> AppError {
 ///   [`STREAM_EVENT_CAP`]", so a superseded scan verdict reads as the
 ///   current one and a rejection that came after it is invisible.
 ///
-/// The refusal is [`DomainError::Invariant`] and deliberately NOT
-/// [`DomainError::Conflict`]: the condition is a breach that re-reading
-/// cannot change, and [`append_any_with_conflict_retry`] retries
-/// `Conflict` and nothing else — a `Conflict` here would let a
-/// retry-wrapped caller spend its entire budget waiting for a stream
-/// length to shrink.
+/// The refusal is [`over_cap_refusal`]'s — [`DomainError::InvalidState`],
+/// and deliberately NOT [`DomainError::Conflict`]: the condition is a
+/// breach that re-reading cannot change, and
+/// [`append_any_with_conflict_retry`] retries `Conflict` and nothing
+/// else — a `Conflict` here would let a retry-wrapped caller spend its
+/// entire budget waiting for a stream length to shrink.
 ///
 /// **Reading the stream here and the append version separately is the
 /// wrong order when a decision sits between the two.** Use
@@ -772,8 +751,9 @@ pub(crate) async fn read_artifact_stream_at_version(
 /// exhausted and it cannot prove it reached the tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverCapStream {
-    /// Refuse the pairing with [`DomainError::Conflict`]. For a site
-    /// whose append must not even be attempted against a stream of
+    /// Refuse the pairing with [`over_cap_refusal`] — the same refusal
+    /// [`ArtifactAtVersion::evidence`] gives a `Tolerate` pairing. For a
+    /// site whose append must not even be attempted against a stream of
     /// unknown length.
     Refuse,
     /// Pair anyway, with a version derived from the prefix's tail. The
@@ -888,10 +868,7 @@ impl ArtifactAtVersion {
     ) -> AppResult<CappedArtifactRead> {
         let read = capped_artifact_read(events, stream_id).await?;
         if read.over_cap && over_cap == OverCapStream::Refuse {
-            return Err(DomainError::Conflict(format!(
-                "stream {stream_id} exceeds {STREAM_EVENT_CAP}-event cap"
-            ))
-            .into());
+            return Err(over_cap_refusal(stream_id));
         }
         Ok(read)
     }
@@ -928,7 +905,7 @@ impl ArtifactAtVersion {
     /// The artifact's stream in full — the evidence any decision at this
     /// site rests on.
     ///
-    /// Refuses with [`DomainError::Invariant`] when the stream breached
+    /// Refuses with [`over_cap_refusal`] when the stream breached
     /// [`STREAM_EVENT_CAP`], for exactly the reason
     /// [`read_artifact_stream`] refuses: a reverse scan over a truncated
     /// prefix answers about the *oldest* events while looking like an
@@ -1225,112 +1202,6 @@ mod refuse_append_past_cap_tests {
         assert!(
             err.to_string().contains("ExpectedVersion::Any"),
             "the error must name what it was asked of; got {err}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod observed_artifact_stream_len_tests {
-    use std::sync::Arc;
-
-    use hort_domain::events::StreamId;
-
-    use super::*;
-    use crate::use_cases::test_support::*;
-
-    fn seed(events: &Arc<MockEventStore>, artifact_id: Uuid, count: u64) -> StreamId {
-        let stream_id = StreamId::artifact(artifact_id);
-        let dummy: Vec<_> = (0..count)
-            .map(|i| dummy_persisted_event(&stream_id, artifact_id, i))
-            .collect();
-        events.set_stream(&stream_id, dummy);
-        stream_id
-    }
-
-    #[tokio::test]
-    async fn an_absent_stream_is_length_zero() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::artifact(Uuid::new_v4());
-        assert_eq!(
-            observed_artifact_stream_len(&*events, &stream_id)
-                .await
-                .expect("an absent stream is an answer, not a failure"),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn a_short_stream_reads_its_own_length() {
-        let events = Arc::new(MockEventStore::new());
-        let artifact_id = Uuid::new_v4();
-        let stream_id = seed(&events, artifact_id, 7);
-        assert_eq!(
-            observed_artifact_stream_len(&*events, &stream_id)
-                .await
-                .expect("readable"),
-            7
-        );
-    }
-
-    /// The pair of lengths the cap refusal has to tell apart: a stream
-    /// sitting exactly ON the cap reads as the cap (so one more event is
-    /// a crossing), and a stream past it reads as the read's budget (so
-    /// the refusal sees "already crossed" and, deliberately, does not
-    /// refuse).
-    #[tokio::test]
-    async fn the_cap_boundary_and_beyond_it_read_as_different_lengths() {
-        let events = Arc::new(MockEventStore::new());
-        let artifact_id = Uuid::new_v4();
-
-        let at_cap = seed(&events, artifact_id, STREAM_EVENT_CAP);
-        let len = observed_artifact_stream_len(&*events, &at_cap)
-            .await
-            .expect("readable");
-        assert_eq!(len, STREAM_EVENT_CAP);
-        refuse_append_past_cap(&at_cap, len, 1).expect_err("one more would cross");
-
-        let past_cap = seed(&events, artifact_id, STREAM_EVENT_CAP + 4);
-        let len = observed_artifact_stream_len(&*events, &past_cap)
-            .await
-            .expect("readable");
-        assert_eq!(
-            len,
-            STREAM_EVENT_CAP + 1,
-            "the read's budget, not the true length — which is all the refusal needs"
-        );
-        refuse_append_past_cap(&past_cap, len, 1).expect("already past is not crossing");
-    }
-
-    /// A read failure is the caller's to handle, not a length this
-    /// function invents: a pre-flight that could not establish the
-    /// precondition must not report that the precondition holds.
-    #[tokio::test]
-    async fn a_read_failure_propagates_rather_than_answering_zero() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::artifact(Uuid::new_v4());
-        events.fail_next_read_stream(DomainError::Invariant("event store down".into()));
-
-        let err = observed_artifact_stream_len(&*events, &stream_id)
-            .await
-            .expect_err("an unreadable stream has no observed length");
-        assert!(err.to_string().contains("event store down"), "got {err}");
-    }
-
-    /// Inherits [`capped_artifact_read`]'s category guard: a capped
-    /// forward scan states a length only for a stream the cap bounds.
-    #[tokio::test]
-    async fn rejects_non_artifact_stream_category() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::user(Uuid::new_v4());
-
-        let err = observed_artifact_stream_len(&*events, &stream_id)
-            .await
-            .expect_err("an unbounded stream has no capped length");
-        assert!(err.to_string().contains("non-artifact stream"), "got {err}");
-        assert_eq!(
-            events.read_stream_call_count(),
-            0,
-            "the category guard must fire before any read_stream I/O"
         );
     }
 }
@@ -1973,26 +1844,48 @@ mod artifact_at_version_tests {
         assert_eq!(events.read_stream_call_count(), 1);
     }
 
-    /// `Refuse` rejects an over-cap stream at construction, with the
-    /// `Conflict` the capping version callers have always produced.
+    /// `Refuse` rejects an over-cap stream at construction — with the
+    /// **same** refusal every other read of an over-cap stream gives: one
+    /// state of the resource, one variant, one message. Two refusals for
+    /// one state is how the single waive came to answer an opaque 500
+    /// where the pairing answered 409.
     #[tokio::test]
-    async fn refuse_rejects_an_over_cap_stream_with_conflict() {
+    async fn refuse_rejects_an_over_cap_stream_with_the_one_over_cap_refusal() {
         let events = Arc::new(MockEventStore::new());
         let artifacts = Arc::new(MockArtifactRepository::new());
         let artifact_id = seeded_artifact(&artifacts);
-        seed_stream(&events, artifact_id, STREAM_EVENT_CAP + 1);
+        let stream_id = seed_stream(&events, artifact_id, STREAM_EVENT_CAP + 1);
 
-        let err =
+        let refused =
             ArtifactAtVersion::load(&*artifacts, &*events, artifact_id, OverCapStream::Refuse)
                 .await
                 .unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Conflict(_))),
-            "got {err}"
+            matches!(refused, AppError::Domain(DomainError::InvalidState(_))),
+            "an over-cap stream is a state of the resource (409), got {refused:?}"
         );
-        assert!(err
+        assert!(refused
             .to_string()
             .contains(&format!("{STREAM_EVENT_CAP}-event cap")));
+
+        let tolerated =
+            ArtifactAtVersion::load(&*artifacts, &*events, artifact_id, OverCapStream::Tolerate)
+                .await
+                .unwrap();
+        let from_evidence = tolerated.evidence().unwrap_err();
+        let from_read = read_artifact_stream(&*events, &stream_id)
+            .await
+            .unwrap_err();
+        let from_read_at_version = read_artifact_stream_at_version(&*events, &stream_id)
+            .await
+            .unwrap_err();
+        for other in [&from_evidence, &from_read, &from_read_at_version] {
+            assert_eq!(
+                format!("{other:?}"),
+                format!("{refused:?}"),
+                "every read of an over-cap stream refuses alike"
+            );
+        }
     }
 
     /// A stream at exactly the cap is not over it — the `+ 1` budget was
@@ -2039,7 +1932,7 @@ mod artifact_at_version_tests {
         );
         let err = paired.evidence().unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Invariant(_))),
+            matches!(err, AppError::Domain(DomainError::InvalidState(_))),
             "got {err}"
         );
         assert!(err
@@ -2109,7 +2002,7 @@ mod artifact_at_version_tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Invariant(_))),
+            matches!(err, AppError::Domain(DomainError::InvalidState(_))),
             "got {err}"
         );
         assert!(err

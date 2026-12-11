@@ -590,9 +590,13 @@ recent one. The curator's block is still in force, so the re-judgement does
 not count and the artifact is held. A curation, provenance, corruption or
 admin condemnation **recorded as an `ArtifactRejected`** is never lifted by a
 re-judgement, whatever an `ArtifactReEvaluated` claims and whatever was
-appended after it. (The pass's own direct release arm, which reads the
-single-valued rejection reason and never consults this fold, is that issue's
-to close.)
+appended after it. The pass consults the same fold before it re-judges at all:
+its eligibility check (`CondemnationsInForce::check_re_judgement`, asked by the
+application's derivation and again by `Artifact::re_evaluate`) admits a
+re-judgement — to the hold or straight to a release — only over a set leg 3
+would accept, so the pass's direct release arm cannot release over a
+condemnation the fold holds in force, and a re-judgement the fold would not
+count is never committed.
 
 That is the whole of what the fold holds: it reads condemnations from
 `ArtifactRejected` events and from nothing else. Every current producer of a
@@ -606,17 +610,26 @@ a later scan-axis `ArtifactRejected`, holds only the scan-axis one in force,
 and an in-window loosen reversing it answers *re-judged* over a corruption or
 provenance disproof. Such a stream is outside what the fold can hold.
 
-**The hold the third leg adds lasts until the next scan evidence, not until
-the block is lifted.** Only the *re-judged* answer consults the condemnations
-in force: *clears* and *holds* are read off the latest scan's own verdict, and
-a later `ScanCompleted` replaces whatever the previous one established. So on
-the stream issue #491 describes — a scan-axis rejection on top of a curator's
+**The hold lasts until the block is lifted, not until the next scan
+evidence.** Only the *re-judged* answer consults the condemnations in force:
+*clears* and *holds* are read off the latest scan's own verdict, and a later
+`ScanCompleted` replaces whatever the previous one established. So on the
+stream issue #491 describes — a scan-axis rejection on top of a curator's
 block, reversed by an in-window loosen — a later scan that appends new
-evidence moves the standing to *clears*, which mints a clearing authority, or
-to *holds*, on which under `enforcement: record` the sweep releases on
-`ScanRecorded`; either way the curator's block was never lifted. The producer
-defect that writes that stream is tracked as #491, and closing it closes this
-too.
+evidence still moves the standing to *clears*, which mints a clearing
+authority, or to *holds*, on which under `enforcement: record` the ladder
+answers `ScanRecorded`. Neither releases the artifact. Every release decides
+through the same fold as well (`CondemnationsInForce::check_release`, read by
+`Artifact::release` from every source state): an unattended release — the
+sweep's or the scan path's inline one, whatever authority the ladder answered
+— is refused while anything is in force, and a curator's waive is refused
+while anything it does not reach is. A held row with a condemnation in force
+therefore stays held until a curator's waive lifts it, and for good where the
+condemnation is one the waive does not reach. The sweep counts such a
+candidate as `held_rejection_in_force` rather than as a scan or provenance
+backlog, and logs each one at `info` with the exit it has. The producer
+defect that writes that stream is tracked as #491; this hold no longer
+depends on closing it.
 
 The release ladder answers *re-judged* with `PolicyReEvaluation` under every
 policy shape, ahead of the `enforcement: record` arm and the waiver. Two paths

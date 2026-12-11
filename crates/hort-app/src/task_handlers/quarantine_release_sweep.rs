@@ -37,10 +37,13 @@
 //!    [`QuarantineReleaseCandidatesRepository::mark_attempted`] so the
 //!    next tick's candidacy rotates past it (below).
 //! 5. Return [`TaskOutcome::Completed`] with a result summary
-//!    `{ candidates, released, skipped_no_scan_authority,
-//!    skipped_provenance_pending, held_parent_gated }` — the three hold
-//!    counts are the deny-by-default observability signal, reported per
-//!    cause because each calls for a different operator response: a
+//!    `{ candidates, released, held_rejection_in_force,
+//!    skipped_no_scan_authority, skipped_provenance_pending,
+//!    held_parent_gated }` — the four hold counts are the deny-by-default
+//!    observability signal, reported per cause because each calls for a
+//!    different operator response: a hold by a rejection in force never
+//!    drains and leaves only through a curator's waive (the use case logs
+//!    each such artifact at `info!` with its exit), a
 //!    scan-authority backlog drains once scanners catch up, a
 //!    provenance-pending one resolves per artifact as signatures land
 //!    or final verifies decide, and a parent-gated one moves only when
@@ -191,6 +194,7 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
                 tracing::info!(
                     candidates = 0_u64,
                     released = 0_u64,
+                    held_rejection_in_force = 0_u64,
                     skipped_no_scan_authority = 0_u64,
                     skipped_provenance_pending = 0_u64,
                     held_parent_gated = 0_u64,
@@ -200,6 +204,7 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
                     result_summary: json!({
                         "candidates": 0,
                         "released": 0,
+                        "held_rejection_in_force": 0,
                         "skipped_no_scan_authority": 0,
                         "skipped_provenance_pending": 0,
                         "held_parent_gated": 0,
@@ -246,11 +251,14 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
             // Per-cause counts come from `release_expired` itself. They
             // are NOT a `candidates - released` delta: that delta also
             // swallows candidates the domain source-state guard refused,
-            // and it cannot tell the three holds apart — a scan-authority
-            // hold drains when scanners catch up, a provenance-pending
-            // one resolves per artifact once its signature lands or its
-            // final verify decides, and a parent-gated one moves only
-            // when roots get signed. Three different operator responses.
+            // and it cannot tell the four holds apart — a hold by a
+            // rejection in force never drains and leaves only through a
+            // curator's waive, a scan-authority hold drains when scanners
+            // catch up, a provenance-pending one resolves per artifact
+            // once its signature lands or its final verify decides, and a
+            // parent-gated one moves only when roots get signed. Four
+            // different operator responses.
+            let held_rejection_in_force = summary.held_rejection_in_force;
             let skipped_no_scan_authority = summary.skipped_no_scan_authority;
             let skipped_provenance_pending = summary.skipped_provenance_pending;
             let held_parent_gated = summary.held_parent_gated;
@@ -265,6 +273,7 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
                 tracing::warn!(
                     candidates = candidate_count,
                     released = released_count,
+                    held_rejection_in_force,
                     skipped_no_scan_authority,
                     skipped_provenance_pending,
                     held_parent_gated,
@@ -275,6 +284,7 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
                 tracing::info!(
                     candidates = candidate_count,
                     released = released_count,
+                    held_rejection_in_force,
                     skipped_no_scan_authority,
                     skipped_provenance_pending,
                     held_parent_gated,
@@ -286,6 +296,7 @@ impl TaskHandler for QuarantineReleaseSweepHandler {
                 result_summary: json!({
                     "candidates": candidate_count,
                     "released": released_count,
+                    "held_rejection_in_force": held_rejection_in_force,
                     "skipped_no_scan_authority": skipped_no_scan_authority,
                     "skipped_provenance_pending": skipped_provenance_pending,
                     "held_parent_gated": held_parent_gated,
@@ -451,6 +462,9 @@ mod tests {
         /// counts the use case gives it, never re-derive them from
         /// `candidates - released`.
         skips: Mutex<(u32, u32, u32)>,
+        /// The `held_rejection_in_force` count the mock reports, programmed
+        /// as independently as the other three.
+        held_rejection_in_force: Mutex<u32>,
         err: Mutex<Option<DomainError>>,
         last_input: Mutex<Vec<Uuid>>,
     }
@@ -460,6 +474,7 @@ mod tests {
             Self {
                 released_subset: Mutex::new(Vec::new()),
                 skips: Mutex::new((0, 0, 0)),
+                held_rejection_in_force: Mutex::new(0),
                 err: Mutex::new(None),
                 last_input: Mutex::new(Vec::new()),
             }
@@ -471,6 +486,7 @@ mod tests {
             Self {
                 released_subset: Mutex::new(Vec::new()), // unused; flag below
                 skips: Mutex::new((0, 0, 0)),
+                held_rejection_in_force: Mutex::new(0),
                 err: Mutex::new(None),
                 last_input: Mutex::new(Vec::new()),
             }
@@ -480,6 +496,7 @@ mod tests {
             Self {
                 released_subset: Mutex::new(Vec::new()),
                 skips: Mutex::new((0, 0, 0)),
+                held_rejection_in_force: Mutex::new(0),
                 err: Mutex::new(Some(err)),
                 last_input: Mutex::new(Vec::new()),
             }
@@ -504,6 +521,13 @@ mod tests {
             self
         }
 
+        /// Programme the `held_rejection_in_force` count — the hold no tick
+        /// drains.
+        fn with_held_rejection_in_force(self, count: u32) -> Self {
+            *self.held_rejection_in_force.lock().unwrap() = count;
+            self
+        }
+
         fn last_input(&self) -> Vec<Uuid> {
             self.last_input.lock().unwrap().clone()
         }
@@ -522,6 +546,7 @@ mod tests {
             let subset = self.released_subset.lock().unwrap().clone();
             let (skipped_no_scan_authority, skipped_provenance_pending, held_parent_gated) =
                 *self.skips.lock().unwrap();
+            let held_rejection_in_force = *self.held_rejection_in_force.lock().unwrap();
             // Convention: empty subset means "release nothing" (fail-closed
             // path); otherwise the mock returns the ids that ALSO appear in
             // the input (intersection).
@@ -536,6 +561,7 @@ mod tests {
             Box::pin(async move {
                 Ok(ReleaseExpiredSummary {
                     released,
+                    held_rejection_in_force,
                     skipped_no_scan_authority,
                     skipped_provenance_pending,
                     held_parent_gated,
@@ -1141,6 +1167,53 @@ mod tests {
             records.iter().any(|(lvl, msg)| *lvl == tracing::Level::INFO
                 && msg.contains("quarantine-release-sweep tick complete")),
             "the routine info! line must still be emitted; saw {records:?}",
+        );
+    }
+
+    /// The hold by a rejection in force is reported as its own count —
+    /// on the tick's `info!` line and in the result summary — and never
+    /// folded into another one: it is the hold that never drains, and an
+    /// operator reading it as a scanner backlog or a pending signature
+    /// would wait for something that cannot move it.
+    #[tokio::test]
+    async fn run_reports_the_hold_by_a_rejection_in_force_as_its_own_count() {
+        let candidates = Arc::new(MockCandidates::new(vec![
+            make_candidate(),
+            make_candidate(),
+            make_candidate(),
+        ]));
+        let releaser = Arc::new(
+            MockReleaser::releases_none()
+                .with_skips(1, 0)
+                .with_held_rejection_in_force(2),
+        );
+        let handler = make_handler(candidates, releaser);
+        match handler
+            .run(&serde_json::Value::Null, make_context())
+            .await
+            .expect("Ok")
+        {
+            TaskOutcome::Completed { result_summary } => {
+                assert_eq!(result_summary["held_rejection_in_force"], 2);
+                assert_eq!(result_summary["skipped_no_scan_authority"], 1);
+                assert_eq!(result_summary["skipped_provenance_pending"], 0);
+                assert_eq!(result_summary["held_parent_gated"], 0);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    /// ...and the tick's line at the default level carries it.
+    #[test]
+    fn run_tick_line_carries_the_hold_by_a_rejection_in_force() {
+        let candidates = Arc::new(MockCandidates::new(vec![make_candidate()]));
+        let releaser = Arc::new(MockReleaser::releases_none().with_held_rejection_in_force(1));
+        let records = capture_tick_logs(&make_handler(candidates, releaser));
+        assert!(
+            records.iter().any(|(lvl, msg)| *lvl == tracing::Level::INFO
+                && msg.contains("quarantine-release-sweep tick complete")
+                && msg.contains("held_rejection_in_force=1")),
+            "the tick line at the default level carries the count; saw {records:?}",
         );
     }
 

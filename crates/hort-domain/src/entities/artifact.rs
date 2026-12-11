@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::entities::condemnations::CondemnationsInForce;
 use crate::entities::quarantine_transitions::{self, QuarantineEvent};
 use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
@@ -1526,20 +1527,31 @@ impl Artifact {
     ///    the timer sweep and the policy pass run unattended and must
     ///    never acquire one. `Rejected`'s unattended exit is
     ///    [`Self::re_evaluate`] and its ADR 0041 eligibility, untouched.
-    /// 2. **The axis.** `Corruption`, `Admin` and a `None` reason are
-    ///    refused, with the axis named in the message so the operator
-    ///    learns *why* and not merely *that* — see
-    ///    [`is_curator_overridable`] for each arm's reasoning.
+    /// 2. **The axis** — see below; it binds every source state.
     ///
-    /// **The caller must have re-hydrated `rejection_reason` from the
-    /// stream before calling with a `Rejected` artifact** — the same
-    /// contract [`Self::re_evaluate`] carries, for the same reason: the
-    /// projection row does not persist the column (the Postgres mapper
-    /// hydrates it `None`), so the reason lives on the latest
-    /// [`ArtifactRejected`] and the application layer reads it from there
-    /// (`scan_history::last_rejection_reason`). An un-hydrated `None`
-    /// reads as the illegal reason-less state and is refused —
-    /// fail-closed, never fail-open.
+    /// # The rejection axis binds every source state
+    ///
+    /// `condemnations` is the set of rejections **in force** on the
+    /// artifact, folded by the application layer from the same paired
+    /// stream its append carries the version of — every one of them, not
+    /// the latest: a waivable rejection that lands over an unwaivable one
+    /// does not make the unwaivable one waivable. It is a mandatory
+    /// parameter so that no caller can reach this decision without
+    /// supplying it, and the decision is
+    /// [`CondemnationsInForce::check_release`], the one answer the
+    /// application's pre-flights read too. In short, from **every** source
+    /// state: an axis [`is_curator_overridable`] refuses (`Corruption`,
+    /// `Admin`) refuses every release, naming every such axis in force; a
+    /// `Rejected` row with nothing in force is refused as incoherent (the
+    /// reason-less rejection); and an unattended release is refused while
+    /// anything is in force, because it lifts nothing. A row moved into the
+    /// hold without its condemnations being lifted therefore stays held on
+    /// the timer path as on the manual one — and a row whose condemnations
+    /// an earlier waive or re-judgement lifted keeps its ordinary release
+    /// authority.
+    ///
+    /// `self.rejection_reason` is **not read** here: it keeps its meaning
+    /// ("the latest reason") and no longer feeds an authority decision.
     ///
     /// On a successful override `rejection_reason` returns to `None`: a
     /// `Released` artifact carrying a stale rejection reason is an illegal
@@ -1582,6 +1594,7 @@ impl Artifact {
         reason: ReleaseReason,
         authz: ReleaseAuthorization,
         provenance: ProvenanceClearance,
+        condemnations: &CondemnationsInForce,
     ) -> DomainResult<ArtifactReleased> {
         // Source-state guard: Quarantined, ScanIndeterminate and
         // Rejected. (None/Released have nothing to release.) One event
@@ -1614,7 +1627,8 @@ impl Artifact {
         // on an axis the curator's instrument reaches (ADR 0007, "The axis
         // boundary for a `Rejected` artifact"). Both conjuncts are
         // caller-reachable state preconditions → InvalidState (409), never
-        // Invariant (500).
+        // Invariant (500). The pairing is `Rejected`'s alone; the axis
+        // conjunct below binds every source state.
         if self.quarantine_status == QuarantineStatus::Rejected {
             // (1) The pairing. The timer sweep and the policy pass run
             // unattended; an override of a recorded verdict is a human
@@ -1635,35 +1649,22 @@ impl Artifact {
                     self.quarantine_status
                 )));
             }
-            // (2) The axis. `rejection_reason` is the reason the
-            // aggregate already holds — re-hydrated from the latest
-            // `ArtifactRejected` by the caller, exactly as
-            // `re_evaluate`'s eligibility guard requires (the projection
-            // row does not persist the column). No stream read here: the
-            // domain stays pure.
-            if !is_curator_overridable(self.rejection_reason.as_ref()) {
-                // Name the axis, so the operator learns *why* rather than
-                // *that*. `wire_kind` is the same operator-facing
-                // discriminator the curation queue renders, so the
-                // message and the queue row agree.
-                let axis = match self.rejection_reason.as_ref() {
-                    Some(reason) => format!("a {} rejection", reason.wire_kind()),
-                    None => "a rejection with no recorded reason".to_string(),
-                };
-                return Err(DomainError::InvalidState(format!(
-                    "cannot release artifact in state {}: a curator's waive does not reach \
-                     {axis}. The waive reaches the scan, curation and provenance axes, \
-                     because on each of them the curator's own comparison — this content \
-                     hash against the publisher's release page — answers the question the \
-                     rejection asked. It cannot reach bytes that disagree with the hash \
-                     naming them (corruption: the comparison confirms nothing and the read \
-                     fails verification regardless, so recovery means re-ingesting the \
-                     restored blob), a rejection no production path mints (admin does not \
-                     make domain verdicts), or a rejection with no recorded reason at all",
-                    self.quarantine_status
-                )));
-            }
         }
+
+        // (2) The axis, from EVERY source state, read off the rejections in
+        // force rather than the latest one: a waivable rejection that
+        // landed over an unwaivable one leaves the unwaivable one in force,
+        // and a row a re-evaluation moved into the hold without lifting its
+        // condemnations is still condemned there. The one definition the
+        // application's pre-flights read too, so a bulk batch is refused
+        // whole before any sibling is released rather than mid-apply. No
+        // stream read here: the caller folded the evidence, the domain
+        // stays pure.
+        let manual = matches!(
+            (&reason, authz),
+            (ReleaseReason::Curator, ReleaseAuthorization::CuratorWaiver)
+        );
+        condemnations.check_release(self.quarantine_status, manual)?;
 
         // FAIL-CLOSED PREDICATE (ADR 0007). A timer-driven release
         // (ReleaseReason::Timer) is authorized ONLY by ScanSucceeded,
@@ -2078,16 +2079,17 @@ impl Artifact {
     /// conjunction `scan ∧ curation ∧ provenance` — each conjunct
     /// *mechanized*, none merely proxied:
     ///
-    /// - **(a) Rejection-reason eligibility.** Only a scan-clearable
-    ///   rejection (`rejection_reason == Some(RejectionReason::Scanner)`)
-    ///   is a candidate for a scan re-judgement. A provenance- /
-    ///   curation- / admin- / corruption-rejected artifact (any other
-    ///   reason — see [`is_scan_clearable`] — including `None`) is
-    ///   **ineligible** and returns
+    /// - **(a) Rejection-axis eligibility.** Only an artifact whose
+    ///   rejections **in force** (`condemnations`, folded by the caller
+    ///   from its paired stream) are non-empty and **all** scan-clearable
+    ///   — see [`is_scan_clearable`] and
+    ///   [`CondemnationsInForce::check_re_judgement`] — is a candidate for
+    ///   a scan re-judgement. A provenance- / curation- / admin- /
+    ///   corruption-rejection in force, whatever landed after it, or
+    ///   nothing in force at all, is **ineligible** and returns
     ///   `Err(Invariant)` without mutating, so the application pass skips
-    ///   it (the artifact stays `Rejected`). The caller has already
-    ///   re-hydrated `rejection_reason` from the stored `ArtifactRejected`
-    ///   event (the projection row does not persist it).
+    ///   it (the artifact stays `Rejected`). `self.rejection_reason` is not
+    ///   read: the latest reason is not the set in force.
     /// - **(b) Active provenance precondition.** The `Released` arm fires
     ///   only when `provenance ∈ {NotRequired, Cleared}` — a scan-cleared
     ///   artifact with `Pending` (Required mode, not yet a
@@ -2150,6 +2152,7 @@ impl Artifact {
         provenance: ProvenanceClearance,
         curation: CurationClearance,
         derived: DerivedAnchor,
+        condemnations: &CondemnationsInForce,
     ) -> DomainResult<DomainEvent> {
         if quarantine_transitions::allowed_targets(
             QuarantineEvent::ReEvaluate,
@@ -2163,18 +2166,17 @@ impl Artifact {
             )));
         }
 
-        // (a) Eligibility guard: only a scan-clearable rejection is a
-        // candidate for a scan re-judgement. Every other reason (and an
-        // unknown `None`) is ineligible — return without mutating so the
-        // application pass leaves the artifact `Rejected`.
-        if !is_scan_clearable(self.rejection_reason.as_ref()) {
-            return Err(DomainError::Invariant(format!(
-                "cannot scan-re-evaluate artifact rejected by {:?}: only a \
-                 scan-axis rejection (Scanner or ScanPolicyRetroactive) is \
-                 scan-clearable (ADR 0041 invariant #6)",
-                self.rejection_reason
-            )));
-        }
+        // (a) Eligibility guard: only an artifact whose rejections in force
+        // are ALL scan-clearable is a candidate for a scan re-judgement —
+        // every one of them, not the latest: a scan-axis rejection that
+        // landed over a corruption tombstone or a curator's block does not
+        // make that block clearable. Nothing in force (the reason-less
+        // rejection) is ineligible too. Return without mutating so the
+        // application pass leaves the artifact `Rejected`. The same
+        // predicate the scan-axis fold asks before it accepts a
+        // re-judgement, so the entity and the fold cannot disagree about
+        // which re-evaluation lifted a condemnation.
+        condemnations.check_re_judgement()?;
 
         // (c) The active-curation conjunct, before the window branch, so
         // it holds on BOTH targets. Neither one can answer it later: a
@@ -2686,6 +2688,35 @@ pub fn is_curator_overridable(reason: Option<&RejectionReason>) -> bool {
 mod tests {
     use super::*;
 
+    /// The rejections in force on a stream that recorded exactly the
+    /// reason the fixture holds in `rejection_reason`, and nothing else —
+    /// the single-reason stream every fixture that sets the field directly
+    /// models. `None` is a stream with no rejection at all. Tests about a
+    /// stream with more than one rejection build it with
+    /// [`CondemnationsInForce::from_events`] instead.
+    fn recorded_in(a: &Artifact) -> CondemnationsInForce {
+        match &a.rejection_reason {
+            Some(reason) => in_force(std::slice::from_ref(reason)),
+            None => CondemnationsInForce::from_events(std::iter::empty()),
+        }
+    }
+
+    /// The rejections in force on a stream that recorded `reasons`, in
+    /// order, with nothing lifting any of them.
+    fn in_force(reasons: &[RejectionReason]) -> CondemnationsInForce {
+        let events: Vec<DomainEvent> = reasons
+            .iter()
+            .map(|reason| {
+                DomainEvent::ArtifactRejected(ArtifactRejected {
+                    artifact_id: Uuid::nil(),
+                    rejected_by: reason.clone(),
+                    reason: "fixture".into(),
+                })
+            })
+            .collect();
+        CondemnationsInForce::from_events(&events)
+    }
+
     use crate::entities::scan_policy::ProvenanceMode;
     use crate::ports::provenance::{IndeterminateReason, ProvenanceRejectReason};
 
@@ -3183,7 +3214,13 @@ mod tests {
         requarantined.quarantine_deadline = Some(Utc::now() + chrono::Duration::hours(12));
         let (prov, cur) = clears();
         requarantined
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&requarantined))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&requarantined),
+                &recorded_in(&requarantined),
+            )
             .expect("an in-window scan-clearable rejection re-quarantines");
         assert!(requarantined.quarantine_window_start.is_some());
         assert_eq!(
@@ -3212,7 +3249,13 @@ mod tests {
         released.quarantine_deadline = None;
         let (prov, cur) = clears();
         released
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&released))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&released),
+                &recorded_in(&released),
+            )
             .expect("an elapsed window with both conjuncts clear releases");
         assert_eq!(released.quarantine_status, QuarantineStatus::Released);
         assert!(released.quarantine_window_start.is_none());
@@ -3937,6 +3980,7 @@ mod tests {
             ProvenanceClearance::NotRequired,
             CurationClearance::Cleared,
             derived_from_mint(&a),
+            &recorded_in(&a),
         );
         assert!(matches!(result, Err(DomainError::Invariant(_))));
         assert_eq!(a.quarantine_status, QuarantineStatus::Rejected);
@@ -3968,6 +4012,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -3984,7 +4029,8 @@ mod tests {
             a.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::InvalidState(_))
         ));
@@ -3998,7 +4044,8 @@ mod tests {
             a.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::InvalidState(_))
         ));
@@ -4017,8 +4064,9 @@ mod tests {
     // entity emits the skeleton with both `None`.
 
     /// Build a `Rejected` artifact whose rejection reason is `reason` —
-    /// re-hydrated the way the application layer hydrates it from the
-    /// latest `ArtifactRejected` before calling in.
+    /// the display field the application layer hydrates from the latest
+    /// `ArtifactRejected`. No decision reads it: the tests using this
+    /// fixture hand the domain the rejections in force separately.
     fn rejected_with(reason: Option<RejectionReason>) -> Artifact {
         let mut a = rejected_artifact();
         a.rejection_reason = reason;
@@ -4034,6 +4082,7 @@ mod tests {
             // the AND-precondition is on the timer arm alone). `Pending`
             // is passed deliberately, to prove it.
             ProvenanceClearance::Pending,
+            &recorded_in(a),
         )
     }
 
@@ -4197,7 +4246,12 @@ mod tests {
                 for authz in authorities {
                     let mut a = rejected_with(Some(reason.clone()));
                     let err = a
-                        .release(release_reason, authz, ProvenanceClearance::NotRequired)
+                        .release(
+                            release_reason,
+                            authz,
+                            ProvenanceClearance::NotRequired,
+                            &recorded_in(&a),
+                        )
                         .expect_err("an unattended authority never overrides a rejection");
                     assert!(
                         matches!(err, DomainError::InvalidState(_)),
@@ -4229,6 +4283,7 @@ mod tests {
                     ReleaseReason::Curator,
                     authz,
                     ProvenanceClearance::NotRequired,
+                    &recorded_in(&a),
                 )
                 .expect_err("only (Curator, CuratorWaiver) reaches a Rejected artifact");
             assert!(
@@ -4249,6 +4304,7 @@ mod tests {
                 ReleaseReason::Admin,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .expect_err("no path mints an admin release");
         assert!(matches!(err, DomainError::InvalidState(_)));
@@ -4281,6 +4337,7 @@ mod tests {
                 ProvenanceClearance::NotRequired,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .expect_err("a policy re-evaluation never clears a curator's block");
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4303,6 +4360,7 @@ mod tests {
                 ProvenanceClearance::Cleared,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .expect_err("a scan re-judgement never clears a provenance disproof");
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4318,7 +4376,8 @@ mod tests {
             .release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
     }
@@ -4330,7 +4389,8 @@ mod tests {
             .release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanWaived,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
     }
@@ -4354,6 +4414,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::PolicyReEvaluation,
                 clearance,
+                &recorded_in(&a),
             );
             if releases {
                 let event = result.expect("(Timer, PolicyReEvaluation) releases");
@@ -4392,7 +4453,8 @@ mod tests {
                     a.release(
                         ReleaseReason::Admin,
                         authz,
-                        ProvenanceClearance::NotRequired
+                        ProvenanceClearance::NotRequired,
+                        &recorded_in(&a)
                     ),
                     Err(DomainError::Invariant(_))
                 ),
@@ -4409,7 +4471,8 @@ mod tests {
             a.release(
                 ReleaseReason::Admin,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -4423,7 +4486,8 @@ mod tests {
             a.release(
                 ReleaseReason::Admin,
                 ReleaseAuthorization::ScanWaived,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -4436,7 +4500,8 @@ mod tests {
             a.release(
                 ReleaseReason::Admin,
                 ReleaseAuthorization::PolicyReEvaluation,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -4449,7 +4514,8 @@ mod tests {
             .release(
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::PolicyReEvaluation,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
     }
@@ -4461,7 +4527,8 @@ mod tests {
             a.release(
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -4474,7 +4541,8 @@ mod tests {
             a.release(
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::ScanWaived,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -4499,6 +4567,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4517,7 +4586,8 @@ mod tests {
             .release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4543,6 +4613,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4560,6 +4631,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanWaived,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4576,6 +4648,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
                 ProvenanceClearance::Cleared,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4590,6 +4663,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanWaived,
                 ProvenanceClearance::Cleared,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4605,6 +4679,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanSucceeded,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4619,6 +4694,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanWaived,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4636,6 +4712,7 @@ mod tests {
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4650,6 +4727,7 @@ mod tests {
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::PolicyReEvaluation,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4677,7 +4755,7 @@ mod tests {
             let mut a = quarantined_artifact();
             assert!(
                 matches!(
-                    a.release(ReleaseReason::Timer, authz, clearance),
+                    a.release(ReleaseReason::Timer, authz, clearance, &recorded_in(&a)),
                     Err(DomainError::Invariant(_))
                 ),
                 "timer release with non-scan authority {authz:?} and clearance \
@@ -4704,6 +4782,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanRecorded,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4718,6 +4797,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanRecorded,
                 ProvenanceClearance::Cleared,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4737,6 +4817,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanRecorded,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4760,6 +4841,7 @@ mod tests {
                         reason,
                         ReleaseAuthorization::ScanRecorded,
                         ProvenanceClearance::NotRequired,
+                        &recorded_in(&a),
                     ),
                     Err(DomainError::Invariant(_))
                 ),
@@ -4789,6 +4871,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanCleared,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4803,6 +4886,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanCleared,
                 ProvenanceClearance::Cleared,
+                &recorded_in(&a),
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -4823,6 +4907,7 @@ mod tests {
                 ReleaseReason::Timer,
                 ReleaseAuthorization::ScanCleared,
                 ProvenanceClearance::Pending,
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -4846,6 +4931,7 @@ mod tests {
                         reason,
                         ReleaseAuthorization::ScanCleared,
                         ProvenanceClearance::NotRequired,
+                        &recorded_in(&a),
                     ),
                     Err(DomainError::Invariant(_))
                 ),
@@ -4869,6 +4955,7 @@ mod tests {
                     ReleaseReason::Timer,
                     ReleaseAuthorization::CuratorWaiver,
                     clearance,
+                    &recorded_in(&a),
                 ),
                 Err(DomainError::Invariant(_))
             ));
@@ -5266,6 +5353,7 @@ mod tests {
                 ProvenanceClearance::Cleared,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .expect_err("a provenance rejection is not scan-clearable");
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -5392,6 +5480,7 @@ mod tests {
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -5417,7 +5506,8 @@ mod tests {
             a.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5436,7 +5526,8 @@ mod tests {
             a.release(
                 ReleaseReason::Admin,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5452,6 +5543,7 @@ mod tests {
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5467,7 +5559,8 @@ mod tests {
             a.release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::ScanSucceeded,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5482,7 +5575,8 @@ mod tests {
             a.release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::ScanWaived,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5498,6 +5592,7 @@ mod tests {
                 ReleaseReason::Curator,
                 ReleaseAuthorization::PolicyReEvaluation,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5519,6 +5614,7 @@ mod tests {
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
                 ProvenanceClearance::NotRequired,
+                &recorded_in(&a),
             )
             .expect("a curator may clear a stuck scanner");
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -5545,6 +5641,7 @@ mod tests {
             ReleaseReason::Curator,
             ReleaseAuthorization::CuratorWaiver,
             ProvenanceClearance::NotRequired,
+            &recorded_in(&a),
         )
         .expect("the scan-rejected fixture is on an overridable axis");
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -5554,7 +5651,8 @@ mod tests {
             b.release(
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::PolicyReEvaluation,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&b)
             ),
             Err(DomainError::InvalidState(_))
         ));
@@ -5570,7 +5668,8 @@ mod tests {
             a.release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::InvalidState(_))
         ));
@@ -5586,7 +5685,8 @@ mod tests {
             a.release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::InvalidState(_))
         ));
@@ -5621,14 +5721,16 @@ mod tests {
             .release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
         assert!(b
             .release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&b)
             )
             .is_ok());
 
@@ -5644,7 +5746,8 @@ mod tests {
             c.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&c)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5652,7 +5755,8 @@ mod tests {
             d.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&d)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5673,7 +5777,8 @@ mod tests {
             .release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -5765,7 +5870,8 @@ mod tests {
             a.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5787,7 +5893,8 @@ mod tests {
             .release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&a)
             )
             .is_ok());
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -5821,7 +5928,8 @@ mod tests {
                 a.release(
                     ReleaseReason::Timer,
                     authz,
-                    ProvenanceClearance::NotRequired
+                    ProvenanceClearance::NotRequired,
+                    &recorded_in(&a)
                 )
                 .is_ok(),
                 "{authz:?}: the timer release from ScanIndeterminate is admitted"
@@ -5831,7 +5939,12 @@ mod tests {
             let mut pending = scan_indeterminate_artifact();
             assert!(
                 matches!(
-                    pending.release(ReleaseReason::Timer, authz, ProvenanceClearance::Pending),
+                    pending.release(
+                        ReleaseReason::Timer,
+                        authz,
+                        ProvenanceClearance::Pending,
+                        &recorded_in(&pending)
+                    ),
                     Err(DomainError::Invariant(_))
                 ),
                 "{authz:?}: a Pending provenance clearance still refuses it"
@@ -5860,7 +5973,8 @@ mod tests {
             b.release(
                 ReleaseReason::Timer,
                 ReleaseAuthorization::CuratorWaiver,
-                ProvenanceClearance::NotRequired
+                ProvenanceClearance::NotRequired,
+                &recorded_in(&b)
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5880,6 +5994,7 @@ mod tests {
                 ProvenanceClearance::NotRequired,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             ),
             Err(DomainError::Invariant(_))
         ));
@@ -5917,7 +6032,7 @@ mod tests {
         let now = Utc::now();
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(now, prov, cur, derived_from_mint(&a))
+            .re_evaluate(now, prov, cur, derived_from_mint(&a), &recorded_in(&a))
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
         assert!(matches!(event, DomainEvent::ArtifactQuarantined(_)));
@@ -5933,7 +6048,7 @@ mod tests {
         let now = Utc::now();
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(now, prov, cur, derived_from_mint(&a))
+            .re_evaluate(now, prov, cur, derived_from_mint(&a), &recorded_in(&a))
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
         assert_eq!(a.rejection_reason, None);
@@ -5952,7 +6067,7 @@ mod tests {
         a.quarantine_deadline = Some(now);
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(now, prov, cur, derived_from_mint(&a))
+            .re_evaluate(now, prov, cur, derived_from_mint(&a), &recorded_in(&a))
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
         assert!(matches!(event, DomainEvent::ArtifactReleased(_)));
@@ -5964,7 +6079,13 @@ mod tests {
         a.quarantine_deadline = None;
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
         assert!(matches!(event, DomainEvent::ArtifactReleased(_)));
@@ -5987,7 +6108,13 @@ mod tests {
         a.quarantine_deadline = Some(Utc::now() + chrono::Duration::hours(18));
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .unwrap();
         assert_eq!(
             a.quarantine_status,
@@ -6023,7 +6150,13 @@ mod tests {
         let (prov, cur) = clears();
 
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .unwrap();
 
         match event {
@@ -6053,7 +6186,7 @@ mod tests {
         let (prov, cur) = clears();
 
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_at(older))
+            .re_evaluate(Utc::now(), prov, cur, derived_at(older), &recorded_in(&a))
             .unwrap();
 
         match event {
@@ -6073,7 +6206,13 @@ mod tests {
         let (prov, cur) = clears();
 
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .unwrap();
 
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
@@ -6094,7 +6233,13 @@ mod tests {
         let mut a = sample_artifact();
         let (prov, cur) = clears();
         assert!(matches!(
-            a.re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a)),
+            a.re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a)
+            ),
             Err(DomainError::Invariant(_))
         ));
     }
@@ -6104,7 +6249,13 @@ mod tests {
         let mut a = quarantined_artifact();
         let (prov, cur) = clears();
         assert!(matches!(
-            a.re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a)),
+            a.re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a)
+            ),
             Err(DomainError::Invariant(_))
         ));
     }
@@ -6114,7 +6265,13 @@ mod tests {
         let mut a = released_artifact();
         let (prov, cur) = clears();
         assert!(matches!(
-            a.re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a)),
+            a.re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a)
+            ),
             Err(DomainError::Invariant(_))
         ));
     }
@@ -6144,7 +6301,13 @@ mod tests {
             a.quarantine_deadline = Some(Utc::now() - chrono::Duration::hours(1));
             let (prov, cur) = clears();
             let err = a
-                .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+                .re_evaluate(
+                    Utc::now(),
+                    prov,
+                    cur,
+                    derived_from_mint(&a),
+                    &recorded_in(&a),
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, DomainError::Invariant(_)),
@@ -6173,6 +6336,7 @@ mod tests {
                 ProvenanceClearance::Pending,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -6196,6 +6360,7 @@ mod tests {
                 ProvenanceClearance::NotRequired,
                 CurationClearance::Blocked,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(matches!(err, DomainError::Invariant(_)));
@@ -6218,7 +6383,13 @@ mod tests {
             let mut a = rejected_artifact();
             a.quarantine_deadline = Some(Utc::now() - chrono::Duration::hours(1));
             let err = a
-                .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+                .re_evaluate(
+                    Utc::now(),
+                    prov,
+                    cur,
+                    derived_from_mint(&a),
+                    &recorded_in(&a),
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, DomainError::Invariant(_)),
@@ -6239,7 +6410,8 @@ mod tests {
                     Utc::now(),
                     prov,
                     CurationClearance::Cleared,
-                    derived_from_mint(&a)
+                    derived_from_mint(&a),
+                    &recorded_in(&a)
                 )
                 .is_ok());
             assert_eq!(a.quarantine_status, QuarantineStatus::Released);
@@ -6262,6 +6434,7 @@ mod tests {
                 ProvenanceClearance::Pending,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
@@ -6287,6 +6460,7 @@ mod tests {
                 ProvenanceClearance::NotRequired,
                 CurationClearance::Blocked,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .unwrap_err();
         assert!(
@@ -6314,6 +6488,7 @@ mod tests {
                 ProvenanceClearance::NotRequired,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
@@ -6653,7 +6828,13 @@ mod tests {
         a.quarantine_deadline = Some(Utc::now() - chrono::Duration::hours(1));
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .expect("a ScanPolicyRetroactive rejection is scan-clearable");
         assert_eq!(a.quarantine_status, QuarantineStatus::Released);
         assert_eq!(a.rejection_reason, None);
@@ -6675,7 +6856,13 @@ mod tests {
         a.quarantine_deadline = Some(Utc::now() + chrono::Duration::hours(12));
         let (prov, cur) = clears();
         let event = a
-            .re_evaluate(Utc::now(), prov, cur, derived_from_mint(&a))
+            .re_evaluate(
+                Utc::now(),
+                prov,
+                cur,
+                derived_from_mint(&a),
+                &recorded_in(&a),
+            )
             .unwrap();
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
         assert!(matches!(event, DomainEvent::ArtifactQuarantined(_)));
@@ -7315,6 +7502,7 @@ mod tests {
                 ProvenanceClearance::Cleared,
                 CurationClearance::Cleared,
                 derived_from_mint(&a),
+                &recorded_in(&a),
             )
             .expect_err("re_evaluate is Rejected-only");
         assert!(err.to_string().contains("cannot re-evaluate artifact"));

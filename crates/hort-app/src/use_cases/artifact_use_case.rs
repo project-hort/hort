@@ -4955,7 +4955,7 @@ mod visibility_extension_tests {
     }
 
     /// An over-cap stream is the same degradation: `read_artifact_stream`
-    /// refuses a prefix it cannot prove reached the tail (`Invariant`),
+    /// refuses a prefix it cannot prove reached the tail (`InvalidState`),
     /// so the axis stays unset and warns rather than answering from the
     /// oldest events — where the latest rejection is not necessarily in
     /// view.
