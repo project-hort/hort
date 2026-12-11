@@ -620,16 +620,32 @@ condemnation the fold holds in force, and a re-judgement the fold would not
 count is never committed.
 
 That is the whole of what the fold holds: it reads condemnations from
-`ArtifactRejected` events and from nothing else. Every current producer of a
-transition into `rejected` appends one — the corruption tombstone and a
-disproving provenance verification included — but a condemnation never
-recorded as an `ArtifactRejected` is invisible to it. A `rejected` status with
-no `ArtifactRejected` on the stream at all puts nothing in force, so leg 3
-fails and the artifact is held; but a legacy stream carrying an
-`ArtifactCorrupted` or `ProvenanceRejected` with no companion rejection, under
-a later scan-axis `ArtifactRejected`, holds only the scan-axis one in force,
-and an in-window loosen reversing it answers *re-judged* over a corruption or
-provenance disproof. Such a stream is outside what the fold can hold.
+`ArtifactRejected` events and, on one axis only, from `ArtifactCorrupted`.
+Every current producer of a transition into `rejected` appends an
+`ArtifactRejected` — the corruption tombstone and a disproving provenance
+verification included — so on a current stream the second source adds nothing:
+the corruption axis is pushed once, whichever of the two events the fold reads
+first. It exists for the tombstones written before the tombstone gained its
+companion, which carry `ArtifactCorrupted` alone, and it is confined to
+corruption because the two axes differ in what their event proves. Corruption
+is a measured fact about the stored bytes — one production transition emits it,
+and its terminal effect never depended on configuration — so the event alone
+establishes that a terminal condemnation was taken. A legacy
+`ProvenanceRejected` establishes no such thing: it can record an **unsigned**,
+point-in-time finding whose terminal effect depended on the mode and window in
+force when it was written, so reconstructing a condemnation from it could
+condemn an artifact that was legitimately only held. (A **positive** disproof —
+a signature present and wrong — is terminal on every shape, immediately, even
+mid-window; ADR 0039 D1 is explicit that it is the unsigned finding that is
+time-dependent. Every positive disproof the current producer writes carries its
+`ArtifactRejected{Provenance}` companion in the same append.) So a provenance
+condemnation never recorded as an `ArtifactRejected` stays invisible to the
+fold: a legacy stream carrying a `ProvenanceRejected` with no companion
+rejection, under a later scan-axis `ArtifactRejected`, holds only the scan-axis
+one in force, and an in-window loosen reversing it answers *re-judged* over a
+provenance disproof. Such a stream is outside what the fold can hold. A
+`rejected` status with nothing on the rejection axis at all puts nothing in
+force, so leg 3 fails and the artifact is held.
 
 **The hold lasts until the block is lifted, not until the next scan
 evidence.** Only the *re-judged* answer consults the condemnations in force:

@@ -3887,33 +3887,27 @@ mod tests {
         let computed = format!("{:064x}", 0xC0_22u32)
             .parse::<ContentHash>()
             .unwrap();
-        let mut produced = vec![ingested];
-        produced.extend(
-            artifact
-                .tombstone_from_corruption(computed, Utc::now())
-                .expect("a held artifact can be tombstoned"),
-        );
-        produced.extend(
-            artifact
-                .complete_provenance(
-                    ProvenanceVerdict {
-                        outcome: ProvenanceOutcome::Rejected(
-                            ProvenanceRejectReason::UntrustedIdentity,
-                        ),
-                        unreadable_skipped: 0,
-                    },
-                    "cosign",
-                )
-                .expect("a verdict lands on a tombstoned artifact"),
-        );
+        let tombstone = artifact
+            .tombstone_from_corruption(computed, Utc::now())
+            .expect("a held artifact can be tombstoned");
+        let disproof = artifact
+            .complete_provenance(
+                ProvenanceVerdict {
+                    outcome: ProvenanceOutcome::Rejected(ProvenanceRejectReason::UntrustedIdentity),
+                    unreadable_skipped: 0,
+                },
+                "cosign",
+            )
+            .expect("a verdict lands on a tombstoned artifact");
         assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
         assert_eq!(
             artifact.rejection_reason, None,
             "the provenance arm leaves no reason on the row"
         );
+        // Each transition's batch is one append, as the store writes it.
         events.set_stream(
             &StreamId::artifact(artifact_id),
-            persisted_artifact_stream(artifact_id, produced),
+            persisted_artifact_batches(artifact_id, vec![vec![ingested], tombstone, disproof]),
         );
         artifacts.insert(artifact);
         artifact_id
@@ -3983,6 +3977,75 @@ mod tests {
             "the 409 names the axis in force, not the latest: {msg}"
         );
         assert!(lifecycle.committed_transitions().is_empty());
+    }
+
+    /// The same production chain over a **legacy** tombstone: the scrub's
+    /// `ArtifactCorrupted` with **no** companion — the shape every tombstone
+    /// written before the companion existed carries — and then a disproving
+    /// provenance verification on top, which appends its own pair. The row
+    /// is `Rejected` with no reason on it.
+    ///
+    /// Returns the seeded artifact's id.
+    fn seed_legacy_corruption_then_provenance(
+        artifacts: &Arc<MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+    ) -> Uuid {
+        use hort_domain::ports::provenance::{
+            ProvenanceOutcome, ProvenanceRejectReason, ProvenanceVerdict,
+        };
+        let mut artifact = sample_artifact(QuarantineStatus::Quarantined);
+        let artifact_id = artifact.id;
+        let ingested = DomainEvent::ArtifactQuarantined(hort_domain::events::ArtifactQuarantined {
+            artifact_id,
+            quarantine_window_start: Utc::now(),
+        });
+        let computed = format!("{:064x}", 0xC0_22u32)
+            .parse::<ContentHash>()
+            .unwrap();
+        let mut tombstone = artifact
+            .tombstone_from_corruption(computed, Utc::now())
+            .expect("a held artifact can be tombstoned");
+        // The legacy shape: the axis event alone.
+        tombstone.truncate(1);
+        assert!(matches!(tombstone[0], DomainEvent::ArtifactCorrupted(_)));
+        let disproof = artifact
+            .complete_provenance(
+                ProvenanceVerdict {
+                    outcome: ProvenanceOutcome::Rejected(ProvenanceRejectReason::UntrustedIdentity),
+                    unreadable_skipped: 0,
+                },
+                "cosign",
+            )
+            .expect("a verdict lands on a tombstoned artifact");
+        events.set_stream(
+            &StreamId::artifact(artifact_id),
+            persisted_artifact_batches(artifact_id, vec![vec![ingested], tombstone, disproof]),
+        );
+        artifacts.insert(artifact);
+        artifact_id
+    }
+
+    /// **A legacy tombstone under a later, waivable rejection.** The fold
+    /// reads the corruption axis off the `ArtifactCorrupted` alone, so the
+    /// single waive is refused by rule 1 naming **corruption** — not
+    /// admitted on the later provenance reason, which is all a fold that
+    /// reads only `ArtifactRejected` holds on this stream, and which a
+    /// curator's waive reaches.
+    #[tokio::test]
+    async fn waive_refuses_a_legacy_corruption_tombstone_under_a_later_provenance_rejection() {
+        let (uc, artifacts, events, lifecycle) = make_use_case();
+        let artifact_id = seed_legacy_corruption_then_provenance(&artifacts, &events);
+
+        let msg = waive_refusal(&uc, artifact_id).await;
+        assert!(
+            msg.contains("does not reach a corruption rejection in force"),
+            "the 409 names the corruption axis the legacy tombstone holds: {msg}"
+        );
+        assert!(lifecycle.committed_transitions().is_empty());
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Rejected
+        );
     }
 
     /// The refusal's axes reach the log as well as the 409 body: `outcome`
@@ -7159,6 +7222,108 @@ mod tests {
                 );
                 assert!(lifecycle.committed_transitions().is_empty());
             }
+        }
+
+        /// The bulk verb reads the same fold: a legacy tombstone (the
+        /// `ArtifactCorrupted` alone) under a waivable provenance rejection
+        /// is out of the waive's reach at the preflight, and the batch is
+        /// refused whole. Without the corruption arm the fold holds only
+        /// the provenance reason and the batch releases it.
+        #[tokio::test]
+        async fn bulk_waive_refuses_a_legacy_corruption_tombstone_under_a_waivable_rejection() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let id = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            let stream_id = StreamId::artifact(id);
+            events.set_stream(
+                &stream_id,
+                legacy_tombstone_under_provenance(&stream_id, id),
+            );
+            let entries = expect_aborted(
+                waive_digests(&uc, repo_id, &[DIGEST_A])
+                    .await
+                    .expect("refusal has a report"),
+            );
+            assert_eq!(
+                entries[0].verdict,
+                WaiveEntryVerdict::StateNotReleasable(QuarantineStatus::Rejected)
+            );
+            assert!(lifecycle.committed_transitions().is_empty());
+        }
+
+        /// And at apply: a row whose stream gained a legacy tombstone
+        /// beneath its waivable rejection between the preflight and the
+        /// apply is re-checked against the fresh fold and not released.
+        #[tokio::test]
+        async fn bulk_waive_rechecks_a_legacy_corruption_tombstone_at_apply() {
+            let (uc, artifacts, events, lifecycle) = make_use_case();
+            let repo_id = Uuid::new_v4();
+            let rejected = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_A,
+                "blobs/a",
+                QuarantineStatus::Rejected,
+            );
+            let sibling = seed_with_digest(
+                &artifacts,
+                &events,
+                repo_id,
+                DIGEST_B,
+                "blobs/b",
+                QuarantineStatus::Quarantined,
+            );
+            let stream_id = StreamId::artifact(rejected);
+            events.set_stream(
+                &stream_id,
+                vec![
+                    dummy_persisted_event(&stream_id, rejected, 0),
+                    persisted_artifact_rejected(rejected, RejectionReason::Provenance, 1),
+                ],
+            );
+            events.set_stream_after_next_read(
+                &stream_id,
+                legacy_tombstone_under_provenance(&stream_id, rejected),
+            );
+            let partial = expect_partial(
+                waive_digests(&uc, repo_id, &[DIGEST_A, DIGEST_B])
+                    .await
+                    .expect("preflight succeeded"),
+            );
+            assert_eq!(partial.failed.len(), 1);
+            assert_eq!(partial.failed[0].0, rejected);
+            assert_eq!(partial.applied.released_artifact_ids, vec![sibling]);
+            assert_eq!(lifecycle.committed_transitions().len(), 1);
+            assert_eq!(events.stream_snapshot(&stream_id).len(), 3);
+        }
+
+        /// A legacy tombstone — `ArtifactCorrupted` with no companion —
+        /// under a later `ArtifactRejected{Provenance}`.
+        fn legacy_tombstone_under_provenance(
+            stream_id: &StreamId,
+            id: Uuid,
+        ) -> Vec<PersistedEvent> {
+            let mut corrupted = dummy_persisted_event(stream_id, id, 1);
+            corrupted.event =
+                DomainEvent::ArtifactCorrupted(hort_domain::events::ArtifactCorrupted {
+                    artifact_id: id,
+                    computed_hash: format!("{:064x}", 0xC0_22u32).parse().unwrap(),
+                    expected_hash: format!("{:064x}", 0xA1u32).parse().unwrap(),
+                    detected_at: Utc::now(),
+                });
+            vec![
+                dummy_persisted_event(stream_id, id, 0),
+                corrupted,
+                persisted_artifact_rejected(id, RejectionReason::Provenance, 2),
+            ]
         }
 
         #[tokio::test]

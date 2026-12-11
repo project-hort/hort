@@ -2089,6 +2089,41 @@ mod artifact_at_version_tests {
         .expect("a condemned row over a condemnation in force");
     }
 
+    /// **A legacy corruption tombstone pairs as a condemned row.** Its
+    /// stream carries the scrub's `ArtifactCorrupted` and no
+    /// `ArtifactRejected`; the fold reads the corruption axis off the axis
+    /// event, so a row paged as condemned over it is coherent and is
+    /// handed on for a decision — where a fold blind to the event refused
+    /// it as "no rejection in force" on every pass, so the
+    /// `policy-reevaluation` job reported it skipped every time. The pairing
+    /// carries the axis it found.
+    #[tokio::test]
+    async fn a_condemned_row_over_a_legacy_corruption_tombstone_pairs() {
+        let legacy = |a| {
+            let mut corrupted = persisted_scan_completed(a, 0, 1);
+            corrupted.event = hort_domain::events::DomainEvent::ArtifactCorrupted(
+                hort_domain::events::ArtifactCorrupted {
+                    artifact_id: a,
+                    computed_hash: format!("{:064x}", 0xC0_22u32).parse().unwrap(),
+                    expected_hash: format!("{:064x}", 0xA1u32).parse().unwrap(),
+                    detected_at: chrono::Utc::now(),
+                },
+            );
+            vec![persisted_scan_completed(a, 0, 0), corrupted]
+        };
+        let paired = pair_over(
+            QuarantineStatus::Rejected,
+            legacy,
+            RowExpectation::Condemned,
+        )
+        .await
+        .expect("a legacy tombstone is a condemned row");
+        assert_eq!(
+            paired.condemnations().unwrap().in_force(),
+            &[RejectionReason::Corruption]
+        );
+    }
+
     /// A condemnation an entitled authority lifted is **not in force**, so
     /// a `Released` row over a waived rejection is no contradiction — the
     /// rule reads the fold, it does not rebuild a status projection.

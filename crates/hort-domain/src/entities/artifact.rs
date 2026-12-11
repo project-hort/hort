@@ -643,7 +643,7 @@ pub enum CurationClearance {
 /// Resolved by the application layer from the artifact's event stream
 /// (the latest [`ArtifactReleased`]) and threaded into the domain as a
 /// value, exactly like [`ProvenanceClearance`] on [`Artifact::release`]
-/// and [`TerminalRejectionRecord`] on
+/// and [`ProvenanceRejectionEvidence`] on
 /// [`Artifact::repair_provenance_misrejection`]. The domain never reads
 /// a stream.
 ///
@@ -732,116 +732,27 @@ impl fmt::Display for ReleaseOrigin {
 }
 
 // ---------------------------------------------------------------------------
-// TerminalRejectionRecord (ADR 0039's 2026-09-12 amendment, D6)
+// D6's terminal-event predicate (ADR 0039's 2026-09-12 amendment)
 // ---------------------------------------------------------------------------
-
-/// What an artifact's event stream records about how it came to be
-/// [`QuarantineStatus::Rejected`].
-///
-/// `quarantine_status` is a projection; the stream is the record (ADR
-/// 0002). D6 forbids the pair `(status = Rejected, no ArtifactRejected on
-/// the stream)` — a terminal status nothing can audit or re-derive.
-///
-/// Resolved by the application layer from a stream read (the domain stays
-/// pure) and threaded into
-/// [`Artifact::repair_provenance_misrejection`] as a verified fact,
-/// mirroring the [`ProvenanceClearance`] parameter on
-/// [`Artifact::release`]. Only [`Absent`](Self::Absent) is repairable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalRejectionRecord {
-    /// An `ArtifactRejected` is on the stream — the rejection is a real,
-    /// recorded verdict. Every legitimate rejection on the scan, curation,
-    /// curator, admin, provenance-disproof and CAS-corruption axes is
-    /// `Present`.
-    Present,
-    /// No `ArtifactRejected`, **but** an `ArtifactCorrupted` — a CAS
-    /// integrity tombstone written **before** the corruption axis appended
-    /// its terminal companion.
-    ///
-    /// A corruption tombstone is a *genuine* terminal condemnation — the
-    /// stored bytes do not match their content hash — and on the
-    /// `ArtifactRejected` test alone it is indistinguishable from the
-    /// repairable state. A verified-then-corrupted artifact would
-    /// otherwise satisfy all three repair conjuncts and be handed back to
-    /// the release sweep, which is how corrupt bytes would become servable
-    /// again. This variant exists to make that shape nameable, and
-    /// [`Artifact::repair_provenance_misrejection`] refuses it.
-    ///
-    /// # Why it survives the fix that looks like it made it redundant
-    ///
-    /// [`Artifact::tombstone_from_corruption`] now appends an
-    /// `ArtifactRejected{Corruption}` next to its `ArtifactCorrupted` (ADR
-    /// 0039's 2026-09-12 amendment, D6), so a **new** tombstone classifies
-    /// [`Present`](Self::Present) and never reaches this arm.
-    ///
-    /// **The event store is append-only.** That change cannot retroactively
-    /// add a companion to streams written before it. Every **historical**
-    /// tombstone still carries `ArtifactCorrupted` alone, and without this
-    /// variant it would classify [`Absent`](Self::Absent) and become
-    /// repairable — re-opening precisely the hole the variant was added to
-    /// close, for the data most likely to be affected by it. It can be
-    /// removed only once those streams are backfilled with the companion or
-    /// have aged out of the system.
-    ///
-    /// Kept as its own classification rather than folded into `Present` for
-    /// two reasons that also survive: the refusal message names the
-    /// corruption axis, and [`has_terminal_rejection_event`] — the shared
-    /// D6 predicate the structural guard also asks — stays exactly "is
-    /// there an `ArtifactRejected`", with no corruption special case that
-    /// could make a non-compliant transition read as compliant.
-    CorruptionTombstone,
-    /// Nothing terminal on the stream at all. Paired with
-    /// `status = Rejected` this is the illegal state D6 names.
-    Absent,
-}
-
-impl TerminalRejectionRecord {
-    /// Classify a stream (or any event set): [`has_terminal_rejection_event`]
-    /// first (D6's own predicate, shared with the structural guard), then
-    /// the corruption tombstone — see
-    /// [`CorruptionTombstone`](Self::CorruptionTombstone) for why the
-    /// second test is not folded into the first.
-    ///
-    /// The order matters for a **current** corruption tombstone, whose
-    /// stream carries both events: it classifies `Present`, which is the
-    /// truthful answer (a real recorded verdict) and refuses the repair
-    /// just as the second arm would. The second arm is what catches the
-    /// **historical** tombstones that carry `ArtifactCorrupted` alone.
-    pub fn from_events<'a>(events: impl IntoIterator<Item = &'a DomainEvent>) -> Self {
-        // Borrowed once so the shared D6 predicate can be CALLED rather
-        // than re-implemented here; a per-artifact stream is bounded by an enforced event cap, so the vector of references is negligible.
-        let events: Vec<&DomainEvent> = events.into_iter().collect();
-        if has_terminal_rejection_event(events.iter().copied()) {
-            return Self::Present;
-        }
-        if events
-            .iter()
-            .any(|e| matches!(e, DomainEvent::ArtifactCorrupted(_)))
-        {
-            return Self::CorruptionTombstone;
-        }
-        Self::Absent
-    }
-}
 
 /// Does this event set carry an [`DomainEvent::ArtifactRejected`] — the
 /// terminal event a `Rejected` status must have behind it (ADR 0039's
 /// 2026-09-12 amendment, D6)?
 ///
-/// **The single definition of D6's terminal-event half.** Two consumers
-/// share it so they cannot drift:
+/// **The single definition of D6's terminal-event half**, asked by one
+/// consumer: `crates/hort-domain/tests/rejected_requires_terminal_event.rs`,
+/// the structural guard, of the event set a `Rejected`-reaching transition
+/// *emits*. It is about the event vocabulary — "is there an
+/// `ArtifactRejected`" — and deliberately not about what is in force: a
+/// corruption special case here would make a non-compliant transition read
+/// as compliant to that guard.
 ///
-/// - `crates/hort-domain/tests/rejected_requires_terminal_event.rs` — the
-///   structural guard, which asks it of the event set a
-///   `Rejected`-reaching transition *emits*; and
-/// - [`TerminalRejectionRecord::from_events`], which asks it of the
-///   events a stranded artifact's stream *already holds*, so the
-///   corrective path can tell a genuine terminal rejection (untouchable)
-///   from the illegal state (repairable).
-///
-/// Two copies of a safety predicate is exactly the drift
-/// `hort-app`'s `release_clearance` module exists to prevent; this is the
-/// same close on the rejection side.
+/// The provenance-misrejection repair does **not** ask it. Whether a
+/// stranded artifact's stream still condemns it is a question about the
+/// rejections in force, which [`CondemnationsInForce`] answers — a
+/// rejection a competent authority lifted is in the history and no longer
+/// in force, and a legacy corruption tombstone carries no `ArtifactRejected`
+/// and is in force all the same.
 ///
 /// Takes an iterator rather than a slice so a caller holding
 /// `Vec<PersistedEvent>` can pass `.iter().map(|p| &p.event)` without
@@ -876,9 +787,39 @@ pub fn has_terminal_rejection_event<'a>(events: impl IntoIterator<Item = &'a Dom
 /// a reader who sees only one of them learns the wrong rule.
 ///
 /// Resolved by the application layer from a stream read (the domain stays
-/// pure) and threaded in as a verified fact, mirroring
-/// [`TerminalRejectionRecord`] beside it and the [`ProvenanceClearance`]
-/// parameter on [`Artifact::release`].
+/// pure) and threaded in as a verified fact, mirroring the
+/// [`ProvenanceClearance`] parameter on [`Artifact::release`].
+///
+/// # The four cases over a positive disproof
+///
+/// A stream with **no** positive disproof is answered by the evidence
+/// arms alone ([`Contradicted`](Self::Contradicted),
+/// [`NeverTerminal`](Self::NeverTerminal), [`NoVerdict`](Self::NoVerdict)).
+/// A stream carrying one or more is partitioned by four cases, in this
+/// priority, because several can be true of one stream at once:
+///
+/// 1. **any rejection still in force** — refused by the fold, before this
+///    evidence is read (the repair's `condemnations` parameter);
+/// 2. **any positive disproof unpaired** — refused as
+///    [`UnpairedDisproof`](Self::UnpairedDisproof), whatever else the
+///    stream carries, a verification included;
+/// 3. every positive disproof paired, **no verification** — refused as
+///    [`Disproved`](Self::Disproved);
+/// 4. every positive disproof paired and its rejection lifted by a
+///    **curator waive**, with a verification — admitted as
+///    [`Contradicted`](Self::Contradicted). The waive already carried
+///    authority on the provenance axis, and the repaired row still faces
+///    the live scan, curation and provenance gates.
+///
+/// Any one disproof unpaired makes the whole stream case 2, and an earlier
+/// paired-and-waived disproof does not lift a later unpaired one. A paired
+/// disproof whose rejection is still in force is case 1, a scan
+/// re-judgement included, because a re-judgement cannot clear a
+/// provenance reason. An `Unsigned` rejection beside a positive disproof
+/// changes nothing: any positive reason wins over `Unsigned`.
+///
+/// An empty fold is therefore **not** evidence that a rejection was
+/// lifted: for an unpaired disproof nothing was ever in the fold to lift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvenanceRejectionEvidence {
     /// A [`DomainEvent::ProvenanceVerified`] is on the stream: the
@@ -888,11 +829,14 @@ pub enum ProvenanceRejectionEvidence {
     ///
     /// Resolved from [`ProvenanceClearance::Cleared`] under
     /// `ProvenanceMode::Required`, so it is the same predicate the
-    /// release gate reads, and it is tested **first**: a stream carrying
-    /// both a verification and a disproof classifies here, exactly as the
-    /// release gate's `Cleared` does, and is refused one conjunct earlier
-    /// anyway (a disproof writes the `ArtifactRejected` companion, so its
-    /// [`TerminalRejectionRecord`] is `Present`).
+    /// release gate reads. It is tested **after** the unpaired-disproof
+    /// check and before everything else: a stream carrying both a
+    /// verification and a disproof classifies here only when every
+    /// disproof on it is paired (case 4 above) — a disproof with no
+    /// companion of its own was never recorded as a rejection, so no waive
+    /// lifted it, and it answers
+    /// [`UnpairedDisproof`](Self::UnpairedDisproof) however many
+    /// verifications the stream carries.
     Contradicted,
     /// The stream's **only** provenance verdict is a
     /// [`DomainEvent::ProvenanceRejected`] whose reason is
@@ -915,15 +859,45 @@ pub enum ProvenanceRejectionEvidence {
     /// name streams written before that producer was removed.
     NeverTerminal,
     /// The stream carries a positive disproof — a signature that is
-    /// present and wrong. D1 permits exactly this to be terminal, so the
-    /// repair refuses it and carries the reason for the audit message.
+    /// present and wrong — every one of them paired with its companion,
+    /// and **no** verification (case 3 above). D1 permits exactly this to
+    /// be terminal, so the repair refuses it and carries the reason for
+    /// the audit message.
+    Disproved(ProvenanceRejectReason),
+    /// The stream carries a positive disproof with **no
+    /// `ArtifactRejected{Provenance}` companion of its own** (case 2
+    /// above), and this outranks every other answer, a verification
+    /// included.
     ///
     /// Reachable, not theoretical: a disproof written **before** the D6
-    /// companion existed carries its `ProvenanceRejected` alone, so its
-    /// [`TerminalRejectionRecord`] is `Absent` and conjunct 2 lets it
-    /// through to here. This arm is the only thing standing between a
-    /// historical forged-signature rejection and the release sweep.
-    Disproved(ProvenanceRejectReason),
+    /// companion existed carries its `ProvenanceRejected` alone, so the
+    /// fold holds nothing for it and nothing was ever lifted. Without this
+    /// arm a verification anywhere on such a stream would answer
+    /// [`Contradicted`](Self::Contradicted), the repair would return the
+    /// row to `Quarantined`, and the release sweep would read that same
+    /// verification as `Cleared` — **this arm is the only thing standing
+    /// between a historical forged-signature rejection and the release
+    /// sweep.**
+    ///
+    /// **"Companion" is per disproof**, and is recognised by
+    /// **observation, not proven**: the next event on the stream —
+    /// consecutive `stream_position` — is an `ArtifactRejected` on the
+    /// provenance axis carrying the disproof's `correlation_id`. Both
+    /// halves are required, and either failing reads as unpaired. The
+    /// store exposes no append boundary to a reader (`correlation_id` is
+    /// one batch-level id the adapter writes onto every event of a batch,
+    /// with no uniqueness per append), so two separate adjacent appends
+    /// sharing an id are indistinguishable from one; the rule is an
+    /// accepted heuristic resting on a census — the one production
+    /// `ProvenanceRejected` construction returns its companion next in the
+    /// same batch, and the one production `RejectionReason::Provenance`
+    /// construction is that companion — so a future writer of a bare
+    /// `ArtifactRejected{Provenance}` would widen what it can mistake for
+    /// a pair. Ambiguity therefore resolves to unpaired, and unpaired
+    /// refuses: a false refusal costs a repairable artifact and is
+    /// visible, a false pairing lets the repair move a disproven artifact
+    /// toward release.
+    UnpairedDisproof(ProvenanceRejectReason),
     /// No provenance verdict on the stream at all, and no verification
     /// either — the shape the release gate reads as
     /// [`ProvenanceClearance::Pending`].
@@ -946,7 +920,7 @@ impl ProvenanceRejectionEvidence {
     pub fn disproves_terminality(self) -> bool {
         match self {
             Self::Contradicted | Self::NeverTerminal => true,
-            Self::Disproved(_) | Self::NoVerdict => false,
+            Self::Disproved(_) | Self::UnpairedDisproof(_) | Self::NoVerdict => false,
         }
     }
 }
@@ -2260,7 +2234,7 @@ impl Artifact {
     }
 
     /// **The corrective path out of D6's illegal state.** Returns an
-    /// artifact from `Rejected`-with-no-terminal-event back to
+    /// artifact from `Rejected`-with-nothing-in-force back to
     /// `Quarantined`, from which the ordinary release sweep takes over.
     ///
     /// # Why this exists, and why `re_evaluate` is not it
@@ -2296,15 +2270,20 @@ impl Artifact {
     ///
     /// 1. `quarantine_status == Rejected` — the source-state guard,
     ///    enforced by the [`quarantine_transitions`] table.
-    /// 2. `terminal_record == `[`TerminalRejectionRecord::Absent`] — the
-    ///    stream records no terminal condemnation at all. **Without this a
-    ///    genuine terminal rejection would be in range**: every real
-    ///    rejection (scan, curation, curator, admin, a provenance
-    ///    *disproof*, and a CAS-corruption tombstone) writes an
-    ///    `ArtifactRejected`, and a corruption tombstone written before
-    ///    that companion existed carries an `ArtifactCorrupted` alone (see
-    ///    [`TerminalRejectionRecord::CorruptionTombstone`] for why that
-    ///    second shape still needs naming rather than being assumed away).
+    /// 2. **nothing in force** — `condemnations` (the fold of the
+    ///    artifact's complete paired stream) holds no rejection. **Without
+    ///    this a genuine terminal rejection would be in range**: every real
+    ///    rejection (scan, curation, curator, admin, a paired provenance
+    ///    *disproof*, a CAS-corruption tombstone) is in force until an
+    ///    authority entitled to lift it does, and nothing lifts corruption
+    ///    — a legacy tombstone carrying `ArtifactCorrupted` alone included
+    ///    (see [`CondemnationsInForce`]). The question is what is **in
+    ///    force**, not what was ever recorded: an earlier rejection a
+    ///    competent authority has since lifted is in the history and no
+    ///    longer condemns, so such a row is judged on conjunct 3 like any
+    ///    other. That widening stays narrow because conjunct 3 still has to
+    ///    hold, so a row with no provenance verdict is refused by its own
+    ///    arm.
     /// 3. `provenance.disproves_terminality()` — the provenance evidence
     ///    on the stream establishes that this terminalisation was
     ///    structurally invalid. **A disjunction of two proofs**
@@ -2320,11 +2299,19 @@ impl Artifact {
     ///
     ///    **Without this conjunct a genuine provenance disproof would be
     ///    in range** — a signature that is present and wrong is a
-    ///    statement about the artifact and D1 permits it to be terminal,
-    ///    and a disproof written before the D6 companion existed reaches
-    ///    conjunct 2 as `Absent`. Both refusals
-    ///    ([`Disproved`](ProvenanceRejectionEvidence::Disproved),
-    ///    [`NoVerdict`](ProvenanceRejectionEvidence::NoVerdict)) are
+    ///    statement about the artifact and D1 permits it to be terminal.
+    ///    A paired disproof whose rejection a curator waived passes
+    ///    conjunct 2 with nothing in force; a disproof written before the
+    ///    D6 companion existed passes it too, because nothing was ever in
+    ///    force to lift. The companion-less refusal
+    ///    ([`UnpairedDisproof`](ProvenanceRejectionEvidence::UnpairedDisproof))
+    ///    is what keeps the second out of range whatever verification the
+    ///    stream carries, and it outranks the other arms; see
+    ///    [`ProvenanceRejectionEvidence`] for the four cases over a
+    ///    positive disproof. The refusals
+    ///    ([`UnpairedDisproof`](ProvenanceRejectionEvidence::UnpairedDisproof),
+    ///    [`Disproved`](ProvenanceRejectionEvidence::Disproved),
+    ///    [`NoVerdict`](ProvenanceRejectionEvidence::NoVerdict)) are each
     ///    load-bearing for that reason.
     ///
     /// Together the three are the machine-checkable statement of *"this
@@ -2338,9 +2325,9 @@ impl Artifact {
     ///
     /// The first arm's safety is self-evident: the stream itself
     /// contradicts the verdict. The second arm's rests on conjuncts 1
-    /// and 2 — a terminal status with no terminal event behind it, which
-    /// is D6's illegal state — **plus the hold that follows**, and not on
-    /// any evidence that the artifact was signed. It has none.
+    /// and 2 — a terminal status with nothing in force behind it — **plus
+    /// the hold that follows**, and not on any evidence that the artifact
+    /// was signed. It has none.
     ///
     /// That is sufficient because of the next paragraph's exit:
     /// `Rejected -> Quarantined`, never `Released`. The artifact lands
@@ -2377,11 +2364,14 @@ impl Artifact {
     /// `derived` is the artifact's age evidence, resolved by the
     /// application layer and composed with the existing window by
     /// [`DerivedAnchor::re_entry_anchor`] — the same shape as
-    /// `terminal_record` and `provenance`, and for the same reason: the
-    /// evidence needs I/O and the domain does none.
+    /// `condemnations` and `provenance`, and for the same reason: the
+    /// evidence needs I/O and the domain does none. `condemnations` is a
+    /// mandatory parameter, as on [`Self::release`] and
+    /// [`Self::re_evaluate`], so the repair is always handed the fold
+    /// rather than a summary of the stream it could disagree with.
     pub fn repair_provenance_misrejection(
         &mut self,
-        terminal_record: TerminalRejectionRecord,
+        condemnations: &CondemnationsInForce,
         provenance: ProvenanceRejectionEvidence,
         derived: DerivedAnchor,
     ) -> DomainResult<ArtifactQuarantined> {
@@ -2398,32 +2388,33 @@ impl Artifact {
             )));
         }
 
-        match terminal_record {
-            TerminalRejectionRecord::Present => {
-                return Err(DomainError::Invariant(format!(
-                    "refusing to repair artifact {}: its stream carries an ArtifactRejected, \
-                     so the rejection is a real recorded verdict, not the illegal state \
-                     ADR 0039's 2026-09-12 amendment (D6) names",
-                    self.id
-                )));
-            }
-            TerminalRejectionRecord::CorruptionTombstone => {
-                return Err(DomainError::Invariant(format!(
-                    "refusing to repair artifact {}: its stream carries an ArtifactCorrupted \
-                     with no ArtifactRejected companion, so it was tombstoned because its \
-                     stored bytes do not match their content hash, by a corruption path that \
-                     predates the D6 companion. That is a genuine terminal condemnation — \
-                     repairing it would hand corrupt bytes back to the release sweep",
-                    self.id
-                )));
-            }
-            TerminalRejectionRecord::Absent => {}
+        if condemnations.any_in_force() {
+            return Err(DomainError::Invariant(format!(
+                "refusing to repair artifact {}: {} in force on its stream, so it is \
+                 condemned by a recorded verdict nothing entitled to lift it has lifted — \
+                 not the illegal state ADR 0039's 2026-09-12 amendment (D6) names",
+                self.id,
+                condemnations.in_force_kinds().join(", ")
+            )));
         }
 
         match provenance {
             // The two proofs — see `ProvenanceRejectionEvidence`.
             ProvenanceRejectionEvidence::Contradicted
             | ProvenanceRejectionEvidence::NeverTerminal => {}
+            ProvenanceRejectionEvidence::UnpairedDisproof(reason) => {
+                return Err(DomainError::Invariant(format!(
+                    "refusing to repair artifact {}: its stream carries a positive \
+                     provenance disproof ({reason:?}) with no ArtifactRejected{{Provenance}} \
+                     companion of its own, so no rejection was ever recorded for it and \
+                     nothing has lifted it — whatever verification the stream also carries. \
+                     The pairing is an observation, not a proof of one append: a companion \
+                     is the next event on the stream carrying the disproof's correlation id, \
+                     the store records no append boundary a reader could check, and either \
+                     observation failing reads as unpaired",
+                    self.id
+                )));
+            }
             ProvenanceRejectionEvidence::Disproved(reason) => {
                 return Err(DomainError::Invariant(format!(
                     "refusing to repair artifact {}: its stream carries a positive \
@@ -3240,7 +3231,7 @@ mod tests {
         repaired.quarantine_window_start = None;
         repaired
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&repaired),
             )
@@ -5026,8 +5017,20 @@ mod tests {
     /// projection with no terminal event behind it is the illegal state D6
     /// outlaws — it cannot be audited or re-derived, and it is invisible to
     /// anyone reading the stream to find out what happened.
+    ///
+    /// **And in exactly this order, adjacent, in one batch — a reader
+    /// depends on it.** The provenance-misrejection repair recognises a
+    /// disproof's companion by observation: the very next event on the
+    /// stream, an `ArtifactRejected{Provenance}` carrying the disproof's
+    /// correlation id. One returned batch is one append, which the store
+    /// writes at consecutive positions under one correlation id, so this
+    /// producer's pair is what that observation finds. An event inserted
+    /// between the two, or the companion moved to a batch of its own, makes
+    /// every disproof this producer writes read as **unpaired** to that
+    /// repair, which then refuses a waived-and-verified row it should
+    /// admit — and nothing else would fail.
     #[test]
-    fn complete_provenance_rejected_drives_status_to_rejected_and_appends_both_events() {
+    fn complete_provenance_rejected_appends_the_disproof_then_its_adjacent_companion() {
         let reasons = [
             ProvenanceRejectReason::Unsigned,
             ProvenanceRejectReason::UntrustedIdentity,
@@ -5049,7 +5052,8 @@ mod tests {
                 events.len(),
                 2,
                 "reason {reason:?}: a terminal status needs a terminal event beside \
-                 its axis event"
+                 its axis event — and nothing between them, because the repair's \
+                 companion check reads the event after a disproof as its companion"
             );
             match &events[0] {
                 DomainEvent::ProvenanceRejected(e) => {
@@ -7015,7 +7019,7 @@ mod tests {
         assert!(err.to_string().contains("path"));
     }
 
-    // -- has_terminal_rejection_event / TerminalRejectionRecord -------------
+    // -- has_terminal_rejection_event, and the fold beside it --------------
 
     fn artifact_rejected_event(reason: RejectionReason) -> DomainEvent {
         DomainEvent::ArtifactRejected(ArtifactRejected {
@@ -7040,6 +7044,15 @@ mod tests {
         })
     }
 
+    fn artifact_corrupted_event() -> DomainEvent {
+        DomainEvent::ArtifactCorrupted(ArtifactCorrupted {
+            artifact_id: Uuid::nil(),
+            computed_hash: VALID_SHA256.parse().unwrap(),
+            expected_hash: VALID_SHA256.parse().unwrap(),
+            detected_at: Utc::now(),
+        })
+    }
+
     #[test]
     fn terminal_rejection_predicate_sees_the_event_anywhere_on_the_stream() {
         // Not first, not last — the predicate scans the whole set.
@@ -7052,10 +7065,6 @@ mod tests {
             }),
         ];
         assert!(has_terminal_rejection_event(&events));
-        assert_eq!(
-            TerminalRejectionRecord::from_events(&events),
-            TerminalRejectionRecord::Present
-        );
     }
 
     #[test]
@@ -7074,57 +7083,35 @@ mod tests {
             }),
         ];
         assert!(!has_terminal_rejection_event(&events));
-        assert_eq!(
-            TerminalRejectionRecord::from_events(&events),
-            TerminalRejectionRecord::Absent
-        );
         // And the empty stream.
         assert!(!has_terminal_rejection_event(&[]));
-        assert_eq!(
-            TerminalRejectionRecord::from_events(&[]),
-            TerminalRejectionRecord::Absent
-        );
     }
 
     /// **A HISTORICAL corruption tombstone** — `ArtifactCorrupted` alone,
     /// the shape every stream written before the D6 companion carries, and
-    /// the shape the event store's append-only nature makes permanent. D6's
-    /// own predicate (correctly) reads `false` on it, and the record
-    /// classifies it as its own thing rather than as the repairable
-    /// `Absent`.
-    ///
-    /// This is what the [`TerminalRejectionRecord::CorruptionTombstone`]
-    /// variant survives the fix *for*: without it this population becomes
-    /// repairable and corrupt bytes go back to the release sweep.
+    /// the shape the event store's append-only nature makes permanent.
+    /// D6's own predicate (correctly) reads `false` on it: it asks about
+    /// the event vocabulary, and widening it to treat `ArtifactCorrupted`
+    /// as terminal would make a non-compliant transition read as compliant
+    /// to the structural guard. The fold, which asks what is **in force**,
+    /// holds the corruption axis — which is what keeps the repair off this
+    /// population, since repairing it would hand corrupt bytes back to the
+    /// release sweep.
     #[test]
-    fn a_historical_corruption_tombstone_is_classified_separately_not_as_absent() {
-        let events = vec![
-            provenance_verified_event(),
-            DomainEvent::ArtifactCorrupted(ArtifactCorrupted {
-                artifact_id: Uuid::nil(),
-                computed_hash: VALID_SHA256.parse().unwrap(),
-                expected_hash: VALID_SHA256.parse().unwrap(),
-                detected_at: Utc::now(),
-            }),
-        ];
+    fn a_historical_corruption_tombstone_is_in_force_though_d6_reads_false() {
+        let events = vec![provenance_verified_event(), artifact_corrupted_event()];
 
-        // D6's predicate stays exactly what it was — widening it to treat
-        // `ArtifactCorrupted` as terminal would make a non-compliant
-        // transition read as compliant to the structural guard.
         assert!(!has_terminal_rejection_event(&events));
-        assert_eq!(
-            TerminalRejectionRecord::from_events(&events),
-            TerminalRejectionRecord::CorruptionTombstone
-        );
+        let fold = CondemnationsInForce::from_events(&events);
+        assert_eq!(fold.in_force(), &[RejectionReason::Corruption]);
     }
 
     /// **A CURRENT corruption tombstone** — both events, straight from the
-    /// entity — classifies `Present`, because it now is what `Present`
-    /// means: a real, recorded terminal verdict. The repair refuses it on
-    /// that arm instead, so the outcome is unchanged; only the reason the
-    /// refusal gives differs.
+    /// entity — satisfies D6's predicate, and the fold holds the
+    /// corruption axis **once**: the two events are one fact recorded
+    /// twice.
     #[test]
-    fn a_current_corruption_tombstone_classifies_as_present() {
+    fn a_current_corruption_tombstone_is_d6_compliant_and_in_force_once() {
         let mut a = sample_artifact();
         a.quarantine_status = QuarantineStatus::Quarantined;
         a.quarantine_window_start = Some(Utc::now());
@@ -7135,35 +7122,29 @@ mod tests {
         );
 
         assert!(has_terminal_rejection_event(&events));
-        assert_eq!(
-            TerminalRejectionRecord::from_events(&events),
-            TerminalRejectionRecord::Present
-        );
+        let fold = CondemnationsInForce::from_events(&events);
+        assert_eq!(fold.in_force(), &[RejectionReason::Corruption]);
     }
 
-    /// An `ArtifactRejected` wins over an `ArtifactCorrupted` — the D6
-    /// predicate is asked first, so the classification names the axis
-    /// that actually recorded a rejection.
+    /// An `ArtifactRejected` on another axis beside a legacy tombstone:
+    /// both axes are in force, in stream order — the scanner rejection does
+    /// not hide the tombstone beneath it.
     #[test]
-    fn a_rejected_event_outranks_a_corruption_tombstone() {
+    fn a_rejection_beside_a_legacy_tombstone_leaves_both_in_force() {
         let events = vec![
-            DomainEvent::ArtifactCorrupted(ArtifactCorrupted {
-                artifact_id: Uuid::nil(),
-                computed_hash: VALID_SHA256.parse().unwrap(),
-                expected_hash: VALID_SHA256.parse().unwrap(),
-                detected_at: Utc::now(),
-            }),
+            artifact_corrupted_event(),
             artifact_rejected_event(RejectionReason::Scanner),
         ];
+        assert!(has_terminal_rejection_event(&events));
         assert_eq!(
-            TerminalRejectionRecord::from_events(&events),
-            TerminalRejectionRecord::Present
+            CondemnationsInForce::from_events(&events).in_force(),
+            &[RejectionReason::Corruption, RejectionReason::Scanner]
         );
     }
 
     // -- repair_provenance_misrejection ------------------------------------
 
-    /// The exact three-conjunct shape: `Rejected`, no terminal event,
+    /// The exact three-conjunct shape: `Rejected`, nothing in force,
     /// `rejection_reason = None` (what the pre-amendment provenance arm
     /// left behind), and an observation-window anchor two hours old.
     fn stranded_artifact() -> Artifact {
@@ -7186,7 +7167,7 @@ mod tests {
 
         let event = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&a),
             )
@@ -7217,7 +7198,7 @@ mod tests {
 
         let event = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_at(older),
             )
@@ -7242,7 +7223,7 @@ mod tests {
         a.created_at = Utc::now() - chrono::Duration::days(30);
         let event = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&a),
             )
@@ -7257,9 +7238,9 @@ mod tests {
 
     /// **The negative test that matters.** A genuinely disproven
     /// artifact — present-but-invalid signature — carries both
-    /// `ProvenanceRejected` and `ArtifactRejected` since the amendment,
-    /// so its terminal record is `Present`. It must be untouched, even
-    /// though a `ProvenanceVerified` might also sit on its stream (e.g. a
+    /// `ProvenanceRejected` and `ArtifactRejected` since the amendment, so
+    /// the provenance axis is in force. It must be untouched, even though
+    /// a `ProvenanceVerified` might also sit on its stream (e.g. a
     /// constituent cleared by cascade before the subject's own signature
     /// was disproven).
     #[test]
@@ -7270,43 +7251,51 @@ mod tests {
 
         let err = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Present,
+                &in_force(&[RejectionReason::Provenance]),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&a),
             )
-            .expect_err("a real terminal rejection is not repairable");
+            .expect_err("a rejection in force is not repairable");
 
         assert!(matches!(err, DomainError::Invariant(_)), "got {err:?}");
-        assert!(err.to_string().contains("ArtifactRejected"));
+        assert!(
+            err.to_string().contains("provenance in force"),
+            "message must name the axis in force, got: {err}"
+        );
         assert_eq!(a, before, "a refused repair must not mutate the artifact");
     }
 
-    /// **A CAS-corruption tombstone is refused**, even in the historical
-    /// shape that reaches `Rejected` with no `ArtifactRejected` behind it,
-    /// and even with a `ProvenanceVerified` on its stream. Its bytes do not match their
-    /// content hash; repairing it would hand corrupt content back to the
-    /// release sweep. This is the one shape that satisfies every
-    /// `ArtifactRejected`-shaped test and must still never be touched.
+    /// **A CAS-corruption tombstone is refused**, in the historical shape
+    /// that reaches `Rejected` with no `ArtifactRejected` behind it, and
+    /// even with a `ProvenanceVerified` on its stream. Its bytes do not
+    /// match their content hash; repairing it would hand corrupt content
+    /// back to the release sweep. The fold is built from the legacy
+    /// stream itself, so this holds only because the fold reads
+    /// `ArtifactCorrupted` as the condemnation it is.
     #[test]
     fn repair_refuses_a_corruption_tombstoned_artifact() {
         let mut a = stranded_artifact();
         let before = a.clone();
+        let legacy = CondemnationsInForce::from_events(&[
+            provenance_verified_event(),
+            artifact_corrupted_event(),
+        ]);
         let err = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::CorruptionTombstone,
+                &legacy,
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&a),
             )
             .expect_err("corrupt bytes are a genuine terminal condemnation");
         assert!(matches!(err, DomainError::Invariant(_)), "got {err:?}");
         assert!(
-            err.to_string().contains("ArtifactCorrupted"),
+            err.to_string().contains("corruption in force"),
             "message must name the corruption axis, got: {err}"
         );
         assert_eq!(a, before, "a refused repair must not mutate the artifact");
     }
 
-    /// A scan-rejected artifact: terminal record `Present`, and its
+    /// A scan-rejected artifact: the scanner axis is in force, and its
     /// `rejection_reason` column says `Scanner`. Refused on conjunct 2.
     #[test]
     fn repair_refuses_a_scan_rejected_artifact() {
@@ -7315,13 +7304,93 @@ mod tests {
         let before = a.clone();
         let err = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Present,
+                &recorded_in(&a),
                 ProvenanceRejectionEvidence::Contradicted,
                 derived_from_mint(&a),
             )
             .expect_err("a scan rejection is a real verdict");
         assert!(matches!(err, DomainError::Invariant(_)), "got {err:?}");
+        assert!(err.to_string().contains("scanner in force"), "got: {err}");
         assert_eq!(a, before);
+    }
+
+    /// **A rejection a competent authority has since lifted** is not a
+    /// reason to refuse: the stream records an `ArtifactRejected`, the
+    /// curator's waive lifted it, and nothing is in force — so the repair
+    /// judges the row on its provenance evidence like any other. The
+    /// question is what is in force, not what was ever recorded.
+    #[test]
+    fn repair_judges_a_row_whose_recorded_rejection_was_lifted() {
+        let lifted = CondemnationsInForce::from_events(&[
+            artifact_rejected_event(RejectionReason::Provenance),
+            DomainEvent::ArtifactReleased(ArtifactReleased {
+                artifact_id: Uuid::nil(),
+                released_by: ReleaseReason::Curator,
+                released_by_user_id: Some(Uuid::from_u128(7)),
+                justification: Some("fixture".into()),
+            }),
+        ]);
+        assert!(lifted.ever_rejected() && !lifted.any_in_force());
+
+        let mut a = stranded_artifact();
+        a.repair_provenance_misrejection(
+            &lifted,
+            ProvenanceRejectionEvidence::Contradicted,
+            derived_from_mint(&a),
+        )
+        .expect("a lifted rejection is not in force, so the evidence decides");
+        assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
+
+        // The evidence still decides: the same lifted stream with no
+        // provenance verdict is refused by its own arm.
+        let mut b = stranded_artifact();
+        let err = b
+            .repair_provenance_misrejection(
+                &lifted,
+                ProvenanceRejectionEvidence::NoVerdict,
+                derived_from_mint(&b),
+            )
+            .expect_err("nothing in force is not a proof");
+        assert!(
+            err.to_string().contains("no provenance verdict at all"),
+            "{err}"
+        );
+    }
+
+    /// **A positive disproof with no companion of its own is refused**,
+    /// whatever else the stream carries — the companion-less refusal
+    /// outranks a verification, and nothing in force is not evidence that
+    /// it was lifted. The message states what the pairing rests on: an
+    /// observation, not a proof of one append.
+    #[test]
+    fn repair_refuses_an_unpaired_disproof_and_says_the_pairing_is_an_observation() {
+        let disproofs = [
+            ProvenanceRejectReason::UntrustedIdentity,
+            ProvenanceRejectReason::RekorNotFound,
+            ProvenanceRejectReason::CertChainInvalid,
+            ProvenanceRejectReason::BundleMalformed,
+            ProvenanceRejectReason::DigestMismatch,
+        ];
+        for reason in disproofs {
+            let mut a = stranded_artifact();
+            let before = a.clone();
+            let err = a
+                .repair_provenance_misrejection(
+                    &in_force(&[]),
+                    ProvenanceRejectionEvidence::UnpairedDisproof(reason),
+                    derived_from_mint(&a),
+                )
+                .expect_err("an unpaired disproof was never recorded, so never lifted");
+            assert!(matches!(err, DomainError::Invariant(_)), "got {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("({reason:?})")), "{msg}");
+            assert!(msg.contains("no ArtifactRejected{Provenance}"), "{msg}");
+            assert!(
+                msg.contains("The pairing is an observation, not a proof of one append"),
+                "{msg}"
+            );
+            assert_eq!(a, before, "reason {reason:?} must not mutate");
+        }
     }
 
     /// **The third conjunct's second arm.** A `Rejected` artifact whose
@@ -7337,7 +7406,7 @@ mod tests {
 
         let event = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::NeverTerminal,
                 derived_from_mint(&a),
             )
@@ -7358,10 +7427,9 @@ mod tests {
     ///
     /// Without this the narrowing is gone and the arm becomes a
     /// pass-through that walks a genuinely forged signature back into the
-    /// release path. It is reachable, not theoretical: a disproof written
-    /// before the D6 companion existed carries its `ProvenanceRejected`
-    /// alone, so conjunct 2 classifies it `Absent` and lets it reach
-    /// here.
+    /// release path. It is reachable, not theoretical: a paired disproof
+    /// whose rejection a curator waived has nothing in force, so conjunct
+    /// 2 lets it reach here.
     #[test]
     fn repair_refuses_every_positive_disproof_and_keys_on_the_reason() {
         // Every variant of the vocabulary EXCEPT `Unsigned` — listed
@@ -7379,7 +7447,7 @@ mod tests {
             let before = a.clone();
             let err = a
                 .repair_provenance_misrejection(
-                    TerminalRejectionRecord::Absent,
+                    &in_force(&[]),
                     ProvenanceRejectionEvidence::Disproved(reason),
                     derived_from_mint(&a),
                 )
@@ -7402,7 +7470,7 @@ mod tests {
         // content is the difference between these two calls.
         let mut a = stranded_artifact();
         a.repair_provenance_misrejection(
-            TerminalRejectionRecord::Absent,
+            &in_force(&[]),
             ProvenanceRejectionEvidence::NeverTerminal,
             derived_from_mint(&a),
         )
@@ -7422,7 +7490,7 @@ mod tests {
         let before = a.clone();
         let err = a
             .repair_provenance_misrejection(
-                TerminalRejectionRecord::Absent,
+                &in_force(&[]),
                 ProvenanceRejectionEvidence::NoVerdict,
                 derived_from_mint(&a),
             )
@@ -7442,6 +7510,13 @@ mod tests {
         assert!(ProvenanceRejectionEvidence::Contradicted.disproves_terminality());
         assert!(ProvenanceRejectionEvidence::NeverTerminal.disproves_terminality());
         assert!(!ProvenanceRejectionEvidence::NoVerdict.disproves_terminality());
+        assert!(
+            !ProvenanceRejectionEvidence::UnpairedDisproof(
+                ProvenanceRejectReason::UntrustedIdentity
+            )
+            .disproves_terminality(),
+            "an unpaired disproof must never read as a proof"
+        );
         for reason in [
             ProvenanceRejectReason::Unsigned,
             ProvenanceRejectReason::UntrustedIdentity,
@@ -7476,7 +7551,7 @@ mod tests {
             let before = a.clone();
             let err = a
                 .repair_provenance_misrejection(
-                    TerminalRejectionRecord::Absent,
+                    &in_force(&[]),
                     ProvenanceRejectionEvidence::Contradicted,
                     derived_from_mint(&a),
                 )
@@ -7499,7 +7574,7 @@ mod tests {
     fn a_repaired_artifact_is_not_re_evaluatable() {
         let mut a = stranded_artifact();
         a.repair_provenance_misrejection(
-            TerminalRejectionRecord::Absent,
+            &in_force(&[]),
             ProvenanceRejectionEvidence::Contradicted,
             derived_from_mint(&a),
         )

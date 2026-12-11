@@ -30,10 +30,25 @@
 //! By [`CondemnationsInForce::observe`], one event at a time, in stream
 //! order. The application layer folds an artifact's complete paired stream
 //! through it once and hands the one value to every decision that reads
-//! it; nothing here reads a store. Condemnations are read from
-//! `ArtifactRejected` events and nothing else (ADR 0007): a historical
-//! condemnation with no such companion is invisible to the fold, which is
-//! why a `Rejected` row with nothing in force is refused rather than
+//! it; nothing here reads a store.
+//!
+//! Condemnations are read from `ArtifactRejected` events and from one axis
+//! event besides: an `ArtifactCorrupted` puts
+//! [`RejectionReason::Corruption`] in force whether or not its stream also
+//! carries the `ArtifactRejected{Corruption}` companion. Corruption is a
+//! measured fact about the bytes whose terminal effect never depended on
+//! configuration, and every `ArtifactCorrupted` a production path appends
+//! comes from the one transition that condemns
+//! (`Artifact::tombstone_from_corruption`), so the fold reconstructs a
+//! condemnation that was really taken. The provenance axis is
+//! deliberately **not** reconstructed: a legacy `ProvenanceRejected` can
+//! record an unsigned, point-in-time finding whose terminal effect
+//! depended on the historical mode and window, so the event alone cannot
+//! establish that a terminal condemnation occurred, and reconstructing it
+//! could condemn an artifact that was legitimately only held. A
+//! historical condemnation on any axis other than corruption with no
+//! `ArtifactRejected` companion stays invisible to the fold, which is why
+//! a `Rejected` row with nothing in force is refused rather than
 //! reconstructed.
 //!
 //! The axis predicates are [`is_curator_overridable`] and
@@ -47,7 +62,8 @@ use crate::events::{DomainEvent, RejectionReason, ReleaseReason};
 /// ever recorded one. See the [module documentation](self).
 ///
 /// A condemnation is **in force** from the `ArtifactRejected` that
-/// recorded it until an event lifts it on its own axis. The census of what
+/// recorded it — or, on the corruption axis, from the `ArtifactCorrupted`
+/// that did — until an event lifts it on its own axis. The census of what
 /// lifts one is every transition out of `Rejected` the domain has, each
 /// decided from the event that records it and not from the entity guard
 /// that admitted it:
@@ -73,9 +89,11 @@ use crate::events::{DomainEvent, RejectionReason, ReleaseReason};
 /// so a condemnation older than the latest scan can be the one in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CondemnationsInForce {
-    /// Every reason recorded by an `ArtifactRejected` and not yet lifted,
-    /// in the order the stream recorded them. Two rejections on one axis
-    /// are two entries; the operator-facing renderings deduplicate.
+    /// Every reason recorded by an `ArtifactRejected` (or, for corruption,
+    /// an `ArtifactCorrupted`) and not yet lifted, in the order the stream
+    /// recorded them. Two rejections on one axis are two entries, except
+    /// corruption, which is one fact however many times it is recorded
+    /// (see [`Self::condemn`]); the operator-facing renderings deduplicate.
     in_force: Vec<RejectionReason>,
     /// At least one `ArtifactRejected` has been observed, lifted or not.
     ever_rejected: bool,
@@ -116,7 +134,35 @@ impl CondemnationsInForce {
         match event {
             DomainEvent::ArtifactRejected(rejected) => {
                 self.ever_rejected = true;
-                self.in_force.push(rejected.rejected_by.clone());
+                self.condemn(&rejected.rejected_by);
+                false
+            }
+            // A corruption tombstone is a condemnation on the corruption
+            // axis whether or not its stream carries the companion: a
+            // tombstone written before `tombstone_from_corruption` appended
+            // `ArtifactRejected{Corruption}` carries this event alone.
+            //
+            // Safe by census, not by type. The census is of production
+            // transition emitters: the variant has exactly one,
+            // `Artifact::tombstone_from_corruption`, whose only target is
+            // `Rejected` (reached from the CAS-mismatch arm of the scrub),
+            // so every `ArtifactCorrupted` a production path put on a
+            // stream marks an artifact that transition condemned. Test
+            // fixtures construct the variant directly, and a persisted
+            // event is replayed here without passing through any
+            // constructor, so a future direct append would need a new
+            // census. That is also why this arm reads the event alone and
+            // does not infer the companion from what the current producer
+            // writes.
+            //
+            // Nothing lifts it: `is_curator_overridable` and
+            // `is_scan_clearable` both refuse `Corruption`, so a waive and a
+            // re-judgement leave it in force — a legacy tombstone is as
+            // permanently unwaivable as a current one. `ever_rejected` is
+            // deliberately untouched: it records an `ArtifactRejected`, and
+            // this is not one.
+            DomainEvent::ArtifactCorrupted(_) => {
+                self.condemn(&RejectionReason::Corruption);
                 false
             }
             DomainEvent::ArtifactReleased(released) => {
@@ -133,6 +179,23 @@ impl CondemnationsInForce {
             }
             _ => false,
         }
+    }
+
+    /// Put `reason` in force.
+    ///
+    /// The corruption axis is pushed **idempotently**, and only it: a
+    /// tombstone written since the companion existed carries
+    /// `ArtifactCorrupted` **and** `ArtifactRejected{Corruption}` in one
+    /// append, and the two events are one fact — these bytes disagree with
+    /// the hash naming them — recorded twice, not two condemnations.
+    /// Nothing lifts corruption, so a corruption entry already in force is
+    /// always that same fact. Every other axis keeps one entry per
+    /// recorded rejection; the operator-facing renderings deduplicate.
+    fn condemn(&mut self, reason: &RejectionReason) {
+        if *reason == RejectionReason::Corruption && self.in_force.contains(reason) {
+            return;
+        }
+        self.in_force.push(reason.clone());
     }
 
     /// An `ArtifactReleased` with origin `released_by`. Wildcard-free, so a
@@ -818,5 +881,128 @@ mod tests {
             panic!("an empty set is not re-judgeable");
         };
         assert!(msg.contains("no recorded reason"), "{msg}");
+    }
+
+    // -- the corruption axis is read from `ArtifactCorrupted` too ---------
+
+    fn corrupted() -> DomainEvent {
+        DomainEvent::ArtifactCorrupted(crate::events::ArtifactCorrupted {
+            artifact_id: Uuid::nil(),
+            computed_hash: format!("{:064x}", 0xC0_22u32).parse().unwrap(),
+            expected_hash: format!("{:064x}", 0xA1u32).parse().unwrap(),
+            detected_at: chrono::Utc::now(),
+        })
+    }
+
+    /// **A legacy tombstone** — `ArtifactCorrupted` with no companion, the
+    /// shape every tombstone written before the companion existed carries.
+    /// It puts the corruption axis in force on its own, and it records no
+    /// `ArtifactRejected`, so `ever_rejected` stays what it says.
+    #[test]
+    fn a_legacy_corruption_tombstone_puts_the_corruption_axis_in_force() {
+        let c = fold(&[corrupted()]);
+        assert_eq!(c.in_force(), &[RejectionReason::Corruption]);
+        assert!(
+            !c.ever_rejected(),
+            "an ArtifactCorrupted is not an ArtifactRejected"
+        );
+        assert_eq!(c.unwaivable_kinds(), vec!["corruption"]);
+        assert!(!c.is_re_judgeable());
+    }
+
+    /// **A tombstone written since the companion existed** — both events,
+    /// one append — holds the corruption axis **once**: the two events are
+    /// one fact recorded twice. Asserted on `in_force()` itself, because
+    /// every rendering deduplicates by wire kind and would hide a double
+    /// entry. On its own this holds without the `ArtifactCorrupted` arm
+    /// too; it is evidence for the idempotent push only beside
+    /// `a_legacy_corruption_tombstone_puts_the_corruption_axis_in_force`.
+    #[test]
+    fn a_tombstone_with_its_companion_holds_the_corruption_axis_once() {
+        let c = fold(&[corrupted(), rejected(RejectionReason::Corruption)]);
+        assert_eq!(c.in_force(), &[RejectionReason::Corruption]);
+        assert!(c.ever_rejected());
+
+        // A later disproof lands on its own axis beside it; the tombstone
+        // is still the one corruption entry.
+        let c = fold(&[
+            corrupted(),
+            rejected(RejectionReason::Corruption),
+            rejected(RejectionReason::Provenance),
+        ]);
+        assert_eq!(
+            c.in_force(),
+            &[RejectionReason::Corruption, RejectionReason::Provenance]
+        );
+    }
+
+    /// The idempotence is the corruption axis's alone: two rejections on
+    /// any other axis stay two entries, as the type has always kept them.
+    #[test]
+    fn only_the_corruption_axis_is_pushed_idempotently() {
+        let c = fold(&[
+            rejected(RejectionReason::Scanner),
+            rejected(RejectionReason::Scanner),
+        ]);
+        assert_eq!(
+            c.in_force(),
+            &[RejectionReason::Scanner, RejectionReason::Scanner]
+        );
+    }
+
+    /// **The waive over a legacy tombstone under a waivable rejection** is
+    /// refused by rule 1, naming the corruption axis — not admitted on the
+    /// later provenance reason, which is all a fold blind to
+    /// `ArtifactCorrupted` holds — and the waive lifts the provenance
+    /// reason only, never the tombstone.
+    #[test]
+    fn a_waive_over_a_legacy_tombstone_is_refused_naming_corruption() {
+        let c = fold(&[corrupted(), rejected(RejectionReason::Provenance)]);
+        let msg = refusal(&c, QuarantineStatus::Rejected, true);
+        assert!(
+            msg.contains("does not reach a corruption rejection in force"),
+            "{msg}"
+        );
+        assert!(!msg.contains("no recorded reason in force"), "{msg}");
+
+        // Alone, the legacy tombstone answers rule 1 too, where a fold
+        // blind to it would answer rule 2's "no recorded reason".
+        let msg = refusal(&fold(&[corrupted()]), QuarantineStatus::Rejected, true);
+        assert!(
+            msg.contains("does not reach a corruption rejection in force"),
+            "{msg}"
+        );
+
+        let after_waive = fold(&[
+            corrupted(),
+            rejected(RejectionReason::Provenance),
+            released(ReleaseReason::Curator),
+        ]);
+        assert_eq!(after_waive.in_force(), &[RejectionReason::Corruption]);
+    }
+
+    /// **A re-judgement over a legacy tombstone** is refused naming the
+    /// corruption axis as not scan-clearable — a bare `is_err` holds for an
+    /// empty set as well and would prove nothing — and an
+    /// `ArtifactReEvaluated` over it is not an accepted re-judgement, so it
+    /// lifts nothing, the scanner rejection above the tombstone included.
+    #[test]
+    fn a_re_judgement_over_a_legacy_tombstone_is_refused_naming_corruption() {
+        let Err(DomainError::Invariant(msg)) = fold(&[corrupted()]).check_re_judgement() else {
+            panic!("a legacy tombstone is not re-judgeable");
+        };
+        assert!(msg.contains("a corruption rejection in force"), "{msg}");
+        assert!(msg.contains("scan-clearable"), "{msg}");
+        assert!(!msg.contains("no recorded reason"), "{msg}");
+
+        let mut c = fold(&[corrupted(), rejected(RejectionReason::Scanner)]);
+        assert!(
+            !c.observe(&re_evaluated(policy_updated(), QuarantineStatus::Rejected)),
+            "a re-judgement over a legacy tombstone is not an accepted one"
+        );
+        assert_eq!(
+            c.in_force(),
+            &[RejectionReason::Corruption, RejectionReason::Scanner]
+        );
     }
 }

@@ -14459,6 +14459,63 @@ mod tests {
         assert_every_row_labelled(&w);
     }
 
+    /// **A legacy corruption tombstone is paired and held cross-axis, not
+    /// skipped.** Its stream carries the scrub's `ArtifactCorrupted` with no
+    /// `ArtifactRejected` companion. The fold reads the corruption axis off
+    /// that event, so the row paged as condemned **pairs** — the
+    /// `RowExpectation::Condemned` it was paged under is satisfied — and the
+    /// re-judgement is refused as ineligible before any scan verdict is
+    /// read: labelled `held_cross_axis`, nothing appended, the artifact
+    /// still `Rejected`, and the job completes. A fold blind to the event
+    /// found nothing in force, refused the pairing, and reported the row
+    /// among the `skipped` ids on every pass.
+    #[tokio::test]
+    async fn loosen_pairs_a_legacy_corruption_tombstone_and_holds_it_cross_axis() {
+        let (uc, events, projections, artifacts, lifecycle, storage) =
+            make_versioned_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        projections.insert(sample_projection(policy_id, 4));
+        let tombstoned = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 0);
+        let stream_id = StreamId::artifact(tombstoned);
+        let mut corrupted = persisted_scan_completed(tombstoned, 0, 2);
+        corrupted.event = DomainEvent::ArtifactCorrupted(hort_domain::events::ArtifactCorrupted {
+            artifact_id: tombstoned,
+            computed_hash: format!("{:064x}", 0xC0_22u32).parse().unwrap(),
+            expected_hash: format!("{:064x}", 0xA1u32).parse().unwrap(),
+            detected_at: Utc::now(),
+        });
+        events.seed_stream(
+            stream_id.clone(),
+            vec![
+                persisted_scan_completed(tombstoned, 0, 0),
+                persisted_policy_evaluated(tombstoned, hort_domain::events::PolicyResult::Pass, 1),
+                corrupted,
+            ],
+        );
+        let before = events.seeded_stream(&stream_id).len();
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_active_for_policy(policy_id, vec![]);
+
+        let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+        let w = walked(pass);
+
+        assert_eq!(w.loosen.population, 1, "premise: the row was paged");
+        assert_eq!(w.loosen.held_cross_axis, 1, "{:?}", w.loosen);
+        assert_eq!(w.loosen.not_judged.skipped, 0, "{:?}", w.loosen);
+        assert!(w.skipped_ids.is_empty(), "{:?}", w.skipped_ids);
+        assert_every_row_labelled(&w);
+        let summary = completed_summary(outcome);
+        assert_eq!(summary["held_cross_axis"], 1, "{summary}");
+
+        assert!(lifecycle.committed_transitions().is_empty());
+        assert_eq!(events.seeded_stream(&stream_id).len(), before);
+        assert_eq!(
+            artifacts.get(tombstoned).unwrap().quarantine_status,
+            QuarantineStatus::Rejected
+        );
+    }
+
     /// The race heals on retry: the next pass pages the row as it now is.
     /// After the curator's block, the tighten population no longer holds
     /// the row and the loosen walk pairs it as the coherent `Rejected` row

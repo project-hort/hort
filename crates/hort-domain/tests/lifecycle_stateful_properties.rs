@@ -1600,3 +1600,99 @@ fn every_decision_reads_every_rejection_in_force_not_the_latest() {
     }
     assert_eq!(cases, reasons.len() * reasons.len());
 }
+
+// ---------------------------------------------------------------------------
+// Directed: a legacy corruption tombstone. The random walk only ever
+// tombstones through the current producer, which writes the companion, so
+// it never seeds the legacy shape and cannot speak to it; the walk's census
+// assertion above stays a regression check, and this sequence is the
+// evidence for the legacy one.
+// ---------------------------------------------------------------------------
+
+/// A tombstone written before the companion existed carries
+/// `ArtifactCorrupted` alone. Stripped of its companion here, then
+/// overlaid by a production disproof — the chain a disproving verification
+/// produces on a tombstoned artifact. Every decision then reads the
+/// corruption axis as in force: the curator's waive is refused (where a
+/// fold blind to the event saw only the waivable provenance reason and
+/// admitted it), a scan re-judgement is refused, the waive lifts the
+/// provenance reason and never the tombstone, and the current shape holds
+/// the axis once.
+#[test]
+fn a_legacy_corruption_tombstone_stays_in_force_under_every_later_decision() {
+    let mut artifact = fresh_artifact();
+    artifact.quarantine_status = QuarantineStatus::Quarantined;
+    artifact.quarantine_window_start = Some(base_time());
+
+    let current = artifact
+        .clone()
+        .tombstone_from_corruption(fixed_hash(), base_time())
+        .expect("a held artifact can be tombstoned");
+    assert_eq!(
+        CondemnationsInForce::from_events(&current).in_force(),
+        &[RejectionReason::Corruption],
+        "a tombstone with its companion is one condemnation, held once"
+    );
+
+    let mut stream = artifact
+        .tombstone_from_corruption(fixed_hash(), base_time())
+        .expect("a held artifact can be tombstoned");
+    stream.truncate(1);
+    assert!(matches!(stream[0], DomainEvent::ArtifactCorrupted(_)));
+    stream.extend(
+        artifact
+            .complete_provenance(
+                ProvenanceVerdict::rejected(ProvenanceRejectReason::UntrustedIdentity),
+                "cosign",
+            )
+            .expect("a verdict lands on a tombstoned artifact"),
+    );
+    assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
+
+    let evidence = CondemnationsInForce::from_events(&stream);
+    assert_eq!(
+        evidence.in_force(),
+        &[RejectionReason::Corruption, RejectionReason::Provenance]
+    );
+
+    let waive = artifact.clone().release(
+        ReleaseReason::Curator,
+        ReleaseAuthorization::CuratorWaiver,
+        ProvenanceClearance::Cleared,
+        &evidence,
+    );
+    let Err(err) = waive else {
+        panic!("a curator waive released a legacy corruption tombstone");
+    };
+    assert!(
+        err.to_string()
+            .contains("does not reach a corruption rejection in force"),
+        "{err}"
+    );
+
+    let mut re_judged = artifact.clone();
+    re_judged.quarantine_deadline = Some(past_deadline());
+    let err = re_judged
+        .re_evaluate(
+            base_time(),
+            ProvenanceClearance::Cleared,
+            CurationClearance::Cleared,
+            mint_anchor(),
+            &evidence,
+        )
+        .expect_err("a re-judgement never clears corruption");
+    assert!(err.to_string().contains("scan-clearable"), "{err}");
+    assert!(err.to_string().contains("corruption"), "{err}");
+
+    // A waive event landing anyway lifts what it reaches and nothing else.
+    let mut after_waive = evidence.clone();
+    after_waive.observe(&DomainEvent::ArtifactReleased(
+        hort_domain::events::ArtifactReleased {
+            artifact_id: artifact.id,
+            released_by: ReleaseReason::Curator,
+            released_by_user_id: Some(curator_id()),
+            justification: Some("fixture".into()),
+        },
+    ));
+    assert_eq!(after_waive.in_force(), &[RejectionReason::Corruption]);
+}
