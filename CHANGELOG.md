@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Chunked uploads remain available across multiple server replicas. Outside Helm,
   multi-process deployments require shared storage and a shared session store (#475).
 
+- The `AppContext built` startup line now reports `storage_backend` (`s3` | `filesystem`)
+  and `staging_backend` (`object_store` | `filesystem`); `stateful_upload_staging_dir`
+  appears only when filesystem staging is in use (#493).
+
 - `hort_scan_terminal_total{result="rejected"}` now counts rejecting scan
   decisions rather than scans with findings. Dashboards and queries spanning
   the upgrade will show a step in this series (#477).

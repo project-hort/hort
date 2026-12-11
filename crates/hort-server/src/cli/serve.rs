@@ -650,6 +650,8 @@ async fn run_async() -> anyhow::Result<()> {
         // the same `StorageConfig` as `storage_port`.
         metadata_mirror,
         object_store_staging,
+        // Reported on the boot line beside the staging adapter it decided.
+        cfg.storage.effective_backend(),
         metrics_handle,
         cfg.include_repository_label,
         cfg.include_service_account_label,

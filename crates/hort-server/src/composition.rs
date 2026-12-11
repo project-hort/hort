@@ -2612,6 +2612,134 @@ fn log_ephemeral_store_wired(backend_label: &str, url_hashes: Option<&(String, S
     }
 }
 
+/// Which stateful-upload staging adapter [`build_stateful_upload_staging`]
+/// built.
+///
+/// It is returned beside the port it describes and is the only thing the
+/// boot line reads to report the choice, so the reported adapter is the
+/// constructed one rather than a second reading of the configuration.
+///
+/// The directory lives on the `Filesystem` variant because it is a fact
+/// about that adapter alone: under the object-store adapter nothing reads
+/// or writes it, and printing it there points an operator diagnosing a
+/// cross-replica upload failure at a pod-local path the deployment does
+/// not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagingAdapter {
+    /// The object-store adapter, sharing the CAS backend's handle.
+    ObjectStore,
+    /// The filesystem adapter, rooted at `dir`.
+    Filesystem { dir: std::path::PathBuf },
+}
+
+impl StagingAdapter {
+    /// The boot line's `staging_backend` value.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ObjectStore => "object_store",
+            Self::Filesystem { .. } => "filesystem",
+        }
+    }
+
+    /// The staging root, present only when the filesystem adapter was built.
+    fn filesystem_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::ObjectStore => None,
+            Self::Filesystem { dir } => Some(dir),
+        }
+    }
+}
+
+/// Build the stateful-upload staging port, and say which adapter it is.
+///
+/// Staging follows the CAS backend: `object_store_staging` is `Some` exactly
+/// when [`crate::storage::build_with_mirror`] built an object store, and the
+/// handle is the one CAS and the metadata mirror share. Otherwise the
+/// filesystem adapter is built at `stateful_upload_staging_dir` and must pass
+/// its writable-root boot check — a check that has nothing to inspect, and so
+/// does not run, under the object-store adapter.
+async fn build_stateful_upload_staging(
+    object_store_staging: Option<Arc<dyn StatefulUploadStagingPort>>,
+    stateful_upload_staging_dir: &std::path::Path,
+) -> DomainResult<(Arc<dyn StatefulUploadStagingPort>, StagingAdapter)> {
+    match object_store_staging {
+        Some(staging) => Ok((staging, StagingAdapter::ObjectStore)),
+        None => {
+            let dir = stateful_upload_staging_dir.to_path_buf();
+            let adapter = FilesystemStatefulUploadStaging::new(dir.clone());
+            verify_stateful_upload_staging_or_fail(&adapter, &dir).await?;
+            Ok((Arc::new(adapter), StagingAdapter::Filesystem { dir }))
+        }
+    }
+}
+
+/// The values the `AppContext built` boot line reports.
+///
+/// The line is emitted from [`log_app_context_built`] rather than inline so
+/// what it reports is observable without driving the whole composition.
+#[derive(Clone, Copy)]
+struct AppContextBootLine<'a> {
+    include_repository_label: bool,
+    metadata_caps_configured: usize,
+    metadata_blob_max_bytes: usize,
+    public_base_url: Option<&'a url::Url>,
+    auth_enabled: bool,
+    trust_mode: &'static str,
+    trusted_proxy_cidr_count: usize,
+    /// The backend `StorageConfig` names — the value that decides the
+    /// staging adapter, so an operator reads the cause beside the effect.
+    storage_backend: hort_app::storage_backend::EffectiveStorageBackend,
+    staging: &'a StagingAdapter,
+    ephemeral_store_backend: &'static str,
+}
+
+/// The single `AppContext built` boot line.
+///
+/// `storage_backend` and `staging_backend` are reported from values, after
+/// the pattern of `ephemeral_store_backend`; the remaining `<system>=wired`
+/// tokens in the message are literals and report nothing about which
+/// adapter was built. `stateful_upload_staging_dir` is omitted unless the
+/// filesystem staging adapter was built — the field is absent, not given a
+/// placeholder, because under the object-store adapter there is no staging
+/// directory at all rather than one left unset.
+fn log_app_context_built(line: AppContextBootLine<'_>) {
+    let AppContextBootLine {
+        include_repository_label,
+        metadata_caps_configured,
+        metadata_blob_max_bytes,
+        public_base_url,
+        auth_enabled,
+        trust_mode,
+        trusted_proxy_cidr_count,
+        storage_backend,
+        staging,
+        ephemeral_store_backend,
+    } = line;
+    tracing::info!(
+        include_repository_label,
+        metadata_caps_configured,
+        metadata_blob_max_bytes,
+        public_base_url = public_base_url.map(url::Url::as_str).unwrap_or("<unset>"),
+        auth_enabled,
+        trust_mode,
+        trusted_proxy_cidr_count,
+        storage_backend = storage_backend.as_spec_str(),
+        staging_backend = staging.label(),
+        stateful_upload_staging_dir = staging
+            .filesystem_dir()
+            .map(|dir| tracing::field::display(dir.display())),
+        ephemeral_store_backend,
+        "AppContext built: event_store=PgEventStore, \
+         ingest=wired, quarantine=wired, promotion=wired, \
+         artifact_metadata=wired, metrics=wired, url_resolver=wired, \
+         trust=wired, auth=wired, ref_registry=wired, ref_lifecycle=wired, \
+         ref_use_case=wired, artifact_groups=wired, \
+         artifact_group_lifecycle=wired, artifact_group_use_case=wired, \
+         content_references=wired, \
+         ephemeral_evictable=wired, ephemeral_durable=wired"
+    );
+}
+
 /// The formats this composition root builds a read-path upstream-proxy
 /// instance for: one per inbound crate [`crate::http`] mounts whose read
 /// path looks its instance up, each carrying its own `format` metric label.
@@ -2671,6 +2799,10 @@ pub async fn build_app_context(
     // wiring — the parse is not duplicated).
     metadata_mirror: Arc<dyn MetadataMirrorStore>,
     object_store_staging: Option<Arc<dyn StatefulUploadStagingPort>>,
+    // The storage backend the same `StorageConfig` names. Reported on the
+    // boot line beside the staging adapter it decided; never consulted to
+    // choose that adapter, which follows `object_store_staging` alone.
+    storage_backend: hort_app::storage_backend::EffectiveStorageBackend,
     metrics_handle: PrometheusHandle,
     include_repository_label: bool,
     // Sibling toggle for the per-SA label on
@@ -2857,17 +2989,10 @@ pub async fn build_app_context(
     let artifact_group_lifecycle: Arc<dyn ArtifactGroupLifecyclePort> =
         Arc::new(PgArtifactGroupLifecycle::new(event_store.clone()));
 
-    // Staging follows the CAS backend. The object-store handle is the same
-    // one used by CAS and the metadata mirror; filesystem staging keeps its
-    // writable-root boot check.
-    let stateful_upload_staging: Arc<dyn StatefulUploadStagingPort> =
-        if let Some(staging) = object_store_staging {
-            staging
-        } else {
-            let adapter = FilesystemStatefulUploadStaging::new(stateful_upload_staging_dir.clone());
-            verify_stateful_upload_staging_or_fail(&adapter, &stateful_upload_staging_dir).await?;
-            Arc::new(adapter)
-        };
+    // Staging follows the CAS backend — see `build_stateful_upload_staging`,
+    // whose `StagingAdapter` is what the boot line below reports.
+    let (stateful_upload_staging, staging_adapter) =
+        build_stateful_upload_staging(object_store_staging, &stateful_upload_staging_dir).await?;
 
     // Construct two `EphemeralStore` slots,
     // one per operational class (evictable / durable). The Memory
@@ -3974,28 +4099,18 @@ pub async fn build_app_context(
         "pull_dedup wired"
     );
 
-    tracing::info!(
+    log_app_context_built(AppContextBootLine {
         include_repository_label,
-        metadata_caps_configured = metadata_caps.len(),
+        metadata_caps_configured: metadata_caps.len(),
         metadata_blob_max_bytes,
-        public_base_url = public_base_url
-            .as_ref()
-            .map(url::Url::as_str)
-            .unwrap_or("<unset>"),
+        public_base_url: public_base_url.as_ref(),
         auth_enabled,
         trust_mode,
-        trusted_proxy_cidr_count = trust_config.trusted_proxy_cidrs.len(),
-        stateful_upload_staging_dir = %stateful_upload_staging_dir.display(),
-        ephemeral_store_backend = ephemeral_backend_label,
-        "AppContext built: event_store=PgEventStore, storage=wired, \
-         ingest=wired, quarantine=wired, promotion=wired, \
-         artifact_metadata=wired, metrics=wired, url_resolver=wired, \
-         trust=wired, auth=wired, ref_registry=wired, ref_lifecycle=wired, \
-         ref_use_case=wired, artifact_groups=wired, \
-         artifact_group_lifecycle=wired, artifact_group_use_case=wired, \
-         stateful_upload_staging=wired, content_references=wired, \
-         ephemeral_evictable=wired, ephemeral_durable=wired"
-    );
+        trusted_proxy_cidr_count: trust_config.trusted_proxy_cidrs.len(),
+        storage_backend,
+        staging: &staging_adapter,
+        ephemeral_store_backend: ephemeral_backend_label,
+    });
 
     // The data ports are `pub(crate)` on
     // `AppContext` (ADR 0008). Composition uses the `AppContextParts` builder
@@ -6709,6 +6824,255 @@ mod tests {
             "the operator surface the absent override would be written on must stay \
              named: {}",
             info.message
+        );
+    }
+
+    // -- stateful-upload staging: the adapter built, and the boot line --------
+    //
+    // Two seams. `build_stateful_upload_staging` returns the port together
+    // with the `StagingAdapter` naming it; `log_app_context_built` turns that
+    // value into the boot line. The tests drive each seam and then chain
+    // them, so what the line says is tied to what was constructed without a
+    // composition drive or a database. The behaviour half — which adapter
+    // follows which `StorageConfig` — is `storage::tests::
+    // staging_port_follows_storage_backend`, and stays there.
+
+    use hort_app::storage_backend::EffectiveStorageBackend;
+    use hort_domain::ports::stateful_upload_staging::StagingOwner;
+
+    /// The path the chart renders for `HORT_STATEFUL_UPLOAD_STAGING_DIR`; the
+    /// value an S3 deployment's configuration still carries, unused.
+    const CHART_STAGING_DIR: &str = "/var/lib/hort-server/staging/stateful-upload";
+
+    /// A handed-in object-store handle is the port, named `object_store`,
+    /// and no filesystem adapter is built beside it: the configured
+    /// directory is not created, because its writable-root boot check —
+    /// the only thing that would create it — has no adapter to inspect.
+    #[tokio::test]
+    async fn an_object_store_handle_is_the_staging_port_and_is_named_object_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handed: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(tmp.path().join("object-store-stand-in")),
+        );
+        let configured_dir = tmp.path().join("configured-filesystem-staging");
+
+        let (port, adapter) = build_stateful_upload_staging(Some(handed.clone()), &configured_dir)
+            .await
+            .expect("a handed-in staging port needs no boot check");
+
+        assert!(
+            Arc::ptr_eq(&port, &handed),
+            "the object-store handle must be the staging port itself"
+        );
+        assert_eq!(adapter, StagingAdapter::ObjectStore);
+        assert_eq!(adapter.label(), "object_store");
+        assert_eq!(adapter.filesystem_dir(), None);
+        assert!(
+            !configured_dir.exists(),
+            "no filesystem staging adapter may be built under an object store"
+        );
+    }
+
+    /// With no object-store handle the filesystem adapter is built at the
+    /// configured directory and named `filesystem`, carrying that directory.
+    /// The port is shown to be that adapter by what it writes: a staged
+    /// chunk lands under the directory the label reports.
+    #[tokio::test]
+    async fn no_object_store_handle_builds_filesystem_staging_at_the_configured_dir() {
+        const OWNER: StagingOwner = StagingOwner::new("oci");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("staging");
+
+        let (port, adapter) = build_stateful_upload_staging(None, &dir)
+            .await
+            .expect("a writable tempdir passes the boot check");
+
+        assert_eq!(adapter, StagingAdapter::Filesystem { dir: dir.clone() });
+        assert_eq!(adapter.label(), "filesystem");
+        assert_eq!(adapter.filesystem_dir(), Some(dir.as_path()));
+
+        let empty = std::fs::read_dir(&dir)
+            .expect("boot check created the root")
+            .count();
+        assert_eq!(empty, 0, "the boot check's probe file must be gone");
+        port.append_at(OWNER, uuid::Uuid::new_v4(), 0, 2, Box::new(&b"ok"[..]))
+            .await
+            .expect("staged write");
+        assert_ne!(
+            std::fs::read_dir(&dir).expect("staging root").count(),
+            0,
+            "the returned port must write under the directory the label reports"
+        );
+    }
+
+    /// The filesystem adapter's writable-root boot check stays inside the
+    /// seam: a root that cannot be created refuses to build staging at all,
+    /// rather than yielding a port the boot line would then report.
+    #[tokio::test]
+    async fn an_uncreatable_filesystem_staging_root_refuses_to_build() {
+        let dir = std::path::PathBuf::from("/dev/null/hort-staging-root-cannot-exist");
+        let refused = build_stateful_upload_staging(None, &dir).await;
+        assert!(
+            refused.is_err(),
+            "an unwritable staging root must refuse boot"
+        );
+    }
+
+    /// Emit the boot line for `storage_backend` and `staging`, with every
+    /// other value held fixed, and return the one `AppContext built` event.
+    fn capture_app_context_built(
+        storage_backend: EffectiveStorageBackend,
+        staging: &StagingAdapter,
+    ) -> CapturedEvent {
+        let events = capture_events(|| {
+            log_app_context_built(AppContextBootLine {
+                include_repository_label: false,
+                metadata_caps_configured: 0,
+                metadata_blob_max_bytes: 1024,
+                public_base_url: None,
+                auth_enabled: true,
+                trust_mode: "public_url_pinned",
+                trusted_proxy_cidr_count: 0,
+                storage_backend,
+                staging,
+                ephemeral_store_backend: "redis",
+            });
+        });
+        let mut built: Vec<CapturedEvent> = events
+            .into_iter()
+            .filter(|e| e.message.starts_with("AppContext built:"))
+            .collect();
+        assert_eq!(built.len(), 1, "exactly one boot line: {built:?}");
+        built.remove(0)
+    }
+
+    /// The two deployments the line has to tell apart. Every assertion is a
+    /// field lookup, and each value is asserted under both backends, so a
+    /// token that merely appears — the same text under S3 as under
+    /// filesystem, which is what `stateful_upload_staging=wired` was —
+    /// fails here.
+    #[test]
+    fn the_boot_line_names_the_staging_adapter_and_the_backend_that_chose_it() {
+        let fs_dir = std::path::PathBuf::from(CHART_STAGING_DIR);
+        let s3 =
+            capture_app_context_built(EffectiveStorageBackend::S3, &StagingAdapter::ObjectStore);
+        let fs = capture_app_context_built(
+            EffectiveStorageBackend::Filesystem,
+            &StagingAdapter::Filesystem { dir: fs_dir },
+        );
+
+        assert_eq!(s3.field("storage_backend"), Some("s3"), "{s3:?}");
+        assert_eq!(fs.field("storage_backend"), Some("filesystem"), "{fs:?}");
+        assert_eq!(s3.field("staging_backend"), Some("object_store"), "{s3:?}");
+        assert_eq!(fs.field("staging_backend"), Some("filesystem"), "{fs:?}");
+
+        assert_eq!(
+            s3.field("stateful_upload_staging_dir"),
+            None,
+            "no filesystem staging path under the object-store adapter: {s3:?}"
+        );
+        assert_eq!(
+            fs.field("stateful_upload_staging_dir"),
+            Some(CHART_STAGING_DIR),
+            "{fs:?}"
+        );
+        // Nor anywhere else on the line: the path must not survive by moving.
+        assert!(
+            s3.fields
+                .iter()
+                .all(|(_, v)| !v.contains(CHART_STAGING_DIR))
+                && !s3.message.contains(CHART_STAGING_DIR),
+            "{s3:?}"
+        );
+
+        // The rest of the line is unchanged between the two.
+        assert_eq!(s3.level, tracing::Level::INFO);
+        assert_eq!(s3.message, fs.message);
+        assert_eq!(s3.field("ephemeral_store_backend"), Some("redis"));
+        assert_eq!(s3.field("public_base_url"), Some("<unset>"));
+    }
+
+    /// The staging fields report the adapter handed in, never the storage
+    /// backend beside it. Crossed on purpose: a `storage_backend` paired
+    /// with the other backend's adapter — which the dispatch in `storage.rs`
+    /// never produces — is the only input that tells "named from the
+    /// construction" from "named from the config", because on every real
+    /// deployment the two agree.
+    #[test]
+    fn the_staging_fields_follow_the_adapter_not_the_storage_backend() {
+        let dir = std::path::PathBuf::from(CHART_STAGING_DIR);
+        let crossed_fs = capture_app_context_built(
+            EffectiveStorageBackend::S3,
+            &StagingAdapter::Filesystem { dir },
+        );
+        assert_eq!(crossed_fs.field("storage_backend"), Some("s3"));
+        assert_eq!(crossed_fs.field("staging_backend"), Some("filesystem"));
+        assert_eq!(
+            crossed_fs.field("stateful_upload_staging_dir"),
+            Some(CHART_STAGING_DIR)
+        );
+
+        let crossed_os = capture_app_context_built(
+            EffectiveStorageBackend::Filesystem,
+            &StagingAdapter::ObjectStore,
+        );
+        assert_eq!(crossed_os.field("storage_backend"), Some("filesystem"));
+        assert_eq!(crossed_os.field("staging_backend"), Some("object_store"));
+        assert_eq!(crossed_os.field("stateful_upload_staging_dir"), None);
+    }
+
+    /// Both seams chained: the line reports what the construction returned.
+    /// The construction seam reads no configuration, so the label it hands
+    /// the log seam can only come from the branch it took.
+    #[tokio::test]
+    async fn the_boot_line_reports_what_the_staging_construction_built() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("staging");
+        let dir_str = dir.to_str().expect("utf-8 tempdir").to_owned();
+
+        let handed: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(tmp.path().join("object-store-stand-in")),
+        );
+        let (_, object_store) = build_stateful_upload_staging(Some(handed), &dir)
+            .await
+            .expect("object-store staging");
+        let line = capture_app_context_built(EffectiveStorageBackend::S3, &object_store);
+        assert_eq!(line.field("staging_backend"), Some("object_store"));
+        assert_eq!(line.field("stateful_upload_staging_dir"), None);
+
+        let (_, filesystem) = build_stateful_upload_staging(None, &dir)
+            .await
+            .expect("filesystem staging");
+        let line = capture_app_context_built(EffectiveStorageBackend::Filesystem, &filesystem);
+        assert_eq!(line.field("staging_backend"), Some("filesystem"));
+        assert_eq!(
+            line.field("stateful_upload_staging_dir"),
+            Some(dir_str.as_str())
+        );
+    }
+
+    /// The message keeps its other seventeen `<system>=wired` literals and
+    /// `event_store=PgEventStore`, and no longer carries the two the
+    /// structured fields replace — which read the same under either backend.
+    #[test]
+    fn the_boot_line_message_drops_only_the_two_literals_the_fields_replace() {
+        let line =
+            capture_app_context_built(EffectiveStorageBackend::S3, &StagingAdapter::ObjectStore);
+        let tokens: Vec<&str> = line
+            .message
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| t.contains('='))
+            .collect();
+        assert!(!tokens.contains(&"storage=wired"), "{tokens:?}");
+        assert!(
+            !tokens.contains(&"stateful_upload_staging=wired"),
+            "{tokens:?}"
+        );
+        assert!(tokens.contains(&"event_store=PgEventStore"), "{tokens:?}");
+        assert_eq!(
+            tokens.iter().filter(|t| t.ends_with("=wired")).count(),
+            17,
+            "{tokens:?}"
         );
     }
 }
