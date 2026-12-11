@@ -199,7 +199,7 @@ pub struct NotificationRuntime {
 /// The `oci_token_signing_key_pem` /
 /// `oci_token_signing_key_prev_pem` fields keep this struct `Clone`
 /// rather than `Copy` (`Option<String>` is not `Copy`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NativeTokenConfig {
     /// `HORT_NATIVE_TOKENS_ENABLED` — when `false` (default), the PAT
     /// surface is OFF: no cache, no validator, no listener; the auth
@@ -253,7 +253,7 @@ pub struct NativeTokenConfig {
 /// [`EventStorePublisher::new`] (broadcasts on every successful
 /// `append`) and [`EventStorePublisher::without_broadcast`] (pure
 /// pass-through).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NotifyConfig {
     /// `HORT_NOTIFICATIONS_ENABLED` — when `false`, the publisher is built
     /// without a broadcast sender. The dispatcher does not start
@@ -276,10 +276,81 @@ pub struct NotifyConfig {
     /// set to `1` at boot. Threaded into `SubscriptionUseCaseConfig`.
     pub allow_nonroutable_webhook_targets: bool,
     /// `HORT_NATS_URL`. When `Some(_)` AND
-    /// `enabled = true`, composition opens an async-nats client and
-    /// registers a `NatsNotifier` with the dispatcher. When `None`,
-    /// the NATS adapter is not constructed.
+    /// `enabled = true`, composition prepares the NATS transport and
+    /// registers a `NatsNotifier` with the dispatcher; the client itself
+    /// opens on the first delivery. When `None`, the NATS adapter is not
+    /// constructed.
     pub nats_url: Option<String>,
+}
+
+// Hand-written rather than derived: the signing keys arrive here from
+// `Config`, whose own `Debug` already prints them as `<redacted>`, and a
+// derived impl on this copy would print the PEM bodies verbatim. Never log
+// key material; surface only the structural shape (configured / not). The
+// exhaustive destructure makes a new field a compile error here, so it is
+// classified as secret or not when it is added.
+impl std::fmt::Debug for NativeTokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            enabled,
+            allow_pat_over_http,
+            cache_size,
+            lockout_threshold,
+            lockout_window_secs,
+            lockout_duration_secs,
+            allow_admin_tokens,
+            allow_unbounded_svc_tokens,
+            oci_token_signing_key_pem,
+            oci_token_signing_key_prev_pem,
+        } = self;
+        f.debug_struct("NativeTokenConfig")
+            .field("enabled", enabled)
+            .field("allow_pat_over_http", allow_pat_over_http)
+            .field("cache_size", cache_size)
+            .field("lockout_threshold", lockout_threshold)
+            .field("lockout_window_secs", lockout_window_secs)
+            .field("lockout_duration_secs", lockout_duration_secs)
+            .field("allow_admin_tokens", allow_admin_tokens)
+            .field("allow_unbounded_svc_tokens", allow_unbounded_svc_tokens)
+            .field(
+                "oci_token_signing_key_pem",
+                &oci_token_signing_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "oci_token_signing_key_prev_pem",
+                &oci_token_signing_key_prev_pem
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+// Hand-written rather than derived: `nats_url` may carry credentials in its
+// userinfo, and arrives here from `Config`, whose own `Debug` already prints
+// it as `<redacted>`; a derived impl on this copy would print the password
+// verbatim. The exhaustive destructure makes a new field a compile error
+// here, so it is classified as secret or not when it is added.
+impl std::fmt::Debug for NotifyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            enabled,
+            channel_capacity,
+            allow_plaintext_webhooks,
+            allow_nonroutable_webhook_targets,
+            nats_url,
+        } = self;
+        f.debug_struct("NotifyConfig")
+            .field("enabled", enabled)
+            .field("channel_capacity", channel_capacity)
+            .field("allow_plaintext_webhooks", allow_plaintext_webhooks)
+            .field(
+                "allow_nonroutable_webhook_targets",
+                allow_nonroutable_webhook_targets,
+            )
+            .field("nats_url", &nats_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Boot-time signal for the `HORT_BEARER_ALLOW_OVER_HTTP` operator
@@ -2410,30 +2481,10 @@ async fn build_notification_runtime(
         Vec::with_capacity(2);
     notifiers.push(webhook_notifier);
 
-    if let Some(nats_url) = notify_config.nats_url.as_deref() {
-        // Thread the process-wide
-        // `HORT_EXTRA_CA_BUNDLE` into the NATS TLS leg the same way
-        // every other TLS surface (upstream-http/webhook/S3/OIDC)
-        // already receives it (ADR 0010). `None` keeps the plain-
-        // connect behaviour byte-for-byte.
-        match hort_notifier_nats::NatsNotifier::connect(nats_url, extra_trust_anchors).await {
-            Ok(nats) => {
-                tracing::info!("NATS JetStream notifier wired");
-                notifiers.push(Arc::new(nats));
-            }
-            Err(e) => {
-                // Continue without NATS — webhook-only deployments still
-                // work; subscriptions targeting NATS will fail delivery
-                // until the URL is reachable, but that is a per-
-                // subscription failure not a global boot failure.
-                tracing::error!(
-                    error = %e,
-                    "failed to connect to NATS at HORT_NATS_URL; notifications to NATS \
-                     targets will fail until reachable"
-                );
-            }
-        }
-    }
+    notifiers.extend(nats_notifier(
+        notify_config.nats_url.as_deref(),
+        extra_trust_anchors,
+    ));
 
     // Spawn the `subscription_changes` LISTEN task. Returns the
     // listener handle (consumed by the dispatcher) and the task's
@@ -2461,6 +2512,50 @@ async fn build_notification_runtime(
         dispatcher,
         change_listener_handle,
     })
+}
+
+/// The NATS notifier for `HORT_NATS_URL`, registered from configuration
+/// alone — `None` when the variable is unset, or when its configuration
+/// cannot produce a client.
+///
+/// Synchronous on purpose: `NatsTransport::prepare` opens nothing, so
+/// registration depends on the configuration and never on the broker. The
+/// connection opens on the first delivery that needs it, and a broker that
+/// is down then is a failed delivery the dispatcher retries — not a
+/// missing notifier.
+///
+/// Threads the process-wide `HORT_EXTRA_CA_BUNDLE` into the NATS TLS leg
+/// the same way every other TLS surface (upstream-http / webhook / S3 /
+/// OIDC) already receives it (ADR 0010).
+fn nats_notifier(
+    nats_url: Option<&str>,
+    extra_trust_anchors: Option<&ExtraTrustAnchors>,
+) -> Option<Arc<dyn hort_domain::ports::event_notifier::EventNotifier>> {
+    let nats_url = nats_url?;
+    match hort_notifier_nats::NatsTransport::prepare(nats_url, extra_trust_anchors) {
+        Ok(transport) => {
+            tracing::info!(
+                "NATS JetStream notifier registered from HORT_NATS_URL; the connection opens on \
+                 the first delivery to a NATS target"
+            );
+            Some(Arc::new(hort_notifier_nats::NatsNotifier::new(transport)))
+        }
+        Err(e) => {
+            // A configuration that cannot produce a client at all — the URL
+            // itself was already refused in `config.rs`, so what is left is
+            // a trust store that will not build. No retry fixes it.
+            // Webhook-only deployments still work; every NATS subscription's
+            // delivery fails for want of a notifier, and this line is what
+            // names the cause.
+            tracing::error!(
+                error = %e,
+                "NATS JetStream notifier not registered: the NATS configuration cannot build a \
+                 client ({e}); deliveries to NATS targets fail until it is corrected and the \
+                 server restarted"
+            );
+            None
+        }
+    }
 }
 
 /// Trust-config mode label for the startup log
@@ -4089,6 +4184,133 @@ mod tests {
     use super::*;
     use crate::config::ConfigError;
     use hort_config::ExtraCaParseError;
+
+    // ----------------------------------------------------------------
+    // NATS notifier registration: configuration alone, no broker.
+    // ----------------------------------------------------------------
+
+    fn nats_target() -> hort_domain::entities::subscription::SubscriptionTarget {
+        hort_domain::entities::subscription::SubscriptionTarget::NatsJetStream {
+            subject: "hort.events".to_owned(),
+        }
+    }
+
+    /// A preparable URL registers a notifier for NATS targets — and opens
+    /// nothing doing so: the listener the URL names accepts no connection,
+    /// not during registration and not on a task it might have spawned.
+    #[tokio::test]
+    async fn a_preparable_nats_url_registers_a_notifier_without_connecting() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("read assigned port").port();
+        let url = format!("nats://hort:s3cret@127.0.0.1:{port}");
+
+        let notifier = nats_notifier(Some(&url), None).expect("a preparable URL registers");
+        assert!(notifier.supports(&nats_target()));
+
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept()).await;
+        assert!(
+            accepted.is_err(),
+            "registration must not connect to the broker, got a connection: {accepted:?}"
+        );
+    }
+
+    /// A URL `prepare` refuses registers nothing — the start-up log names
+    /// the cause, and NATS deliveries fail for want of a notifier.
+    #[test]
+    fn an_unpreparable_nats_url_registers_no_notifier() {
+        assert!(nats_notifier(Some("nats://@broker:4222"), None).is_none());
+    }
+
+    /// No `HORT_NATS_URL`, no NATS notifier.
+    #[test]
+    fn no_nats_url_registers_no_notifier() {
+        assert!(nats_notifier(None, None).is_none());
+    }
+
+    // ----------------------------------------------------------------
+    // Secret redaction in composition's config copies.
+    // ----------------------------------------------------------------
+
+    /// The NATS URL's password never reaches `Debug`; the placeholder and
+    /// the non-secret fields do.
+    #[test]
+    fn notify_config_debug_redacts_the_nats_url_credentials() {
+        let cfg = NotifyConfig {
+            enabled: true,
+            channel_capacity: 4321,
+            allow_plaintext_webhooks: false,
+            allow_nonroutable_webhook_targets: false,
+            nats_url: Some("nats://hort:s3cret-nats-pw@nats.internal:4222".to_owned()),
+        };
+        let repr = format!("{cfg:?}");
+        assert!(!repr.contains("s3cret-nats-pw"), "password leaked: {repr}");
+        assert!(!repr.contains("nats.internal"), "URL leaked: {repr}");
+        assert!(
+            repr.contains(r#"nats_url: Some("<redacted>")"#),
+            "placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains("channel_capacity: 4321"),
+            "non-secret field missing: {repr}"
+        );
+
+        let absent = NotifyConfig {
+            nats_url: None,
+            ..cfg
+        };
+        assert!(format!("{absent:?}").contains("nats_url: None"));
+    }
+
+    /// Neither signing-key PEM body reaches `Debug`; the placeholders and
+    /// the non-secret fields do.
+    #[test]
+    fn native_token_config_debug_redacts_both_signing_keys() {
+        let cfg = NativeTokenConfig {
+            enabled: true,
+            allow_pat_over_http: false,
+            cache_size: 9876,
+            lockout_threshold: 5,
+            lockout_window_secs: 60,
+            lockout_duration_secs: 300,
+            allow_admin_tokens: false,
+            allow_unbounded_svc_tokens: false,
+            oci_token_signing_key_pem: Some(
+                "-----BEGIN PRIVATE KEY-----\nACTIVEKEYBODYxyz\n-----END PRIVATE KEY-----\n"
+                    .to_owned(),
+            ),
+            oci_token_signing_key_prev_pem: Some(
+                "-----BEGIN PUBLIC KEY-----\nPREVKEYBODYxyz\n-----END PUBLIC KEY-----\n".to_owned(),
+            ),
+        };
+        let repr = format!("{cfg:?}");
+        for secret in ["ACTIVEKEYBODYxyz", "PREVKEYBODYxyz", "BEGIN"] {
+            assert!(!repr.contains(secret), "{secret} leaked: {repr}");
+        }
+        assert!(
+            repr.contains(r#"oci_token_signing_key_pem: Some("<redacted>")"#),
+            "active placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains(r#"oci_token_signing_key_prev_pem: Some("<redacted>")"#),
+            "previous placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains("cache_size: 9876"),
+            "non-secret field missing: {repr}"
+        );
+
+        let absent = NativeTokenConfig {
+            oci_token_signing_key_pem: None,
+            oci_token_signing_key_prev_pem: None,
+            ..cfg
+        };
+        let repr = format!("{absent:?}");
+        assert!(repr.contains("oci_token_signing_key_pem: None"));
+        assert!(repr.contains("oci_token_signing_key_prev_pem: None"));
+    }
 
     // ----------------------------------------------------------------
     // Staging sweep wiring.

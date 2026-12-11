@@ -552,8 +552,8 @@ mod tests {
 
     use chrono::Utc;
     use hort_domain::entities::subscription::{
-        EventTypeFilter, EventTypeKind, RepositoryScope, SubscriptionFailure, SubscriptionFilter,
-        SubscriptionState, SubscriptionTarget,
+        DisableReason, EventTypeFilter, EventTypeKind, RepositoryScope, SubscriptionFailure,
+        SubscriptionFilter, SubscriptionState, SubscriptionTarget,
     };
     use hort_domain::entities::user::{AuthProvider, User};
     use hort_domain::error::{DomainError, DomainResult};
@@ -582,6 +582,9 @@ mod tests {
 
     struct RecordingNotifier {
         outcome: NotifyOutcome,
+        /// `true` ⇒ `supports` only webhook targets, so a NATS JetStream
+        /// subscription has no notifier in a registry holding this alone.
+        webhook_only: bool,
         /// One entry per delivered event: the target it was addressed to
         /// and its global position. The target is recorded because it is
         /// the field a PATCH changes under a running task — asserting on
@@ -593,7 +596,16 @@ mod tests {
         fn new(outcome: NotifyOutcome) -> Self {
             Self {
                 outcome,
+                webhook_only: false,
                 delivered: Mutex::new(Vec::new()),
+            }
+        }
+        /// A notifier for webhook targets only — the registry of a server
+        /// with no NATS notifier.
+        fn webhook_only(outcome: NotifyOutcome) -> Self {
+            Self {
+                webhook_only: true,
+                ..Self::new(outcome)
             }
         }
         /// Global positions handed to `notify`, in delivery order.
@@ -629,8 +641,8 @@ mod tests {
             let outcome = self.outcome.clone();
             Box::pin(async move { outcome })
         }
-        fn supports(&self, _t: &SubscriptionTarget) -> bool {
-            true
+        fn supports(&self, t: &SubscriptionTarget) -> bool {
+            !self.webhook_only || matches!(t, SubscriptionTarget::Webhook { .. })
         }
     }
 
@@ -1335,6 +1347,220 @@ mod tests {
                 .expect("the failure itself is recorded")
                 .reason,
             NotifyFailureReason::Dns
+        );
+
+        parent.cancel();
+    }
+
+    /// A subscription whose target no notifier supports blocks **its own**
+    /// stream and nobody else's, and the failure budget ends the block.
+    ///
+    /// Two subscriptions in one dispatcher read the same category: one
+    /// targets a webhook, which the registry supports, and one targets
+    /// NATS JetStream, which it does not. The healthy one keeps delivering
+    /// every event — including one appended while the other is blocked
+    /// and one appended after it has been disabled — while the NATS one
+    /// halts at its first event pass after pass, records a failure each
+    /// time without moving its position, and is disabled with
+    /// `SubscriptionDisabled` on its owner's audit stream when the budget
+    /// runs out. After that its task has exited and no further failure
+    /// is recorded for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_target_without_a_notifier_blocks_only_its_own_subscription_until_disabled() {
+        let healthy_owner = Uuid::new_v4();
+        let blocked_owner = Uuid::new_v4();
+        let sub_repo = Arc::new(MockSubRepo::new());
+        let user_repo = Arc::new(MockUserRepository::new());
+        user_repo.insert(admin_user(healthy_owner));
+        user_repo.insert(admin_user(blocked_owner));
+        let healthy = privileged_sub(healthy_owner);
+        let mut blocked = privileged_sub(blocked_owner);
+        blocked.target = SubscriptionTarget::NatsJetStream {
+            subject: "hort.events".into(),
+        };
+        sub_repo.set_active(vec![healthy.clone(), blocked.clone()]);
+        let mock_es = Arc::new(MockEventStore::new());
+        mock_es.set_category(
+            StreamCategory::User,
+            vec![
+                privileged_event(healthy_owner, 1),
+                privileged_event(blocked_owner, 2),
+            ],
+        );
+        let notifier = Arc::new(RecordingNotifier::webhook_only(NotifyOutcome::Delivered));
+        let dispatcher = make_dispatcher_with(
+            sub_repo.clone(),
+            user_repo,
+            Arc::new(NeverChangeListener),
+            mock_es.clone(),
+            vec![notifier.clone()],
+        );
+        let mut tasks: HashMap<SubscriptionId, TaskHandle> = HashMap::new();
+        let parent = CancellationToken::new();
+        let blocked_failures = || -> Vec<(Option<u64>, SubscriptionFailure)> {
+            sub_repo
+                .progress_calls()
+                .into_iter()
+                .filter(|(id, _, _)| *id == blocked.id)
+                .map(|(_, position, failure)| {
+                    (
+                        position,
+                        failure.expect("every write for the blocked one is a failure"),
+                    )
+                })
+                .collect()
+        };
+
+        dispatcher.reconcile(&mut tasks, &parent).await;
+        assert_eq!(tasks.len(), 2, "one task per subscription");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            notifier.delivered(),
+            vec![1, 2],
+            "the healthy subscription delivers the whole page"
+        );
+        assert_eq!(
+            blocked_failures().len(),
+            1,
+            "the blocked one failed its first pass"
+        );
+
+        // A third event lands while the other subscription is blocked.
+        mock_es.set_category(
+            StreamCategory::User,
+            vec![
+                privileged_event(healthy_owner, 1),
+                privileged_event(blocked_owner, 2),
+                privileged_event(healthy_owner, 3),
+            ],
+        );
+        tokio::time::sleep(STORE_POLL_INTERVAL * 3).await;
+        assert_eq!(
+            notifier.delivered(),
+            vec![1, 2, 3],
+            "the healthy subscription keeps advancing while the other is blocked"
+        );
+        let so_far = blocked_failures();
+        assert!(
+            so_far.len() >= 3,
+            "the blocked subscription retries on every pass, got {}",
+            so_far.len()
+        );
+        assert!(
+            so_far.iter().all(|(position, _)| position.is_none()),
+            "a held event moves no position: the blocked one never got past event 1"
+        );
+        assert!(
+            !tasks[&blocked.id].join.is_finished(),
+            "below the budget the blocked task is still retrying"
+        );
+
+        // Run the clock out past the budget: 100 failures at one pass per
+        // poll interval.
+        tokio::time::sleep(STORE_POLL_INTERVAL * 110).await;
+        let failures = blocked_failures();
+        assert_eq!(
+            failures.len(),
+            100,
+            "the budget bounds the head-of-line block at exactly 100 failures"
+        );
+        assert_eq!(
+            failures
+                .iter()
+                .map(|(_, f)| f.consecutive_failures)
+                .collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<u32>>(),
+            "each retry counted against the budget"
+        );
+        assert!(
+            failures.iter().all(|(_, f)| f.reason
+                == NotifyFailureReason::Other(
+                    "no notifier for target kind nats_jetstream is available on this server".into()
+                )),
+            "every failure names the absent transport"
+        );
+        let blocked_row = sub_repo
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == blocked.id)
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(
+                blocked_row.state,
+                SubscriptionState::Disabled {
+                    reason: DisableReason::DeliveryFailureBudgetExhausted,
+                    ..
+                }
+            ),
+            "the blocked subscription ends visibly disabled, got {:?}",
+            blocked_row.state
+        );
+        let disabled_on_audit: Vec<Uuid> = mock_es
+            .appended_batches()
+            .into_iter()
+            .filter(|b| b.stream_id == StreamId::user(blocked_owner))
+            .flat_map(|b| b.events)
+            .filter_map(|e| match e.event {
+                DomainEvent::SubscriptionDisabled(d) => Some(d.subscription_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            disabled_on_audit,
+            vec![blocked.id.0],
+            "SubscriptionDisabled for the blocked subscription is on its owner's audit stream"
+        );
+        assert!(
+            tasks[&blocked.id].join.is_finished(),
+            "the disabled subscription's task has exited"
+        );
+        let healthy_row = sub_repo
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == healthy.id)
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(healthy_row.state, SubscriptionState::Active),
+            "the healthy subscription is untouched by the other's budget"
+        );
+        assert!(
+            !mock_es
+                .appended_batches()
+                .iter()
+                .any(|b| b.stream_id == StreamId::user(healthy_owner)),
+            "nothing was written to the healthy owner's audit stream"
+        );
+
+        // After the disable: the healthy one still delivers, the disabled
+        // one stops retrying.
+        mock_es.set_category(
+            StreamCategory::User,
+            vec![
+                privileged_event(healthy_owner, 1),
+                privileged_event(blocked_owner, 2),
+                privileged_event(healthy_owner, 3),
+                privileged_event(healthy_owner, 4),
+            ],
+        );
+        tokio::time::sleep(STORE_POLL_INTERVAL * 10).await;
+        assert_eq!(notifier.delivered(), vec![1, 2, 3, 4]);
+        assert_eq!(
+            blocked_failures().len(),
+            100,
+            "a disabled subscription records no further failure — it is not retrying"
+        );
+        assert!(
+            notifier
+                .delivered_targets()
+                .iter()
+                .all(|t| matches!(t, SubscriptionTarget::Webhook { .. })),
+            "nothing addressed to the NATS target ever reached a notifier"
         );
 
         parent.cancel();

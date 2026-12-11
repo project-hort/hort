@@ -21,9 +21,27 @@ transport/connection-lost family).
 
 ## Key types
 
-- `NatsNotifier` — `new(client: async_nats::Client)`,
-  `connect(url: &str, extra_ca: Option<&ExtraTrustAnchors>) ->
-  DomainResult<Self>`.
+- `NatsTransport` — what a connection is built from, prepared from
+  configuration alone. `prepare(url: &str, extra_ca:
+  Option<&ExtraTrustAnchors>) -> DomainResult<Self>` is synchronous and
+  opens nothing: it parses `HORT_NATS_URL` (credentials out of the
+  userinfo, sanitized address in) and builds the one `ConnectOptions`
+  chain (TLS left to the scheme, OS roots plus the extra-CA bundle,
+  credentials). It fails, with the `nats_connect:` sentinel, only on a
+  configuration that cannot produce a client. `connect(&self) ->
+  Result<async_nats::Client, NotifyFailureReason>` makes one attempt,
+  bounded by `CONNECT_TIMEOUT` (10 s); a failure is `ConnectTimeout` or
+  `Other("nats_connect:<cause>")`.
+- `NatsNotifier` — `new(transport: NatsTransport)`, the one constructor.
+  The client opens on the first `notify` for a NATS target and is cached
+  for the life of the process; concurrent first deliveries share a
+  successful attempt, while after a failed one each waiting delivery
+  makes its own attempt in turn (so `CONNECT_TIMEOUT` bounds an attempt,
+  not a delivery's wait). A failed attempt is that delivery's failure and
+  the next one retries, and an open client is never rebuilt (async-nats
+  reconnects it).
+- `parse_nats_url` / `NatsUrl` / `NatsCredentials` — the `HORT_NATS_URL`
+  parser `prepare` and `hort-server`'s config validation share.
 
 ## Rules
 

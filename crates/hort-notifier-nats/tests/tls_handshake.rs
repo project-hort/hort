@@ -1,4 +1,5 @@
-//! Real TLS handshake over the production `tls://` connect path.
+//! Real TLS handshake over the production connect path, for a `tls://`
+//! URL and for a `nats://` URL whose server requires TLS.
 //!
 //! Every other test in this crate stops short of a handshake: the inline
 //! suite asserts that trust anchors *parse* into a `RootCertStore`, and
@@ -10,8 +11,9 @@
 //! This suite closes that: it stands up a loopback listener that speaks
 //! just enough of the NATS protocol to reach the TLS upgrade (cleartext
 //! `INFO` with `tls_required`, then the handshake, then `PONG` for the
-//! client's `CONNECT`/`PING`), hands `NatsNotifier::connect` an rcgen CA
-//! through `ExtraTrustAnchors`, and asserts the connect succeeds — our
+//! client's `CONNECT`/`PING`), hands `NatsTransport::prepare` an rcgen CA
+//! through `ExtraTrustAnchors`, and asserts `NatsTransport::connect` — the
+//! attempt the notifier's first delivery makes — succeeds: our
 //! `rustls::ClientConfig`, async-nats' plumbing, a verified certificate
 //! chain, in-process and with no env-var opt-in.
 //!
@@ -21,12 +23,25 @@
 //! not fail to connect. Without it the test could not tell a verified
 //! handshake from a listener that accepted anything.
 //!
-//! Scope, stated honestly: this covers the **extra-CA** path
-//! (`NatsTls::Custom`), which is the one that names its crypto provider
-//! explicitly. The no-extra-CA path is a plain `async_nats::connect` whose
-//! provider comes from this crate's async-nats feature selection; a
-//! self-signed CA cannot be made trusted there, so it gets no handshake
-//! test here.
+//! Both tests run over **both** schemes. A `tls://` URL demands TLS by
+//! itself; a `nats://` URL gets it because the server's `INFO` says
+//! `tls_required`, and the bundle's trust has to reach that connection
+//! too — the deployment "internal CA, `nats://` URL, broker that requires
+//! TLS". A build that attached the bundle's `ClientConfig` to `tls://`
+//! URLs only would pass the `tls://` half and fail the `nats://` one.
+//!
+//! The last test is the wire evidence for "a server whose `INFO` requires
+//! TLS still gets it" on a `nats://` URL: a plaintext listener that claims
+//! `tls_required` must receive a TLS ClientHello and nothing else — no
+//! cleartext `CONNECT`, and so no credential.
+//!
+//! Scope, stated honestly: this covers a non-empty bundle, the case in
+//! which the one `ConnectOptions` chain carries hort's own
+//! `rustls::ClientConfig` (OS roots plus the bundle, with the crypto
+//! provider named explicitly). Without a bundle the same chain carries no
+//! `ClientConfig` at all, and async-nats builds its own from the OS roots
+//! when a connection uses TLS; a self-signed CA cannot be made trusted
+//! there, so that case gets no handshake test here.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -35,7 +50,8 @@ use std::time::Duration;
 use async_nats::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use async_nats::rustls::ServerConfig;
 use hort_config::ExtraTrustAnchors;
-use hort_notifier_nats::NatsNotifier;
+use hort_domain::ports::event_notifier::NotifyFailureReason;
+use hort_notifier_nats::NatsTransport;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -124,6 +140,10 @@ fn server_config(pki: &TestPki) -> ServerConfig {
 /// What the fake broker observed on its single connection.
 type ListenerOutcome = Result<(), String>;
 
+/// The two schemes a bundle's trust must reach: one that demands TLS, and
+/// one that gets it because the server requires it.
+const SCHEMES: [&str; 2] = ["tls", "nats"];
+
 /// Bind a loopback listener that speaks enough NATS to reach the TLS
 /// upgrade, and report what the handshake did.
 ///
@@ -200,24 +220,40 @@ async fn serve_one(listener: &TcpListener, acceptor: &TlsAcceptor, port: u16) ->
     Ok(())
 }
 
+/// `prepare` at boot, then the one `connect` attempt the first delivery
+/// makes; a failure comes back as the reason text an operator reads.
+async fn connect(url: &str, anchors: &ExtraTrustAnchors) -> Result<async_nats::Client, String> {
+    let transport = NatsTransport::prepare(url, Some(anchors)).expect("the bundle prepares");
+    transport.connect().await.map_err(|reason| match reason {
+        NotifyFailureReason::Other(text) => text,
+        other => format!("{other:?}"),
+    })
+}
+
 /// One anchor bundle from a PEM CA.
 fn anchors_from(ca_pem: &str) -> ExtraTrustAnchors {
     ExtraTrustAnchors::parse_pem(ca_pem.as_bytes()).expect("rcgen CA PEM parses")
 }
 
 /// The operator's path, end to end: `HORT_EXTRA_CA_BUNDLE`-shaped trust
-/// anchors reach `NatsNotifier::connect` over `tls://` and the TLS
+/// anchors reach the connect path over `tls://` and the TLS
 /// handshake completes against a server presenting a leaf signed by that
 /// CA.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extra_ca_anchors_complete_a_tls_handshake_on_the_connect_path() {
+    for scheme in SCHEMES {
+        handshake_with_the_signing_ca(scheme).await;
+    }
+}
+
+async fn handshake_with_the_signing_ca(scheme: &str) {
     let pki = test_pki("broker");
     let anchors = anchors_from(&pki.ca_pem);
     let (port, listener_outcome) = spawn_fake_tls_broker(server_config(&pki)).await;
 
     let connected = tokio::time::timeout(
         HANDSHAKE_DEADLINE,
-        NatsNotifier::connect(&format!("tls://127.0.0.1:{port}"), Some(&anchors)),
+        connect(&format!("{scheme}://127.0.0.1:{port}"), &anchors),
     )
     .await
     .expect("connect resolves within the deadline");
@@ -230,11 +266,11 @@ async fn extra_ca_anchors_complete_a_tls_handshake_on_the_connect_path() {
     assert_eq!(
         server_said,
         Ok(()),
-        "the listener must have completed the TLS handshake and answered PING"
+        "{scheme}://: the listener must have completed the TLS handshake and answered PING"
     );
     assert!(
         connected.is_ok(),
-        "connect over tls:// with the signing CA in the bundle must succeed, got {:?}",
+        "connect over {scheme}:// with the signing CA in the bundle must succeed, got {:?}",
         connected.err()
     );
 }
@@ -246,6 +282,12 @@ async fn extra_ca_anchors_complete_a_tls_handshake_on_the_connect_path() {
 /// distinguish a verified chain from a client that trusts anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withholding_the_signing_ca_fails_certificate_verification() {
+    for scheme in SCHEMES {
+        handshake_without_the_signing_ca(scheme).await;
+    }
+}
+
+async fn handshake_without_the_signing_ca(scheme: &str) {
     let pki = test_pki("broker");
     let unrelated = test_pki("unrelated");
     let anchors = anchors_from(&unrelated.ca_pem);
@@ -253,18 +295,18 @@ async fn withholding_the_signing_ca_fails_certificate_verification() {
 
     let connected = tokio::time::timeout(
         HANDSHAKE_DEADLINE,
-        NatsNotifier::connect(&format!("tls://127.0.0.1:{port}"), Some(&anchors)),
+        connect(&format!("{scheme}://127.0.0.1:{port}"), &anchors),
     )
     .await
     .expect("connect resolves within the deadline");
 
-    let err = match connected {
-        Ok(_) => panic!("connect must not succeed without the signing CA in the bundle"),
-        Err(e) => e.to_string(),
+    let Err(err) = connected else {
+        panic!("{scheme}://: connect must not succeed without the signing CA in the bundle")
     };
     assert!(
         err.contains("UnknownIssuer"),
-        "expected a certificate-verification failure naming UnknownIssuer, got: {err}"
+        "{scheme}://: expected a certificate-verification failure naming UnknownIssuer, \
+         got: {err}"
     );
     assert!(
         err.starts_with("nats_connect:"),
@@ -280,6 +322,95 @@ async fn withholding_the_signing_ca_fails_certificate_verification() {
     let server_err = server_said.expect_err("listener must not report a completed handshake");
     assert!(
         server_err.starts_with("tls accept:"),
-        "the failure must occur in the TLS handshake, got: {server_err}"
+        "{scheme}://: the failure must occur in the TLS handshake, got: {server_err}"
     );
+}
+
+/// A `nats://` URL whose server's `INFO` requires TLS gets TLS: against a
+/// plaintext listener that claims `tls_required` and never answers the
+/// handshake, the first and only thing the client writes is a TLS
+/// ClientHello — no cleartext `CONNECT`, so not the password the URL
+/// carries. With a bundle, the case where hort's own `ClientConfig` is in
+/// the chain; and without, where async-nats builds its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_requiring_tls_gets_a_client_hello_and_no_cleartext_connect() {
+    let pki = test_pki("broker");
+    let anchors = anchors_from(&pki.ca_pem);
+    for bundle in [Some(&anchors), None] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("read assigned port").port();
+        let first_record = tokio::spawn(async move { read_first_record(&listener, port).await });
+
+        let transport = NatsTransport::prepare(
+            &format!("nats://hort:topsecretpass@127.0.0.1:{port}"),
+            bundle,
+        )
+        .expect("the URL and bundle prepare");
+        let connected = tokio::time::timeout(HANDSHAKE_DEADLINE, transport.connect())
+            .await
+            .expect("connect resolves within the deadline");
+
+        let received = tokio::time::timeout(HANDSHAKE_DEADLINE, first_record)
+            .await
+            .expect("listener reports within the deadline")
+            .expect("listener task does not panic")
+            .unwrap_or_else(|e| panic!("bundle {}: {e}", bundle.is_some()));
+        assert_eq!(
+            &received[..1],
+            &[0x16],
+            "bundle {}: the first byte must open a TLS handshake record, got {:?}",
+            bundle.is_some(),
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(
+            received[5],
+            0x01,
+            "bundle {}: the record must carry a ClientHello",
+            bundle.is_some()
+        );
+        for needle in [&b"CONNECT"[..], &b"topsecretpass"[..]] {
+            assert!(
+                !received.windows(needle.len()).any(|w| w == needle),
+                "bundle {}: nothing in cleartext may reach a server that requires TLS",
+                bundle.is_some()
+            );
+        }
+        let reason = connected.expect_err("a listener that never completes TLS is not a client");
+        let text = format!("{reason:?}");
+        assert!(text.contains("nats_connect:"), "got: {text}");
+        assert!(!text.contains("topsecretpass"), "got: {text}");
+    }
+}
+
+/// Accept one connection, send a plaintext `INFO` claiming `tls_required`,
+/// and return the client's first TLS record — header plus body, exactly as
+/// many bytes as the header declares — then hang up. Whatever the client
+/// wrote first is in it, which is the point: a cleartext `CONNECT` would
+/// arrive here instead.
+async fn read_first_record(listener: &TcpListener, port: u16) -> Result<Vec<u8>, String> {
+    let (mut sock, _peer) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept: {e}"))?;
+    let info = format!(
+        "INFO {{\"server_id\":\"HORT-TEST\",\"server_name\":\"hort-test\",\
+         \"version\":\"2.10.9\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{port},\
+         \"headers\":true,\"tls_required\":true,\"max_payload\":1048576}}\r\n"
+    );
+    sock.write_all(info.as_bytes())
+        .await
+        .map_err(|e| format!("write INFO: {e}"))?;
+    let mut header = [0u8; 5];
+    sock.read_exact(&mut header)
+        .await
+        .map_err(|e| format!("read record header: {e}"))?;
+    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    let mut record = header.to_vec();
+    record.resize(5 + len, 0);
+    sock.read_exact(&mut record[5..])
+        .await
+        .map_err(|e| format!("read record body: {e}"))?;
+    Ok(record)
 }

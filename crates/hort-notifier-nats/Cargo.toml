@@ -65,11 +65,16 @@ tracing = { workspace = true }
 # (no separate `rustls` dep — that could resolve to a distinct instance).
 rustls-native-certs = "0.8"
 
+# `HORT_NATS_URL` parsing (`src/server_url.rs`): `url::Url` is what
+# `async_nats::ServerAddr` wraps, and the userinfo `url` hands back is still
+# percent-encoded, so it is decoded here exactly once before it reaches the
+# client's auth fields. Both are already in the graph (`url` through
+# async-nats, `percent-encoding` through `url`).
+url              = { workspace = true }
+percent-encoding = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
-# Webhook-target construction in the misrouted-target safety-net test
-# (the unit suite never speaks HTTP).
-url = { workspace = true }
 # Generate a fully-valid self-signed X.509 CA in-process so the
 # extra-CA root-store tests exercise a cert rustls actually accepts as a
 # trust anchor (a static truncated PEM parses but fails

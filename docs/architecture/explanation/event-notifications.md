@@ -124,9 +124,23 @@ that does not enable NATS does not pull its dependency tree:
   publishes the *same* JSON body to the subscription's subject and
   awaits the JetStream ack with a 2s timeout. No NATS message headers
   are used: receivers parse one wire shape regardless of transport.
-  The single per-process connection comes from `HORT_NATS_URL` at the
-  composition root; connection credentials never live on subscription
-  rows.
+  There is one connection per process, configured by `HORT_NATS_URL`
+  and opened by the first delivery that needs it rather than at boot;
+  concurrent first deliveries share it, and once open it is never
+  rebuilt — the client reconnects on its own. A broker that is down at
+  boot therefore no longer costs the deployment its notifier: each
+  delivery attempted while it is down fails, is held and retried on the
+  next pass like any other delivery failure (see
+  [delivery semantics](#delivery-semantics-at-least-once-duplicates-possible)),
+  and the first one after it comes back connects — provided the
+  subscription's failure budget outlasted the outage. That budget counts
+  passes, not time: a busy subscription can exhaust it within seconds of
+  the broker going down, after which it is disabled and needs an
+  operator's `PATCH {"state": "Active"}` once the broker is back. Only a configuration
+  that cannot produce a client at all — a trust bundle that will not
+  build — leaves the notifier unregistered, which the start-up log names
+  at ERROR. Connection credentials ride in that URL's userinfo and never
+  live on subscription rows.
 
 The wire body (`schema_version`, `delivery_id`, `subscription_id`,
 `delivered_at`, `events[]`) embeds events in their persisted form —
@@ -341,6 +355,16 @@ and both surfaced through the `hort_unsafe_config_active` gauge at boot
 `HORT_WEBHOOK_ALLOW_NONROUTABLE_TARGETS` skips the create-time guard
 entirely.
 
+Neither opt-out, nor the SSRF guard, touches NATS: a NATS subscription
+names a subject, not a host, and the one broker is the operator's
+`HORT_NATS_URL`. Its TLS is the URL's to require — `tls://` demands TLS,
+`nats://` uses it only when the server requires it — and
+`HORT_EXTRA_CA_BUNDLE` adds trust anchors for a broker signed by an
+internal CA without changing that requirement
+([ADR 0010](../../adr/0010-tls-builder-no-insecure-knobs.md)). The
+accepted URL forms are in the
+[configuration reference](../reference/server-and-worker-configuration.md#notifications--webhooks).
+
 ## Delivery semantics: at-least-once, duplicates possible
 
 **Every event visible to a category read when a subscription's cursor
@@ -361,12 +385,19 @@ What is *not* promised, and why:
   once and never retry internally. The dispatcher does: a failed delivery
   stops the pass at that event, the cursor is not advanced over it, and
   the position persisted alongside the failure is the position *before*
-  it, so the next 5-second tick re-reads the same event and tries again.
-  Retries therefore continue until the delivery succeeds or the failure
-  budget below runs out — 100 failures in an hour, roughly eight minutes
-  of ticks — and the budget is what bounds the head-of-line block the
-  retry creates. A receiver that is down for thirty seconds loses nothing;
-  a receiver that is down for an hour is disabled visibly. The publisher
+  it, so the next pass re-reads the same event and tries again — and a
+  pass runs on every 5-second tick **and** on every append to one of the
+  subscription's categories. Retries therefore continue until the
+  delivery succeeds or the failure budget below runs out, and the budget
+  is what bounds the head-of-line block the retry creates. The budget is
+  a **count**, 100 failures within a sliding hour, not a duration: on a
+  quiet subscription it lasts about eight minutes of ticks, but a
+  subscription whose categories keep receiving events spends it at the
+  rate of those appends and can exhaust it **within seconds** of its
+  receiver going down. What a subscription survives is fewer than 100
+  passes in the hour, not a length of outage; past that it is disabled
+  visibly, and loses nothing, but delivers nothing more until an operator
+  resumes it (below). The publisher
   still drops on a full channel, and a receiver can still report `Lagged` —
   both cost only latency, because the wake-up they lost is also
   produced by the tick.
@@ -428,7 +459,11 @@ Loss and degradation stay observable:
   to `Disabled { DeliveryFailureBudgetExhausted }` and appends
   `SubscriptionDisabled` to the audit stream. A persistently broken
   receiver is disabled visibly, never muted silently; re-enabling is an
-  explicit operator action.
+  explicit operator action — the owner or an admin resumes the
+  subscription with a state-only `PATCH /api/v1/subscriptions/:id`
+  (`{"state": "Active"}`). Nothing re-enables it automatically, including
+  the receiver or the NATS broker coming back: a disabled subscription
+  stays disabled until someone resumes it.
 - Consumers reconcile through `GET
   /api/v1/events?category=<cat>&after=<checkpoint>&max=<n>&wait_ms=<n>`
   (`crates/hort-http-events/src/handler.rs`), checkpointing on

@@ -521,7 +521,44 @@ it is referenced, not scheduled here.
 | `HORT_NOTIFY_CHANNEL_CAPACITY` | u32 | `1024` | No | Notification broadcast channel capacity. |
 | `HORT_WEBHOOK_ALLOW_PLAINTEXT` | bool | `false` | No | Allow `http://` webhook URLs (transport-unsafe gauge when on). |
 | `HORT_WEBHOOK_ALLOW_NONROUTABLE_TARGETS` | bool | `false` | No | Skip the webhook SSRF / routable-target check (unsafe gauge when on). |
-| `HORT_NATS_URL` | string | _unset/empty → none_ | No | NATS JetStream notifier URL. Redacted. |
+| `HORT_NATS_URL` | string | _unset/empty → none_ | No | NATS JetStream notifier URL; credentials ride in its userinfo¹. Redacted. |
+
+¹ `HORT_NATS_URL` is the one NATS setting.
+
+- **Credentials** go in the URL's userinfo, in exactly two forms:
+  `nats://user:password@host:4222` (user and password) or
+  `nats://token@host:4222` (token). Each value is percent-encoded exactly
+  once — write `@` as `%40`, `:` as `%3A`, `%` as `%25`, `/` as `%2F`,
+  `?` as `%3F` and `#` as `%23`. Base64 secrets contain `/` often, so
+  check yours. An unencoded `/` ends the host part, so the rest is read
+  as a path; an unencoded `?` or `#` starts a query or fragment. Each of
+  those is refused for its own rule, so the error may name the path, query
+  or fragment rather than the credential. An empty user or password
+  (`user:@`, `:password@`, `@`), a path other than a trailing `/`
+  (`nats://host:4222/anything`), a query or fragment, an ASCII control
+  character anywhere in the value (a pasted tab or line break, including
+  a trailing newline), and a `ws://` / `wss://` scheme are refused rather
+  than guessed or ignored.
+- **Supply it from a Secret.** A URL carrying a credential is a secret.
+  The Helm chart has no first-class NATS value, so set it through
+  `extraEnv` with `valueFrom.secretKeyRef` — a plain `value:` puts the
+  token or password in the rendered manifest.
+- **TLS** is the URL's to require: `tls://` demands it, `nats://` uses it
+  only when the server requires it. `HORT_EXTRA_CA_BUNDLE` adds trust
+  anchors for a `tls://` broker signed by an internal CA; it does not turn
+  a `nats://` connection into one that demands TLS.
+- **A URL hort cannot honour fails the start**, naming the rule it broke
+  and never the value.
+- **The connection opens on the first delivery** to a NATS subscription,
+  not at boot. A broker that is down at start-up costs those deliveries —
+  each one fails, is retried on the next pass and counts against the
+  subscription's failure budget — not the notifier. The budget is 100
+  failures within a sliding hour, counted per pass, and a pass runs on
+  every 5-second tick and on every matching append: a busy subscription
+  can exhaust it within seconds of the broker going down, and is then
+  disabled until an operator sets it back with
+  `PATCH {"state": "Active"}`. See
+  [event notifications](../explanation/event-notifications.md#the-notifier-port-and-its-adapters).
 
 ### Metrics
 
