@@ -3896,7 +3896,12 @@ impl MockArtifactLifecycle {
     ///   `updated_at` are merged onto whatever the mock repo currently
     ///   holds; every other column of the caller's (possibly stale)
     ///   snapshot is discarded, so a concurrently-recorded transition's
-    ///   `quarantine_window_start` survives.
+    ///   `quarantine_window_start` survives. The one exception is
+    ///   `anchor_fill`, the adapter's `save_verdict_in_tx`: on any
+    ///   status-changing write it fills an **absent** anchor and never
+    ///   replaces a present one, whatever status the write leaves —
+    ///   `Released` included, when the fast path releases in the same
+    ///   batch.
     /// - **Skip-unchanged (issue #108 H2b).** When the transition left
     ///   the status equal to `prior_status`, NOTHING is written —
     ///   `Ok(None)`. The `ProvenanceVerified` case takes this arm.
@@ -3921,6 +3926,7 @@ impl MockArtifactLifecycle {
         &self,
         verdict: &Artifact,
         prior_status: QuarantineStatus,
+        anchor_fill: Option<DateTime<Utc>>,
     ) -> DomainResult<Option<Artifact>> {
         if verdict.quarantine_status == prior_status {
             return Ok(None);
@@ -3937,6 +3943,7 @@ impl MockArtifactLifecycle {
         }
         current.quarantine_status = verdict.quarantine_status;
         current.updated_at = verdict.updated_at;
+        current.quarantine_window_start = current.quarantine_window_start.or(anchor_fill);
         Ok(Some(current))
     }
 }
@@ -4028,7 +4035,7 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
         // is recorded, so a `Conflict` leaves no stray entry behind —
         // same ordering as the failure-injection guard above, and same
         // all-or-nothing shape as the adapter's single transaction.
-        let merged = match self.merge_verdict_status(artifact, prior_status) {
+        let merged = match self.merge_verdict_status(artifact, prior_status, None) {
             Ok(m) => m,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
@@ -4210,7 +4217,11 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
 
         // Conditional status write resolved before ANY state is recorded
         // (same rationale as the injection guard directly above).
-        let merged = match self.merge_verdict_status(&artifact_clone, prior_status) {
+        let merged = match self.merge_verdict_status(
+            &artifact_clone,
+            prior_status,
+            artifact_clone.quarantine_window_start,
+        ) {
             Ok(m) => m,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
@@ -4570,6 +4581,84 @@ mod committed_events_are_visible_tests {
         assert!(events
             .stream_snapshot(&StreamId::artifact(artifact.id))
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod verdict_write_anchor_tests {
+    //! The anchor half of [`MockArtifactLifecycle`]'s verdict write.
+    //!
+    //! The adapter's `save_verdict_in_tx` assigns the anchor as
+    //! `COALESCE(stored, argument)`: it fills a row that holds none and
+    //! leaves a stored one alone, whatever the caller's snapshot says.
+    //! The fill direction is pinned at the use-case layer
+    //! (`record_scan_result_superseding_verdict_leaves_its_anchor_on_the_row`);
+    //! this module pins the other direction on the double directly,
+    //! because an app-layer verdict that leaves the status unmoved takes
+    //! the skip-unchanged arm and never reaches the anchor at all.
+
+    use super::*;
+    use hort_domain::ports::event_store::EventToAppend;
+
+    /// A status-changing scan commit whose snapshot carries a different
+    /// anchor from the stored row leaves the stored anchor in place. A
+    /// double that let the snapshot win would hand every test built on it
+    /// a re-anchored window the adapter never writes.
+    #[tokio::test]
+    async fn a_status_changing_scan_commit_keeps_the_stored_anchor_over_the_snapshot() {
+        let artifacts = Arc::new(MockArtifactRepository::new());
+        let events = Arc::new(MockEventStore::new());
+        let lifecycle = MockArtifactLifecycle::new(Arc::clone(&artifacts), events);
+
+        let stored_anchor = Utc::now() - chrono::Duration::days(2);
+        let snapshot_anchor = Utc::now() - chrono::Duration::hours(1);
+        assert_ne!(stored_anchor, snapshot_anchor, "premise: two anchors");
+
+        let mut row = sample_artifact(QuarantineStatus::ScanIndeterminate);
+        row.quarantine_window_start = Some(stored_anchor);
+        artifacts.insert(row.clone());
+
+        let mut verdict = row.clone();
+        verdict.quarantine_status = QuarantineStatus::Quarantined;
+        verdict.quarantine_window_start = Some(snapshot_anchor);
+        let batch = AppendEvents {
+            stream_id: StreamId::artifact(verdict.id),
+            expected_version: ExpectedVersion::Any,
+            events: vec![EventToAppend::new(DomainEvent::ArtifactQuarantined(
+                ArtifactQuarantined {
+                    artifact_id: verdict.id,
+                    quarantine_window_start: snapshot_anchor,
+                },
+            ))],
+            correlation_id: Uuid::new_v4(),
+            causation_id: None,
+            actor: Actor::Api(api_actor()),
+        };
+
+        lifecycle
+            .commit_scan_result_with_score(
+                &verdict,
+                batch,
+                &[],
+                Utc::now(),
+                None,
+                None,
+                QuarantineStatus::ScanIndeterminate,
+            )
+            .await
+            .expect("the commit must succeed");
+
+        let after = artifacts.get(row.id).expect("the row is still seeded");
+        assert_eq!(
+            after.quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the status moved, so the write was not skipped"
+        );
+        assert_eq!(
+            after.quarantine_window_start,
+            Some(stored_anchor),
+            "a stored anchor survives a verdict write whose snapshot holds another"
+        );
     }
 }
 

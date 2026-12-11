@@ -1399,7 +1399,9 @@ impl PgArtifactRepository {
     /// `quarantine_window_start`, the quarantine anchor) can be stale by
     /// commit time. A full-row `save_in_tx` write-back would clobber
     /// whatever a concurrently-committed transition wrote to those columns
-    /// in the meantime.
+    /// in the meantime. A verdict that stamps an anchor of its own goes
+    /// through [`Self::save_verdict_in_tx`], which is this same statement
+    /// plus a fill of a NULL anchor; this form fills nothing.
     ///
     /// #90 left `quarantine_status` ITSELF — the security-load-bearing
     /// column — written unconditionally from that same stale snapshot, so
@@ -1432,10 +1434,64 @@ impl PgArtifactRepository {
         updated_at: DateTime<Utc>,
         prior_status: QuarantineStatus,
     ) -> DomainResult<()> {
+        // Named here because the statement's own `debug!` reads
+        // `save_verdict_in_tx` for both entry points; this line is what
+        // tells a trace which of the two the caller asked for.
         tracing::debug!(
             entity = "Artifact",
             id = %artifact_id,
             "save_verdict_status_in_tx"
+        );
+        self.save_verdict_in_tx(
+            tx,
+            artifact_id,
+            quarantine_status,
+            updated_at,
+            prior_status,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::save_verdict_status_in_tx`], plus the one write a verdict
+    /// may make outside the status: **filling** an absent quarantine
+    /// anchor with `anchor_fill`.
+    ///
+    /// `quarantine_window_start = COALESCE(quarantine_window_start, $5)`
+    /// is monotone, which is what lets it ride a column-scoped write
+    /// without reopening what the scoping closes. It writes only where
+    /// the row holds NULL, so an anchor a concurrently-committed
+    /// transition stamped survives exactly as it does under the status-
+    /// only write, whatever the caller's stale snapshot carries. And a
+    /// NULL is never a value anything wrote over an anchor on purpose:
+    /// every anchor assignment in the domain writes `Some`, and the only
+    /// other statement that writes the column, the full-row upsert,
+    /// writes back the value the entity was loaded with. `None` here is
+    /// `COALESCE(x, NULL)`, which writes nothing.
+    ///
+    /// The value that needs it is one a verdict **stamps** on an artifact
+    /// whose row has none: a non-blocking verdict for an artifact that
+    /// reached `scan_indeterminate` from `None` returns it to
+    /// `Quarantined` under the anchor it derives
+    /// ([`Artifact::supersede_absent_verdict`]) and announces on its
+    /// `ArtifactQuarantined`. The row has to carry that anchor too: the
+    /// scan fast path and `is_window_elapsed` measure the window from the
+    /// column, and answer "not elapsed" for a row that has none.
+    ///
+    /// [`Artifact::supersede_absent_verdict`]: hort_domain::entities::artifact::Artifact::supersede_absent_verdict
+    pub(crate) async fn save_verdict_in_tx(
+        &self,
+        tx: &mut PgUnitOfWork,
+        artifact_id: Uuid,
+        quarantine_status: QuarantineStatus,
+        updated_at: DateTime<Utc>,
+        prior_status: QuarantineStatus,
+        anchor_fill: Option<DateTime<Utc>>,
+    ) -> DomainResult<()> {
+        tracing::debug!(
+            entity = "Artifact",
+            id = %artifact_id,
+            "save_verdict_in_tx"
         );
         let quarantine_str = quarantine_status_to_sql(quarantine_status);
         let prior_str = quarantine_status_to_sql(prior_status);
@@ -1452,7 +1508,10 @@ impl PgArtifactRepository {
                  SELECT 1 FROM artifacts WHERE id = $3
              ),
              updated AS (
-                 UPDATE artifacts SET quarantine_status = $1, updated_at = $2
+                 UPDATE artifacts
+                 SET quarantine_status = $1,
+                     updated_at = $2,
+                     quarantine_window_start = COALESCE(artifacts.quarantine_window_start, $5)
                  WHERE id = $3 AND quarantine_status IS NOT DISTINCT FROM $4
                  RETURNING 1
              )
@@ -1462,6 +1521,7 @@ impl PgArtifactRepository {
         .bind(updated_at)
         .bind(artifact_id)
         .bind(prior_str)
+        .bind(anchor_fill)
         .fetch_one(tx.conn())
         .await
         .map_err(|e| map_sqlx_error(&e, "Artifact", &artifact_id.to_string()))?;
@@ -2669,6 +2729,169 @@ mod tests {
 
         let saved = repo.find_by_id(id).await.expect("find_by_id");
         assert_eq!(saved.quarantine_status, QuarantineStatus::Rejected);
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// Seed a row at `status` whose stored anchor is NULL — the shape a
+    /// verdict that stamped an anchor on the entity left behind when only
+    /// its status reached the row.
+    async fn seed_anchorless_artifact_at_status(
+        pool: &PgPool,
+        repo_id: Uuid,
+        seed: usize,
+        status: QuarantineStatus,
+    ) -> Uuid {
+        let (id, _anchor) = seed_artifact_at_status(pool, repo_id, seed, status).await;
+        sqlx::query("UPDATE artifacts SET quarantine_window_start = NULL WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("clear the seeded anchor");
+        id
+    }
+
+    /// A verdict that stamps an anchor on an artifact whose row has none
+    /// persists it. This is the `scan_indeterminate -> Quarantined`
+    /// supersede for an artifact that reached `scan_indeterminate` from
+    /// `None`: before the fill, the status landed and the anchor did not,
+    /// and the row was held with no window any reader could measure.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_fills_a_null_anchor() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let id = seed_anchorless_artifact_at_status(
+            &pool,
+            repo_id,
+            0xFEED_0488,
+            QuarantineStatus::ScanIndeterminate,
+        )
+        .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let stamped: DateTime<Utc> = "2025-07-01T00:00:00Z".parse().unwrap();
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Quarantined,
+            Utc::now(),
+            QuarantineStatus::ScanIndeterminate,
+            Some(stamped),
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Quarantined);
+        assert_eq!(
+            saved.quarantine_window_start,
+            Some(stamped),
+            "a row with no anchor must receive the one the verdict stamped"
+        );
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// The fill never replaces: a row that already carries an anchor keeps
+    /// it even when the verdict's snapshot holds a different one. The
+    /// snapshot was loaded before the verdict's slow round trip, so a
+    /// different value in it is exactly the stale column the scoped write
+    /// exists not to write back.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_keeps_a_present_anchor_over_a_different_snapshot_value() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let (id, stored) =
+            seed_artifact_at_status(&pool, repo_id, 0xFEED_0489, QuarantineStatus::Quarantined)
+                .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let snapshot_anchor: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        assert_ne!(
+            snapshot_anchor, stored,
+            "the two anchors must differ to show anything"
+        );
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Rejected,
+            Utc::now(),
+            QuarantineStatus::Quarantined,
+            Some(snapshot_anchor),
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Rejected);
+        assert_eq!(
+            saved.quarantine_window_start,
+            Some(stored),
+            "a present anchor must survive a verdict whose snapshot holds another"
+        );
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// With nothing to fill, a NULL anchor stays NULL: a verdict on an
+    /// artifact that holds no window (a permissive-mode `None -> Rejected`)
+    /// must not acquire one by way of the fill.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_without_an_anchor_leaves_a_null_anchor_null() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let id =
+            seed_anchorless_artifact_at_status(&pool, repo_id, 0xFEED_048A, QuarantineStatus::None)
+                .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Rejected,
+            Utc::now(),
+            QuarantineStatus::None,
+            None,
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Rejected);
+        assert_eq!(saved.quarantine_window_start, None);
 
         cleanup_repo(&pool, repo_id).await;
     }

@@ -2,10 +2,9 @@
 //!
 //! Returns up to `batch_size` held artifacts whose computed deadline has
 //! elapsed: every `quarantined` artifact past
-//! `quarantine_window_start + effective_duration`, and every
-//! `scan_indeterminate` artifact in a **scan-waived scope** (resolved
-//! `scan_backends` empty) past
-//! `COALESCE(quarantine_window_start, created_at) + effective_duration`.
+//! `COALESCE(quarantine_window_start, created_at) + effective_duration`,
+//! and every `scan_indeterminate` artifact in a **scan-waived scope**
+//! (resolved `scan_backends` empty) past the same deadline.
 //! The effective duration is `ScanPolicy.quarantineDuration`, and the
 //! waiver `ScanPolicy.scan_backends`, resolved with the same precedence
 //! `QuarantineUseCase::record_scan_result` uses:
@@ -31,7 +30,8 @@
 //!
 //! ```text
 //! WHERE (   (quarantine_status = 'quarantined'
-//!            AND quarantine_window_start <= cutoff_for(repository_id))
+//!            AND COALESCE(quarantine_window_start, created_at)
+//!                <= cutoff_for(repository_id))
 //!        OR (quarantine_status = 'scan_indeterminate'
 //!            AND waived_for(repository_id)
 //!            AND COALESCE(quarantine_window_start, created_at)
@@ -48,15 +48,10 @@
 //! Step 2 for the starvation that follows from that and why ordering
 //! *within* a batch is a different question.
 //!
-//! The partial index `idx_artifacts_quarantine_release_cursor ON
-//! (release_attempt_at NULLS FIRST, quarantine_window_start) WHERE
-//! quarantine_status = 'quarantined'` covers the `quarantined` arm in
-//! ORDER BY order; the exact per-repo deadline test is a join predicate,
-//! and the broadest of the cutoffs rides along as an index-condition
-//! pre-filter for that arm (Step 2). The `scan_indeterminate` arm's rows
-//! are outside that index's predicate and are reached through
-//! `idx_artifacts_quarantine (quarantine_status)`; which plan the
-//! combined set gets is a cost question for a production-shaped corpus.
+//! The exact per-repo deadline test is a join predicate, and the
+//! broadest of the cutoffs rides along as a pre-join filter on the
+//! `quarantined` arm. Step 2 records, as measured, which index the
+//! statement reaches its rows through and what that filter buys.
 //!
 //! **Fair candidacy — the attempt cursor.** Rows are ordered
 //! `release_attempt_at ASC NULLS FIRST, quarantine_window_start ASC`, and
@@ -99,6 +94,24 @@
 //! artifacts have no other exit — nothing moves `quarantine_window_start`
 //! once it is stamped — so excluding their repo from candidacy strands
 //! them `quarantined` permanently.
+//!
+//! **A `quarantined` row with no stored anchor is measured from
+//! `created_at`.** No path that holds an artifact means to leave the
+//! column NULL — every domain transition into `Quarantined` stamps an
+//! anchor — but two writes once left it so: a non-blocking verdict that
+//! returned a `scan_indeterminate` artifact from the `None` origin to the
+//! hold persisted only its status, and the provenance-misrejection
+//! repair, before it derived an anchor, announced one on its
+//! `ArtifactQuarantined` without setting it on the row. Such a row is
+//! held under a window its own stream records, and selecting on the
+//! stored anchor alone would hold it forever: the fast path and
+//! `is_window_elapsed` both answer "not elapsed" for it, so this sweep is
+//! its only automatic exit. `created_at` is a conservative stand-in,
+//! never an early one: it is the mint instant the domain seeds every
+//! re-entry anchor from (`derive_for_re_entry`), and every other input to
+//! that derivation only moves the anchor earlier — so the row is released
+//! no sooner than the anchor it should have carried would have released
+//! it.
 //!
 //! **The one departure: a waived scope's `scan_indeterminate` rows.**
 //! `scan_indeterminate` is a hold for want of a verdict (ADR 0007). In a
@@ -267,23 +280,19 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // release-sweep row of either status is the only set we need
             // a resolution for; resolve each via the precedence above.
             //
-            // The two statuses enter on different terms: `quarantined`
-            // keeps its anchor requirement exactly as before, while
-            // `scan_indeterminate` enters anchored or not — a stored
-            // NULL anchor on that status is not evidence that no window
-            // is owed (see the waived arm of Step 2).
+            // Both statuses enter anchored or not: a stored NULL anchor
+            // on a held row is not evidence that no window is owed, and
+            // each arm of Step 2 measures such a row from `created_at`.
             //
             // This statement picks the repositories to resolve, not the
             // rows to release: the ordered scan in Step 2 re-applies its
-            // own status and `deleted_at` tests to every row it returns.
-            // A precedence slip here (`A AND deleted_at IS NULL OR B`)
-            // therefore selects no soft-deleted row. What it does admit is
-            // a repository whose only held rows are soft-deleted into the
-            // resolution loop below — one wasted resolution, and a
-            // spurious `error!` from `repo_cutoff` when that repository's
-            // duration is uncomputable. The parentheses that keep
-            // soft-deleted rows out of the batch are the ordered
-            // statement's.
+            // own status and `deleted_at` tests to every row it returns,
+            // so the `deleted_at` test here is not what keeps soft-deleted
+            // rows out of the batch. What it does keep out is a repository
+            // whose only held rows are soft-deleted, which would otherwise
+            // reach the resolution loop below — one wasted resolution, and
+            // a spurious `error!` from `repo_cutoff` when that
+            // repository's duration is uncomputable.
             //
             // Soft-deleted artifacts are excluded here and in the
             // ordered scan below: deletion is the terminal event on
@@ -294,8 +303,7 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
                 r#"
                 SELECT DISTINCT repository_id
                 FROM artifacts
-                WHERE ((quarantine_status = 'quarantined' AND quarantine_window_start IS NOT NULL)
-                        OR quarantine_status = 'scan_indeterminate')
+                WHERE quarantine_status IN ('quarantined', 'scan_indeterminate')
                   AND deleted_at IS NULL
                 "#,
             )
@@ -414,18 +422,33 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // but that is a different question from which rows reach the
             // batch, and only the first one is the handler's.
             //
-            // **The `quarantined` arm** is the deadline test it has always
-            // been. The partial index
-            // `idx_artifacts_quarantine_release_cursor ON
-            // (release_attempt_at NULLS FIRST, quarantine_window_start)
-            // WHERE quarantine_status = 'quarantined'` covers that arm's
-            // rows in ORDER BY order. Its exact deadline test is per row,
-            // against that row's own repo cutoff, so it cannot be an index
-            // condition — `$4`, the latest of all the cutoffs, restores one
-            // that can be. It is a widening of the exact test and never
-            // narrower: a row that qualifies under its own `now - D_repo`
-            // necessarily satisfies `now - min(D)`, so the pre-filter
-            // rejects only rows the join predicate would reject anyway.
+            // **The `quarantined` arm** measures every row from
+            // `COALESCE(quarantine_window_start, created_at)`: an anchored
+            // row from its stored anchor exactly as before, an anchor-less
+            // one from `created_at` (the module doc says why such a row
+            // exists and why `created_at` never releases it early). Both
+            // cuts take the `COALESCE`; testing only the per-repo one with
+            // it would leave `$4` comparing a NULL, which never holds, and
+            // the row would stay unselected.
+            //
+            // **What `$4` is, measured.** The arm's exact deadline test is
+            // per row, against that row's own repo cutoff, so it is a join
+            // predicate. `$4`, the latest of all the cutoffs, is the same
+            // test against one constant: a widening of the exact test and
+            // never narrower — a row that qualifies under its own
+            // `now - D_repo` necessarily satisfies `now - min(D)` — so it
+            // rejects only rows the join predicate would reject anyway,
+            // and removing it changes no result. What it buys is cost, and
+            // only before the join: it is a **heap filter** on the rows the
+            // status index returns, not an index condition, and on a
+            // seeded corpus of 220,600 rows it let 6,080 rows reach the
+            // join instead of 20,600. It gives the arm no index path. With
+            // the `scan_indeterminate` arm in the same statement the
+            // planner reaches both arms through `idx_artifacts_quarantine
+            // (quarantine_status)`, and the partial cursor index
+            // `idx_artifacts_quarantine_release_cursor`
+            // (`WHERE quarantine_status = 'quarantined'`) goes unused —
+            // before the `COALESCE` and after it alike.
             //
             // **The `scan_indeterminate` arm** admits a held-for-want-of-a-
             // verdict row only where its resolved policy waives scanning,
@@ -446,17 +469,16 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
             // Its deadline is `COALESCE(quarantine_window_start,
             // created_at)`. A stored NULL anchor on this status is not
             // evidence that no window is owed: `fail_scan_indeterminate`
-            // is valid from `None` and writes no anchor, and the later
-            // `supersede_absent_verdict` derives one onto the entity and
-            // its `ArtifactQuarantined` event through a write that does
-            // not persist that column — so the row can stay NULL while its
-            // own stream records a window. `created_at` is what the domain
+            // is valid from `None` and writes no anchor, and a later
+            // non-blocking verdict (`supersede_absent_verdict`) derives
+            // the one the artifact is then held under — so the window is
+            // owed, it is just not stored yet. `created_at` is what the domain
             // seeds that derivation from (`derive_for_re_entry` takes the
             // artifact's `minted_at`), and every further input to it only
             // moves the anchor earlier, so the fallback never releases
             // sooner than the derived anchor would; under a zero window it
-            // is no wait at all. `$4` is not applied here: it exists to
-            // give the `quarantined` arm an index condition.
+            // is no wait at all. `$4` is applied to the `quarantined` arm
+            // only; see above for what it does there.
             //
             // **The outer parentheses around the two arms are
             // load-bearing.** `AND a.deleted_at IS NULL` must bind to the
@@ -488,8 +510,8 @@ impl QuarantineReleaseCandidatesRepository for PgQuarantineReleaseCandidatesRepo
                 FROM artifacts a
                 JOIN deadline d ON d.repository_id = a.repository_id
                 WHERE ((a.quarantine_status = 'quarantined'
-                        AND a.quarantine_window_start <= $4
-                        AND a.quarantine_window_start <= d.cutoff)
+                        AND COALESCE(a.quarantine_window_start, a.created_at) <= $4
+                        AND COALESCE(a.quarantine_window_start, a.created_at) <= d.cutoff)
                     OR (a.quarantine_status = 'scan_indeterminate'
                         AND d.waived
                         AND COALESCE(a.quarantine_window_start, a.created_at) <= d.cutoff))
@@ -1307,9 +1329,18 @@ mod tests {
 
     /// The candidacy index must match the ORDER BY exactly — same
     /// column order, and `NULLS FIRST` spelled out (it is not the ASC
-    /// default). If they drift apart the query still returns correct
-    /// rows, so no functional test would notice; it just silently
-    /// degrades to sorting every quarantined row per tick.
+    /// default).
+    ///
+    /// This is a schema-drift guard and deliberately **not** a plan
+    /// assertion: with both held statuses in one statement the planner
+    /// reaches either arm through `idx_artifacts_quarantine
+    /// (quarantine_status)` and leaves this index unused — measured, see
+    /// `select_expired`'s Step 2. What the guard keeps true is that the
+    /// index still describes the order the statement asks for, so the
+    /// day either arm gets a statement of its own, or a corpus makes
+    /// this index win, it is the index that order needs. Drift would
+    /// return correct rows and cost only a sort, so no functional test
+    /// would notice it, which is why it is asserted here.
     #[tokio::test]
     #[serial(hort_pg_db)]
     async fn candidacy_index_matches_the_selection_ordering() {
@@ -1334,8 +1365,7 @@ mod tests {
         );
         assert!(
             def.contains("quarantine_window_start"),
-            "window start must remain the second key so the range predicate stays in \
-             the index; got {def}",
+            "window start must remain the ORDER BY's second key; got {def}",
         );
         assert!(
             def.contains("quarantined"),
@@ -1823,10 +1853,9 @@ mod tests {
     }
 
     /// A NULL anchor is measured from `created_at`: once `created_at + D`
-    /// has elapsed the row is a candidate. Today's code misses it on
-    /// three predicates at once — the status filter, the pre-selection's
-    /// `quarantine_window_start IS NOT NULL`, and the `<=` tests a NULL
-    /// can never satisfy.
+    /// has elapsed the row is a candidate. Three predicates have to admit
+    /// it at once — the status filter, the repository pre-selection, and
+    /// the deadline test, whose `<=` a bare NULL anchor can never satisfy.
     #[tokio::test]
     #[serial(hort_pg_db)]
     async fn select_expired_selects_an_anchorless_waived_scan_indeterminate_once_created_at_elapses(
@@ -2216,6 +2245,315 @@ mod tests {
             vec![healthy_row],
             "the defective repository's rows ({broken_anchored}, {broken_anchorless}) stay \
              held; the healthy one's is selected",
+        );
+    }
+
+    // ===================================================================
+    // The `quarantined` arm's anchor-less rows — measured from
+    // `created_at`.
+    //
+    // A `quarantined` row with a NULL anchor is held under a window its
+    // own stream records but its column never received. These pin that
+    // such a row is selected once `created_at + D` has elapsed and not
+    // before, that the fallback reaches only anchor-less `quarantined`
+    // rows, and that it changes nothing for an anchored one. Selection is
+    // asserted at the adapter because `release_expired` releases such an
+    // artifact when handed its id — an outcome-level assertion would pass
+    // without the selection ever choosing it.
+    //
+    // The positive fixture holds the anchor-less row alone in its
+    // repository, so the pre-selection and the ordered scan each have to
+    // admit it on their own; every negative fixture carries a live,
+    // anchored, elapsed control, so an empty result cannot satisfy it.
+    // ===================================================================
+
+    /// The window every anchor-less `quarantined` fixture below resolves to.
+    const ANCHORLESS_WINDOW_SECS: i64 = 3600;
+
+    fn anchorless_window() -> chrono::Duration {
+        chrono::Duration::seconds(ANCHORLESS_WINDOW_SECS)
+    }
+
+    /// A repository with a scanning repository-scoped policy of
+    /// [`ANCHORLESS_WINDOW_SECS`] and, when `with_control` is set, one
+    /// anchored `quarantined` row whose window elapsed long ago.
+    async fn seed_anchorless_scope(
+        pool: &PgPool,
+        now: DateTime<Utc>,
+        with_control: bool,
+    ) -> (Uuid, Option<Uuid>) {
+        let repo = seed_repo(pool).await;
+        seed_repo_scoped_policy(pool, repo, ANCHORLESS_WINDOW_SECS).await;
+        let control = if with_control {
+            let long_ago = now - chrono::Duration::days(3);
+            Some(seed_held_artifact(pool, repo, "quarantined", Some(long_ago), long_ago).await)
+        } else {
+            None
+        };
+        (repo, control)
+    }
+
+    /// An anchor-less `quarantined` row whose `created_at + D` has elapsed
+    /// is a candidate. It is the only row its repository holds, so the
+    /// repository pre-selection has to admit it as well as the ordered
+    /// scan — a fix to either statement alone leaves this red.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_selects_an_anchorless_quarantined_row_once_created_at_elapses() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, _) = seed_anchorless_scope(&pool, now, false).await;
+        let created = now - anchorless_window() - chrono::Duration::minutes(1);
+        let stranded = seed_held_artifact(&pool, repo, "quarantined", None, created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![stranded],
+            "an anchor-less quarantined row past created_at + D must be a candidate",
+        );
+    }
+
+    /// The same row inside its window is not a candidate: the fallback is
+    /// a deadline measured from `created_at`, not a pass for every row
+    /// without an anchor.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_an_anchorless_quarantined_row_before_created_at_elapses(
+    ) {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, control) = seed_anchorless_scope(&pool, now, true).await;
+        let created = now - chrono::Duration::minutes(10);
+        let in_window = seed_held_artifact(&pool, repo, "quarantined", None, created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![control.expect("control row")],
+            "an anchor-less quarantined row created inside its window ({in_window}) is not \
+             yet a candidate",
+        );
+    }
+
+    /// An anchored `quarantined` row is still measured from its anchor
+    /// when `created_at` is far older: `created_at` stands in for a
+    /// missing anchor and never for a present one.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_measures_an_anchored_quarantined_row_from_its_anchor_not_created_at() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, control) = seed_anchorless_scope(&pool, now, true).await;
+        let anchor = now - chrono::Duration::minutes(10);
+        let created = now - chrono::Duration::days(3);
+        let open_window =
+            seed_held_artifact(&pool, repo, "quarantined", Some(anchor), created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![control.expect("control row")],
+            "an anchored row inside its window ({open_window}) is held whatever its created_at",
+        );
+    }
+
+    /// The fallback reaches only `quarantined` rows: an anchor-less row of
+    /// any status the sweep does not release from — `None`, `released`,
+    /// `rejected` — stays out even with `created_at` long past. A
+    /// parenthesisation slip that let the `created_at` deadline stand
+    /// beside the status test instead of under it would select all three.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_selects_no_anchorless_row_outside_the_quarantined_status() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, control) = seed_anchorless_scope(&pool, now, true).await;
+        let long_ago = now - chrono::Duration::days(3);
+        let released = seed_held_artifact(&pool, repo, "released", None, long_ago).await;
+        let rejected = seed_held_artifact(&pool, repo, "rejected", None, long_ago).await;
+        let unheld = seed_held_artifact(&pool, repo, "released", None, long_ago).await;
+        sqlx::query("UPDATE public.artifacts SET quarantine_status = NULL WHERE id = $1")
+            .bind(unheld)
+            .execute(&pool)
+            .await
+            .expect("store the None status");
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![control.expect("control row")],
+            "anchor-less rows outside `quarantined` ({released}, {rejected}, {unheld}) are \
+             never candidates",
+        );
+    }
+
+    /// A soft-deleted anchor-less `quarantined` row is not a candidate.
+    /// The live anchor-less row beside it is the control, and is what
+    /// makes the repository reachable at all. A behavioural check because
+    /// the structural guard over this SQL reads statement text, which a
+    /// precedence slip binding `deleted_at IS NULL` to one disjunct still
+    /// satisfies.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_does_not_select_a_soft_deleted_anchorless_quarantined_row() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, _) = seed_anchorless_scope(&pool, now, false).await;
+        let long_ago = now - chrono::Duration::days(3);
+        let deleted = seed_held_artifact(&pool, repo, "quarantined", None, long_ago).await;
+        let live = seed_held_artifact(&pool, repo, "quarantined", None, long_ago).await;
+        sqlx::query("UPDATE public.artifacts SET deleted_at = now() WHERE id = $1")
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .expect("soft-delete one row");
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![live],
+            "a soft-deleted anchor-less quarantined row ({deleted}) is never a candidate",
+        );
+    }
+
+    /// Admitting anchor-less rows leaves the anchored ones' order and
+    /// budget as they were: on a tied (never-attempted) cursor the
+    /// anchored rows lead in anchor order, and the anchor-less row, whose
+    /// NULL sorts last, is what a full batch leaves out.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_anchorless_quarantined_rows_take_no_budget_ahead_of_anchored_ones() {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let (repo, _) = seed_anchorless_scope(&pool, now, false).await;
+        let oldest = now - chrono::Duration::days(5);
+        // Created before both anchored rows' anchors, so an ordering on
+        // `created_at` would put it first.
+        let anchorless = seed_held_artifact(&pool, repo, "quarantined", None, oldest).await;
+        let older_anchor = now - chrono::Duration::days(3);
+        let newer_anchor = now - chrono::Duration::days(2);
+        let second = seed_held_artifact(&pool, repo, "quarantined", Some(newer_anchor), now).await;
+        let first = seed_held_artifact(&pool, repo, "quarantined", Some(older_anchor), now).await;
+
+        assert_eq!(
+            selected_ids(&pool, 2, now).await,
+            vec![first, second],
+            "a batch of two holds the two anchored rows in anchor order; the anchor-less \
+             one ({anchorless}) waits for the next",
+        );
+        assert_eq!(
+            selected_ids(&pool, 3, now).await,
+            vec![first, second, anchorless],
+            "with room for it, the anchor-less row follows the anchored ones",
+        );
+    }
+
+    /// An anchor-less row is measured against **its own** repository's
+    /// window, never the broadest one. Every fixture above holds its
+    /// anchor-less row in a database with one repository, where `$4` and
+    /// that repository's cutoff are the same instant, so a statement that
+    /// tested such a row against `$4` alone passed them all.
+    ///
+    /// Two repositories separate the two cuts: a 1 h window holding an
+    /// anchored row long past it — the control, which also makes `$4`
+    /// `now - 1h` — and a 48 h window holding an anchor-less row created
+    /// 2 h ago. That row is past `$4` and 46 hours inside its own window,
+    /// so selecting it would release it under a window no operator set
+    /// for it.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_measures_an_anchorless_quarantined_row_against_its_own_repository_window(
+    ) {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        let short_repo = seed_repo(&pool).await;
+        seed_repo_scoped_policy(&pool, short_repo, 3600).await;
+        let long_ago = now - chrono::Duration::days(3);
+        let control =
+            seed_held_artifact(&pool, short_repo, "quarantined", Some(long_ago), long_ago).await;
+        let long_repo = seed_repo(&pool).await;
+        seed_repo_scoped_policy(&pool, long_repo, 48 * 3600).await;
+        let created = now - chrono::Duration::hours(2);
+        let in_own_window =
+            seed_held_artifact(&pool, long_repo, "quarantined", None, created).await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![control],
+            "an anchor-less row 2 h into a 48 h window ({in_own_window}) is not a candidate \
+             because another repository's window is 1 h",
+        );
+    }
+
+    /// The tier chain resolves an anchor-less row's window exactly as it
+    /// resolves an anchored one's: a repository-scoped policy over the
+    /// Global one, and the Global one over the 24 h default.
+    ///
+    /// Global is 48 h. The repository with its own 1 h policy holds an
+    /// anchor-less row created 2 h ago, a candidate only if the
+    /// repository-scoped tier wins. The repository with none holds one
+    /// created 30 h ago, which is a candidate under the default and not
+    /// under the Global window it should resolve to.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn select_expired_resolves_an_anchorless_quarantined_rows_window_through_the_tier_chain()
+    {
+        let Some(pool) = maybe_pool().await else {
+            eprintln!("skipping: no DATABASE_URL");
+            return;
+        };
+
+        let now = Utc::now();
+        seed_global_policy(&pool, 48 * 3600, false).await;
+        let scoped_repo = seed_repo(&pool).await;
+        seed_repo_scoped_policy(&pool, scoped_repo, 3600).await;
+        let scoped = seed_held_artifact(
+            &pool,
+            scoped_repo,
+            "quarantined",
+            None,
+            now - chrono::Duration::hours(2),
+        )
+        .await;
+        let global_repo = seed_repo(&pool).await;
+        let under_global = seed_held_artifact(
+            &pool,
+            global_repo,
+            "quarantined",
+            None,
+            now - chrono::Duration::hours(30),
+        )
+        .await;
+
+        assert_eq!(
+            selected_ids(&pool, 1000, now).await,
+            vec![scoped],
+            "the repository-scoped 1 h window selects its row, and the Global 48 h window \
+             holds the other ({under_global}) where the 24 h default would not",
         );
     }
 
