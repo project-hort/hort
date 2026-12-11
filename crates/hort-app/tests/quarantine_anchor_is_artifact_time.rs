@@ -758,9 +758,9 @@ fn the_scan_still_finds_every_domain_anchor_write() {
          `DerivedAnchor::re_entry_anchor` over the window the artifact already \
          carries — never a clock, and never a second rule of its own. Each writes the \
          anchor twice, on the row and on the event, because a `Quarantined` row with a \
-         NULL anchor is invisible to the release-candidacy query and a row whose \
-         anchor disagrees with the event that announced it describes a window no \
-         reader can confirm. If this list has shrunk, the scan stopped reading one of \
+         NULL anchor has no deadline for any window reader but the release sweep's \
+         `created_at` fallback, and a row whose anchor disagrees with the event that \
+         announced it describes a window no reader can confirm. If this list has shrunk, the scan stopped reading one of \
          them"
     );
 }

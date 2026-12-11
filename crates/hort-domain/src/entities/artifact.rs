@@ -1072,8 +1072,11 @@ impl Artifact {
     /// takes the derived anchor, whose unconditional `minted_at`
     /// candidate is this row's own ingest instant. Either way a
     /// `Quarantined` artifact never leaves here anchor-less, which it
-    /// must not: no release-candidacy query can see such a row, so the
-    /// method would otherwise produce a hold nothing can decide.
+    /// must not: the scan fast path and `is_window_elapsed` read a held
+    /// row with no anchor as having no deadline, and the release sweep,
+    /// the one reader that measures such a row at all, measures it from
+    /// `created_at` — never earlier than the derived anchor, and later
+    /// whenever the evidence moved that anchor back.
     ///
     /// Refuses with [`DomainError::Invariant`] **without mutating**, so a
     /// caller can record the fresh scan evidence and withhold only the
@@ -2209,10 +2212,12 @@ impl Artifact {
             // observation window is unchanged, not restarted.
             let anchor = derived.re_entry_anchor(self.quarantine_window_start);
             // On the row as well as on the event, because the two must
-            // agree: a `Quarantined` row whose anchor is NULL is invisible
-            // to the release-candidacy query (`quarantine_window_start IS
-            // NOT NULL`), and a row whose anchor disagrees with the event
-            // that announced it describes a window no reader can confirm.
+            // agree: a `Quarantined` row whose anchor is NULL has no
+            // deadline for the scan fast path or `is_window_elapsed`, and
+            // the release sweep measures it from `created_at` instead of
+            // the anchor announced here; a row whose anchor disagrees with
+            // the event that announced it describes a window no reader can
+            // confirm.
             self.quarantine_window_start = Some(anchor);
             Ok(DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
                 artifact_id: self.id,
@@ -2452,7 +2457,9 @@ impl Artifact {
         // where it matters: a `Rejected` artifact can carry no window at
         // all (`reject_from_scan` is admissible from `None` under
         // `quarantineDuration: 0`), and leaving the row NULL would hand
-        // the release sweep an artifact its candidacy query cannot see.
+        // the release sweep an artifact it can measure only from
+        // `created_at`, and every other window reader one with no
+        // deadline at all.
         self.quarantine_window_start = Some(anchor);
         Ok(ArtifactQuarantined {
             artifact_id: self.id,
@@ -6217,8 +6224,9 @@ mod tests {
 
         assert_eq!(a.quarantine_status, QuarantineStatus::Quarantined);
         // On the row too: a `Quarantined` artifact whose anchor is NULL
-        // is invisible to the release-candidacy query, so the arm would
-        // otherwise trade one dead end for another.
+        // has no deadline for any window reader but the release sweep's
+        // `created_at` fallback, so the row must carry what the event
+        // announced.
         assert_eq!(a.quarantine_window_start, Some(a.created_at));
         match event {
             DomainEvent::ArtifactQuarantined(e) => {
@@ -7242,8 +7250,8 @@ mod tests {
         assert_eq!(event.quarantine_window_start, a.created_at);
         // And on the row: this is the population where it matters most —
         // the repair's whole purpose is to hand the artifact back to the
-        // release sweep, whose candidacy query filters
-        // `quarantine_window_start IS NOT NULL`.
+        // release sweep, which would otherwise measure the window from
+        // `created_at` rather than from the anchor the event announced.
         assert_eq!(a.quarantine_window_start, Some(a.created_at));
     }
 

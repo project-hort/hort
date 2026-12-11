@@ -163,10 +163,13 @@ impl ArtifactRefusal {
 /// `quarantineDuration`. Every read path that resolves an artifact
 /// hydrates the deadline, so the one state that reaches it is a
 /// `Quarantined` row carrying no `quarantine_window_start`: the schema
-/// permits it (the column is nullable and no CHECK ties it to the status)
-/// and such a row is outside the release sweep's candidacy filter
-/// (`quarantine_window_start IS NOT NULL`) as well, so "unknown" is the
-/// honest answer rather than a computed one.
+/// permits it (the column is nullable and no CHECK ties it to the status).
+/// The read path computes no deadline for such a row — hydration measures
+/// from the stored anchor and has none — and the only reader that does
+/// measure it, the release sweep, measures from `created_at` as a
+/// stand-in that is never earlier than the anchor the row should carry
+/// and may be later. Neither is an instant the read path could promise,
+/// so "unknown" is the honest answer rather than a computed one.
 ///
 /// Deliberately **not** subject to the floor below: the floor corrects a
 /// window-derived number that has gone too small, and an hour is never

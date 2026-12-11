@@ -9560,10 +9560,11 @@ spec:
     /// unsigned `Required` artifact holds forever rather than
     /// terminalising, so the sweep re-examines it on every rotation. The
     /// candidacy query selects on `quarantine_status = 'quarantined' AND
-    /// quarantine_window_start <= now - duration AND deleted_at IS NULL`
-    /// — and a held tick writes **none** of those three, which is what
-    /// makes the hold self-healing: the moment a `ProvenanceVerified`
-    /// lands, the very next tick releases the same row.
+    /// COALESCE(quarantine_window_start, created_at) <= now - duration
+    /// AND deleted_at IS NULL` — and a held tick writes **none** of
+    /// those four, which is what makes the hold self-healing: the moment
+    /// a `ProvenanceVerified` lands, the very next tick releases the
+    /// same row.
     ///
     /// This is the property any candidate-query skip for the held
     /// population has to preserve, and the reason the sweep's per-tick
@@ -11432,6 +11433,57 @@ spec:
         let deltas = lifecycle.score_deltas();
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].1.quarantined_delta, 1);
+    }
+
+    /// The row a superseding verdict leaves behind carries the anchor it
+    /// stamps, not only the batch it commits. An artifact that reached
+    /// `scan_indeterminate` with no window, under a window still open, is
+    /// returned to the hold and stays there — and the queryable row the
+    /// release decisions later read holds the anchor its
+    /// `ArtifactQuarantined` announced. `MockArtifactLifecycle` applies
+    /// the verdict write with the adapter's semantics, which fill an
+    /// absent anchor; a row left anchor-less here is one no window
+    /// measurement can ever call elapsed.
+    #[tokio::test]
+    async fn record_scan_result_superseding_verdict_leaves_its_anchor_on_the_row() {
+        let (uc, artifacts, events, lifecycle, repositories, projections) = make_use_case();
+        let artifact_id =
+            seed_scan_indeterminate_artifact(&artifacts, &repositories, &events, Utc::now());
+        artifacts.insert({
+            let mut a = artifacts.get(artifact_id).unwrap();
+            a.quarantine_window_start = None;
+            a
+        });
+        let repo_id = artifacts.get(artifact_id).unwrap().repository_id;
+        seed_windowed_policy(&projections, repo_id);
+
+        uc.record_scan_result(
+            artifact_id,
+            "trivy".into(),
+            Vec::new(),
+            ScanAssessment::NotApplicable,
+            TEST_SCAN_ROLE,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), 1);
+        let DomainEvent::ArtifactQuarantined(ev) = &transitions[0].1.events[2].event else {
+            panic!("expected ArtifactQuarantined third");
+        };
+        let row = artifacts.get(artifact_id).unwrap();
+        assert_eq!(
+            row.quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the window is open, so the artifact stays held"
+        );
+        assert_eq!(
+            row.quarantine_window_start,
+            Some(ev.quarantine_window_start),
+            "the held row carries the anchor its ArtifactQuarantined announced"
+        );
     }
 
     /// The blocking half: a verdict that blocks condemns a

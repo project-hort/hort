@@ -7,10 +7,18 @@
 //! `ScanPolicy.quarantineDuration` (repo-scoped → global → default) and
 //! issuing one ordered scan over every expired candidate, with the
 //! per-repo deadline as a join predicate
-//! (`quarantine_status='quarantined' AND quarantine_window_start <=
+//! (`quarantine_status='quarantined' AND
+//! COALESCE(quarantine_window_start, created_at) <=
 //! now() - D_for(repository_id)`, plus — in a scan-waived scope only —
-//! `quarantine_status='scan_indeterminate' AND
-//! COALESCE(quarantine_window_start, created_at) <= now() - D_for(repository_id)`)
+//! `quarantine_status='scan_indeterminate'` under the same deadline
+//! expression). **Both statuses measure the same deadline**, and both
+//! fall back to `created_at` when the row carries no stored anchor: no
+//! path that holds an artifact means to leave the column NULL, so such
+//! a row is held under a window its own stream records and selecting on
+//! the stored anchor alone would hold it for ever. `created_at` is
+//! conservative rather than early — it is the mint instant the domain
+//! seeds every re-entry anchor from, and every other input to that
+//! derivation only moves the anchor earlier
 //! — to this port. Keeping the SQL inside the Postgres adapter and
 //! exposing the result as a flat `Vec<QuarantineReleaseCandidate>`
 //! lets the handler stay a pure orchestration step (port boundary +
@@ -69,9 +77,9 @@ use super::BoxFuture;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantineReleaseCandidate {
     /// The artifact whose quarantine observation window has elapsed
-    /// (`quarantine_window_start + effective_duration <= now()`; for a
-    /// waived `scan_indeterminate` row with no stored anchor, measured
-    /// from `created_at`). The
+    /// (`COALESCE(quarantine_window_start, created_at) +
+    /// effective_duration <= now()`, on either held status: a row with
+    /// no stored anchor is measured from `created_at`). The
     /// release authority is re-resolved per artifact in
     /// `release_expired`; this row is purely candidacy.
     pub artifact_id: Uuid,
@@ -95,19 +103,25 @@ pub struct QuarantineReleaseCandidate {
 ///    number of policies, not number of artifacts).
 /// 3. Issuing **one** scan with those `(repo, cutoff, waived)` triples
 ///    as a join relation, so each row is tested against its own repo's
-///    cutoff: `quarantined` rows by `quarantine_window_start <= cutoff`
-///    unconditionally, `scan_indeterminate` rows by
-///    `COALESCE(quarantine_window_start, created_at) <= cutoff` where
-///    `waived` only; ordered by
-///    `release_attempt_at NULLS FIRST, quarantine_window_start`.
+///    cutoff, both statuses by
+///    `COALESCE(quarantine_window_start, created_at) <= cutoff` —
+///    `quarantined` unconditionally, `scan_indeterminate` where `waived`
+///    only; ordered by
+///    `release_attempt_at NULLS FIRST, quarantine_window_start`. The
+///    ordering reads the **stored** anchor, not the fallback, so an
+///    anchor-less row sorts last among never-attempted rows and then
+///    rotates on its `release_attempt_at` stamp like any other.
 /// 4. Applying the single `LIMIT $batch_size` to that one ordered set,
 ///    which bounds per-tick load **and** keeps the budget from being
 ///    consumable by one duration group.
 pub trait QuarantineReleaseCandidatesRepository: Send + Sync {
     /// Return up to `batch_size` held artifacts whose computed per-repo
-    /// deadline `quarantine_window_start + effective_duration` is
-    /// `<= now`: every `quarantined` one, and the `scan_indeterminate`
-    /// ones in a scan-waived scope (anchor falling back to `created_at`).
+    /// deadline `COALESCE(quarantine_window_start, created_at) +
+    /// effective_duration` is `<= now`: every `quarantined` one, and the
+    /// `scan_indeterminate` ones in a scan-waived scope. The fallback to
+    /// `created_at` applies on both statuses; an implementation that
+    /// requires a stored anchor on either strands the rows that have
+    /// none.
     ///
     /// `now` is the wall-clock the handler captured at the start of the
     /// tick — passed in (rather than read inside the adapter) so per-

@@ -493,17 +493,38 @@ directions: a clearing verdict releases, a blocking verdict under `reject`
 and a superseded scan are skipped.
 
 **The deadline falls back to `created_at`, not to no wait.** A stored NULL
-`quarantine_window_start` on this status is not evidence that no window is
-owed: `fail_scan_indeterminate` is valid from `None` and writes no anchor,
-and a later `supersede_absent_verdict` stamps a derived anchor on the entity
-and on its `ArtifactQuarantined` event through a column-scoped write that
-does not persist it — so the row can stay NULL while its own stream records
-a window. The selection tests `COALESCE(quarantine_window_start, created_at)`
-against the resolved duration. That is the anchor the domain derives for this
-population (`derive_for_re_entry` seeds it from the artifact's creation, and
-every further input only moves it earlier), so the fallback never releases
-sooner than the derived anchor would; under a zero window it is no wait at
-all.
+`quarantine_window_start` is not evidence that no window is owed:
+`fail_scan_indeterminate` is valid from `None` and writes no anchor, so the
+row can carry none while its own stream records a window. The selection tests
+`COALESCE(quarantine_window_start, created_at)` against the resolved duration.
+That is the anchor the domain derives for this population
+(`derive_for_re_entry` seeds it from the artifact's creation, and every
+further input only moves it earlier), so the fallback never releases sooner
+than the derived anchor would; under a zero window it is no wait at all.
+
+**Footnote (2026-12-11) — the fallback is not specific to this status, and
+the write now persists the anchor; the decision is unchanged.** Two sentences
+above reported the code as it stood on their own date, per this ADR's
+amendment convention, and a later unit falsified both:
+
+- The anchor a non-blocking verdict stamps when it returns a
+  `scan_indeterminate` artifact to `Quarantined` (`supersede_absent_verdict`)
+  **is** now persisted. The column-scoped verdict write fills an absent
+  anchor — `quarantine_window_start = COALESCE(quarantine_window_start, $n)`,
+  monotone, so it can replace nothing and the scoping the write exists for is
+  untouched. A row written by this path therefore no longer stays NULL.
+- Consequently the population that *is* NULL is historical: rows written
+  before that fill, and rows the provenance-misrejection repair left with an
+  event anchor and no row write. To give them an exit, the **`quarantined`**
+  arm takes the same `COALESCE(quarantine_window_start, created_at)` deadline
+  as the waived arm above. The fallback is now a property of the selection on
+  both held statuses rather than a clause of the `scan_indeterminate` arm,
+  and the conservativeness argument above carries over unchanged — it is the
+  same expression over the same derivation.
+
+The ordering key stays the **stored** anchor, so an anchor-less row sorts
+last among never-attempted rows and then rotates on its `release_attempt_at`
+stamp; the anti-starvation contract is unchanged.
 
 **A declared departure.** Release selection was by computed deadline and
 never by current policy. The `scan_indeterminate` arm reads policy; it is the

@@ -70,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A non-blocking scan verdict for an artifact held `scan_indeterminate` now
+  stores the quarantine window it stamps, and the release sweep measures a held
+  artifact carrying no stored window from its creation time — such an artifact
+  had no automatic exit at all. Affected artifacts release on the next sweep
+  once their window has elapsed (#488).
+
 - An artifact un-rejected by a policy change while its quarantine window was
   still open is now released by the timer once the window elapses, instead of
   staying quarantined indefinitely; affected artifacts release on the next sweep
