@@ -847,6 +847,11 @@ const PRE_WRITE_REJECT_ROWS: &[(LinterRule, &str, RowAbort)] = &[
         "gitops apply: upstreamNamePrefix linter rejected UpstreamMapping envelope(s) (no fetch splices the prefix for the repository's format, so it would be persisted and never sent)",
         RowAbort::EveryFinding,
     ),
+    (
+        LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+        "gitops apply: indexUpstreamUrl linter rejected ArtifactRepository envelope(s) (a plaintext index override would carry the catch-all UpstreamMapping's credential in the clear without its insecureUpstreamUrl opt-in)",
+        RowAbort::EveryFinding,
+    ),
 ];
 
 impl ApplyConfigUseCase {
@@ -8340,6 +8345,66 @@ mod tests {
                 expect_rule: LinterRule::UpstreamNamePrefixRequiresConsumer,
                 effective_backend: None,
             },
+            // Row 22 — a plaintext index override on a cargo proxy whose
+            // catch-all mapping has not opted in. Cargo reads the override,
+            // so row 20 stays quiet, and the mapping carries no prefix, so
+            // row 21 does too.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env_with_format("crates-plaintext", "proxy", "cargo");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("http://index.internal".into()),
+                        });
+                        r
+                    }],
+                    upstream_mappings: vec![upstream_mapping_env_with_prefix(
+                        "crates-plaintext-um",
+                        "crates-plaintext",
+                        "",
+                        "https://crates.io",
+                        None,
+                    )],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+                effective_backend: None,
+            },
+            // Row 22, its TLS half — the catch-all opted in to plaintext but
+            // carries a CA bundle, which requires https and which the
+            // opt-in does not lift. Row 0 accepts the mapping (its own
+            // upstream is https), so row 22 is the first error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env_with_format("crates-tls", "proxy", "cargo");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("http://index.internal".into()),
+                        });
+                        r
+                    }],
+                    upstream_mappings: vec![{
+                        let mut m = upstream_mapping_env_with_prefix(
+                            "crates-tls-um",
+                            "crates-tls",
+                            "",
+                            "https://crates.io",
+                            None,
+                        );
+                        m.spec.insecure_upstream_url = true;
+                        m.spec.ca_bundle_ref = Some(SecretRef {
+                            source: SecretSource::EnvVar,
+                            location: "HORT_TEST_CA_PEM".into(),
+                        });
+                        m
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+                effective_backend: None,
+            },
         ];
 
         for case in cases {
@@ -8389,6 +8454,40 @@ mod tests {
                 other => panic!("expected Validation error, got {other:?}"),
             }
         }
+    }
+
+    /// Row 22 refuses only what the runtime cannot construct: a plaintext
+    /// index override through a catch-all mapping that opted in and carries
+    /// no TLS material passes the apply pre-write pass, exactly as the
+    /// runtime's re-pointed mapping (`with_upstream_url`) constructs.
+    #[tokio::test]
+    async fn a_plaintext_index_override_under_the_opt_in_without_tls_material_passes_preflight() {
+        let desired = DesiredState {
+            repositories: vec![{
+                let mut r = repo_env_with_format("crates-opted-in", "proxy", "cargo");
+                r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                    upstream_url: "https://example.com".into(),
+                    index_upstream_url: Some("http://index.internal".into()),
+                });
+                r
+            }],
+            upstream_mappings: vec![{
+                let mut m = upstream_mapping_env_with_prefix(
+                    "crates-opted-in-um",
+                    "crates-opted-in",
+                    "",
+                    "https://crates.io",
+                    None,
+                );
+                m.spec.insecure_upstream_url = true;
+                m
+            }],
+            ..Default::default()
+        };
+        let h = build_harness();
+        h.uc.preflight_validate(&desired, &env_oidc())
+            .await
+            .expect("an opted-in catch-all without TLS material carries a plaintext override");
     }
 
     /// The offline `StaticConfigValidator` row 8
@@ -8637,7 +8736,8 @@ mod tests {
                 | LinterRule::OciRepositoryRequiresScanBackends
                 | LinterRule::VirtualRepositoryRequiresVirtualServe
                 | LinterRule::IndexUpstreamUrlRequiresConsumer
-                | LinterRule::UpstreamNamePrefixRequiresConsumer => Consumption::Table,
+                | LinterRule::UpstreamNamePrefixRequiresConsumer
+                | LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn => Consumption::Table,
                 // Row 2 — its own abort immediately before row 4, so the
                 // cross-kind FK keeps its distinct log line and its
                 // `"; "`-joined envelope.
@@ -8678,6 +8778,7 @@ mod tests {
             LinterRule::VirtualRepositoryRequiresVirtualServe,
             LinterRule::IndexUpstreamUrlRequiresConsumer,
             LinterRule::UpstreamNamePrefixRequiresConsumer,
+            LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
         ];
 
         let in_table: HashSet<LinterRule> =
@@ -8721,7 +8822,7 @@ mod tests {
             .count();
         assert_eq!(
             (table, dedicated, advisory),
-            (19, 1, 2),
+            (20, 1, 2),
             "the LinterRule bucket counts changed — a silent reclassification \
              (or a variant missing from ALL_RULES) is exactly what this guard \
              exists to catch"

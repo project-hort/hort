@@ -1537,6 +1537,123 @@ pub fn validate_index_upstream_url_requires_consumer(
     errors
 }
 
+/// Apply-time linter rejecting a plaintext (`http://`)
+/// `proxy.indexUpstreamUrl` that the repository's catch-all
+/// `UpstreamMapping` cannot carry: one that does not carry
+/// `insecureUpstreamUrl: true`, or one that carries TLS material.
+///
+/// A plaintext `upstreamUrl` needs the mapping's opt-in, refused per
+/// envelope by `validate_upstream_mapping` and re-checked by the value
+/// object's constructor. The index override is the same question asked of
+/// a second URL: the pull-through and the prefetch download leg fetch the
+/// index documents through the catch-all mapping (`pathPrefix: ""`, the
+/// one both resolve) re-pointed at the override, so the override travels
+/// with that mapping's credential and TLS posture. Accepting a plaintext
+/// override without the opt-in would send the mapping's credential to the
+/// override host in the clear — and the index it answers with is where the
+/// cargo checksum the ingest verifies against is read from.
+///
+/// The TLS posture is the second half of the same question. TLS material
+/// (`caBundleRef`, the mTLS pair, `pinnedCertSha256`) requires an `https`
+/// upstream and the opt-in does not lift that, because a pin is never
+/// presented and a CA bundle or client certificate never used on a
+/// connection with no TLS handshake. A catch-all carrying any of it
+/// therefore cannot be re-pointed at a plaintext override at all, opted in
+/// or not, and the refusal says so rather than naming the opt-in the
+/// operator may already have set.
+///
+/// The per-envelope shape check (`http` or `https` with a host) stays in
+/// `validate_index_upstream_url`; this row needs the mapping envelope, which
+/// no single `ArtifactRepository` envelope carries. The runtime derives the
+/// override through `RepositoryUpstreamMapping::with_upstream_url`, which
+/// re-runs the whole constructor, and this row refuses at apply both of the
+/// constructor's rules that turn on the override's scheme — so a
+/// configuration it accepts is one whose re-pointed mapping the runtime
+/// constructs. The one refusal it leaves to the first pull is a URL the
+/// shape check's prefix test admits and a URL parser does not (an
+/// out-of-range port, say), which is no transport question and is not this
+/// row's.
+///
+/// The scheme is matched case-sensitively, as the shape check matches it:
+/// any other spelling of `http://` is not an http(s) URL to that check and
+/// is already refused there. A repository with no catch-all mapping is
+/// refused too — there is no mapping to carry the opt-in, and a mapping
+/// added later is judged when it arrives.
+///
+/// **Fail-closed.** The opt-in on the catch-all mapping is the only switch
+/// (ADR 0010: no second knob). Not retired by a future implementation: a
+/// plaintext index is a credential-leak surface under any implementation.
+/// Pure function of `DesiredState`; one error per offending repository.
+pub fn validate_index_upstream_url_plaintext_requires_opt_in(
+    state: &DesiredState,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for env in &state.repositories {
+        let Some(index) = env
+            .spec
+            .proxy
+            .as_ref()
+            .and_then(|p| p.index_upstream_url.as_deref())
+        else {
+            continue;
+        };
+        if !index.starts_with("http://") {
+            continue;
+        }
+        let catch_all = state
+            .upstream_mappings
+            .iter()
+            .find(|m| m.spec.repository == env.metadata.name && m.spec.path_prefix.is_empty());
+        // TLS material is judged first: the opt-in cannot lift it, so it is
+        // the refusal whose remedy works whatever the opt-in says.
+        let detail = match catch_all {
+            Some(m) if !m.spec.tls_material_fields().is_empty() => format!(
+                "proxy.indexUpstreamUrl `{index}` is plaintext (http://), and its catch-all \
+                 UpstreamMapping `{}` (pathPrefix: \"\"), through which the index is fetched, \
+                 carries TLS material ({}). TLS material cannot describe a plaintext \
+                 upstream — a pinned certificate is never presented and a CA bundle or \
+                 client certificate never used on a connection with no TLS handshake — so \
+                 the mapping cannot be re-pointed at this override, and \
+                 insecureUpstreamUrl does not lift that. Switch proxy.indexUpstreamUrl to \
+                 https://.",
+                m.metadata.name,
+                m.spec.tls_material_fields().join(", "),
+            ),
+            Some(m) if m.spec.insecure_upstream_url => continue,
+            Some(m) => plaintext_index_without_opt_in(
+                index,
+                &format!(
+                    "its catch-all UpstreamMapping `{}` (pathPrefix: \"\"), through which the \
+                     index is fetched, does not carry insecureUpstreamUrl: true",
+                    m.metadata.name
+                ),
+            ),
+            None => plaintext_index_without_opt_in(
+                index,
+                "no catch-all UpstreamMapping (pathPrefix: \"\") is declared for it to carry \
+                 insecureUpstreamUrl: true",
+            ),
+        };
+        errors.push(ValidationError::Invalid {
+            kind: Kind::ArtifactRepository,
+            name: env.metadata.name.clone(),
+            detail,
+        });
+    }
+    errors
+}
+
+/// Row 22's refusal of a plaintext index override no mapping consented
+/// to, with `missing` saying which consent is absent.
+fn plaintext_index_without_opt_in(index: &str, missing: &str) -> String {
+    format!(
+        "proxy.indexUpstreamUrl `{index}` is plaintext (http://), and {missing}. \
+         Plaintext upstream is a credential-leak surface: the override is fetched \
+         with that mapping's credential. Set insecureUpstreamUrl: true on the \
+         mapping to acknowledge it, or switch proxy.indexUpstreamUrl to https://."
+    )
+}
+
 /// Apply-time linter rejecting an `UpstreamMapping.upstreamNamePrefix` on
 /// a mapping whose repository's format no fetch splices it into.
 ///
@@ -4013,6 +4130,193 @@ spec:
         )])
         .unwrap();
         assert!(validate_index_upstream_url_requires_consumer(&state, &capable(&[])).is_empty());
+    }
+
+    // -- a plaintext index override needs the catch-all mapping's opt-in --
+
+    /// A cargo proxy repository whose `indexUpstreamUrl` is `index`, plus
+    /// one mapping per `(pathPrefix, insecureUpstreamUrl)` pair.
+    fn plaintext_index_state(index: &str, mappings: &[(&str, bool)]) -> DesiredState {
+        let mappings: Vec<(&str, bool, &str)> = mappings
+            .iter()
+            .map(|&(prefix, insecure)| (prefix, insecure, ""))
+            .collect();
+        plaintext_index_state_with_tls(index, &mappings)
+    }
+
+    /// [`plaintext_index_state`] with a spec tail per mapping — the TLS
+    /// material it declares, as YAML lines under `spec:`.
+    fn plaintext_index_state_with_tls(
+        index: &str,
+        mappings: &[(&str, bool, &str)],
+    ) -> DesiredState {
+        let repo = format!(
+            "apiVersion: project-hort.de/v1
+kind: ArtifactRepository
+metadata:
+  name: crates-mirror
+spec:
+  name: crates-mirror
+  format: cargo
+  type: proxy
+  storage: {{ backend: filesystem }}
+  proxy:
+    upstreamUrl: https://example.com
+    indexUpstreamUrl: {index}
+  isPublic: true
+  replicationPriority: immediate
+"
+        );
+        let mut files = vec![(p("repo.yaml"), repo.into_bytes())];
+        for (i, (prefix, insecure, tls)) in mappings.iter().enumerate() {
+            let mapping = format!(
+                "apiVersion: project-hort.de/v1
+kind: UpstreamMapping
+metadata:
+  name: crates-mirror-um-{i}
+spec:
+  repository: crates-mirror
+  pathPrefix: '{prefix}'
+  upstreamUrl: https://crates.example.com
+  insecureUpstreamUrl: {insecure}
+  auth:
+    type: anonymous
+{tls}"
+            );
+            files.push((p(&format!("mapping-{i}.yaml")), mapping.into_bytes()));
+        }
+        DesiredState::parse_files(files).unwrap()
+    }
+
+    #[test]
+    fn a_plaintext_index_override_without_the_opt_in_is_rejected_naming_both_fields() {
+        let state = plaintext_index_state("http://index.internal", &[("", false)]);
+        // Row 0 checks the override's shape only; the opt-in is this row's.
+        state
+            .validate()
+            .expect("row 0 accepts an http(s) URL with a host");
+
+        let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                    if name == "crates-mirror"
+            ),
+            "{errors:?}"
+        );
+        let detail = errors[0].to_string();
+        assert!(detail.contains("proxy.indexUpstreamUrl"), "{detail}");
+        assert!(detail.contains("insecureUpstreamUrl: true"), "{detail}");
+        assert!(detail.contains("`crates-mirror-um-0`"), "{detail}");
+    }
+
+    #[test]
+    fn a_plaintext_index_override_under_the_opt_in_is_accepted() {
+        let state = plaintext_index_state("http://index.internal", &[("", true)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+    }
+
+    /// Only the catch-all mapping fetches the index, so an opt-in on a
+    /// prefixed mapping of the same repository is not the opt-in that
+    /// counts — and no mapping at all is refused, not waved through.
+    #[test]
+    fn only_the_catch_all_mapping_s_opt_in_covers_the_override() {
+        for mappings in [&[("crates/", true)][..], &[][..]] {
+            let state = plaintext_index_state("http://index.internal", mappings);
+            let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+            assert_eq!(errors.len(), 1, "{mappings:?}: {errors:?}");
+        }
+        let state = plaintext_index_state("http://index.internal", &[]);
+        let detail = validate_index_upstream_url_plaintext_requires_opt_in(&state)[0].to_string();
+        assert!(detail.contains("no catch-all UpstreamMapping"), "{detail}");
+    }
+
+    /// TLS material on the catch-all requires `https`, and the opt-in
+    /// does not lift that: the runtime's re-pointed mapping
+    /// (`with_upstream_url`) refuses a plaintext override for it on every
+    /// pull, so apply refuses it too — opted in or not — and the message
+    /// names that conflict instead of the opt-in the operator may already
+    /// have set. Row 0 accepts every one of these bundles: the catch-all's
+    /// own upstream is `https`, so its TLS material is legitimate there.
+    #[test]
+    fn a_plaintext_index_override_through_a_catch_all_carrying_tls_material_is_rejected() {
+        let pin = "a".repeat(64);
+        let pin_block = format!("  pinnedCertSha256: {pin}\n");
+        let blocks: [(&str, &str); 3] = [
+            (
+                "  mtlsCertRef:\n    source: env_var\n    location: CLIENT_CERT\n  \
+                 mtlsKeyRef:\n    source: env_var\n    location: CLIENT_KEY\n",
+                "mtlsCertRef, mtlsKeyRef",
+            ),
+            (
+                "  caBundleRef:\n    source: env_var\n    location: CA_PEM\n",
+                "caBundleRef",
+            ),
+            (&pin_block, "pinnedCertSha256"),
+        ];
+        for insecure in [true, false] {
+            for (tls, fields) in blocks {
+                let state =
+                    plaintext_index_state_with_tls("http://index.internal", &[("", insecure, tls)]);
+                state
+                    .validate()
+                    .expect("row 0 accepts TLS material on an https catch-all");
+
+                let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+                assert_eq!(errors.len(), 1, "insecure={insecure} {fields}: {errors:?}");
+                assert!(
+                    matches!(
+                        &errors[0],
+                        ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                            if name == "crates-mirror"
+                    ),
+                    "{errors:?}"
+                );
+                let detail = errors[0].to_string();
+                assert!(detail.contains("proxy.indexUpstreamUrl"), "{detail}");
+                assert!(detail.contains("`crates-mirror-um-0`"), "{detail}");
+                assert!(
+                    detail.contains(&format!("carries TLS material ({fields})")),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("insecureUpstreamUrl does not lift that"),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("Set insecureUpstreamUrl: true"),
+                    "the opt-in is not this refusal's remedy: {detail}"
+                );
+            }
+        }
+    }
+
+    /// The TLS half judges only the catch-all, as the opt-in half does: a
+    /// prefixed mapping's TLS material is not on the index's path, and an
+    /// `https` override needs no plaintext-capable mapping at all.
+    #[test]
+    fn tls_material_off_the_index_path_does_not_refuse_the_override() {
+        let ca = "  caBundleRef:\n    source: env_var\n    location: CA_PEM\n";
+        let state = plaintext_index_state_with_tls(
+            "http://index.internal",
+            &[("", true, ""), ("crates/", false, ca)],
+        );
+        assert!(
+            validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty(),
+            "only the catch-all carries the override"
+        );
+        let state = plaintext_index_state_with_tls("https://index.example.com", &[("", false, ca)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+    }
+
+    #[test]
+    fn an_https_index_override_needs_no_opt_in() {
+        let state = plaintext_index_state("https://index.example.com", &[("", false)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+        let state = index_override_state("crates-mirror", "cargo");
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
     }
 
     #[test]

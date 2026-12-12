@@ -178,10 +178,16 @@ pull-through uses, so prefetch and serve-site cannot diverge:
   template has none (crates.io's shape →
   `https://static.crates.io/crates/{crate}/{version}/download`). The
   download leg follows the resolved (absolute) `dl` URL, so the
-  index-host override never affects it. A `dl` on `http://` is admitted
-  on purpose — cargo plaintext is the operator-tracked
-  `insecure_upstream_url` opt-in — and the leg says so; every other
-  scheme is refused by the handler.
+  index-host override never affects it. The protocol admits a `dl` on
+  `http://`, and the leg says so; whether it is fetched is the
+  operator's call, not the format's — the leg is fetched only if the
+  repository's upstream mapping carries `insecure_upstream_url`. Without
+  it the leaf refuses the leg before the fetch (a `WARN` naming the
+  remedy; the leg counts as attempted and failed; the rest of the cohort
+  proceeds), exactly as the upstream adapter would refuse the request
+  itself. Every other scheme is refused by the handler. An `http://`
+  `repository.index_upstream_url` needs the same flag on the catch-all
+  mapping, and the apply refuses it otherwise.
 - **npm** — the URL is the packument's
   `versions[version].dist.tarball`, the publisher-asserted origin,
   recovered from the same packument the checksum comes from (one fetch,

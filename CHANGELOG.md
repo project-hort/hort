@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decisions rather than scans with findings. Dashboards and queries spanning
   the upgrade will show a step in this series (#477).
 
+- `hort_upstream_insecure_total` now counts fetches in which the plaintext opt-in
+  was actually exercised, not every fetch through a flagged mapping; an alert keyed
+  on any increment goes quiet for a mapping that stays on `https://` (#501).
+
 - Outbound TLS — including the NATS leg, now on the same crypto provider as
   every other TLS surface — offers a post-quantum hybrid key exchange first and
   prefers P-384 over X25519 and P-256; an operator enforcing a curve policy or
@@ -137,6 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A plaintext (`http://`) upstream request, on any hop, is refused unless its mapping carries
+  `insecureUpstreamUrl: true`; an `http://` `indexUpstreamUrl` without it is rejected at apply (#501).
 - A Python sdist is now scanned for the dependencies it declares as well as its
   egg metadata, and a Java archive, wheel, npm tarball or sdist in which no
   analyzer recognises anything is now held `scan_indeterminate` instead of

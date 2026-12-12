@@ -1720,10 +1720,17 @@ impl DedupOutcomeLabel {
 /// contract owned by `hort-app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamInsecureReason {
-    /// The mapping's `upstream_url` is `http://` and the operator
-    /// explicitly set `insecure_upstream_url: true` to opt in. Every
-    /// fetch through such a mapping fires this counter and a
-    /// `tracing::warn!` line so the posture is impossible to miss.
+    /// A fetch let at least one plaintext (non-`https`) request through —
+    /// to the mapping's own `http://` upstream, to an absolute download
+    /// URL the upstream's metadata named, or on a redirect hop — under the
+    /// mapping's `insecure_upstream_url: true` opt-in: the consent gate
+    /// admitted it and every gate of the frame that admitted it passed it.
+    /// One increment per such fetch, with a `tracing::warn!` line, so the
+    /// posture is impossible to miss. A request without the opt-in is
+    /// refused before it is sent and ticks nothing; a consenting mapping's
+    /// `https` request ticks nothing either. An admitted request a later
+    /// guard refuses may tick (`docs/metrics-catalog.md` states the
+    /// meaning exactly).
     SchemeHttp,
     /// Reserved for a future row that carries the `insecure` posture
     /// for legacy reasons (e.g. a back-fill from a snapshot that
@@ -1744,9 +1751,9 @@ impl UpstreamInsecureReason {
     }
 }
 
-/// Emit `hort_upstream_insecure_total{format,reason}` once per fetch
-/// through a mapping that carries the `insecure_upstream_url: true`
-/// opt-in. Gives operators a single counter to alert on so a plaintext
+/// Emit `hort_upstream_insecure_total{format,reason}` once per logical
+/// fetch — one upstream-proxy call — that let at least one plaintext
+/// request through. Gives operators a single counter to alert on so a plaintext
 /// upstream cannot drift into the deployment unnoticed.
 pub fn emit_upstream_insecure(format: &str, reason: UpstreamInsecureReason) {
     metrics::counter!(

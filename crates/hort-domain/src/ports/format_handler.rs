@@ -730,6 +730,13 @@ pub enum UrlSchemeRule {
     /// download reference — an operator contract, so a decision rather than
     /// an implementation detail, and the written reason is what puts it in
     /// front of a reviewer.
+    ///
+    /// It declares what the protocol tolerates and grants nothing. Whether
+    /// a plaintext URL is actually fetched is the operator's decision, and
+    /// only the repository's upstream mapping carries it
+    /// (`RepositoryUpstreamMapping::transport_consent`); without it the
+    /// request is refused like any other plaintext request. `reason` is
+    /// documentation for the reviewer, never a credential a consumer reads.
     PlaintextTolerated { reason: &'static str },
 }
 

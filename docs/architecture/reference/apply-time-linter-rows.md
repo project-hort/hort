@@ -59,6 +59,7 @@ treats as a hard block.
 | 19 | `VirtualRepositoryRequiresVirtualServe` / `virtual_repository_requires_virtual_serve` | `ArtifactRepository.type: virtual` × `format` | a `type: virtual` repository on a format no inbound crate the binary mounts declares it serves virtually — its `virtualMembers` would be persisted as membership edges and served by nothing ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The answer is the union of each serving crate's own `VIRTUAL_SERVE_FORMATS`, handed to the validator as a required parameter, because a virtual is served by the inbound crate that serves its format — not by the format handler, and not by a list in `hort-config`. Each crate states its own names, aliases included, so a `gradle` virtual the Maven crate serves is admitted where a set of protocol names would refuse it. The message renders the set |
 | 20 | `IndexUpstreamUrlRequiresConsumer` / `index_upstream_url_requires_consumer` | `ArtifactRepository.proxy.indexUpstreamUrl` × `format` | an index override on a repository whose format no fetch reads it for — it would be persisted and never used ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The cargo serving crate declares the protocol its pull-through reads the override for (`INDEX_UPSTREAM_URL_PROTOCOL`), and the composition root expands it to every format registry key whose handler speaks that protocol, aliases included — the lookup the prefetch download leg, the override's other reader, makes by the repository's declared format. Today that is `cargo`. The declared format is compared after `RepositoryFormat` normalisation, so `Cargo` is `cargo`. Formerly a row-0 per-envelope check on the literal `cargo`; row 0 still refuses the field on anything but `type: proxy`. The message renders the set |
 | 21 | `UpstreamNamePrefixRequiresConsumer` / `upstream_name_prefix_requires_consumer` | `UpstreamMapping.upstreamNamePrefix` × the mapped repository's `format` | a name prefix on a mapping whose repository's format no fetch splices it into — it would be persisted and never sent ([ADR 0015](../../adr/0015-apply-time-linter-inert-fields-and-naming.md)). The upstream proxy adapter declares the protocol whose registry-API URLs it splices the prefix into (`NAME_PREFIXED_PROTOCOL`), expanded over the format registry as row 20's is. Today that is `oci`. A mapping naming an undeclared repository is row 0's `DanglingReference` and is skipped here. Formerly a row-0 cross-document check against a hand-kept `oci` table. The message renders the set |
+| 22 | `IndexUpstreamUrlPlaintextRequiresOptIn` / `index_upstream_url_plaintext_requires_opt_in` | `ArtifactRepository.proxy.indexUpstreamUrl` × the repository's catch-all `UpstreamMapping` | a plaintext (`http://`) index override whose catch-all mapping (`pathPrefix: ""`) does not carry `insecureUpstreamUrl: true`, or which has no catch-all mapping at all — or whose catch-all carries TLS material (`caBundleRef`, the mTLS pair, `pinnedCertSha256`), opted in or not. The index documents are fetched through that mapping re-pointed at the override, so the override carries its credential and its TLS posture; without the opt-in the credential would travel in the clear, and TLS material requires https, which the opt-in does not lift — that refusal names the conflict, not the opt-in. The cross-object half of the rule row 0 applies to a plaintext `upstreamUrl` per envelope. The runtime re-runs the whole constructor on the re-pointed mapping (`RepositoryUpstreamMapping::with_upstream_url`), and this row refuses both of its rules that turn on the override's scheme, so a configuration it accepts is one the runtime constructs. The one runtime refusal it leaves to the first pull is an override row 0's prefix-and-host shape check admits but a URL parser does not (an out-of-range port, say) — not a transport question |
 
 Rows 0, 1 and 4 are not in this table because they are not lint rows:
 row 0 is `DesiredState::validate` (per-envelope + cross-document), row 1
@@ -72,8 +73,8 @@ for which of them the offline gate runs.
 Apply aborts on the **first** row with an error finding, so a row
 inserted ahead of an existing one changes which message an
 already-failing config is rejected with. New rows are therefore appended
-at the end — rows 9 through 21 all carry that note in their
-`LinterRule` doc comment, and rows 10–21 were appended in that order for
+at the end — rows 9 through 22 all carry that note in their
+`LinterRule` doc comment, and rows 10–22 were appended in that order for
 exactly this reason.
 
 Rows 20 and 21 moved a rejection **out of** row 0 rather than adding a
@@ -118,7 +119,9 @@ for row 6b's: its answer is a set the serving crates declare, so a crate
 that starts serving a format virtually admits that format with no edit to
 the row, and the row itself never becomes wrong. Rows 20 and 21 are not
 on it for the same reason: each answer is derived from the declaration of
-the component that reads the field.
+the component that reads the field. Nor is row 22: a plaintext index
+override is a credential-leak surface under any implementation, and the
+mapping's opt-in is the only switch ([ADR 0010](../../adr/0010-tls-builder-no-insecure-knobs.md)).
 
 Row 5 is still the only row whose subject is **two** operator opt-ins
 collapsing. Row 18 is the surviving half of the row that used to be the

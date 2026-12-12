@@ -1424,6 +1424,8 @@ const INVENTORY: &[Decision] = &[
         hort-app/src/use_cases/subscription_use_case.rs
             SubscriptionUseCase::create: lit:http
             SubscriptionUseCase::update: lit:http
+        hort-config/src/desired.rs
+            validate_index_upstream_url_plaintext_requires_opt_in: lit:http://
         hort-config/src/oidc_issuer.rs
             validate_oidc_issuer: lit:{http:// https://}
         hort-config/src/repository.rs
@@ -1438,6 +1440,7 @@ const INVENTORY: &[Decision] = &[
             require_https_metadata_url: lit:https://
         hort-domain/src/ports/repository_upstream_mapping_repository.rs
             RepositoryUpstreamMapping::new: lit:{http https}
+            TransportConsent::admit: lit:https
             validate_upstream_name_prefix: lit:..
         "#,
     },

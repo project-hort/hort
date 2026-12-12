@@ -26,7 +26,12 @@
 //!    absolute URL whose leg declares it — npm's and PyPI's — so this
 //!    handler, which has no request behind it, refuses a downgrade target
 //!    exactly as the inbound pull-through paths do. cargo's index `dl`
-//!    field deliberately admits `http://`, and its leg says so.
+//!    field deliberately admits `http://`, and its leg says so — which
+//!    says what the protocol tolerates, not what the operator does: a
+//!    plaintext URL is fetched only under the mapping's
+//!    `insecure_upstream_url`, the consent the upstream adapter enforces
+//!    on every request and redirect hop. This handler applies the same
+//!    predicate first, for its own per-leg accounting.
 //! 5. Per leg: [`UpstreamProxy::fetch_artifact`] →
 //!    [`IngestUseCase::ingest_verified`] (the
 //!    `UpstreamPublished` arm — the checksum is the integrity
@@ -97,7 +102,9 @@ use hort_domain::ports::format_handler::{
 };
 use hort_domain::ports::jobs_repository::TriggerSource;
 use hort_domain::ports::repository_repository::RepositoryRepository;
-use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMappingRepository;
+use hort_domain::ports::repository_upstream_mapping_repository::{
+    RepositoryUpstreamMappingRepository, TransportAdmission, PLAINTEXT_CONSENT_REMEDY,
+};
 use hort_domain::ports::task_handler::{TaskContext, TaskHandler, TaskOutcome};
 use hort_domain::ports::upstream_proxy::{CachedBodyHandle, UpstreamProxy};
 use hort_domain::ports::BoxFuture;
@@ -575,11 +582,25 @@ async fn resolve_download_legs(
     let requests = vd.download_metadata_requests(coords);
     let mut handles = Vec::with_capacity(requests.len());
     for request in requests {
-        let mapping = metadata_mapping(
+        let mapping = match metadata_mapping(
             ctx.mapping,
             ctx.repo.index_upstream_url.as_deref(),
             request.host,
-        );
+        ) {
+            Ok(mapping) => mapping,
+            Err(err) => {
+                // The constructor's error is the reason as it stands: it is
+                // the only place that knows which invariant refused the
+                // re-pointed mapping, and it names the remedy where there
+                // is one. A remedy added here would be a guess.
+                remove_cached_bodies(&handles).await;
+                return Err(format!(
+                    "the index override for {} cannot be fetched through the catch-all \
+                     upstream mapping: {err}",
+                    request.path
+                ));
+            }
+        };
         let fetched = ctx
             .handler_self
             .upstream_proxy
@@ -627,19 +648,26 @@ async fn resolve_download_legs(
 
 /// The mapping a metadata document is fetched against. A request for the
 /// index host gets the repository's `index_upstream_url` when one is set —
-/// the clone-and-swap the client-driven pull-through's index mapping does —
+/// the derivation the client-driven pull-through's index mapping makes —
 /// and everything else gets the catch-all mapping unchanged.
+///
+/// Derived through the mapping's checked constructor
+/// ([`with_upstream_url`](hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping::with_upstream_url)),
+/// never by assigning the field: the derived mapping carries the catch-all
+/// mapping's credential to the override host, so a plaintext override the
+/// mapping has not opted into is an `Err` here rather than the origin the
+/// adapter would attach that credential to.
 fn metadata_mapping(
     mapping: &hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
     index_upstream_url: Option<&str>,
     host: MetadataHost,
-) -> hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping {
-    let mut mapping = mapping.clone();
+) -> DomainResult<
+    hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping,
+> {
     match (host, index_upstream_url) {
-        (MetadataHost::IndexOverride, Some(index)) => mapping.upstream_url = index.to_string(),
-        (MetadataHost::IndexOverride, None) | (MetadataHost::Base, _) => {}
+        (MetadataHost::IndexOverride, Some(index)) => mapping.with_upstream_url(index),
+        (MetadataHost::IndexOverride, None) | (MetadataHost::Base, _) => Ok(mapping.clone()),
     }
-    mapping
 }
 
 async fn remove_cached_bodies(handles: &[CachedBodyHandle]) {
@@ -705,10 +733,28 @@ async fn pull_leg(ctx: &LeafCtx<'_>, leg: DownloadLeg, summary: &mut LeafSummary
             // a downgrade target and `fetch_artifact`. Non-fatal per leg —
             // the refused leg counts as attempted and failed, nothing is
             // fetched, and the rest of the cohort proceeds.
+            //
+            // Then the operator's transport consent. A format that
+            // tolerates plaintext declares what its protocol allows; it
+            // grants nothing, and the mapping alone says whether a plaintext
+            // request may be sent. The upstream adapter refuses such a
+            // request too, on every hop — that refusal is the authority.
+            // This one is the same predicate asked first, so the leg keeps
+            // its own WARN with the remedy and its place in the summary
+            // instead of surfacing as an opaque fetch failure, and so the
+            // plaintext signal, which counts requests that were sent, does
+            // not count one that never was.
             let verdict = match scheme {
                 UrlSchemeRule::Https(subject) => require_https_metadata_url(url, *subject),
                 UrlSchemeRule::PlaintextTolerated { .. } => Ok(()),
-            };
+            }
+            .and_then(|()| match mapping.transport_consent().admit(url) {
+                TransportAdmission::Refused => Err(DomainError::Validation(format!(
+                    "the download URL is not https and the upstream mapping does not \
+                     carry insecure_upstream_url=true; {PLAINTEXT_CONSENT_REMEDY}"
+                ))),
+                TransportAdmission::Encrypted | TransportAdmission::ConsentedPlaintext => Ok(()),
+            });
             if let Err(err) = verdict {
                 tracing::warn!(
                     error = %err,
@@ -2258,6 +2304,152 @@ mod tests {
         assert_eq!(summary["urls_succeeded"], 1, "{summary}");
     }
 
+    /// A plaintext index override the catch-all mapping has not opted into
+    /// is refused before any index document is asked for: the leaf
+    /// short-circuits with nothing fetched, rather than handing the
+    /// mapping's credential to a plaintext index host.
+    #[tokio::test]
+    async fn cargo_arm_refuses_a_plaintext_index_override_without_the_opt_in() {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+
+        let mut repo = dispatch_repo(RepositoryFormat::Cargo);
+        repo.index_upstream_url = Some("http://private-index.example".to_string());
+        repos.insert(repo.clone());
+        seed_catchall(&mappings, repo.id).await;
+
+        let body = b"crate".to_vec();
+        let cksum = sha256_hex(&body);
+        proxy.insert_metadata("", "/se/rd/serde", b"ndjson".to_vec());
+        proxy.insert_metadata(
+            "",
+            "/config.json",
+            br#"{"dl":"https://static.crates.io/crates"}"#.to_vec(),
+        );
+        proxy.insert_artifact(
+            "",
+            "https://static.crates.io/crates/serde/1.0.0/download",
+            body,
+        );
+        let proxy_probe = Arc::clone(&proxy);
+
+        let handler = build_dispatch_handler(
+            repos,
+            proxy,
+            mappings,
+            "cargo",
+            Arc::new(CargoDispatchStub { cksum_hex: cksum }),
+        );
+        let summary = completed_summary(
+            handler
+                .run(&leaf_params(repo.id, "serde", "1.0.0"), make_context())
+                .await
+                .expect("Ok"),
+        );
+        assert_eq!(summary["short_circuited"], true, "{summary}");
+        assert_eq!(summary["urls_attempted"], 0, "{summary}");
+        assert_eq!(
+            proxy_probe.metadata_calls(),
+            0,
+            "no index document may be asked for through a refused override"
+        );
+    }
+
+    /// A refused override short-circuits with the constructor's own error
+    /// as its reason, not a remedy the leaf cannot know. The catch-all here
+    /// already opted in and carries a pinned certificate, so the refusal is
+    /// that TLS material requires https — which the opt-in does not lift —
+    /// and a reason telling the operator to set `insecureUpstreamUrl` would
+    /// name a flag that is already set.
+    #[test]
+    fn a_refused_index_override_short_circuits_with_the_constructor_s_reason() {
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        let proxy_probe = Arc::clone(&proxy);
+        let log = captured_leaf_log(async move {
+            let repos = Arc::new(MockRepositoryRepository::new());
+            let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
+            let mut repo = dispatch_repo(RepositoryFormat::Cargo);
+            repo.index_upstream_url = Some("http://private-index.example".to_string());
+            repos.insert(repo.clone());
+            let mut mapping = catchall_mapping(repo.id);
+            mapping.insecure_upstream_url = true;
+            mapping.pinned_cert_sha256 = Some("a".repeat(64));
+            mappings.upsert(mapping).await.expect("upsert");
+
+            let handler = build_dispatch_handler(
+                repos,
+                proxy,
+                mappings,
+                "cargo",
+                Arc::new(CargoDispatchStub {
+                    cksum_hex: sha256_hex(b"crate"),
+                }),
+            );
+            let summary = completed_summary(
+                handler
+                    .run(&leaf_params(repo.id, "serde", "1.0.0"), make_context())
+                    .await
+                    .expect("Ok"),
+            );
+            assert_eq!(summary["short_circuited"], true, "{summary}");
+            assert_eq!(summary["urls_attempted"], 0, "{summary}");
+        });
+
+        assert_eq!(
+            proxy_probe.metadata_calls(),
+            0,
+            "a refused override fetches nothing"
+        );
+        let (_, line) = log
+            .iter()
+            .find(|(_, line)| line.contains("download-leg metadata not delivered"))
+            .unwrap_or_else(|| panic!("the short-circuit is logged; captured: {log:?}"));
+        assert!(
+            line.contains(
+                "cannot be fetched through the catch-all upstream mapping: validation: \
+                 RepositoryUpstreamMapping carries mTLS / CA-bundle / cert-pinning material"
+            ),
+            "the reason is the constructor's error: {line}"
+        );
+        assert!(
+            !line.contains("set insecureUpstreamUrl: true"),
+            "the opt-in is already set; the reason must not name it as the remedy: {line}"
+        );
+    }
+
+    #[test]
+    fn a_plaintext_index_override_derives_only_under_the_opt_in() {
+        let refusing = catchall_mapping(Uuid::new_v4());
+        let err = metadata_mapping(
+            &refusing,
+            Some("http://private-index.example"),
+            MetadataHost::IndexOverride,
+        )
+        .expect_err("no opt-in, no plaintext index mapping");
+        assert!(
+            format!("{err}").contains("insecure_upstream_url=true"),
+            "{err}"
+        );
+        // A base-host request never reads the override, so it is not refused.
+        assert!(metadata_mapping(
+            &refusing,
+            Some("http://private-index.example"),
+            MetadataHost::Base
+        )
+        .is_ok());
+
+        let mut consenting = catchall_mapping(Uuid::new_v4());
+        consenting.insecure_upstream_url = true;
+        let derived = metadata_mapping(
+            &consenting,
+            Some("http://private-index.example"),
+            MetadataHost::IndexOverride,
+        )
+        .expect("the opt-in covers the override host");
+        assert_eq!(derived.upstream_url, "http://private-index.example");
+    }
+
     #[tokio::test]
     async fn npm_arm_uses_dist_tarball_not_heuristic() {
         let repos = Arc::new(MockRepositoryRepository::new());
@@ -2963,13 +3155,26 @@ mod tests {
         stub: ScriptedLegsStub,
         seed: impl FnOnce(&MockUpstreamProxy),
     ) -> TaskOutcome {
-        let repos = Arc::new(MockRepositoryRepository::new());
         let proxy = Arc::new(MockUpstreamProxy::new());
+        seed(&proxy);
+        scripted_leaf_through(stub, false, proxy).await
+    }
+
+    /// [`scripted_leaf`] on a proxy the caller keeps, so it can count what
+    /// was fetched, under a catch-all that carries the plaintext opt-in or
+    /// not.
+    async fn scripted_leaf_through(
+        stub: ScriptedLegsStub,
+        plaintext_opt_in: bool,
+        proxy: Arc<MockUpstreamProxy>,
+    ) -> TaskOutcome {
+        let repos = Arc::new(MockRepositoryRepository::new());
         let mappings = Arc::new(MockRepositoryUpstreamMappingRepository::new());
         let repo = dispatch_repo(RepositoryFormat::Maven);
         repos.insert(repo.clone());
-        seed_catchall(&mappings, repo.id).await;
-        seed(&proxy);
+        let mut catchall = catchall_mapping(repo.id);
+        catchall.insecure_upstream_url = plaintext_opt_in;
+        mappings.upsert(catchall).await.expect("upsert");
         let leaf = build_dispatch_handler(repos, proxy, mappings, "maven", Arc::new(stub));
         leaf.run(
             &leaf_params(repo.id, "com.example:scripted", "1.0"),
@@ -3082,30 +3287,110 @@ mod tests {
         assert_eq!(summary["urls_succeeded"], 0, "{summary}");
     }
 
-    #[tokio::test]
-    async fn a_plaintext_tolerated_url_reaches_the_fetch() {
-        const PLAINTEXT: &str = "http://plain.example/scripted.bin";
-        let stub = ScriptedLegsStub {
-            requests: Vec::new(),
-            legs: |_| {
+    const PLAINTEXT: &str = "http://plain.example/scripted.bin";
+
+    /// A plaintext URL the format's protocol tolerates, then, if
+    /// `with_sibling`, a mapped-path leg it does not gate.
+    fn plaintext_tolerated_legs(with_sibling: bool) -> ScriptedLegsStub {
+        let legs: fn(&dyn FetchedMetadata) -> DomainResult<DownloadResolution> = if with_sibling {
+            |_| {
+                Ok(DownloadResolution::Legs(vec![
+                    Ok(scripted_leg(plaintext_tolerated(), false)),
+                    Ok(scripted_leg(
+                        DownloadRef::MappedPath(SCRIPTED_PATH.into()),
+                        false,
+                    )),
+                ]))
+            }
+        } else {
+            |_| {
                 Ok(DownloadResolution::Legs(vec![Ok(scripted_leg(
-                    DownloadRef::AbsoluteUrl {
-                        url: PLAINTEXT.into(),
-                        scheme: UrlSchemeRule::PlaintextTolerated {
-                            reason: "the test states it",
-                        },
-                    },
+                    plaintext_tolerated(),
                     false,
                 ))]))
-            },
+            }
         };
+        ScriptedLegsStub {
+            requests: Vec::new(),
+            legs,
+        }
+    }
+
+    fn plaintext_tolerated() -> DownloadRef {
+        DownloadRef::AbsoluteUrl {
+            url: PLAINTEXT.into(),
+            scheme: UrlSchemeRule::PlaintextTolerated {
+                reason: "the test states it",
+            },
+        }
+    }
+
+    /// The protocol tolerating plaintext grants nothing: under a catch-all
+    /// without the opt-in the leg is refused before the fetch. The leaf
+    /// still reports `Completed`, so a watcher on job status alone sees
+    /// nothing — the operator's signal is the WARN naming the remedy, the
+    /// ERROR completion line and the summary figures, and this pins all
+    /// three.
+    #[test]
+    fn a_plaintext_url_without_the_opt_in_is_refused_before_the_fetch() {
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        proxy.insert_artifact("", PLAINTEXT, SCRIPTED_BODY.to_vec());
+        let leaf_proxy = Arc::clone(&proxy);
+        let log = captured_leaf_log(async move {
+            let summary = completed_summary(
+                scripted_leaf_through(plaintext_tolerated_legs(false), false, leaf_proxy).await,
+            );
+            assert_eq!(summary["urls_attempted"], 1, "{summary}");
+            assert_eq!(summary["urls_failed"], 1, "{summary}");
+            assert_eq!(summary["urls_succeeded"], 0, "{summary}");
+        });
+
+        assert_eq!(proxy.artifact_calls(), 0, "a refused leg fetches nothing");
+        let (level, refusal) = log
+            .iter()
+            .find(|(_, line)| line.contains("metadata-supplied download URL refused"))
+            .expect("the refusal is logged");
+        assert_eq!(*level, tracing::Level::WARN);
+        assert!(
+            refusal.contains("insecureUpstreamUrl: true"),
+            "the WARN names the remedy: {refusal}"
+        );
+        let (level, _) = log
+            .iter()
+            .find(|(_, line)| line.contains("prefetch leaf pull complete"))
+            .expect("the completion line is logged");
+        assert_eq!(
+            *level,
+            tracing::Level::ERROR,
+            "a leaf whose only leg was refused completes at ERROR"
+        );
+    }
+
+    /// The refusal is per leg: the rest of the cohort proceeds.
+    #[tokio::test]
+    async fn a_refused_plaintext_leg_does_not_stop_its_siblings() {
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        proxy.insert_artifact("", PLAINTEXT, SCRIPTED_BODY.to_vec());
+        proxy.insert_artifact("", SCRIPTED_PATH, SCRIPTED_BODY.to_vec());
         let summary = completed_summary(
-            scripted_leaf(stub, |proxy| {
-                proxy.insert_artifact("", PLAINTEXT, SCRIPTED_BODY.to_vec());
-            })
-            .await,
+            scripted_leaf_through(plaintext_tolerated_legs(true), false, Arc::clone(&proxy)).await,
+        );
+        assert_eq!(summary["urls_attempted"], 2, "{summary}");
+        assert_eq!(summary["urls_failed"], 1, "{summary}");
+        assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+        assert_eq!(proxy.artifact_calls(), 1, "only the sibling was fetched");
+    }
+
+    /// Under the opt-in the same URL reaches the fetch.
+    #[tokio::test]
+    async fn a_plaintext_url_under_the_opt_in_reaches_the_fetch() {
+        let proxy = Arc::new(MockUpstreamProxy::new());
+        proxy.insert_artifact("", PLAINTEXT, SCRIPTED_BODY.to_vec());
+        let summary = completed_summary(
+            scripted_leaf_through(plaintext_tolerated_legs(false), true, Arc::clone(&proxy)).await,
         );
         assert_eq!(summary["urls_succeeded"], 1, "{summary}");
+        assert_eq!(proxy.artifact_calls(), 1);
     }
 
     #[tokio::test]
@@ -3202,8 +3487,11 @@ mod tests {
     fn only_an_index_host_request_follows_index_upstream_url() {
         let mapping = catchall_mapping(Uuid::new_v4());
         let index = Some("https://private-index.example");
-        let url_for =
-            |index: Option<&str>, host| metadata_mapping(&mapping, index, host).upstream_url;
+        let url_for = |index: Option<&str>, host| {
+            metadata_mapping(&mapping, index, host)
+                .expect("an https override derives")
+                .upstream_url
+        };
         assert_eq!(
             url_for(index, MetadataHost::IndexOverride),
             "https://private-index.example"
@@ -3752,21 +4040,35 @@ mod tests {
         ) {
             let mut visitor = SeverityMessageVisitor::default();
             event.record(&mut visitor);
+            let mut line = visitor.message;
+            if let Some(error) = visitor.error {
+                line.push_str(&format!(" [error: {error}]"));
+            }
+            if let Some(reason) = visitor.reason {
+                line.push_str(&format!(" [reason: {reason}]"));
+            }
             self.records
                 .lock()
                 .unwrap()
-                .push((*event.metadata().level(), visitor.message));
+                .push((*event.metadata().level(), line));
         }
     }
 
+    /// Captures an event's message and, when it carries them, its `error`
+    /// and `reason` fields — where a refusal's remedy travels.
     #[derive(Default)]
     struct SeverityMessageVisitor {
         message: String,
+        error: Option<String>,
+        reason: Option<String>,
     }
     impl tracing::field::Visit for SeverityMessageVisitor {
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
+            match field.name() {
+                "message" => self.message = format!("{value:?}"),
+                "error" => self.error = Some(format!("{value:?}")),
+                "reason" => self.reason = Some(format!("{value:?}")),
+                _ => {}
             }
         }
     }
@@ -3798,6 +4100,19 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
+        captured_leaf_log(fut)
+            .iter()
+            .find(|(_, msg)| msg.contains("prefetch leaf pull complete"))
+            .map(|(level, _)| *level)
+            .expect("the completion line must have been logged")
+    }
+
+    /// [`completion_level_for`]'s capture, returning every line logged
+    /// while `fut` ran, each with its level.
+    fn captured_leaf_log<F>(fut: F) -> Vec<(tracing::Level, String)>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         install_severity_passthrough_subscriber();
         let _serial = SEVERITY_TRACING_TEST_MUTEX
             .lock()
@@ -3815,13 +4130,8 @@ mod tests {
             .unwrap()
             .block_on(fut);
 
-        let found = captured
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, msg)| msg.contains("prefetch leaf pull complete"))
-            .map(|(level, _)| *level);
-        found.expect("the completion line must have been logged")
+        let log = captured.lock().unwrap().clone();
+        log
     }
 
     /// Forced hard failure (a non-404 upstream error) on the leaf's only
