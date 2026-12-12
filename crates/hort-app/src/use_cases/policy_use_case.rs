@@ -1540,13 +1540,35 @@ impl PolicyUseCase {
     /// moves out of its own population (a release, a re-hold) is likewise
     /// simply never seen again — the pass owes it nothing once judged.
     ///
-    /// **Every walked row is labelled exactly once** — released, re-held,
+    /// **A pass judges each artifact at most once for a transition it
+    /// commits.** Both of the loosen walk's moving outcomes — a release
+    /// and a re-quarantine — land in the active population the tighten
+    /// walk pages next, so the tighten walk passes over every artifact
+    /// the loosen walk committed a transition for: one pass never both
+    /// releases an artifact and re-holds it. Why that skip loses nothing,
+    /// and the premise it rests on, is stated where it is taken. A row the
+    /// loosen walk did not move — held, refused, or `superseded` because
+    /// another writer moved it mid-pass — is still judged by the tighten
+    /// walk if it is in that population.
+    ///
+    /// **Every judged row is labelled exactly once** — released, re-held,
     /// unchanged, or one of the three [`NotJudged`] kinds — because the
     /// per-row bodies *return* their label rather than bump a counter, so
-    /// an exit that labels nothing does not compile. That is what makes
+    /// an exit that labels nothing does not compile. A row the cursor
+    /// **encounters** is judged unless it is one the tighten walk passes
+    /// over, and only a judged row is counted in a direction's
+    /// population. That is what makes
     /// `population == released + re_held + unchanged + not_judged` an
     /// identity rather than a hint, including for a pass that stopped a
     /// direction mid-walk.
+    ///
+    /// **A re-hold taken on recorded severity counts says so.** When the
+    /// detailed findings cannot be used ([`SummaryFallbackCause`]), the
+    /// tighten walk decides on the scan's recorded counts, to which no
+    /// exclusion can apply. Such a re-hold is still a re-hold — counted in
+    /// `re_held` — and is also counted in the named subset
+    /// `summary_fallback_re_held`, with its cause and the first affected
+    /// ids, on the `jobs` row's summary and the pass-end line.
     ///
     /// **`Ok(None)` from the domain transition is the no-op branch** — no
     /// `ArtifactReEvaluated` is appended for an unchanged verdict (both
@@ -1654,6 +1676,10 @@ impl PolicyUseCase {
         };
 
         let mut pass = WalkedPass::default();
+        // Every artifact the loosen walk committed a transition for. The
+        // tighten walk passes over these; see the skip there for why that
+        // is sound.
+        let mut moved_by_loosen = std::collections::HashSet::new();
 
         // ---- Loosen direction -------------------------------------------
         let mut cursor = KeysetWalk::default();
@@ -1683,6 +1709,9 @@ impl PolicyUseCase {
                     )
                     .await;
                 pass.loosen.record(row);
+                if row.committed_a_transition() {
+                    moved_by_loosen.insert(artifact_id);
+                }
                 if let LoosenRow::NotJudged(kind) = row {
                     pass.note_not_judged(artifact_id, kind);
                 }
@@ -1707,6 +1736,55 @@ impl PolicyUseCase {
             let more = cursor.advance(request, &page);
             for artifact in page {
                 let artifact_id = artifact.id;
+                // An artifact this pass's loosen walk committed a
+                // transition for is not judged a second time. Both of the
+                // loosen walk's moving outcomes, a release and a
+                // re-quarantine, land in this population; judging them
+                // again could re-hold what the same pass just released —
+                // two opposing transitions over two readings of one
+                // artifact's evidence.
+                //
+                // Skipping loses nothing ONLY because, over one reading of
+                // the findings, this walk cannot re-hold what the loosen
+                // walk released. Both directions drop the excluded
+                // findings and narrow the survivors by
+                // `Finding::may_condemn_artifact` before building the
+                // summary they judge (`decide_rejected_transition` in
+                // `hort-domain/src/policy/re_evaluation.rs`,
+                // `evaluate_scan_result` in `hort-domain/src/policy/scan.rs`),
+                // and both walk the same threshold, negligible lane and
+                // enforcement mode. The one step only this walk runs, the
+                // license step, is handed an empty license list and cannot
+                // block: an object policy finds no violation in nothing,
+                // and a malformed one yields a non-blocking `Warn`
+                // (`evaluate_license_policy` in
+                // `hort-domain/src/policy/license.rs`). So the only way
+                // this walk re-holds what the loosen walk released is a
+                // second reading that diverges from the first — a
+                // findings blob the loosen walk read and this walk cannot
+                // — or a repository format that changed between the two
+                // walks. The skip holds the one judgement either way.
+                //
+                // That premise is not permanent. The day a license (SBOM)
+                // input reaches the tighten derivation, the license step
+                // can block on evidence the loosen walk never asks about,
+                // and this skip would then drop a legitimate re-hold and
+                // leave the artifact serving: fail-open. Whoever wires such
+                // an input revisits this skip first.
+                //
+                // Placed after `cursor.advance`, so the keyset still moves
+                // past every row the page returned, and before the
+                // population increment: the artifact is already counted
+                // once, in the loosen population and its outcome, and a
+                // second count would break the identity the population
+                // gauge and the result metric rest on. Only a COMMITTED
+                // transition earns a place in the set; a row the loosen
+                // walk left where it was, or did not judge — `superseded`
+                // included, which is another writer's move — is judged
+                // here as any other row in this population is.
+                if moved_by_loosen.contains(&artifact_id) {
+                    continue;
+                }
                 pass.tighten.population += 1;
                 let row = self
                     .re_evaluate_one_active(
@@ -1720,8 +1798,12 @@ impl PolicyUseCase {
                     )
                     .await;
                 pass.tighten.record(row);
-                if let TightenRow::NotJudged(kind) = row {
-                    pass.note_not_judged(artifact_id, kind);
+                match row {
+                    TightenRow::NotJudged(kind) => pass.note_not_judged(artifact_id, kind),
+                    TightenRow::ReHeld(VerdictEvidence::RecordedCounts(cause)) => {
+                        pass.note_summary_fallback(artifact_id, cause)
+                    }
+                    TightenRow::ReHeld(VerdictEvidence::Findings) | TightenRow::Unchanged => {}
                 }
             }
             if !more {
@@ -1732,9 +1814,13 @@ impl PolicyUseCase {
         // ADR 0041 §5 outcome metric + completeness signal. The
         // `result`-labelled counter folds each tally bucket into the
         // closed four-value taxonomy (no high-cardinality labels), and the
-        // four sum to the population gauge for this pass:
+        // four sum to the population gauge for this pass — one increment
+        // per JUDGED row, so an artifact the tighten walk passed over adds
+        // nothing here and nothing to the gauge:
         //   released   = loosen `reset_released`;
-        //   re_held    = tighten `re_held`;
+        //   re_held    = tighten `re_held` (the summary-fallback re-holds
+        //                included: they are a named subset, not a fifth
+        //                value);
         //   unchanged  = every download-status-unchanged outcome —
         //                loosen still-rejected + the re-quarantine arm
         //                (artifact stays held, download status unchanged)
@@ -1773,6 +1859,11 @@ impl PolicyUseCase {
             held_cross_axis = pass.loosen.held_cross_axis,
             tighten_population = pass.tighten.population,
             tighten_unchanged = pass.tighten.unchanged,
+            summary_fallback_re_held = pass.tighten.summary_fallback.total(),
+            summary_fallback_unreadable = pass.tighten.summary_fallback.unreadable,
+            summary_fallback_truncated = pass.tighten.summary_fallback.truncated,
+            summary_fallback_artifacts = %pass.summary_fallback_artifacts(),
+            summary_fallback_reasons = %pass.summary_fallback_reasons(),
             loosen_walk = pass.loosen_walk.as_str(),
             tighten_walk = pass.tighten_walk.as_str(),
             walks_complete,
@@ -1973,21 +2064,33 @@ impl PolicyUseCase {
         // per-policy posture is pinned on either side any more. The one
         // step only this side runs is the license step, and with no SBOM
         // input it cannot block — so when both directions read the same
-        // findings, an artifact the loosen direction releases in a pass is
-        // one this direction leaves alone in the same pass, which
+        // findings, an artifact the loosen direction releases is one this
+        // direction leaves alone, which
         // `run_pass_a_loosen_release_is_not_re_held_by_the_tighten_walk`
         // pins.
         //
-        // They do not always read the same findings, and that residual is
-        // open. Each direction fetches the findings blob for itself, so a
-        // blob the loosen walk could read and this walk cannot (a CAS read
-        // that fails between the two) sends this side to the `Unreadable`
-        // arm below, which evaluates the recorded severity counts — and a
-        // count names no CVE, so no exclusion can apply to it. An artifact
-        // an exclusion just released is then re-held in the same pass,
-        // counted `re_held`, and the job completes green. It is
-        // fail-closed — the artifact is held, not served — and it is not
-        // closed here.
+        // They do not always read the same findings. Each direction
+        // fetches the findings blob for itself, so a blob the loosen walk
+        // could read and this walk cannot (a CAS read that fails between
+        // the two) sends this side to the `Unreadable` arm below, which
+        // evaluates the recorded severity counts — and a count names no
+        // CVE, so no exclusion can apply to it. Within one pass that
+        // cannot reverse the loosen walk: the tighten walk passes over
+        // every artifact the loosen walk committed a transition for. An
+        // artifact no loosen walk of this pass moved is still judged on
+        // the counts when its findings cannot be used — fail-closed, the
+        // artifact is held rather than served — and the re-hold carries
+        // that basis (`basis` below) onto its row, so the pass reports it.
+        let basis = match &evidence {
+            scan_history::FindingsEvidence::Resolved(_)
+            | scan_history::FindingsEvidence::Absent => VerdictEvidence::Findings,
+            scan_history::FindingsEvidence::Unreadable { .. } => {
+                VerdictEvidence::RecordedCounts(SummaryFallbackCause::Unreadable)
+            }
+            scan_history::FindingsEvidence::Truncated { .. } => {
+                VerdictEvidence::RecordedCounts(SummaryFallbackCause::Truncated)
+            }
+        };
         let outcome = match evidence {
             scan_history::FindingsEvidence::Resolved(findings) => {
                 evaluate_scan_result(&coords, role, &findings, Some(policy), exclusions, now)
@@ -2084,14 +2187,23 @@ impl PolicyUseCase {
             // `ArtifactRejected` companion atomically.
             Ok(Some(rejected)) => {
                 let attempt = self
-                    .commit_tighten(paired, policy_id, trigger, previous_status, rejected, actor)
+                    .commit_tighten(
+                        paired,
+                        policy_id,
+                        trigger,
+                        previous_status,
+                        rejected,
+                        basis,
+                        actor,
+                    )
                     .await;
-                if attempt == Attempt::Labelled(TightenRow::ReHeld) {
+                if let Attempt::Labelled(TightenRow::ReHeld(evidence)) = attempt {
                     tracing::info!(
                         artifact_id = %artifact_id,
                         policy_id = %policy_id,
                         previous_status = %previous_status,
                         outcome = "re_held",
+                        evidence = ?evidence,
                         "artifact re-evaluated (tighten): re-held under the bumped policy",
                     );
                     emit_policy_evaluation(
@@ -2131,6 +2243,13 @@ impl PolicyUseCase {
     /// `commit_transition` call. Mirrors [`Self::commit_re_evaluation`] but
     /// for the `active → Rejected` direction.
     ///
+    /// `basis` is what the verdict being committed was derived from, and
+    /// it rides the committed label: the pass counts a re-hold taken on
+    /// recorded counts from what was committed, not from what was logged
+    /// before the decision — the `Unreadable` / `Truncated` arms warn
+    /// before the entity decides and before this commit, so their line is
+    /// not evidence that a re-hold landed.
+    ///
     /// Returns [`TightenRow::ReHeld`] on success; [`Attempt::LostRace`]
     /// when the append lost its version race — some append reached the
     /// stream after the pairing, which says nothing about what it was, so
@@ -2142,6 +2261,7 @@ impl PolicyUseCase {
     /// the verdict was derived from, not by a read taken here, which is
     /// the whole point: a clean verdict that committed in between loses
     /// this append instead of being overwritten by it.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_tighten(
         &self,
         paired: ArtifactAtVersion,
@@ -2149,6 +2269,7 @@ impl PolicyUseCase {
         trigger: ReEvaluationTrigger,
         previous_status: QuarantineStatus,
         rejected: ArtifactRejected,
+        basis: VerdictEvidence,
         actor: &Actor,
     ) -> Attempt<TightenRow> {
         let stream_id = paired.stream_id().clone();
@@ -2209,7 +2330,7 @@ impl PolicyUseCase {
             )
             .await
         {
-            Ok(_) => Attempt::Labelled(TightenRow::ReHeld),
+            Ok(_) => Attempt::Labelled(TightenRow::ReHeld(basis)),
             Err(DomainError::Conflict(msg)) => {
                 tracing::info!(
                     artifact_id = %artifact_id,
@@ -3303,15 +3424,104 @@ enum LoosenRow {
     NotJudged(NotJudged),
 }
 
+impl LoosenRow {
+    /// Whether this label records a transition the loosen walk
+    /// **committed** — the two that move the artifact into the active
+    /// population the tighten walk pages next. Both reach here only
+    /// through [`LoosenCommit::Reached`], on the first attempt or on the
+    /// one after a re-pair; a lost race is never a label. A hold, a
+    /// refusal, missing evidence, a failed commit and a row another
+    /// writer moved (`superseded`) commit nothing. No wildcard, so a new
+    /// label is a decision here rather than a silent `false`.
+    fn committed_a_transition(self) -> bool {
+        match self {
+            LoosenRow::Released | LoosenRow::ReQuarantined => true,
+            LoosenRow::StillRejected | LoosenRow::HeldCrossAxis | LoosenRow::NotJudged(_) => false,
+        }
+    }
+}
+
 /// What one **tighten**-direction row came to — the value
 /// [`PolicyUseCase::re_evaluate_one_active`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TightenRow {
-    /// Re-held to `Rejected` under the bumped policy.
-    ReHeld,
+    /// Re-held to `Rejected` under the bumped policy, on the evidence
+    /// named — carried from the derivation onto the committed label.
+    ReHeld(VerdictEvidence),
     /// Still clean — no event appended.
     Unchanged,
     NotJudged(NotJudged),
+}
+
+/// What a tighten verdict was derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictEvidence {
+    /// The latest scan's complete finding set — or the absence of any —
+    /// with the exclusion set applied to it.
+    Findings,
+    /// The latest scan's recorded severity counts, because its findings
+    /// could not be used. No exclusion applies to a count.
+    RecordedCounts(SummaryFallbackCause),
+}
+
+/// Why a tighten re-hold was decided on the scan's recorded severity
+/// counts rather than on its findings — the two ways
+/// `scan_history::FindingsEvidence` says the findings cannot be used.
+///
+/// Neither reason offers running the pass again as the repair. A pass
+/// re-reads the evidence it was given: bytes that do not decode, a blob
+/// that is gone and a blob holding a subset read the same way on the next
+/// pass. Nor does fresh evidence move the artifact by itself — a clean
+/// re-scan of a `Rejected` artifact records the scan and deliberately
+/// transitions nothing. The repair is a sequence, valid evidence first and
+/// then a re-evaluation pass, or a curator's waive; [`Self::reason`] says
+/// which evidence each cause needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryFallbackCause {
+    /// The findings blob could not be used: absent from CAS, unreadable,
+    /// or read whole and not decodable as findings.
+    Unreadable,
+    /// The findings blob holds only the most severe of the scan's
+    /// findings, because the complete set did not fit; a persisted
+    /// property of the record that no pass recovers.
+    Truncated,
+}
+
+impl SummaryFallbackCause {
+    /// Summary / log token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SummaryFallbackCause::Unreadable => "unreadable",
+            SummaryFallbackCause::Truncated => "truncated",
+        }
+    }
+
+    /// The operator-facing reason: what the evidence is, and what it
+    /// takes to move the artifact. It names no repair it cannot deliver —
+    /// in particular not a re-run of the pass, which by itself changes
+    /// nothing a corrupt, absent or truncated blob recorded.
+    pub fn reason(self) -> &'static str {
+        match self {
+            SummaryFallbackCause::Unreadable => {
+                "the stored findings could not be used (the findings blob is absent from CAS, \
+                 could not be read, or did not decode), so the re-hold was decided on the \
+                 scan's recorded severity counts, to which no exclusion can apply. To move the \
+                 artifact, first make valid evidence available - restore the findings blob, or \
+                 re-scan the artifact so a complete findings set is recorded - and then run a \
+                 re-evaluation pass for the policy; neither step moves it alone. A curator \
+                 waive is the other route, where no non-waivable rejection is in force."
+            }
+            SummaryFallbackCause::Truncated => {
+                "the stored findings blob holds only the most severe of the scan's findings, \
+                 so the re-hold was decided on the scan's recorded severity counts of the \
+                 complete set, to which no exclusion can apply. No re-evaluation pass recovers \
+                 this: re-scan the artifact so a complete findings set that fits is recorded, \
+                 and then run a re-evaluation pass for the policy; neither step moves it \
+                 alone. A curator waive is the other route, where no non-waivable rejection \
+                 is in force."
+            }
+        }
+    }
 }
 
 impl From<NotJudged> for LoosenRow {
@@ -3533,10 +3743,16 @@ impl LoosenCommit {
 /// [`Self::record`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TightenTallies {
-    /// Active rows the walk reached.
+    /// Active rows the walk judged: every row its pages handed out, less
+    /// the artifacts this pass's loosen walk committed a transition for.
     pub population: u64,
     /// Now-failing under the bumped policy — re-held (`Rejected`).
     pub re_held: u64,
+    /// The subset of `re_held` decided on recorded severity counts
+    /// because the findings could not be used, by cause. Never more than
+    /// `re_held`: it says how a re-hold was evidenced, not what the row
+    /// came to.
+    pub summary_fallback: SummaryFallbackTallies,
     /// Still-clean under the bumped policy — no-op (no event appended).
     pub unchanged: u64,
     /// Rows that reached no outcome, by kind. Never `undecidable`: an
@@ -3547,10 +3763,38 @@ pub struct TightenTallies {
 impl TightenTallies {
     fn record(&mut self, row: TightenRow) {
         match row {
-            TightenRow::ReHeld => self.re_held += 1,
+            TightenRow::ReHeld(evidence) => {
+                self.re_held += 1;
+                if let VerdictEvidence::RecordedCounts(cause) = evidence {
+                    self.summary_fallback.record(cause);
+                }
+            }
             TightenRow::Unchanged => self.unchanged += 1,
             TightenRow::NotJudged(kind) => self.not_judged.record(kind),
         }
+    }
+}
+
+/// Tighten re-holds decided on recorded severity counts, by
+/// [`SummaryFallbackCause`]. `summary_fallback_re_held` in the `jobs`
+/// row's summary is [`Self::total`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryFallbackTallies {
+    pub unreadable: u64,
+    pub truncated: u64,
+}
+
+impl SummaryFallbackTallies {
+    fn record(&mut self, cause: SummaryFallbackCause) {
+        match cause {
+            SummaryFallbackCause::Unreadable => self.unreadable += 1,
+            SummaryFallbackCause::Truncated => self.truncated += 1,
+        }
+    }
+
+    /// Every summary-fallback re-hold, whatever the cause.
+    pub fn total(&self) -> u64 {
+        self.unreadable + self.truncated
     }
 }
 
@@ -3560,9 +3804,12 @@ pub enum WalkEnd {
     /// A page under-fetched: the population was walked to its end.
     #[default]
     Exhausted,
-    /// A page read failed after `walked` rows of this direction were
-    /// judged. Those rows keep their transitions; the rest were never
-    /// reached.
+    /// A page read failed after the cursor had encountered `walked` rows
+    /// of this direction. Every transition already committed stands; the
+    /// rows after the failed page were never reached. `walked` counts the
+    /// rows the pages handed out, not the rows judged: on the tighten side
+    /// it includes the artifacts the loosen walk already judged, so it can
+    /// exceed that direction's population.
     PageReadFailed { walked: u64, error: String },
 }
 
@@ -3597,6 +3844,12 @@ impl PreflightRead {
 
 /// What a [`PolicyUseCase::run_policy_re_evaluation_pass`] did — the three
 /// ways a pass can end, each a distinct fact for the `jobs` row.
+///
+/// `Walked` is far larger than the other two, and is not boxed: exactly one
+/// value exists per pass, built once and handed to the handler, so the size
+/// difference is a few hundred bytes once per pass and boxing would buy an
+/// allocation and nothing else.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReEvaluationPass {
     /// The policy is missing or archived: nothing to walk, nothing owed.
@@ -3613,6 +3866,11 @@ pub enum ReEvaluationPass {
 /// count is always exact; the list is for an operator to start from.
 pub const SKIPPED_IDS_SHOWN: usize = 10;
 
+/// How many summary-fallback re-holds a pass names by id, with their
+/// cause. The count is always exact; the list is for an operator to start
+/// from.
+pub const SUMMARY_FALLBACK_IDS_SHOWN: usize = 10;
+
 /// The counts of a pass that walked, and how each direction's walk ended.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WalkedPass {
@@ -3623,6 +3881,9 @@ pub struct WalkedPass {
     /// The first [`SKIPPED_IDS_SHOWN`] artifacts labelled
     /// [`NotJudged::Skipped`], in walk order.
     pub skipped_ids: Vec<Uuid>,
+    /// The first [`SUMMARY_FALLBACK_IDS_SHOWN`] artifacts re-held on
+    /// recorded severity counts, with the cause, in walk order.
+    pub summary_fallback_ids: Vec<(Uuid, SummaryFallbackCause)>,
 }
 
 impl WalkedPass {
@@ -3632,9 +3893,15 @@ impl WalkedPass {
         }
     }
 
-    /// Rows walked, both directions. A row the loosen direction moved into
-    /// the active population during the pass is walked — and counted —
-    /// again by the tighten direction.
+    fn note_summary_fallback(&mut self, artifact_id: Uuid, cause: SummaryFallbackCause) {
+        if self.summary_fallback_ids.len() < SUMMARY_FALLBACK_IDS_SHOWN {
+            self.summary_fallback_ids.push((artifact_id, cause));
+        }
+    }
+
+    /// Rows judged, both directions. An artifact this pass's loosen walk
+    /// committed a transition for is judged there and only there — the
+    /// tighten walk passes over it — so it is counted once.
     pub fn population(&self) -> u64 {
         self.loosen.population + self.tighten.population
     }
@@ -3694,13 +3961,47 @@ impl WalkedPass {
             "held_cross_axis": self.loosen.held_cross_axis,
             "tighten_population": self.tighten.population,
             "tighten_unchanged": self.tighten.unchanged,
+            "summary_fallback_re_held": self.tighten.summary_fallback.total(),
+            "summary_fallback_unreadable": self.tighten.summary_fallback.unreadable,
+            "summary_fallback_truncated": self.tighten.summary_fallback.truncated,
+            "summary_fallback_artifacts": self.summary_fallback_artifacts(),
+            "summary_fallback_reasons": self.summary_fallback_reasons(),
         })
+    }
+
+    /// The first [`SUMMARY_FALLBACK_IDS_SHOWN`] summary-fallback re-holds,
+    /// as `[{ artifact_id, cause }]`.
+    pub fn summary_fallback_artifacts(&self) -> serde_json::Value {
+        self.summary_fallback_ids
+            .iter()
+            .map(|(artifact_id, cause)| {
+                serde_json::json!({ "artifact_id": artifact_id, "cause": cause.as_str() })
+            })
+            .collect()
+    }
+
+    /// `{ cause: reason }` for every cause this pass re-held on — empty
+    /// when it re-held on none.
+    pub fn summary_fallback_reasons(&self) -> serde_json::Value {
+        let tallies = self.tighten.summary_fallback;
+        let mut reasons = serde_json::Map::new();
+        for (cause, count) in [
+            (SummaryFallbackCause::Unreadable, tallies.unreadable),
+            (SummaryFallbackCause::Truncated, tallies.truncated),
+        ] {
+            if count > 0 {
+                reasons.insert(cause.as_str().to_string(), cause.reason().into());
+            }
+        }
+        serde_json::Value::Object(reasons)
     }
 }
 
 /// One direction's keyset cursor: the last id seen and how many rows the
-/// walk has been handed. Shared by both walks so they cannot page
-/// differently.
+/// walk has been handed — **encountered**, which is not the same as
+/// judged: the tighten walk passes over the artifacts the loosen walk
+/// already judged, and the cursor still moves past them. Shared by both
+/// walks so they cannot page differently.
 ///
 /// There is no offset to correct for departures: a row the walk moves out
 /// of its population, or one another writer removes, is behind the cursor
@@ -3721,9 +4022,9 @@ impl KeysetWalk {
         IdKeysetRequest::new(self.after_id, Self::PER_PAGE)
     }
 
-    /// Record a page about to be judged; `true` while another page may
-    /// follow. A page shorter than the (capped) limit it was asked for is
-    /// the last one.
+    /// Record a page the walk has encountered; `true` while another page
+    /// may follow. A page shorter than the (capped) limit it was asked for
+    /// is the last one.
     fn advance(&mut self, request: IdKeysetRequest, page: &[Artifact]) -> bool {
         self.walked += page.len() as u64;
         match page.last() {
@@ -3735,9 +4036,9 @@ impl KeysetWalk {
         }
     }
 
-    /// End the walk on a failed page read. Every row handed out before it
-    /// has been judged and keeps its transition; the rest were never
-    /// reached.
+    /// End the walk on a failed page read. `walked` is the rows the cursor
+    /// encountered before it; every transition already committed stands,
+    /// and the rows after it were never reached.
     fn failed(&self, direction: &'static str, policy_id: Uuid, e: &DomainError) -> WalkEnd {
         tracing::error!(
             policy_id = %policy_id,
@@ -3745,8 +4046,9 @@ impl KeysetWalk {
             walked = self.walked,
             after_id = ?self.after_id,
             error = %e,
-            "policy re-evaluation pass: population page read failed; the walk stops \
-             here and the rows already judged keep their transitions",
+            "policy re-evaluation pass: population page read failed after the walk \
+             encountered the rows counted in `walked`; it stops here and the transitions \
+             already committed stand",
         );
         WalkEnd::PageReadFailed {
             walked: self.walked,
@@ -12908,6 +13210,10 @@ mod tests {
             t.re_held + t.unchanged + t.not_judged.total(),
             "tighten: {t:?}"
         );
+        assert!(
+            t.summary_fallback.total() <= t.re_held,
+            "the summary-fallback re-holds are a subset of the re-holds: {t:?}"
+        );
         assert_eq!(
             w.population(),
             w.released() + w.re_held() + w.unchanged() + w.not_judged().total(),
@@ -13025,7 +13331,10 @@ mod tests {
     /// The same for a page whose every row is re-quarantined — a row that
     /// leaves `Rejected` for `Quarantined` has left the loosen population
     /// just as a released one has. Those rows are then active, and the
-    /// tighten walk reaches each of them once more, as still clean.
+    /// tighten walk passes over each of them: the loosen walk judged them.
+    /// Its cursor still moves past every one, so the active rows
+    /// interleaved with them by id — 600 here, across three tighten pages
+    /// mostly made of skipped rows — are all reached and judged.
     #[tokio::test]
     async fn run_pass_loosen_page_that_re_quarantines_every_row_still_reaches_the_next_page() {
         let (uc, events, projections, artifacts, _lifecycle, storage) = make_full_re_eval_harness();
@@ -13036,6 +13345,16 @@ mod tests {
         for id in &ids {
             open_window(&artifacts, *id);
         }
+        for _ in 0..600 {
+            seed_active_with_findings(
+                &artifacts,
+                &events,
+                &storage,
+                repo_id,
+                QuarantineStatus::Released,
+                &[],
+            );
+        }
         artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
         artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
 
@@ -13044,8 +13363,8 @@ mod tests {
 
         assert_eq!(w.loosen.population, 1_500);
         assert_eq!(w.loosen.reset_quarantined, 1_500);
-        assert_eq!(w.tighten.population, 1_500);
-        assert_eq!(w.tighten.unchanged, 1_500);
+        assert_eq!(w.tighten.population, 600);
+        assert_eq!(w.tighten.unchanged, 600);
         for id in ids {
             assert_eq!(
                 artifacts.get(id).unwrap().quarantine_status,
@@ -13236,13 +13555,15 @@ mod tests {
             }
         );
         // The released and the re-quarantined row are active by the time
-        // the tighten walk runs, and both are still clean there.
+        // the tighten walk runs, and it passes over both: the loosen walk
+        // committed their transitions, so they are judged once.
         assert_eq!(
             w.tighten,
             TightenTallies {
-                population: 8,
+                population: 6,
                 re_held: 1,
-                unchanged: 3,
+                summary_fallback: SummaryFallbackTallies::default(),
+                unchanged: 1,
                 not_judged: NotJudgedTallies {
                     skipped: 3,
                     superseded: 1,
@@ -13253,7 +13574,7 @@ mod tests {
         assert_every_row_labelled(&w);
         assert_eq!(
             (w.population(), w.released(), w.re_held(), w.unchanged()),
-            (17, 1, 1, 6)
+            (15, 1, 1, 4)
         );
         let mut skipped_ids = w.skipped_ids.clone();
         skipped_ids.sort();
@@ -13276,7 +13597,7 @@ mod tests {
         for id in expected {
             assert!(reason.contains(&id.to_string()), "{reason}");
         }
-        assert!(reason.contains("population=17"), "{reason}");
+        assert!(reason.contains("population=15"), "{reason}");
         assert!(
             reason.contains("skipped=6 superseded=2 undecidable=1"),
             "{reason}"
@@ -13831,12 +14152,13 @@ mod tests {
                 "policy_id": policy_id,
                 "trigger": policy_updated_trigger(policy_id),
                 "policy_absent": false,
-                // Two loosen rows, then the released one again and the
-                // re-held candidate in the tighten walk.
-                "population": 4,
+                // Two loosen rows, then the re-held candidate in the
+                // tighten walk — which passes over the row the loosen walk
+                // released, so it is counted once.
+                "population": 3,
                 "released": 1,
                 "re_held": 1,
-                "unchanged": 2,
+                "unchanged": 1,
                 "not_judged": 0,
                 "skipped": 0,
                 "superseded": 0,
@@ -13846,8 +14168,13 @@ mod tests {
                 "reset_quarantined": 0,
                 "still_rejected": 1,
                 "held_cross_axis": 0,
-                "tighten_population": 2,
-                "tighten_unchanged": 1,
+                "tighten_population": 1,
+                "tighten_unchanged": 0,
+                "summary_fallback_re_held": 0,
+                "summary_fallback_unreadable": 0,
+                "summary_fallback_truncated": 0,
+                "summary_fallback_artifacts": [],
+                "summary_fallback_reasons": {},
             })
         );
     }
@@ -13937,13 +14264,17 @@ mod tests {
     }
 
     /// **Over the same findings, the two directions cannot disagree about
-    /// one artifact.** The loosen direction releases a row in a pass; the
-    /// tighten direction then walks the same row, now active, in the same
-    /// pass — and must leave it alone, or every pass would release and
-    /// re-hold it. (Over *different* reads of the findings they can: a blob
-    /// the tighten walk cannot read falls back to severity counts no
-    /// exclusion applies to. That residual is named at the tighten
-    /// derivation in `judge_active` and is not what this pins.)
+    /// one artifact.** The loosen direction releases a row in one pass;
+    /// the pass's own tighten walk passes over it, so the tighten
+    /// direction's judgement of that row is the next pass's — over the
+    /// same, still readable findings — and it must leave the row alone, or
+    /// every other pass would release and re-hold it. This is the verdict
+    /// agreement the in-pass skip rests on, pinned as a regression; it
+    /// holds with or without the skip, so it is not evidence for it.
+    /// (Over *different* readings the directions can disagree: a blob the
+    /// tighten walk cannot read falls back to severity counts no exclusion
+    /// applies to — see
+    /// `run_pass_a_loosen_transition_is_not_reversed_by_a_diverging_second_reading`.)
     ///
     /// The fixture exercises each verdict input the two directions could
     /// treat differently: an exclusion clearing the only blocking finding
@@ -14005,7 +14336,10 @@ mod tests {
                 .await,
             );
             assert_eq!(first.released(), 1, "{license_policy}: {first:?}");
-            assert_eq!(first.tighten.population, 1, "{license_policy}");
+            assert_eq!(
+                first.tighten.population, 0,
+                "{license_policy}: the pass that released it does not judge it again"
+            );
             assert_eq!(first.re_held(), 0, "{license_policy}: {first:?}");
             assert_eq!(
                 artifacts.get(id).unwrap().quarantine_status,
@@ -14023,9 +14357,60 @@ mod tests {
                 )
                 .await,
             );
+            // The tighten direction's own judgement of the released row,
+            // over the findings the release was decided on.
+            assert_eq!(
+                (second.tighten.population, second.tighten.unchanged),
+                (1, 1),
+                "{license_policy}: {second:?}"
+            );
             assert_eq!((second.released(), second.re_held()), (0, 0));
             assert_eq!(lifecycle.committed_transitions().len(), commits);
+            assert_eq!(
+                artifacts.get(id).unwrap().quarantine_status,
+                QuarantineStatus::Released,
+                "{license_policy}"
+            );
         }
+    }
+
+    /// The pass-end metrics a captured pass emitted:
+    /// `hort_policy_reevaluation_artifacts_total` by `result`, and the last
+    /// value `hort_policy_reevaluation_population` was set to.
+    fn pass_end_metrics(
+        snap: metrics_util::debugging::Snapshot,
+    ) -> (HashMap<String, u64>, Option<f64>) {
+        use metrics_util::debugging::DebugValue;
+        use metrics_util::MetricKind;
+
+        let mut by_result: HashMap<String, u64> = HashMap::new();
+        let mut gauge = None;
+        for (ck, _, _, value) in snap.into_vec() {
+            match (ck.kind(), ck.key().name(), value) {
+                (
+                    MetricKind::Counter,
+                    "hort_policy_reevaluation_artifacts_total",
+                    DebugValue::Counter(n),
+                ) => {
+                    let result = ck
+                        .key()
+                        .labels()
+                        .find(|l| l.key() == "result")
+                        .map(|l| l.value().to_string())
+                        .unwrap_or_default();
+                    *by_result.entry(result).or_default() += n;
+                }
+                (
+                    MetricKind::Gauge,
+                    "hort_policy_reevaluation_population",
+                    DebugValue::Gauge(v),
+                ) => {
+                    gauge = Some(v.into_inner());
+                }
+                _ => {}
+            }
+        }
+        (by_result, gauge)
     }
 
     /// `not_judged` is a `result` value of its own, and the four values
@@ -14033,8 +14418,6 @@ mod tests {
     #[test]
     fn run_pass_not_judged_metric_closes_the_population_identity() {
         use crate::metrics::capture_metrics;
-        use metrics_util::debugging::DebugValue;
-        use metrics_util::MetricKind;
 
         let snap = capture_metrics(|| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -14064,33 +14447,7 @@ mod tests {
                 .await;
             });
         });
-        let mut by_result: HashMap<String, u64> = HashMap::new();
-        let mut gauge = None;
-        for (ck, _, _, value) in snap.into_vec() {
-            match (ck.kind(), ck.key().name(), value) {
-                (
-                    MetricKind::Counter,
-                    "hort_policy_reevaluation_artifacts_total",
-                    DebugValue::Counter(n),
-                ) => {
-                    let result = ck
-                        .key()
-                        .labels()
-                        .find(|l| l.key() == "result")
-                        .map(|l| l.value().to_string())
-                        .unwrap_or_default();
-                    by_result.insert(result, n);
-                }
-                (
-                    MetricKind::Gauge,
-                    "hort_policy_reevaluation_population",
-                    DebugValue::Gauge(v),
-                ) => {
-                    gauge = Some(v.into_inner());
-                }
-                _ => {}
-            }
-        }
+        let (by_result, gauge) = pass_end_metrics(snap);
         assert_eq!(
             by_result.get("not_judged").copied(),
             Some(1),
@@ -14865,6 +15222,7 @@ mod tests {
             TightenTallies {
                 population: 1,
                 re_held: 1,
+                summary_fallback: SummaryFallbackTallies::default(),
                 unchanged: 0,
                 not_judged: NotJudgedTallies::default(),
             }
@@ -14906,6 +15264,10 @@ mod tests {
             &storage,
             policy_id,
         );
+        // Page the tighten walk over the same repository, so the release
+        // the re-pair commits lands in a population the pass walks next.
+        let repo_id = artifacts.get(id).unwrap().repository_id;
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
         let writer = events.clone();
         race.arm(move || foreign_append(&writer, id, promotion_requested(id)));
 
@@ -14915,6 +15277,10 @@ mod tests {
         let w = walked(pass);
         assert_eq!(w.loosen.reset_released, 1, "{:?}", w.loosen);
         assert_eq!(w.not_judged(), NotJudgedTallies::default());
+        // A release committed after a re-pair is a committed transition
+        // like any other: the tighten walk passes over it.
+        assert_eq!(w.tighten.population, 0, "{:?}", w.tighten);
+        assert_eq!(w.population(), 1);
         assert_eq!(
             artifacts.get(id).unwrap().quarantine_status,
             QuarantineStatus::Released
@@ -15718,5 +16084,689 @@ mod tests {
                 QuarantineStatus::Released
             );
         }
+    }
+
+    // =====================================================================
+    // A pass judges each artifact once, and names a re-hold it took on the
+    // recorded severity counts.
+    // =====================================================================
+
+    /// The content hash `seed_rejected_with_scan` and
+    /// `seed_active_with_unreadable_findings` point their `ScanCompleted`
+    /// at.
+    fn placeholder_blob() -> ContentHash {
+        crate::use_cases::test_support::VALID_SHA256
+            .parse()
+            .unwrap()
+    }
+
+    /// The findings blob the artifact's latest `ScanCompleted` names.
+    fn findings_blob_of(events: &MockEventStore, artifact_id: Uuid) -> ContentHash {
+        events
+            .seeded_stream(&StreamId::artifact(artifact_id))
+            .iter()
+            .rev()
+            .find_map(|e| match &e.event {
+                DomainEvent::ScanCompleted(s) => s.findings_blob.clone(),
+                _ => None,
+            })
+            .expect("the fixture seeds a scan with a findings blob")
+    }
+
+    /// The `new_status` of every `ArtifactReEvaluated` committed to the
+    /// artifact's stream, in stream order.
+    fn re_evaluated_statuses(events: &MockEventStore, artifact_id: Uuid) -> Vec<QuarantineStatus> {
+        events
+            .seeded_stream(&StreamId::artifact(artifact_id))
+            .iter()
+            .filter_map(|e| match &e.event {
+                DomainEvent::ArtifactReEvaluated(r) => Some(r.new_status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Seed an active artifact whose latest `ScanCompleted` records
+    /// `critical` Critical findings and names a findings blob that is
+    /// present, reads whole, and is not a finding list. The bytes are
+    /// stored under their own content hash, so the read is an ordinary
+    /// one and only the decode fails — the `Unreadable` arm a
+    /// read-recovery promise gets wrong, because the next pass reads the
+    /// same bytes.
+    fn seed_active_with_undecodable_findings(
+        artifacts: &Arc<crate::use_cases::test_support::MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+        storage: &Arc<crate::use_cases::test_support::MockStoragePort>,
+        repo_id: Uuid,
+        critical: u32,
+    ) -> Uuid {
+        let artifact = active_artifact_for_repo(repo_id, "xz-utils", QuarantineStatus::Released);
+        let artifact_id = artifact.id;
+        artifacts.insert(artifact);
+        let bytes = br#"{"not": "a finding list"}"#.to_vec();
+        let blob_hash: ContentHash = hex::encode(Sha256::digest(&bytes)).parse().unwrap();
+        storage.insert_content(blob_hash.clone(), bytes);
+        let scan = ScanCompleted {
+            artifact_id,
+            scanner: "trivy".into(),
+            finding_count: critical,
+            severity_summary: SeveritySummary {
+                critical,
+                high: 0,
+                medium: 0,
+                low: 0,
+                negligible: 0,
+            },
+            findings_blob: Some(blob_hash),
+            findings_blob_retained: None,
+            assessment: ScanAssessment::Analysed,
+        };
+        scan.validate()
+            .expect("the fixture must be an event a producer could write");
+        events.seed_stream(
+            StreamId::artifact(artifact_id),
+            vec![PersistedEvent {
+                event_id: Uuid::new_v4(),
+                stream_id: StreamId::artifact(artifact_id),
+                stream_position: 0,
+                global_position: 0,
+                event: DomainEvent::ScanCompleted(scan),
+                correlation_id: Uuid::new_v4(),
+                causation_id: None,
+                actor: api_actor(),
+                event_version: 1,
+                stored_at: Utc::now(),
+            }],
+        );
+        artifact_id
+    }
+
+    /// **A loosen transition is not reversed in the same pass by a second
+    /// reading that diverges from the first** — for both moving outcomes,
+    /// a release and a re-quarantine (window still open), since both land
+    /// in the population the tighten walk pages next.
+    ///
+    /// The divergence is forced, because over one reading the two
+    /// directions agree and a fixture that does not diverge passes with
+    /// or without the skip: the loosen walk reads the findings blob — whose
+    /// only Critical a fresh exclusion clears — and commits on it, and
+    /// every later reading of that blob finds it gone. The tighten walk's
+    /// reading would then fall back to the recorded counts, which no
+    /// exclusion reaches, and re-hold. The pass must end with the loosen
+    /// walk's status and one `ArtifactReEvaluated`.
+    ///
+    /// The second pass is the premise, measured rather than assumed: with
+    /// no loosen transition of its own for the artifact, the tighten walk
+    /// judges it on exactly that diverged reading, and re-holds it.
+    #[tokio::test]
+    async fn run_pass_a_loosen_transition_is_not_reversed_by_a_diverging_second_reading() {
+        for in_window in [false, true] {
+            let (uc, events, projections, artifacts, _lifecycle, storage) =
+                make_full_re_eval_harness();
+            let policy_id = Uuid::new_v4();
+            let id = seed_loosen_release_through_a_blob(
+                &projections,
+                &artifacts,
+                &events,
+                &storage,
+                policy_id,
+            );
+            if in_window {
+                open_window(&artifacts, id);
+            }
+            let repo_id = artifacts.get(id).unwrap().repository_id;
+            artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+            storage.lose_after_reads(placeholder_blob(), 1);
+            let reached = if in_window {
+                QuarantineStatus::Quarantined
+            } else {
+                QuarantineStatus::Released
+            };
+            let trigger = policy_updated_trigger(policy_id);
+            let now = Utc::now();
+
+            let w = walked(
+                uc.run_policy_re_evaluation_pass_at(
+                    policy_id,
+                    trigger,
+                    now,
+                    hort_domain::events::system_actor(),
+                )
+                .await,
+            );
+
+            assert_eq!(
+                (w.loosen.reset_released, w.loosen.reset_quarantined),
+                if in_window { (0, 1) } else { (1, 0) },
+                "in_window={in_window}: {w:?}"
+            );
+            assert_eq!(
+                w.tighten,
+                TightenTallies::default(),
+                "in_window={in_window}: the pass does not judge what it just moved"
+            );
+            assert_eq!(w.population(), 1, "in_window={in_window}");
+            assert_every_row_labelled(&w);
+            assert_eq!(
+                artifacts.get(id).unwrap().quarantine_status,
+                reached,
+                "in_window={in_window}"
+            );
+            assert_eq!(
+                re_evaluated_statuses(&events, id),
+                vec![reached],
+                "in_window={in_window}: one ArtifactReEvaluated, the loosen walk's"
+            );
+
+            let next = walked(
+                uc.run_policy_re_evaluation_pass_at(
+                    policy_id,
+                    trigger,
+                    now,
+                    hort_domain::events::system_actor(),
+                )
+                .await,
+            );
+            assert_eq!(
+                (next.loosen.population, next.tighten.re_held),
+                (0, 1),
+                "in_window={in_window}: premise — the second reading re-holds: {next:?}"
+            );
+            assert_eq!(
+                next.tighten.summary_fallback,
+                SummaryFallbackTallies {
+                    unreadable: 1,
+                    truncated: 0,
+                },
+                "in_window={in_window}"
+            );
+            assert_eq!(
+                re_evaluated_statuses(&events, id),
+                vec![reached, QuarantineStatus::Rejected],
+                "in_window={in_window}"
+            );
+        }
+    }
+
+    /// **A loosen row another writer moved mid-pass is judged by the
+    /// tighten walk.** A curator waives the scan rejection between the
+    /// loosen walk's pairing and its commit; the release loses its version
+    /// race, the re-read row is `Released` and so outside the loosen
+    /// population — `superseded`. The loosen walk committed nothing for
+    /// it, so it earns no place in the set the tighten walk skips, and the
+    /// tighten walk pages and judges it like any other active row. One
+    /// artifact with two row outcomes here is a concurrent move, not a
+    /// pass judging one artifact twice.
+    #[tokio::test]
+    async fn run_pass_a_loosen_row_another_writer_moved_mid_pass_is_judged_by_the_tighten_walk() {
+        let (uc, events, projections, artifacts, lifecycle, storage, race) =
+            make_racing_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let id = seed_loosen_release_through_a_blob(
+            &projections,
+            &artifacts,
+            &events,
+            &storage,
+            policy_id,
+        );
+        let repo_id = artifacts.get(id).unwrap().repository_id;
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+        let (writer, rows) = (events.clone(), artifacts.clone());
+        race.arm(move || {
+            let mut row = rows.get(id).unwrap();
+            row.quarantine_status = QuarantineStatus::Released;
+            foreign_append(
+                &writer,
+                id,
+                DomainEvent::ArtifactReleased(hort_domain::events::ArtifactReleased {
+                    artifact_id: id,
+                    released_by: ReleaseReason::Curator,
+                    released_by_user_id: Some(Uuid::new_v4()),
+                    justification: Some("waived".into()),
+                }),
+            );
+            rows.insert(row);
+        });
+
+        let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+
+        assert!(race.fired(), "the waive landed inside the window");
+        let w = walked(pass);
+        assert_eq!(
+            w.loosen.not_judged,
+            NotJudgedTallies {
+                skipped: 0,
+                superseded: 1,
+                undecidable: 0,
+            }
+        );
+        assert_eq!(
+            w.tighten,
+            TightenTallies {
+                population: 1,
+                unchanged: 1,
+                ..TightenTallies::default()
+            },
+            "the moved row is judged by the tighten walk"
+        );
+        assert_eq!(w.population(), 2);
+        assert_every_row_labelled(&w);
+        assert!(lifecycle.committed_transitions().is_empty());
+        assert_eq!(
+            artifacts.get(id).unwrap().quarantine_status,
+            QuarantineStatus::Released
+        );
+        let summary = completed_summary(outcome);
+        assert_eq!(summary["superseded"], 1);
+        assert_eq!(summary["tighten_population"], 1);
+        assert_eq!(summary["tighten_unchanged"], 1);
+    }
+
+    /// **A re-hold taken on the recorded severity counts is a re-hold, and
+    /// is named as one.** Each way the findings cannot be used — the
+    /// three `Unreadable` subpaths (a blob absent from CAS, a read that
+    /// fails, and a read that succeeds and does not decode) and a
+    /// `Truncated` blob — re-holds the artifact on its counts. The re-hold
+    /// is counted in `re_held` and in `summary_fallback_re_held`, under its
+    /// cause, with the artifact named, and the reason it carries does not
+    /// tell the operator that running the pass again heals the evidence.
+    #[tokio::test]
+    async fn run_pass_a_re_hold_on_recorded_counts_is_counted_and_named_with_its_cause() {
+        #[derive(Debug, Clone, Copy)]
+        enum Fault {
+            BlobAbsent,
+            ReadFails,
+            DoesNotDecode,
+            Truncated,
+        }
+        for fault in [
+            Fault::BlobAbsent,
+            Fault::ReadFails,
+            Fault::DoesNotDecode,
+            Fault::Truncated,
+        ] {
+            let (uc, events, projections, artifacts, _lifecycle, storage) =
+                make_full_re_eval_harness();
+            let policy_id = Uuid::new_v4();
+            let repo_id = Uuid::new_v4();
+            projections.insert(sample_projection(policy_id, 4));
+            artifacts.seed_rejected_for_policy(policy_id, vec![]);
+            let released = QuarantineStatus::Released;
+            let (id, cause) = match fault {
+                Fault::BlobAbsent => (
+                    seed_active_with_unreadable_findings(&artifacts, &events, repo_id, released, 1),
+                    SummaryFallbackCause::Unreadable,
+                ),
+                Fault::ReadFails => {
+                    let id = seed_active_with_unreadable_findings(
+                        &artifacts, &events, repo_id, released, 1,
+                    );
+                    storage.inject_read_failure(placeholder_blob(), b"[".to_vec());
+                    (id, SummaryFallbackCause::Unreadable)
+                }
+                Fault::DoesNotDecode => (
+                    seed_active_with_undecodable_findings(
+                        &artifacts, &events, &storage, repo_id, 1,
+                    ),
+                    SummaryFallbackCause::Unreadable,
+                ),
+                Fault::Truncated => (
+                    seed_active_with_truncated_findings(
+                        &artifacts, &events, &storage, repo_id, released, 9, 1,
+                    ),
+                    SummaryFallbackCause::Truncated,
+                ),
+            };
+            artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+
+            let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+            let w = walked(pass);
+
+            let mut expected = SummaryFallbackTallies::default();
+            match cause {
+                SummaryFallbackCause::Unreadable => expected.unreadable = 1,
+                SummaryFallbackCause::Truncated => expected.truncated = 1,
+            }
+            assert_eq!(w.tighten.re_held, 1, "{fault:?}: {w:?}");
+            assert_eq!(w.tighten.summary_fallback, expected, "{fault:?}");
+            assert_eq!(w.summary_fallback_ids, vec![(id, cause)], "{fault:?}");
+            assert_every_row_labelled(&w);
+            assert_eq!(
+                artifacts.get(id).unwrap().quarantine_status,
+                QuarantineStatus::Rejected,
+                "{fault:?}"
+            );
+
+            let summary = completed_summary(outcome);
+            assert_eq!(summary["re_held"], 1, "{fault:?}");
+            assert_eq!(summary["summary_fallback_re_held"], 1, "{fault:?}");
+            assert_eq!(
+                (
+                    summary["summary_fallback_unreadable"].clone(),
+                    summary["summary_fallback_truncated"].clone()
+                ),
+                (
+                    serde_json::json!(expected.unreadable),
+                    serde_json::json!(expected.truncated)
+                ),
+                "{fault:?}"
+            );
+            assert_eq!(
+                summary["summary_fallback_artifacts"],
+                serde_json::json!([{ "artifact_id": id, "cause": cause.as_str() }]),
+                "{fault:?}"
+            );
+            assert_eq!(
+                summary["summary_fallback_reasons"],
+                serde_json::json!({ cause.as_str(): cause.reason() }),
+                "{fault:?}"
+            );
+        }
+    }
+
+    /// The two reasons say what the evidence is and what moves the
+    /// artifact — valid evidence first, then a pass — and neither offers a
+    /// re-run of the pass as the repair. `Unreadable` names all three of
+    /// its subpaths without claiming which one occurred; `Truncated` says
+    /// no pass recovers it.
+    #[test]
+    fn summary_fallback_reasons_name_the_repair_sequence_and_promise_no_rerun() {
+        for cause in [
+            SummaryFallbackCause::Unreadable,
+            SummaryFallbackCause::Truncated,
+        ] {
+            let reason = cause.reason();
+            for promise in ["re-run", "rerun", "retry", "again", "transient"] {
+                assert!(
+                    !reason.to_lowercase().contains(promise),
+                    "{cause:?} promises a re-run ({promise}): {reason}"
+                );
+            }
+            assert!(reason.contains("re-scan the artifact"), "{reason}");
+            assert!(reason.contains("then run a re-evaluation pass"), "{reason}");
+            assert!(reason.contains("neither step moves it alone"), "{reason}");
+            assert!(reason.contains("no exclusion can apply"), "{reason}");
+            assert!(reason.contains("curator waive"), "{reason}");
+        }
+        let unreadable = SummaryFallbackCause::Unreadable.reason();
+        for subpath in ["absent from CAS", "could not be read", "did not decode"] {
+            assert!(unreadable.contains(subpath), "{unreadable}");
+        }
+        assert!(unreadable.contains("restore the findings blob"));
+        assert!(SummaryFallbackCause::Truncated
+            .reason()
+            .contains("No re-evaluation pass recovers this"));
+    }
+
+    /// **The cause rides the committed row, through the re-pair.** The
+    /// re-hold's first attempt reads the findings whole and loses its
+    /// version race; by the re-pair the blob is gone, and the re-hold that
+    /// commits is decided on the recorded counts. The pass reports that
+    /// basis — the one the committed verdict was derived from — and not
+    /// the first attempt's.
+    #[tokio::test]
+    async fn run_pass_the_summary_fallback_cause_is_the_committed_attempts() {
+        let (uc, events, projections, artifacts, lifecycle, storage, race) =
+            make_racing_re_eval_harness();
+        let policy_id = Uuid::new_v4();
+        let id = seed_tighten_re_hold(&projections, &artifacts, &events, &storage, policy_id);
+        let blob = findings_blob_of(&events, id);
+        let (writer, store) = (events.clone(), storage.clone());
+        race.arm(move || {
+            // The first reading is served; every later one finds it gone.
+            store.lose_after_reads(blob, 1);
+            foreign_append(&writer, id, promotion_requested(id));
+        });
+
+        let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+
+        assert!(race.fired(), "the other writer appended inside the window");
+        let w = walked(pass);
+        assert_eq!(w.tighten.re_held, 1, "{w:?}");
+        assert_eq!(
+            w.tighten.summary_fallback,
+            SummaryFallbackTallies {
+                unreadable: 1,
+                truncated: 0,
+            }
+        );
+        assert_eq!(
+            w.summary_fallback_ids,
+            vec![(id, SummaryFallbackCause::Unreadable)]
+        );
+        assert_eq!(lifecycle.committed_transitions().len(), 1);
+        assert_eq!(completed_summary(outcome)["summary_fallback_re_held"], 1);
+    }
+
+    /// **The population identity, over a pass with every outcome.** A
+    /// release and a re-quarantine (each read once, then the blob lost, so
+    /// a second judgement would diverge), an undecidable loosen row, and
+    /// in the tighten walk a re-hold on findings, two on recorded counts
+    /// (one per cause) and a still-clean row. Every artifact the loosen
+    /// walk moved has exactly one row outcome and one `ArtifactReEvaluated`;
+    /// the four result values sum to the population gauge and to
+    /// `population`; the summary-fallback count is the two count-based
+    /// re-holds and no more than `re_held`.
+    #[test]
+    fn run_pass_population_identity_holds_over_every_outcome_and_the_fallback_subset() {
+        use crate::metrics::capture_metrics;
+
+        let mut seen = None;
+        let snap = capture_metrics(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, events, projections, artifacts, _lifecycle, storage) =
+                    make_full_re_eval_harness();
+                let policy_id = Uuid::new_v4();
+                let repo_id = Uuid::new_v4();
+                projections.insert(sample_projection(policy_id, 4));
+                projections.insert_exclusion(ExclusionProjection {
+                    exclusion_id: Uuid::new_v4(),
+                    policy_id,
+                    cve_id: "CVE-2024-3094".into(),
+                    package_pattern: None,
+                    scope: PolicyScope::Global,
+                    reason: "cleared".into(),
+                    added_by_actor_id: None,
+                    expires_at: None,
+                });
+                // ---- loosen rows ----
+                let released = seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+                let re_quarantined =
+                    seed_rejected_with_scan(&artifacts, &events, &storage, repo_id, 1);
+                open_window(&artifacts, re_quarantined);
+                // Both loosen rows read the one placeholder blob; no later
+                // reading of it succeeds.
+                storage.lose_after_reads(placeholder_blob(), 2);
+                let no_scan = rejected_artifact_for_repo(repo_id, "no-scan");
+                let no_scan_id = no_scan.id;
+                artifacts.insert(no_scan);
+                events.seed_stream(
+                    StreamId::artifact(no_scan_id),
+                    vec![
+                        persisted_artifact_ingested(no_scan_id, 0),
+                        persisted_artifact_rejected(no_scan_id, RejectionReason::Scanner, 1),
+                    ],
+                );
+                // ---- tighten rows ----
+                let on_findings = seed_active_with_findings(
+                    &artifacts,
+                    &events,
+                    &storage,
+                    repo_id,
+                    QuarantineStatus::Released,
+                    &[sample_finding("CVE-2024-CRIT", SeverityThreshold::Critical)],
+                );
+                let undecodable = seed_active_with_undecodable_findings(
+                    &artifacts, &events, &storage, repo_id, 1,
+                );
+                let truncated = seed_active_with_truncated_findings(
+                    &artifacts,
+                    &events,
+                    &storage,
+                    repo_id,
+                    QuarantineStatus::Released,
+                    9,
+                    1,
+                );
+                let still_clean = seed_active_with_findings(
+                    &artifacts,
+                    &events,
+                    &storage,
+                    repo_id,
+                    QuarantineStatus::Released,
+                    &[sample_finding("CVE-2024-LOW", SeverityThreshold::Low)],
+                );
+                artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+                artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+
+                let (pass, outcome) = pass_and_outcome(&uc, policy_id).await;
+                let moved = [
+                    (released, QuarantineStatus::Released),
+                    (re_quarantined, QuarantineStatus::Quarantined),
+                ]
+                .map(|(id, status)| {
+                    (
+                        status,
+                        artifacts.get(id).unwrap().quarantine_status,
+                        re_evaluated_statuses(&events, id),
+                    )
+                });
+                let tightened = [on_findings, undecodable, truncated, still_clean]
+                    .map(|id| artifacts.get(id).unwrap().quarantine_status);
+                seen = Some((
+                    walked(pass),
+                    completed_summary(outcome),
+                    moved,
+                    tightened,
+                    undecodable,
+                    truncated,
+                ));
+            });
+        });
+        let (w, summary, moved, tightened, undecodable, truncated) = seen.expect("the pass ran");
+
+        for (expected, status, re_evaluated) in moved {
+            assert_eq!(status, expected);
+            assert_eq!(
+                re_evaluated,
+                vec![expected],
+                "one judgement, the loosen walk's"
+            );
+        }
+        assert_eq!(
+            tightened,
+            [
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Rejected,
+                QuarantineStatus::Released,
+            ]
+        );
+        assert_eq!(
+            w.tighten,
+            TightenTallies {
+                population: 4,
+                re_held: 3,
+                summary_fallback: SummaryFallbackTallies {
+                    unreadable: 1,
+                    truncated: 1,
+                },
+                unchanged: 1,
+                not_judged: NotJudgedTallies::default(),
+            }
+        );
+        assert_every_row_labelled(&w);
+        assert_eq!(
+            (
+                w.population(),
+                w.released(),
+                w.re_held(),
+                w.unchanged(),
+                w.not_judged().total()
+            ),
+            (7, 1, 3, 2, 1)
+        );
+        let mut named = w.summary_fallback_ids.clone();
+        named.sort_by_key(|(id, _)| *id);
+        let mut expected_named = vec![
+            (undecodable, SummaryFallbackCause::Unreadable),
+            (truncated, SummaryFallbackCause::Truncated),
+        ];
+        expected_named.sort_by_key(|(id, _)| *id);
+        assert_eq!(named, expected_named);
+        for (key, value) in [
+            ("population", 7),
+            ("released", 1),
+            ("re_held", 3),
+            ("unchanged", 2),
+            ("not_judged", 1),
+            ("summary_fallback_re_held", 2),
+            ("tighten_population", 4),
+            ("loosen_population", 3),
+        ] {
+            assert_eq!(summary[key], value, "{key}");
+        }
+
+        let (by_result, gauge) = pass_end_metrics(snap);
+        let expected: HashMap<String, u64> = [
+            ("released", 1),
+            ("re_held", 3),
+            ("unchanged", 2),
+            ("not_judged", 1),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(by_result, expected);
+        assert_eq!(gauge, Some(7.0));
+        assert_eq!(by_result.values().sum::<u64>() as f64, gauge.unwrap());
+    }
+
+    /// Past [`SUMMARY_FALLBACK_IDS_SHOWN`] the named ids are cut and the
+    /// counts stay exact, per cause and in total, on the summary.
+    #[test]
+    fn summary_fallback_ids_are_capped_and_the_counts_stay_exact() {
+        let mut pass = WalkedPass::default();
+        let mut ids = Vec::new();
+        for i in 0..SUMMARY_FALLBACK_IDS_SHOWN + 2 {
+            let cause = if i % 2 == 0 {
+                SummaryFallbackCause::Unreadable
+            } else {
+                SummaryFallbackCause::Truncated
+            };
+            let id = Uuid::new_v4();
+            ids.push((id, cause));
+            pass.tighten.population += 1;
+            pass.tighten
+                .record(TightenRow::ReHeld(VerdictEvidence::RecordedCounts(cause)));
+            pass.note_summary_fallback(id, cause);
+        }
+        pass.tighten.population += 1;
+        pass.tighten
+            .record(TightenRow::ReHeld(VerdictEvidence::Findings));
+
+        assert_eq!(
+            pass.summary_fallback_ids,
+            ids[..SUMMARY_FALLBACK_IDS_SHOWN].to_vec()
+        );
+        let summary = pass.result_summary(Uuid::nil(), policy_updated_trigger(Uuid::nil()), false);
+        let shown = SUMMARY_FALLBACK_IDS_SHOWN as u64;
+        assert_eq!(summary["re_held"], shown + 3);
+        assert_eq!(summary["summary_fallback_re_held"], shown + 2);
+        assert_eq!(summary["summary_fallback_unreadable"], shown / 2 + 1);
+        assert_eq!(summary["summary_fallback_truncated"], shown / 2 + 1);
+        assert_eq!(
+            summary["summary_fallback_artifacts"]
+                .as_array()
+                .map(Vec::len),
+            Some(SUMMARY_FALLBACK_IDS_SHOWN)
+        );
+        assert_eq!(
+            summary["summary_fallback_reasons"],
+            serde_json::json!({
+                "unreadable": SummaryFallbackCause::Unreadable.reason(),
+                "truncated": SummaryFallbackCause::Truncated.reason(),
+            })
+        );
     }
 }

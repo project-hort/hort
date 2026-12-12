@@ -3819,8 +3819,8 @@ the OSV bulk diff).
 | `hort_cron_rescan_eligible_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation; operator alarms on sustained `> batch_size` (cron loop can't keep up) |
 | `hort_cron_rescan_stranded_eligible_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation to the count `RescanCandidatesRepository::select_stranded` returned (issue #6) — artifacts in one of the two holds whose last scan attempt errored and exhausted retries or was never made, plus absent-verdict holds whose last scan request is older than the resolved rescan interval, with no in-flight scan job. Distinct operational signal from the row above: non-zero here means artifacts are stuck because a scanner backend is down or because nothing could analyse them, not that the routine interval-based sweep is falling behind. Operators alarm on sustained `> 0` — a recovered scanner drains this to zero every tick as the sweep re-enqueues each stranded artifact. |
 | `hort_cron_rescan_composite_unassessed_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation to the count `RescanCandidatesRepository::select_composite_unassessed` returned — live (`released` / permissive-default `NULL`) OCI image manifests with no composite assessment on record, with no in-flight scan job. The third distinct signal from the one handler: not a backlog and not an outage, but images still serving on evidence the composed-verdict rule did not produce (ADR 0064 D2). The number an operator watches drain to zero when driving the existing-estate reassessment after an upgrade; it stays at zero afterwards, because every composite scan records an assessment. |
-| `hort_policy_reevaluation_artifacts_total` | counter | `result` | — | `result ∈ {released, re_held, unchanged, not_judged}` — per-artifact outcome of an async scan-policy re-evaluation pass (ADR 0041 Item 3). One increment per in-scope artifact a pass **execution** walked — a retried pass walks again and counts again. NO high-cardinality labels (`policy_id` / `artifact_id` forbidden). |
-| `hort_policy_reevaluation_population` | gauge | (none) | artifacts | set once when a `policy-reevaluation` pass execution ends, to the in-scope population it walked (loosen + tighten) — equal to that execution's per-`result` increments summed. 0 when it walked nothing (a missing or archived policy, a failed pre-flight read). Whether a pass was complete is read off its `jobs` row, not this gauge |
+| `hort_policy_reevaluation_artifacts_total` | counter | `result` | — | `result ∈ {released, re_held, unchanged, not_judged}` — per-artifact outcome of an async scan-policy re-evaluation pass (ADR 0041 Item 3). One increment per row outcome a pass **execution** judged — an artifact the loosen walk released or re-quarantined is counted once, not again by the tighten walk; a retried pass walks again and counts again. NO high-cardinality labels (`policy_id` / `artifact_id` forbidden). |
+| `hort_policy_reevaluation_population` | gauge | (none) | artifacts | set once when a `policy-reevaluation` pass execution ends, to the row outcomes it judged (loosen + tighten) — equal to that execution's per-`result` increments summed. 0 when it walked nothing (a missing or archived policy, a failed pre-flight read). Whether a pass was complete is read off its `jobs` row, not this gauge |
 | `hort_policy_reevaluation_enqueue_failed_total` | counter | (none) | — | incremented when a gate-affecting policy mutation committed but its async `policy-reevaluation` pass failed to enqueue (the best-effort enqueue swallowed the error so the mutation still succeeds). The **alertable signal that a pass never ran** — the `_artifacts_total` / `_population` metrics emit only at pass completion, so a swallowed enqueue is otherwise invisible. For a TIGHTEN, the now-non-compliant population stays downloadable until a later gate-affecting mutation re-enqueues or an operator invokes the pass with `hort-cli admin task invoke policy-reevaluation` (params `{"policy_id": "<uuid>"}` from the log line) — re-applying an unchanged policy enqueues nothing; alert on a non-zero rate. Bare counter (no labels — the failed `policy_id` / `trigger` is on the warn-level log line). |
 | `hort_patch_candidates_listed_total` | counter | `repository`, `result` | — | `repository ∈ {"_all", <key>}` for v1: `_all` for an unscoped read (no `?repository` filter), the resolved repository key when the handler successfully resolved `?repository=<key>` to a row. `"unknown"` is reserved for future non-HTTP / dispatcher paths — the HTTP handler short-circuits to 404 on lookup failure before reaching the use case. `result ∈ {ok, denied, invalid, error}` |
 
@@ -3837,9 +3837,13 @@ same change.
 taxonomy of 4; emitted when a `policy-reevaluation` worker pass execution
 ends — [`PolicyUseCase::run_policy_re_evaluation_pass`](../crates/hort-app/src/use_cases/policy_use_case.rs),
 ADR 0041 Item 3 — by folding the per-direction tally buckets, one
-increment per in-scope artifact the execution walked; every walked
-artifact carries exactly one value, so the four sum to
-`hort_policy_reevaluation_population`):
+increment per row outcome the execution **judged**; every judged row
+carries exactly one value, so the four sum to
+`hort_policy_reevaluation_population`). A row the walk's cursor
+*encounters* is not always judged: the tighten walk passes over every
+artifact the same pass's loosen walk released or re-quarantined, so such
+an artifact is counted once, for its loosen outcome, and one pass never
+both releases and re-holds it:
 
 - `released` — a `Rejected` artifact's stored findings now pass the bumped
   policy AND the cross-axis release conjunction (curation ∧ provenance)
@@ -3847,7 +3851,12 @@ artifact carries exactly one value, so the four sum to
 - `re_held` — a `Released` / `Quarantined` artifact's stored findings now
   fail the bumped policy → re-held to `Rejected` (the tighten direction,
   the fail-open gap ADR 0041 closes). Blocks **future** downloads; the
-  audit records the moment of non-compliance.
+  audit records the moment of non-compliance. A re-hold decided on the
+  scan's recorded severity counts, because its findings blob could not be
+  used or holds only the most severe findings, counts here too; the job's
+  `result_summary` and the pass-end log line name that subset as
+  `summary_fallback_re_held`, with its cause and the first affected
+  artifact ids.
 - `unchanged` — the artifact's download status was unchanged by the pass:
   a still-rejected loosen candidate, a loosen candidate held by the
   cross-axis conjunction, the loosen re-quarantine arm (stays held), and a
@@ -3884,9 +3893,11 @@ execution: a retry that finds the earlier execution's releases already
 done reports `released: 0`.
 
 **`hort_policy_reevaluation_population` semantics** — set once when a pass
-execution ends to `loosen_population + tighten_population` (the in-scope
-set it walked), which equals the sum of its per-`result` increments. A
-direction stopped on a failed page read reports what it walked; a pass
+execution ends to `loosen_population + tighten_population` (the row
+outcomes it judged), which equals the sum of its per-`result` increments.
+An artifact the loosen walk moved into the active population is counted
+once, on the loosen side. A direction stopped on a failed page read
+reports what it judged; a pass
 that walked nothing (a missing or archived policy, a failed pre-flight
 read) sets 0 rather than leaving the previous pass's value. The pass is
 enqueue-triggered (not a cron), so the gauge is a last-pass snapshot, not a

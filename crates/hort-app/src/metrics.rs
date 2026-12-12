@@ -4005,9 +4005,13 @@ pub fn set_cron_rescan_composite_unassessed_artifacts(count: u64) {
 /// `policy-reevaluation` worker task — ADR 0041).
 ///
 /// Drives the `result` label on `hort_policy_reevaluation_artifacts_total`.
-/// Closed taxonomy of four, one per walked row, so the four sum to the
-/// pass's population — `result` is a low-cardinality enum label; no
-/// high-cardinality labels (`policy_id`, `artifact_id`, …) are emitted.
+/// Closed taxonomy of four, one per **judged** row outcome, so the four sum
+/// to the pass's population. A row the walk's cursor encounters is not
+/// necessarily judged: the tighten walk passes over every artifact the same
+/// pass's loosen walk committed a transition for, and such a row adds no
+/// value here and nothing to the population. `result` is a low-cardinality
+/// enum label; no high-cardinality labels (`policy_id`, `artifact_id`, …)
+/// are emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyReEvaluationResult {
     /// A `Rejected` artifact's stored findings now pass the bumped policy
@@ -4015,7 +4019,10 @@ pub enum PolicyReEvaluationResult {
     /// currently clears — released (loosen direction).
     Released,
     /// A `Released` / `Quarantined` artifact's stored findings now fail
-    /// the bumped policy — re-held to `Rejected` (tighten direction).
+    /// the bumped policy — re-held to `Rejected` (tighten direction). A
+    /// re-hold decided on recorded severity counts because the findings
+    /// could not be used is one of these too; the job's `result_summary`
+    /// names that subset (`summary_fallback_re_held`), this label does not.
     ReHeld,
     /// The artifact's verdict was unchanged by the pass — no transition.
     /// Covers both directions: a still-rejected loosen candidate, a
@@ -4048,9 +4055,11 @@ impl PolicyReEvaluationResult {
 }
 
 /// Emit `hort_policy_reevaluation_artifacts_total{result}` — one
-/// increment per in-scope artifact a pass execution walked, labelled by
-/// the [`PolicyReEvaluationResult`] it came to. A retried pass re-walks,
-/// so the count is per execution, not per pass.
+/// increment per row outcome a pass execution judged, labelled by the
+/// [`PolicyReEvaluationResult`] it came to. An artifact the tighten walk
+/// passes over because the loosen walk already judged it is counted once,
+/// for its loosen outcome. A retried pass re-walks, so the count is per
+/// execution, not per pass.
 ///
 /// `count` lets a caller fold a whole tally bucket into one call
 /// (e.g. `released = reset_released`); pass `1` for a per-artifact
@@ -4067,14 +4076,17 @@ pub fn emit_policy_reevaluation_result(result: PolicyReEvaluationResult, count: 
     .increment(count);
 }
 
-/// Set `hort_policy_reevaluation_population` — the number of in-scope
-/// artifacts the last `policy-reevaluation` pass execution walked (loosen
-/// population + tighten population), set once when it ends.
+/// Set `hort_policy_reevaluation_population` — the number of row outcomes
+/// the last `policy-reevaluation` pass execution judged (loosen population
+/// + tighten population), set once when it ends.
 ///
-/// Every walked artifact carries exactly one `result` label, so this
-/// equals the sum of that execution's per-`result` increments. A pass that
-/// stopped a direction on a failed page read reports what it actually
-/// walked, and a pass that walked nothing — a missing policy or a failed
+/// Every judged row carries exactly one `result` label, so this equals the
+/// sum of that execution's per-`result` increments. The rows the cursors
+/// encountered can be more: the tighten walk passes over the artifacts
+/// the loosen walk committed a transition for, and they are counted once,
+/// on the loosen side. A pass that stopped a direction on a failed page
+/// read reports what it actually judged, and a pass that walked nothing —
+/// a missing policy or a failed
 /// pre-flight read — sets 0 rather than leaving the previous pass's value
 /// standing. Whether a pass was complete is read off its `jobs` row, not
 /// inferred from this gauge. No labels (`policy_id` would be

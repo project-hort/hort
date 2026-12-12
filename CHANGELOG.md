@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A scan-policy re-evaluation pass no longer re-holds an artifact it just released;
+  re-holds taken on unusable findings are named as `summary_fallback_re_held` (#495).
+
 - NATS credentials in `HORT_NATS_URL` now reach the broker and the CA bundle no
   longer forces TLS (use `tls://`); a URL with a path, a control character or an
   unencoded `/` in a credential now fails the start (#494).

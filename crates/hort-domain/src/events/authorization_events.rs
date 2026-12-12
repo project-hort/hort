@@ -612,9 +612,20 @@ pub const ADMIN_INVOKABLE_TASK_KINDS: &[&str] = &[
     // population, released, re_held, unchanged, not_judged, skipped,
     // superseded, undecidable, loosen_population, reset_released,
     // reset_quarantined, still_rejected, held_cross_axis,
-    // tighten_population, tighten_unchanged }` — `population` equals
+    // tighten_population, tighten_unchanged, summary_fallback_re_held,
+    // summary_fallback_unreadable, summary_fallback_truncated,
+    // summary_fallback_artifacts, summary_fallback_reasons }` —
+    // `population` counts judged row outcomes and equals
     // `released + re_held + unchanged + not_judged`, and `not_judged` is
-    // `skipped + superseded + undecidable`. A pass that could not reach its
+    // `skipped + superseded + undecidable`. The tighten walk passes over
+    // an artifact the same pass's loosen walk released or re-quarantined,
+    // so such an artifact is counted once. `summary_fallback_re_held` is
+    // the subset of `re_held` decided on the scan's recorded severity
+    // counts because its findings could not be used
+    // (`summary_fallback_unreadable + summary_fallback_truncated`), with
+    // the first affected ids and their cause in
+    // `summary_fallback_artifacts` and a reason per cause in
+    // `summary_fallback_reasons`. A pass that could not reach its
     // whole population (a failed pre-flight or page read) or still owes a
     // verdict to a `skipped` artifact writes no summary: it fails
     // retryably, with the counts and the first skipped artifact ids in the
