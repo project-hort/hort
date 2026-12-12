@@ -129,7 +129,21 @@
 //! The one every source scan has: a scheme test assembled through a macro,
 //! or written in a form outside [`SCHEME_TEST_FORMS`] (a parsed
 //! `Url::scheme() != "https"` comparison, say — not a string-prefix test,
-//! and not how any copy of this rule was ever written). And the scope: a
+//! and not how any copy of this rule was ever written).
+//!
+//! One comparison of exactly that form stands in the pipeline **by
+//! design**, and this scan cannot see it: `TransportConsent::admit`
+//! (`hort-domain/src/ports/repository_upstream_mapping_repository.rs`)
+//! reads `parsed.scheme() == "https"` to decide whether an outbound
+//! upstream request — every request and redirect hop the upstream adapter
+//! sends — needs the mapping's plaintext consent. That is a different
+//! question from the rule pinned here (whether a download URL recovered
+//! from upstream metadata may be followed at all), so "is this https" has
+//! **two** definitions in the pipeline, deliberately, and a green run here
+//! says nothing about the second. A change to either is a change to read
+//! against the other.
+//!
+//! And the scope: a
 //! sixth copy appearing in a crate outside the pipeline would be missed,
 //! which is the price of not policing the operator-configuration rules
 //! that legitimately live there. The review check survives alongside it.

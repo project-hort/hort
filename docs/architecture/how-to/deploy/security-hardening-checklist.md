@@ -185,18 +185,66 @@ public hostname of the operator's edge.
   than `https://` at value-object construction time. Plaintext
   upstreams require an explicit per-mapping `insecure_upstream_url`
   opt-in flag (gitops only).
+
+  The same flag is the only consent for **any** plaintext request a
+  fetch through the mapping makes, judged per request by the upstream
+  adapter: the mapping's own `http://` upstream, an `http://` download
+  URL the upstream's metadata names (a Cargo `config.json` `dl`), and
+  every redirect hop — an `https://` request redirected to `http://`
+  included. Without the flag such a request is refused before it is
+  sent, with an error naming `insecureUpstreamUrl: true` as the remedy,
+  and no credential is read or sent. A plaintext `proxy.indexUpstreamUrl`
+  is refused at apply unless the repository's catch-all `UpstreamMapping`
+  carries the flag (linter row 22,
+  `index_upstream_url_plaintext_requires_opt_in`), because the index is
+  fetched through that mapping and with its credential. A catch-all that
+  carries TLS material (`caBundleRef`, the mTLS pair, `pinnedCertSha256`)
+  cannot take a plaintext override at all — that material requires
+  `https://` and the flag does not lift it — so row 22 refuses that
+  combination too, naming the conflict.
 - **Chart default:** unconditional in the binary.
 - **Operator action required:** no, unless deliberately mirroring
-  internal plaintext upstreams.
+  internal plaintext upstreams — or proxying a Cargo registry whose
+  `config.json` names an `http://` `dl`, or whose index redirects to
+  plaintext: those fetches are refused until the mapping carries the
+  flag. An `http://` `proxy.indexUpstreamUrl` whose catch-all mapping
+  does not carry it is different: the whole apply is rejected, and a
+  server applying that configuration at boot parks not-ready — set the
+  flag before upgrading.
 - **Verify post-install:** an `apply` that includes a mapping with an
   `http://` upstream will be rejected at gitops apply time:
   ```bash
   kubectl logs -n <ns> job/<release>-hort-server-migrate \
     | grep -i 'upstream.*scheme'
   ```
+  What a refused plaintext fetch emits depends on where it was refused:
+  - **By the upstream adapter** — a request, or a redirect hop — it logs
+    `refusing a plaintext upstream request` (or `upstream redirect hop
+    refused`) at `WARN` naming the remedy, and counts as
+    `hort_upstream_fetch_total{result="parse_error"}`.
+  - **By the prefetch leaf's preflight** — a metadata-supplied download
+    URL the leaf judges before calling the adapter — it never reaches
+    the adapter and emits **no** `hort_upstream_fetch_total` sample. It
+    logs `prefetch: metadata-supplied download URL refused; no fetch` at
+    `WARN` naming the remedy, counts in the leaf's `urls_attempted` and
+    `urls_failed`, and a leaf with nothing else succeeding logs its
+    completion line at `ERROR`. The job itself still reports `Completed`.
+  - **An index override the catch-all mapping cannot carry** — normally
+    refused at apply by row 22 — is refused before any request if it
+    reaches the runtime, with no fetch sample either: the Cargo pull logs
+    `Cargo index override cannot be fetched through the repository's
+    catch-all UpstreamMapping` and prefetch short-circuits the leaf,
+    each with the mapping's own reason.
 - **Relaxation:** per-mapping `insecure_upstream_url: true` in the
-  gitops YAML. Every fetch then emits `WARN` and increments
-  `hort_upstream_insecure_total`.
+  gitops YAML. A pull-through that was refused before the flag was set
+  can keep answering with that refusal for up to
+  `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (default 60 s), because a
+  consent refusal is classified `parse_error` and the pull-through
+  de-duplication negative-caches it — wait out the window rather than
+  reading it as the flag not working. Every fetch that then lets at least one plaintext
+  request through emits `WARN` and increments
+  `hort_upstream_insecure_total` once; a fetch through the same mapping
+  that stays on `https://` emits neither.
 
 ### Operator-declared realm hosts for a credentialed exchange
 

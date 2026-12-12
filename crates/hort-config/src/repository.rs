@@ -1703,8 +1703,13 @@ spec:
     /// `indexUpstreamUrl` is rejected with the standard URL-shape
     /// message. Distinct from the cross-spec narrowing checked below;
     /// this is the URL-form check.
+    ///
+    /// It says nothing about `http://`: the shape check admits plaintext,
+    /// and whether a plaintext override is acceptable depends on the
+    /// catch-all mapping's `insecureUpstreamUrl`, which one envelope cannot
+    /// see — that is `desired::validate_index_upstream_url_plaintext_requires_opt_in`.
     #[test]
-    fn proxy_index_upstream_url_rejected_when_not_https() {
+    fn proxy_index_upstream_url_rejected_when_neither_http_nor_https() {
         let body = "
   name: x
   format: cargo

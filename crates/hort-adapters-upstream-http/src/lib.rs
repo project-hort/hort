@@ -108,7 +108,9 @@ pub use resolver::CachingResolver;
 use hort_net_egress::is_routable;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,7 +127,8 @@ use hort_config::ExtraTrustAnchors;
 use hort_domain::error::{DomainError, DomainResult, FetchClass};
 use hort_domain::oci::SIGSTORE_BUNDLE_MEDIA_TYPE;
 use hort_domain::ports::repository_upstream_mapping_repository::{
-    RepositoryUpstreamMapping, UpstreamAuth,
+    RepositoryUpstreamMapping, TransportAdmission, TransportConsent, UpstreamAuth,
+    PLAINTEXT_CONSENT_REMEDY,
 };
 use hort_domain::ports::secret_port::{SecretPort, SecretRef, SecretSource, SecretValue};
 use hort_domain::ports::upstream_proxy::{
@@ -537,28 +540,191 @@ fn upstream_label(mapping: &RepositoryUpstreamMapping) -> String {
     }
 }
 
-/// Emit `WARN` + `hort_upstream_insecure_total` on every fetch through a
-/// mapping carrying the `insecure_upstream_url: true` opt-in. No-op when
-/// the flag is unset. Called from every public fetch entry point (`fetch_blob`,
-/// `fetch_manifest`, `fetch_artifact`, `fetch_metadata`) so the
-/// posture cannot drift past the operator without a counter ticking.
-///
-/// The WARN line carries the upstream label and format so an operator
-/// triaging the metric can grep tracing for the same fields. The
-/// `mapping.upstream_url` is intentionally NOT logged at full
-/// fidelity to keep the line at a bounded width — operators audit
-/// the mapping table directly when they need the URL.
-fn emit_insecure_if_opted_in(format: &str, mapping: &RepositoryUpstreamMapping) {
-    if !mapping.insecure_upstream_url {
-        return;
+// ---------------------------------------------------------------------------
+// Transport consent: a plaintext request needs the mapping's opt-in
+// ---------------------------------------------------------------------------
+//
+// The rule is the domain's — `TransportConsent::admit`, read off
+// `RepositoryUpstreamMapping::transport_consent` — and this adapter is
+// where it is enforced, because it is the only layer that holds the
+// mapping, the resolved request URL and the credential at once. A
+// consumer-side check sees only the URL it handed in: not the URL an
+// index override re-points a fetch at, and not anything the upstream
+// names after the request has left.
+//
+// The signal is per **logical fetch** — one `UpstreamProxy` call — and
+// means that the consent gate admitted at least one of its requests or
+// hops in plaintext and every gate the admitting frame owns let it
+// through. It is not per request (a bearer-challenge retry or a fallback
+// leg would count one fetch twice) and it is not "the mapping carries the
+// flag" (a consenting mapping's https request sends nothing in the
+// clear). Nor is it "a plaintext byte reached the wire": a request a
+// guard below the admitting frame then refuses — the connector's SSRF
+// guard, a scheme the client cannot send — may still count, because the
+// consent was exercised and the request left hort's own gates. The two
+// mark sites, in `send_request` and in the redirect policy, say why each
+// marks where it does.
+
+/// Whether hort let any request or redirect hop of one logical fetch
+/// through in plaintext — admitted by the consent gate and passed by every
+/// gate of the frame that admitted it.
+#[derive(Debug, Default)]
+struct PlaintextSeen(AtomicBool);
+
+impl PlaintextSeen {
+    fn mark(&self) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    let upstream = upstream_label(mapping);
+
+    fn seen(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One logical fetch — one `UpstreamProxy` call — as every request and
+/// redirect hop in it sees it: the consent of the mapping it was made
+/// through, and the observation a plaintext request or hop is recorded on.
+#[derive(Debug, Clone)]
+struct LogicalFetch {
+    consent: TransportConsent,
+    seen: Arc<PlaintextSeen>,
+}
+
+tokio::task_local! {
+    /// The logical fetch the running request belongs to, scoped around
+    /// each `UpstreamProxy` entry point by [`observe_logical_fetch`].
+    ///
+    /// A task-local rather than a parameter for two reasons. The request
+    /// is sent five calls below the entry point, through paths the
+    /// existence probe, the referrers fallback and the content legs all
+    /// share. And the redirect policy is built once per client while a
+    /// client serves every mapping, so the consent cannot be captured
+    /// when the policy is built; reqwest runs the policy synchronously
+    /// inside the `send()` future's own poll, so the value in scope
+    /// around that future is the one in force for every hop it follows —
+    /// the realm exchange's hops included, since that exchange is part of
+    /// the fetch whose `401` asked for it. A hop with no fetch in scope is
+    /// judged by [`TransportConsent::default`], which consents to nothing.
+    static LOGICAL_FETCH: LogicalFetch;
+}
+
+/// A request the transport-consent gate admitted: the only thing
+/// [`HttpUpstreamProxy::send_request`] sends. It takes this rather than a
+/// URL so that a new send site has to obtain one, and [`admit_request`]
+/// is the only place one is built — a convention within this module,
+/// which the type makes visible at every send rather than enforces.
+struct AdmittedRequest<'a> {
+    url: &'a str,
+    plaintext: bool,
+}
+
+/// The transport-consent gate for one request: a request that is not
+/// `https` passes only under the mapping's `insecure_upstream_url`.
+///
+/// Called before the request's client is chosen and before its
+/// credential is read, so a refused request resolves no secret and opens
+/// no connection. The refusal is classified as the sibling refusals of
+/// untrusted destinations are — `parse_error`, the realm consent gate's
+/// and the SSRF guard's classification — and names the remedy.
+fn admit_request<'a>(
+    mapping: &RepositoryUpstreamMapping,
+    url: &'a str,
+) -> DomainResult<AdmittedRequest<'a>> {
+    let plaintext = match mapping.transport_consent().admit(url) {
+        TransportAdmission::Encrypted => false,
+        TransportAdmission::ConsentedPlaintext => true,
+        TransportAdmission::Refused => {
+            tracing::warn!(
+                mapping_id = %mapping.id,
+                upstream = %upstream_label(mapping),
+                request_origin = %request_origin_for_log(url),
+                "refusing a plaintext upstream request: the mapping does not carry \
+                 insecure_upstream_url=true; {PLAINTEXT_CONSENT_REMEDY}"
+            );
+            return Err(plaintext_refusal("request"));
+        }
+    };
+    Ok(AdmittedRequest { url, plaintext })
+}
+
+/// The classified error every transport-consent refusal returns. `what`
+/// says which leg was refused; the remedy is the same for all of them.
+fn plaintext_refusal(what: &str) -> DomainError {
+    classified_error(
+        UpstreamErrorKind::ParseError,
+        &format!(
+            "plaintext upstream {what} refused: the upstream mapping does not carry \
+             insecure_upstream_url=true; {PLAINTEXT_CONSENT_REMEDY}"
+        ),
+    )
+}
+
+/// Run one logical fetch through `mapping` and, if hort let any of its
+/// requests or redirect hops through in plaintext, emit `WARN` +
+/// `hort_upstream_insecure_total` once.
+///
+/// The signal is emitted by [`PlaintextFetchSignal`]'s `Drop`, not after
+/// the `.await`, so a fetch that never completes still reports what it
+/// sent. A caller may drop this future mid-flight — a deadline wrapped
+/// around upstream work, a client that disconnects from a handler whose
+/// pull runs inline — and by then a request may already have left in
+/// plaintext. Completion and cancellation both end the guard's life, so
+/// both go through the one emission, once.
+async fn observe_logical_fetch<F: Future>(
+    format: &str,
+    mapping: &RepositoryUpstreamMapping,
+    fetch: F,
+) -> F::Output {
+    let signal = PlaintextFetchSignal {
+        format,
+        mapping,
+        seen: Arc::new(PlaintextSeen::default()),
+    };
+    let scope = LogicalFetch {
+        consent: mapping.transport_consent(),
+        seen: Arc::clone(&signal.seen),
+    };
+    LOGICAL_FETCH.scope(scope, fetch).await
+}
+
+/// The end of one logical fetch, however it ends: dropped when
+/// [`observe_logical_fetch`]'s future completes or is dropped, it emits the
+/// plaintext signal if the fetch marked anything.
+struct PlaintextFetchSignal<'a> {
+    format: &'a str,
+    mapping: &'a RepositoryUpstreamMapping,
+    seen: Arc<PlaintextSeen>,
+}
+
+impl Drop for PlaintextFetchSignal<'_> {
+    fn drop(&mut self) {
+        if self.seen.seen() {
+            emit_plaintext_fetch(self.format, self.mapping);
+        }
+    }
+}
+
+/// The plaintext signal: one `WARN` line and one
+/// `hort_upstream_insecure_total{format, reason="scheme_http"}`
+/// increment. Emitted only for a fetch in which the consent gate admitted
+/// a plaintext request or hop and every gate of the frame that admitted it
+/// let it through — so only under the mapping's consent, since a request
+/// without it is refused before anything is sent. The consent gate's
+/// refusals never emit it; a request a later guard or the transport then
+/// refuses may, because the consent was exercised.
+///
+/// The line carries the upstream label, format and mapping id so an
+/// operator triaging the metric can grep for the same fields; the request
+/// URL is not logged, because its path and query may be upstream-chosen
+/// and the label keeps the line at a bounded width.
+fn emit_plaintext_fetch(format: &str, mapping: &RepositoryUpstreamMapping) {
     tracing::warn!(
         format = format,
-        upstream = %upstream,
-        "fetch through plaintext (http://) upstream — \
-         mapping carries insecure_upstream_url=true; verify operator \
-         intent and consider switching to https://"
+        upstream = %upstream_label(mapping),
+        mapping_id = %mapping.id,
+        "upstream fetch let a plaintext (non-https) request through under the \
+         mapping's insecure_upstream_url=true opt-in; verify operator intent and \
+         consider switching the upstream to https://"
     );
     emit_upstream_insecure(format, UpstreamInsecureReason::SchemeHttp);
 }
@@ -1534,6 +1700,14 @@ const REDIRECT_SSRF_SENTINEL: &str = "hort-upstream-redirect-ssrf-blocked";
 /// test tell the two refusals apart in logs.
 const REDIRECT_OFF_ORIGIN_SENTINEL: &str = "hort-upstream-redirect-off-origin-refused";
 
+/// Stable marker embedded in the refusal of a redirect hop to a target
+/// that is not https, on a request whose mapping does not carry
+/// `insecure_upstream_url`. [`map_reqwest_send_error`] turns it into the
+/// same classified error an unconsented first request gets
+/// ([`plaintext_refusal`]), so a downgrade is refused with the same
+/// remedy however many hops in it happens.
+const REDIRECT_PLAINTEXT_SENTINEL: &str = "hort-upstream-redirect-plaintext-refused";
+
 /// Who chose the destination a client is built to dial — and therefore
 /// whether this crate's two *routability* refusals apply to it.
 ///
@@ -1758,9 +1932,10 @@ fn hop_binding_for(mapping: &RepositoryUpstreamMapping) -> HopBinding {
 /// which clients get which arm and [`hop_binding_for`] for why a
 /// `ca_bundle_ref`-only mapping keeps `AnyOrigin`.
 ///
-/// Neither leg substitutes for the other, and the hop cap substitutes
-/// for neither: the cap bounds *how many* hops, the routability leg
-/// *where to*, the origin leg *on whose behalf*.
+/// No leg substitutes for another, and the hop cap substitutes for
+/// none: the cap bounds *how many* hops, the routability leg *where to*,
+/// the origin leg *on whose behalf*, the transport-consent leg *in the
+/// clear or not*.
 ///
 /// # Implementation shape
 ///
@@ -1772,9 +1947,27 @@ fn hop_binding_for(mapping: &RepositoryUpstreamMapping) -> HopBinding {
 /// fail-closed), the hop-cap-first ordering, and the `allowlist`
 /// parameter that lets the wiremock test harness drive the allow /
 /// hop-cap paths on loopback. The `hort_upstream_redirect_blocked_total`
-/// metric, the `RedirectBlockReason` taxonomy, and the scheme-downgrade
-/// refusal were not reintroduced — reqwest's documented cross-origin
-/// Authorization-strip already covers the credential-leak path.
+/// metric and the `RedirectBlockReason` taxonomy were not reintroduced.
+///
+/// The scheme-downgrade refusal was retired here too, on the reasoning
+/// that reqwest's cross-origin `Authorization` strip covers the
+/// credential-leak path. It returns as the transport-consent leg (see
+/// *The third refusal* below), narrower and consented, because the strip
+/// was never the whole of what a downgrade costs.
+///
+/// # The third refusal: a plaintext hop the mapping did not consent to
+///
+/// A hop whose target is not https is followed only if the mapping the
+/// request belongs to carries `insecure_upstream_url` — the same
+/// predicate, [`TransportConsent::admit`], that admitted the request's
+/// first URL, read here through [`LOGICAL_FETCH`]. A consented plaintext
+/// hop is recorded so the fetch signals; a refused one fails the request
+/// with the same classified error an unconsented first request gets.
+///
+/// Without this leg the first-URL check bounds nothing: an https request
+/// — artifact or index — answered with a `302` to `http://` was followed
+/// with no consent and no signal, and npm's and PyPI's strict checks on
+/// the download URL held only until the first redirect.
 ///
 /// # Scoping (HARD constraint)
 ///
@@ -1863,6 +2056,45 @@ fn build_redirect_policy(
             }
         }
 
+        // The transport-consent leg. This restores, in a narrower and
+        // consented form, the scheme-downgrade refusal this policy used
+        // to drop on the reasoning that reqwest's cross-origin
+        // `Authorization` strip covered it. The strip protects one header.
+        // It leaves the response arriving in plaintext — for an index,
+        // the very document the checksum is read from, so an attacker on
+        // the path supplies the checksum and the bytes it vouches for —
+        // and the request path disclosed, and it asks nobody: an https
+        // fetch could become a plaintext one with no operator consent and
+        // no signal. Here the hop is judged by the consent of the fetch it
+        // belongs to, the same predicate its first URL passed. A hop with
+        // no fetch in scope is judged as consenting to nothing.
+        let fetch = LOGICAL_FETCH.try_with(LogicalFetch::clone).ok();
+        let consent = fetch
+            .as_ref()
+            .map(|fetch| fetch.consent)
+            .unwrap_or_default();
+        let plaintext_hop = match consent.admit(attempt.url().as_str()) {
+            TransportAdmission::Encrypted => false,
+            TransportAdmission::ConsentedPlaintext => true,
+            TransportAdmission::Refused => {
+                // reqwest's `Display` for a redirect error drops the
+                // cause, so this line is what tells an operator which
+                // refusal this was. Origins only, as for the origin leg.
+                let requested = attempt.previous().first().map(url::Url::as_str);
+                tracing::warn!(
+                    requested_origin = %requested.map(request_origin_for_log).unwrap_or_default(),
+                    hop_origin = %request_origin_for_log(attempt.url().as_str()),
+                    "upstream redirect hop refused: the target is not https and the \
+                     mapping does not carry insecure_upstream_url=true; \
+                     {PLAINTEXT_CONSENT_REMEDY}"
+                );
+                return attempt.error(format!(
+                    "{REDIRECT_PLAINTEXT_SENTINEL}: redirect target is not https and \
+                     the upstream mapping does not carry insecure_upstream_url=true"
+                ));
+            }
+        };
+
         // The routability leg, and the whole of what the posture
         // selects here. A client built for the operator's own upstream
         // skips it: the hop is one that destination chose for a request
@@ -1916,6 +2148,18 @@ fn build_redirect_policy(
             }
         }
 
+        // Marked only once every leg of this policy has admitted the hop.
+        // The hop cap, the origin binding and routability are all judged
+        // in this frame, so a hop any of them refuses was not let through
+        // and must not tick; marking in the consent leg's arm above would
+        // count it. `send_request` marks earlier in its own frame, before
+        // `send()`, and that is not the same choice made differently: the
+        // guard it cannot wait for (the connector's DNS check) is not in
+        // its frame to evaluate. Each site marks after every gate its own
+        // frame owns.
+        if let (true, Some(fetch)) = (plaintext_hop, &fetch) {
+            fetch.seen.mark();
+        }
         attempt.follow()
     })
 }
@@ -2683,6 +2927,13 @@ fn map_reqwest_send_error(e: &reqwest::Error) -> DomainError {
             &format!("upstream redirect left the requested origin: {e}"),
         );
     }
+    // A hop to a plaintext target the request's mapping did not consent
+    // to: the same refusal, classification and remedy as an unconsented
+    // first request, so where in the chain the downgrade happened does
+    // not change what the operator is told to do.
+    if error_chain_contains(e, REDIRECT_PLAINTEXT_SENTINEL) {
+        return plaintext_refusal("redirect hop");
+    }
     let kind = if e.is_timeout() {
         UpstreamErrorKind::Timeout
     } else {
@@ -2904,6 +3155,12 @@ impl HttpUpstreamProxy {
     /// `Upstream4xx`). Content legs keep going through
     /// [`Self::fetch_with_challenge`], which applies
     /// [`classify_response`] exactly as before.
+    ///
+    /// Every request and redirect hop it makes — the realm exchange's
+    /// included — belongs to a logical fetch. Inside an `UpstreamProxy`
+    /// entry point that is the entry point's; called from anywhere else,
+    /// this call is its own, so it is observed and signals rather than
+    /// sending plaintext unseen.
     async fn send_with_challenge(
         &self,
         mapping: &RepositoryUpstreamMapping,
@@ -2912,6 +3169,30 @@ impl HttpUpstreamProxy {
         kind_label: &'static str,
         extra_headers: &[(&'static str, String)],
     ) -> DomainResult<reqwest::Response> {
+        let send = self.send_within_fetch(mapping, method, url, kind_label, extra_headers);
+        if LOGICAL_FETCH.try_with(|_| ()).is_ok() {
+            send.await
+        } else {
+            observe_logical_fetch(&self.config.format_label, mapping, send).await
+        }
+    }
+
+    /// [`Self::send_with_challenge`] inside its logical fetch.
+    async fn send_within_fetch(
+        &self,
+        mapping: &RepositoryUpstreamMapping,
+        method: Method,
+        url: &str,
+        kind_label: &'static str,
+        extra_headers: &[(&'static str, String)],
+    ) -> DomainResult<reqwest::Response> {
+        // The transport-consent gate, ahead of everything below: a
+        // plaintext request the mapping does not consent to is refused
+        // before a client is chosen, before the credential is read out of
+        // the `SecretPort`, and before any connection is opened. Every send
+        // in this function goes through the admitted request it returns.
+        let request = admit_request(mapping, url)?;
+
         let scope = credential_scope(url, &mapping.upstream_url);
         // One line per withheld credential. `Anonymous` mappings are
         // excluded because nothing is withheld from them — the
@@ -2948,7 +3229,13 @@ impl HttpUpstreamProxy {
 
         let auth = self.authorization_header(mapping, scope).await?;
         let resp = self
-            .send_request(&client, method.clone(), url, extra_headers, auth.as_deref())
+            .send_request(
+                &client,
+                method.clone(),
+                &request,
+                extra_headers,
+                auth.as_deref(),
+            )
             .await?;
 
         if resp.status() != StatusCode::UNAUTHORIZED
@@ -3176,7 +3463,7 @@ impl HttpUpstreamProxy {
             .send_request(
                 &client,
                 method,
-                url,
+                &request,
                 extra_headers,
                 Some(retry_auth.as_str()),
             )
@@ -3195,20 +3482,37 @@ impl HttpUpstreamProxy {
     /// credential. The method is a parameter because the existence probe
     /// asks with `HEAD` and every content leg asks with `GET`; nothing else
     /// about the request differs, so nothing else is duplicated.
+    ///
+    /// It sends only an [`AdmittedRequest`], and records a plaintext one
+    /// on the logical fetch it belongs to just before it leaves; the
+    /// redirect policy judges and records each hop against the same fetch.
     async fn send_request(
         &self,
         client: &Client,
         method: Method,
-        url: &str,
+        request: &AdmittedRequest<'_>,
         extra_headers: &[(&'static str, String)],
         authorization: Option<&str>,
     ) -> DomainResult<reqwest::Response> {
-        let mut req = client.request(method, url);
+        let mut req = client.request(method, request.url);
         for (k, v) in extra_headers {
             req = req.header(*k, v);
         }
         if let Some(h) = authorization {
             req = req.header(AUTHORIZATION, h);
+        }
+        // Marked here, after the one gate this frame owns (the consent gate
+        // that built `request`) and before `send()`. The guards still ahead
+        // of the wire — the connector's DNS/SSRF check, a target scheme the
+        // client cannot send — run inside `send()`, where this frame cannot
+        // evaluate them first, so a request one of them refuses still
+        // counts: the consent was exercised and the request left hort's own
+        // gates. It is not unmarked on failure: `seen` is shared by every
+        // request and hop of the fetch, so clearing it would erase another
+        // request's legitimate mark. The redirect policy holds all of its
+        // own legs and so marks a hop after the last of them.
+        if request.plaintext {
+            let _ = LOGICAL_FETCH.try_with(|fetch| fetch.seen.mark());
         }
         req.send().await.map_err(|e| map_reqwest_send_error(&e))
     }
@@ -3892,9 +4196,6 @@ impl UpstreamProxy for HttpUpstreamProxy {
         digest: String,
     ) -> BoxFuture<'_, DomainResult<BlobFetch>> {
         Box::pin(async move {
-            // Emit WARN + insecure counter on every fetch through an
-            // opted-in plaintext mapping.
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
             // The per-mapping TLS client (ADR 0010) is resolved further
@@ -3910,7 +4211,12 @@ impl UpstreamProxy for HttpUpstreamProxy {
             // The fetch path emits a single
             // `hort_upstream_tls_handshake_total` row per call,
             // classified from the eventual outcome.
-            let result = self.do_fetch_blob(&mapping, &upstream_name, &digest).await;
+            let result = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_fetch_blob(&mapping, &upstream_name, &digest),
+            )
+            .await;
             let elapsed = started.elapsed();
             emit_tls_handshake_metric_for_result(&result);
             let label = match &result {
@@ -3938,12 +4244,14 @@ impl UpstreamProxy for HttpUpstreamProxy {
         accept: Vec<String>,
     ) -> BoxFuture<'_, DomainResult<ManifestFetchOutcome>> {
         Box::pin(async move {
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
-            let result = self
-                .do_fetch_manifest(&mapping, &upstream_name, &reference, &accept)
-                .await;
+            let result = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_fetch_manifest(&mapping, &upstream_name, &reference, &accept),
+            )
+            .await;
             let elapsed = started.elapsed();
             emit_tls_handshake_metric_for_result(&result);
             let label = match &result {
@@ -3969,10 +4277,14 @@ impl UpstreamProxy for HttpUpstreamProxy {
         path: String,
     ) -> BoxFuture<'_, DomainResult<ArtifactFetch>> {
         Box::pin(async move {
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
-            let result = self.do_fetch_artifact(&mapping, &path).await;
+            let result = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_fetch_artifact(&mapping, &path),
+            )
+            .await;
             let elapsed = started.elapsed();
             emit_tls_handshake_metric_for_result(&result);
             let label = match &result {
@@ -3999,10 +4311,14 @@ impl UpstreamProxy for HttpUpstreamProxy {
         accept: Vec<String>,
     ) -> BoxFuture<'_, DomainResult<MetadataFetchOutcome>> {
         Box::pin(async move {
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
-            let result = self.do_fetch_metadata(&mapping, &path, &accept).await;
+            let result = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_fetch_metadata(&mapping, &path, &accept),
+            )
+            .await;
             let elapsed = started.elapsed();
             emit_tls_handshake_metric_for_result(&result);
             let label = match &result {
@@ -4029,12 +4345,14 @@ impl UpstreamProxy for HttpUpstreamProxy {
         digest: String,
     ) -> BoxFuture<'_, DomainResult<Vec<ReferrerDescriptor>>> {
         Box::pin(async move {
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
-            let result = self
-                .do_fetch_referrers(&mapping, &upstream_name, &digest)
-                .await;
+            let result = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_fetch_referrers(&mapping, &upstream_name, &digest),
+            )
+            .await;
             let elapsed = started.elapsed();
             emit_tls_handshake_metric_for_result(&result);
             let label = match &result {
@@ -4060,10 +4378,14 @@ impl UpstreamProxy for HttpUpstreamProxy {
         path: String,
     ) -> BoxFuture<'_, UpstreamExistence> {
         Box::pin(async move {
-            emit_insecure_if_opted_in(&self.config.format_label, &mapping);
             let upstream = upstream_label(&mapping);
             let started = Instant::now();
-            let outcome = self.do_probe_artifact(&mapping, &path).await;
+            let outcome = observe_logical_fetch(
+                &self.config.format_label,
+                &mapping,
+                self.do_probe_artifact(&mapping, &path),
+            )
+            .await;
             let elapsed = started.elapsed();
             // Classified from the probe's `DomainResult` view, not from the
             // existence verdict: an `Absent` is a `not_found` and a `405`
@@ -4190,8 +4512,23 @@ mod tests {
     use wiremock::matchers::{header, header_regex, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// A mapping as the constructor would admit it: a plaintext
+    /// `upstream_url` carries the opt-in, an https one does not. The
+    /// wiremock harness is plaintext, so most tests here send their
+    /// requests under the opt-in; a test about refusal builds its
+    /// mapping with [`mapping_with_insecure`] instead.
     fn mapping(url: &str, path_prefix: &str, auth: UpstreamAuth) -> RepositoryUpstreamMapping {
-        mapping_with_insecure(url, path_prefix, auth, false)
+        mapping_with_insecure(url, path_prefix, auth, url.starts_with("http://"))
+    }
+
+    /// An https mapping that also carries the plaintext opt-in. The
+    /// wiremock hosts are plaintext, so a test about a *different* refusal
+    /// — SSRF, routability, origin binding — or about where an absolute
+    /// URL is fetched from needs the transport consent granted: without it
+    /// the consent gate refuses first, with the same `parse_error`
+    /// classification, and the test passes or fails for the wrong reason.
+    fn https_mapping_consenting_to_plaintext(url: &str) -> RepositoryUpstreamMapping {
+        mapping_with_insecure(url, "", UpstreamAuth::Anonymous, true)
     }
 
     /// Test helpers that recover the body bytes from a fetch outcome by
@@ -4271,6 +4608,15 @@ mod tests {
 
     fn proxy_for(server: &MockServer) -> HttpUpstreamProxy {
         proxy_for_format(server, "oci")
+    }
+
+    /// A proxy for a test that must not reach any server.
+    fn proxy_for_format_without_server(format_label: &str) -> HttpUpstreamProxy {
+        let cfg = HttpUpstreamProxyConfig {
+            timeout: Duration::from_secs(2),
+            ..HttpUpstreamProxyConfig::new(format_label)
+        };
+        HttpUpstreamProxy::new(cfg, Arc::new(AnonymousFallbackPort)).unwrap()
     }
 
     /// `proxy_for` with an explicit `format_label` — the per-format
@@ -7108,17 +7454,25 @@ mod tests {
         assert_eq!(cache_hit_count, 1, "cache_hit counter should fire once");
     }
 
-    // -- Insecure-mapping metric ---------------------------------------
-    // Mapping with `insecure_upstream_url: true` over `http://` must
-    // emit `hort_upstream_insecure_total{format,reason="scheme_http"}`
-    // on every fetch. Two fetches → two increments, plus a `WARN`
-    // tracing line each time.
+    // -- Transport consent and the plaintext signal ----------------------
+    //
+    // A request that is not https is sent only under the mapping's
+    // `insecure_upstream_url`; otherwise it is refused before a client is
+    // chosen or a credential read. `hort_upstream_insecure_total` ticks
+    // once per logical fetch — one `UpstreamProxy` call — that sent at
+    // least one plaintext request: never for a refused one, never for a
+    // consenting mapping's https request, and once however many plaintext
+    // requests the fetch made.
 
-    #[test]
-    fn insecure_mapping_emits_hort_upstream_insecure_total_on_every_fetch() {
-        use metrics::{Key, Label};
-        use metrics_util::debugging::DebuggingRecorder;
-        use metrics_util::CompositeKey;
+    /// Run `scenario` on a current-thread runtime under a local debugging
+    /// recorder and return the total of
+    /// `hort_upstream_insecure_total{reason="scheme_http"}` it produced.
+    fn insecure_ticks<F, Fut>(scenario: F) -> u64
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -7127,114 +7481,660 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async {
-                    let server = MockServer::start().await;
-                    Mock::given(method("GET"))
-                        .and(path("/v2/p/blobs/sha256:abc"))
-                        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
-                        .expect(2)
-                        .mount(&server)
-                        .await;
-                    let proxy = proxy_for(&server);
-                    // Mapping uses wiremock's actual http://127.0.0.1:<port>
-                    // URL. `insecure_upstream_url: true` is the operator
-                    // opt-in that makes the mapping legal in the first
-                    // place; the proxy fires the WARN+metric on every
-                    // fetch through it.
-                    let m = mapping_with_insecure(
-                        &server.uri(),
-                        "ghcr/",
-                        UpstreamAuth::Anonymous,
-                        true,
-                    );
-                    // Two fetches — assert two increments to prove the
-                    // emission is per-fetch, not one-shot.
-                    let _ = proxy
-                        .fetch_blob(m.clone(), "p".into(), "sha256:abc".into())
-                        .await
-                        .expect("fetch 1 of 2");
-                    let _ = proxy
-                        .fetch_blob(m, "p".into(), "sha256:abc".into())
-                        .await
-                        .expect("fetch 2 of 2");
-                });
+                .block_on(scenario());
         });
-
-        let mut insecure_count: u64 = 0;
+        let mut total = 0;
         for (key, _, _, value) in snapshotter.snapshot().into_vec() {
-            let CompositeKey { .. } = &key;
-            let inner: &Key = key.key();
-            if inner.name() != "hort_upstream_insecure_total" {
-                continue;
-            }
-            let mut format_ok = false;
-            let mut reason_ok = false;
-            for label in inner.labels() {
-                let Label { .. } = label;
-                match label.key() {
-                    "format" if label.value() == "oci" => format_ok = true,
-                    "reason" if label.value() == "scheme_http" => reason_ok = true,
-                    _ => {}
+            let inner = key.key();
+            let scheme_http = inner
+                .labels()
+                .any(|l| l.key() == "reason" && l.value() == "scheme_http");
+            if inner.name() == "hort_upstream_insecure_total" && scheme_http {
+                if let DebugValue::Counter(n) = value {
+                    total += n;
                 }
             }
-            if !(format_ok && reason_ok) {
-                continue;
-            }
-            if let metrics_util::debugging::DebugValue::Counter(n) = value {
-                insecure_count += n;
-            }
         }
+        total
+    }
+
+    /// The remedy every transport-consent refusal must name.
+    fn assert_is_a_plaintext_refusal(err: &DomainError) {
         assert_eq!(
-            insecure_count, 2,
-            "expected hort_upstream_insecure_total{{format=oci,reason=scheme_http}} \
-             to tick exactly once per fetch (2 fetches)"
+            classify_error(err),
+            Some(UpstreamErrorKind::ParseError),
+            "a refused plaintext request is classified as the other refusals \
+             of untrusted destinations are; got {err}"
+        );
+        assert!(
+            err.to_string().contains("insecureUpstreamUrl: true"),
+            "the refusal names the remedy; got {err}"
         );
     }
 
-    /// A mapping over https with `insecure_upstream_url: false` must
-    /// NOT fire the insecure counter — the negative half of the rule.
+    /// Two consented plaintext fetches, two increments: the signal is per
+    /// fetch, not one-shot per mapping.
     #[test]
-    fn https_mapping_does_not_emit_hort_upstream_insecure_total() {
-        use metrics::Key;
-        use metrics_util::debugging::DebuggingRecorder;
-        use metrics_util::CompositeKey;
-
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let server = MockServer::start().await;
-                    Mock::given(method("GET"))
-                        .and(path("/v2/p/blobs/sha256:abc"))
-                        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
-                        .mount(&server)
-                        .await;
-                    let proxy = proxy_for(&server);
-                    // Note: wiremock is http://, but the mapping carries
-                    // `insecure_upstream_url: false`. The proxy should
-                    // NOT emit the insecure counter — the metric tracks
-                    // operator opt-in, not the literal URL scheme.
-                    let m = mapping(&server.uri(), "ghcr/", UpstreamAuth::Anonymous);
-                    let _ = proxy
-                        .fetch_blob(m, "p".into(), "sha256:abc".into())
-                        .await
-                        .expect("happy path");
-                });
+    fn each_fetch_that_sent_plaintext_ticks_the_insecure_counter() {
+        let ticks = insecure_ticks(|| async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/p/blobs/sha256:abc"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let proxy = proxy_for(&server);
+            let m = mapping_with_insecure(&server.uri(), "ghcr/", UpstreamAuth::Anonymous, true);
+            for n in 1..=2 {
+                proxy
+                    .fetch_blob(m.clone(), "p".into(), "sha256:abc".into())
+                    .await
+                    .unwrap_or_else(|e| panic!("fetch {n} of 2: {e}"));
+            }
         });
+        assert_eq!(ticks, 2, "one increment per fetch that sent plaintext");
+    }
 
-        for (key, _, _, _) in snapshotter.snapshot().into_vec() {
-            let CompositeKey { .. } = &key;
-            let inner: &Key = key.key();
-            assert_ne!(
-                inner.name(),
-                "hort_upstream_insecure_total",
-                "must not emit insecure counter when mapping has insecure_upstream_url=false"
+    /// A consented plaintext fetch that is cancelled after its request
+    /// left still ticks, once. The caller's deadline drops the fetch while
+    /// the upstream is still answering — the shape of a `timeout_at`
+    /// around upstream work, or of a client hanging up on a handler whose
+    /// pull runs inline — and by then the request is on the wire. The
+    /// signal is emitted by the fetch's drop guard, so it does not depend
+    /// on the fetch running to the end.
+    #[test]
+    fn a_cancelled_fetch_that_sent_plaintext_still_ticks_once() {
+        let ticks = insecure_ticks(|| async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/p/blobs/sha256:abc"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(b"x".as_slice())
+                        .set_delay(Duration::from_secs(5)),
+                )
+                .mount(&server)
+                .await;
+            let proxy = proxy_for(&server);
+            let m = mapping_with_insecure(&server.uri(), "ghcr/", UpstreamAuth::Anonymous, true);
+            let fetch = proxy.fetch_blob(m, "p".into(), "sha256:abc".into());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), fetch)
+                    .await
+                    .is_err(),
+                "the upstream answers after the deadline"
             );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "the plaintext request left before the fetch was dropped"
+            );
+        });
+        assert_eq!(
+            ticks, 1,
+            "a cancelled fetch reports the plaintext it sent, once"
+        );
+    }
+
+    /// One logical fetch that sends two plaintext requests — the referrers
+    /// API and then its tag-scheme fallback — ticks once. The counter
+    /// counts fetches, so a fallback leg cannot double one.
+    #[test]
+    fn a_fetch_with_two_plaintext_requests_ticks_the_insecure_counter_once() {
+        let ticks = insecure_ticks(|| async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v2/library/nginx/referrers/{REFERRERS_SUBJECT_DIGEST}"
+                )))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v2/library/nginx/manifests/{REFERRERS_SIG_TAG}"
+                )))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let proxy = proxy_for(&server);
+            let m = mapping(&server.uri(), "", UpstreamAuth::Anonymous);
+            proxy
+                .fetch_referrers(m, "library/nginx".into(), REFERRERS_SUBJECT_DIGEST.into())
+                .await
+                .expect("both legs 404 → no referrers");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        });
+        assert_eq!(
+            ticks, 1,
+            "two plaintext requests in one fetch are one fetch"
+        );
+    }
+
+    /// A plaintext request the mapping does not consent to is refused
+    /// before it is sent — the server sees nothing — and ticks nothing:
+    /// no plaintext byte left. This is the shape a mapping re-pointed at
+    /// an `http://` host by field assignment had.
+    #[test]
+    fn a_refused_plaintext_request_reaches_no_server_and_ticks_nothing() {
+        let ticks = insecure_ticks(|| async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let proxy = proxy_for(&server);
+            let m = mapping_with_insecure(&server.uri(), "ghcr/", UpstreamAuth::Anonymous, false);
+            let Err(err) = proxy.fetch_blob(m, "p".into(), "sha256:abc".into()).await else {
+                panic!("a plaintext request without the opt-in must be refused");
+            };
+            assert_is_a_plaintext_refusal(&err);
+        });
+        assert_eq!(ticks, 0, "a refused request sent nothing in plaintext");
+    }
+
+    /// The flag widens what may be sent; it is not the signal. A consenting
+    /// mapping whose request is https sends nothing in the clear and ticks
+    /// nothing — the counter means "a plaintext request got through", not "the
+    /// flag is set".
+    #[test]
+    fn an_https_fetch_under_the_opt_in_ticks_nothing() {
+        let ticks = insecure_ticks(|| async {
+            let fixture = make_tls_fixture("127.0.0.1");
+            let addr = tls_test_server(&fixture).await;
+            let url = format!("https://127.0.0.1:{}", addr.port());
+            let mut m = mapping_with_insecure(&url, "", UpstreamAuth::Anonymous, true);
+            m.ca_bundle_ref = Some(secret_ref_env("HORT_TEST_CA"));
+            let proxy = proxy_for_tls_with_secrets(
+                addr,
+                StaticSecretPort {
+                    ca_pem: Some(fixture.ca_pem.into_bytes()),
+                    cert_pem: None,
+                    key_pem: None,
+                },
+            );
+            let fetch = proxy
+                .fetch_artifact(m, "/pkg.tgz".into())
+                .await
+                .expect("an https fetch under the opt-in succeeds");
+            assert_eq!(drain_artifact(fetch).await, b"tls-ok");
+        });
+        assert_eq!(ticks, 0, "an encrypted request is not a plaintext one");
+    }
+
+    /// The Cargo client-driven pull hands `fetch_artifact` the absolute
+    /// download URL it composed from the index's `config.json`. A `dl`
+    /// naming `http://` under an https mapping without the opt-in is
+    /// refused at the port, ahead of any request: the public IP literal
+    /// passes the SSRF guard without a DNS lookup, so the consent gate is
+    /// the only thing left that can refuse it, and nothing is dialled.
+    #[test]
+    fn a_plaintext_download_url_under_a_non_consenting_mapping_is_refused_at_the_port() {
+        let ticks = insecure_ticks(|| async {
+            let proxy = proxy_for_format_without_server("cargo");
+            let m = mapping("https://index.crates.io", "", UpstreamAuth::Anonymous);
+            let Err(err) = proxy
+                .fetch_artifact(
+                    m,
+                    "http://1.1.1.1/api/v1/crates/serde/1.0.0/download".into(),
+                )
+                .await
+            else {
+                panic!("a plaintext dl URL must be refused without the opt-in");
+            };
+            assert_is_a_plaintext_refusal(&err);
+        });
+        assert_eq!(ticks, 0);
+    }
+
+    /// The same refusal observed at the server: an absolute plaintext URL
+    /// under an https mapping without the opt-in is never requested.
+    /// Driven through `fetch_artifact_url` because wiremock binds loopback,
+    /// which the SSRF guard on the public entry point refuses first.
+    #[tokio::test]
+    async fn a_plaintext_absolute_url_under_a_non_consenting_mapping_is_never_requested() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let proxy = proxy_for(&server);
+        let m = mapping("https://index.crates.io", "", UpstreamAuth::Anonymous);
+        let absolute = format!("{}/crates/serde/serde-1.0.0.crate", server.uri());
+        let Err(err) = proxy.fetch_artifact_url(&m, &absolute, &absolute).await else {
+            panic!("a plaintext absolute URL must be refused without the opt-in");
+        };
+        assert_is_a_plaintext_refusal(&err);
+    }
+
+    /// The credential is never sent in the clear without consent. A
+    /// Basic-auth mapping pointed at a plaintext host without the opt-in —
+    /// what an `http://` index override assigned onto the catch-all
+    /// mapping produced — sends no request at all, so no `Authorization`
+    /// header can reach one, and the secret is never even read out of the
+    /// `SecretPort`.
+    #[tokio::test]
+    async fn a_credentialed_mapping_without_the_opt_in_never_reads_or_sends_its_secret() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"{}".as_slice()))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (proxy, resolves) = counting_realm_proxy(&[]);
+        let mut m = basic_oauth2_mapping(&server.uri());
+        m.insecure_upstream_url = false;
+        let Err(err) = proxy
+            .fetch_metadata(m, "/config.json".into(), Vec::new())
+            .await
+        else {
+            panic!("a plaintext request without the opt-in must be refused");
+        };
+        assert_is_a_plaintext_refusal(&err);
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no request, so no Authorization header, reached the plaintext host"
+        );
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            0,
+            "the refusal precedes the credential read"
+        );
+    }
+
+    /// A send outside any `UpstreamProxy` entry point is its own logical
+    /// fetch; it signals rather than leaving unseen.
+    #[test]
+    fn a_plaintext_send_outside_an_entry_point_still_signals() {
+        let ticks = insecure_ticks(|| async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let proxy = proxy_for(&server);
+            let m = mapping(&server.uri(), "", UpstreamAuth::Anonymous);
+            let url = format!("{}/x", server.uri());
+            proxy
+                .send_with_challenge(&m, Method::GET, &url, "artifact", &[])
+                .await
+                .expect("consented plaintext send");
+        });
+        assert_eq!(ticks, 1);
+    }
+
+    // -- Per-hop transport consent ----------------------------------------
+    //
+    // The origin is https (an in-process rustls server under a test CA)
+    // and answers `302` to a plaintext wiremock. The mapping carries only
+    // a CA bundle, so its client presents no identity and keeps
+    // `HopBinding::AnyOrigin`, and it runs on the operator-configured
+    // posture, which has no routability leg — the transport-consent leg is
+    // the only thing left that can refuse the hop.
+
+    /// An https origin whose every path redirects to `location`, a proxy
+    /// that trusts it, and its CA-only mapping with or without the opt-in.
+    async fn https_origin_redirecting_to(
+        location: String,
+        insecure: bool,
+    ) -> (HttpUpstreamProxy, RepositoryUpstreamMapping) {
+        let fixture = make_tls_fixture("127.0.0.1");
+        let app = axum::Router::new().fallback(move || {
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [(reqwest::header::LOCATION, location)]) }
+        });
+        let addr = tls_server_with(&fixture, app).await;
+        let url = format!("https://127.0.0.1:{}", addr.port());
+        let mut m = mapping_with_insecure(&url, "", UpstreamAuth::Anonymous, insecure);
+        m.ca_bundle_ref = Some(secret_ref_env("HORT_TEST_CA"));
+        let proxy = proxy_for_tls_with_secrets(
+            addr,
+            StaticSecretPort {
+                ca_pem: Some(fixture.ca_pem.into_bytes()),
+                cert_pem: None,
+                key_pem: None,
+            },
+        );
+        (proxy, m)
+    }
+
+    /// The downgrade: an https request redirected to `http://` under a
+    /// mapping without the opt-in is refused with the same classified
+    /// error and remedy as an unconsented first request, the plaintext
+    /// target is never connected to, and nothing ticks.
+    #[test]
+    fn an_https_request_redirected_to_plaintext_is_refused_without_consent() {
+        let ticks = insecure_ticks(|| async {
+            let plaintext = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"downgraded".as_slice()))
+                .expect(0)
+                .mount(&plaintext)
+                .await;
+            let (proxy, m) =
+                https_origin_redirecting_to(format!("{}/pkg.tgz", plaintext.uri()), false).await;
+            let Err(err) = proxy.fetch_artifact(m, "/pkg.tgz".into()).await else {
+                panic!("a redirect to plaintext without the opt-in must be refused");
+            };
+            assert_is_a_plaintext_refusal(&err);
+            assert!(
+                err.to_string().contains("redirect hop"),
+                "the refusal says it was the hop; got {err}"
+            );
+            assert!(
+                plaintext.received_requests().await.unwrap().is_empty(),
+                "the plaintext target must never be reached"
+            );
+        });
+        assert_eq!(ticks, 0, "a refused hop sent nothing in plaintext");
+    }
+
+    /// The same hop under the opt-in is followed, and signals: the first
+    /// request was https, so the one tick is the hop's — the counter means
+    /// "a plaintext hop happened", wherever in the chain it was.
+    #[test]
+    fn an_https_request_redirected_to_plaintext_proceeds_with_the_signal_under_consent() {
+        let ticks = insecure_ticks(|| async {
+            let plaintext = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/pkg.tgz"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"downgraded".as_slice()))
+                .expect(1)
+                .mount(&plaintext)
+                .await;
+            let (proxy, m) =
+                https_origin_redirecting_to(format!("{}/pkg.tgz", plaintext.uri()), true).await;
+            let fetch = proxy
+                .fetch_artifact(m, "/pkg.tgz".into())
+                .await
+                .expect("a consented plaintext hop is followed");
+            assert_eq!(drain_artifact(fetch).await, b"downgraded");
+        });
+        assert_eq!(ticks, 1, "the consented plaintext hop signals once");
+    }
+
+    /// A plaintext request whose plaintext hop is followed under consent is
+    /// still one logical fetch with plaintext in it: one tick, not two.
+    #[test]
+    fn a_plaintext_request_and_its_plaintext_hop_tick_once() {
+        let ticks = insecure_ticks(|| async {
+            let origin = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/final"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hop".as_slice()))
+                .expect(1)
+                .mount(&origin)
+                .await;
+            mount_redirect(&origin, &format!("{}/final", origin.uri())).await;
+            let proxy = proxy_for(&origin);
+            let m = mapping(&origin.uri(), "", UpstreamAuth::Anonymous);
+            let fetch = proxy
+                .fetch_artifact(m, "/pkg.tgz".into())
+                .await
+                .expect("a consented plaintext chain is followed");
+            assert_eq!(drain_artifact(fetch).await, b"hop");
+        });
+        assert_eq!(ticks, 1);
+    }
+
+    /// The leg admits an encrypted hop under the opt-in and records
+    /// nothing: a consenting mapping whose redirect stays on https sends
+    /// nothing in the clear, so nothing ticks.
+    #[test]
+    fn an_encrypted_hop_under_the_opt_in_is_followed_and_ticks_nothing() {
+        let ticks = insecure_ticks(|| async {
+            let fixture = make_tls_fixture("127.0.0.1");
+            let app = axum::Router::new()
+                .route(
+                    "/pkg.tgz",
+                    axum::routing::get(|| async {
+                        (StatusCode::FOUND, [(reqwest::header::LOCATION, "/final")])
+                    }),
+                )
+                .fallback(|| async { (StatusCode::OK, "final") });
+            let addr = tls_server_with(&fixture, app).await;
+            let url = format!("https://127.0.0.1:{}", addr.port());
+            let mut m = mapping_with_insecure(&url, "", UpstreamAuth::Anonymous, true);
+            m.ca_bundle_ref = Some(secret_ref_env("HORT_TEST_CA"));
+            let proxy = proxy_for_tls_with_secrets(
+                addr,
+                StaticSecretPort {
+                    ca_pem: Some(fixture.ca_pem.into_bytes()),
+                    cert_pem: None,
+                    key_pem: None,
+                },
+            );
+            let fetch = proxy
+                .fetch_artifact(m, "/pkg.tgz".into())
+                .await
+                .expect("an https hop is followed");
+            assert_eq!(drain_artifact(fetch).await, b"final");
+        });
+        assert_eq!(ticks, 0, "an encrypted hop is not a plaintext one");
+    }
+
+    /// A plaintext hop the consent leg admits and the routability leg
+    /// then refuses sent nothing in plaintext, and ticks nothing. This
+    /// pins the hop side's ordering: the policy marks the fetch only after
+    /// every leg it owns has admitted the hop, so a mark made as soon as
+    /// the consent leg admitted it — ahead of routability — turns this
+    /// red.
+    ///
+    /// The origin is `https`, so the request leg sends nothing in the
+    /// clear and the hop is the only thing that could mark the fetch. It
+    /// is named by its loopback IP literal on a foreign-origin request, so
+    /// the request runs on the upstream-nominated client — the posture
+    /// that holds the routability leg — and the initial dial is not what
+    /// refuses. That client trusts the test CA through the process-wide
+    /// bundle, as it would trust an internal CA in production.
+    #[test]
+    fn a_consented_plaintext_hop_refused_by_routability_ticks_nothing() {
+        let ticks = insecure_ticks(|| async {
+            let fixture = make_tls_fixture("127.0.0.1");
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        reqwest::header::LOCATION,
+                        "http://169.254.169.254/latest/meta-data/",
+                    )],
+                )
+            });
+            let addr = tls_server_with(&fixture, app).await;
+            let anchors =
+                ExtraTrustAnchors::parse_pem(fixture.ca_pem.as_bytes()).expect("parse test CA PEM");
+            let proxy = HttpUpstreamProxy::new(
+                HttpUpstreamProxyConfig {
+                    extra_trust_anchors: Some(anchors),
+                    ..redirect_cfg(5)
+                },
+                Arc::new(AnonymousFallbackPort),
+            )
+            .unwrap();
+            let m = https_mapping_consenting_to_plaintext("https://pypi.org");
+            let absolute = format!("https://127.0.0.1:{}/index/foo-1.0.tar.gz", addr.port());
+
+            let Err(err) = proxy.fetch_artifact_url(&m, &absolute, &absolute).await else {
+                panic!("a hop to link-local IMDS must be refused, not followed");
+            };
+            assert_eq!(classify_error(&err), Some(UpstreamErrorKind::ParseError));
+            assert!(
+                err.to_string().contains("blocked (SSRF)"),
+                "the routability leg refused the hop, not the consent leg: {err}"
+            );
+        });
+        assert_eq!(
+            ticks, 0,
+            "a hop refused after the consent leg admitted it sent nothing in plaintext"
+        );
+    }
+
+    // -- The WARN lines an operator reads ------------------------------------
+
+    /// A subscriber that keeps every event as its level and its fields
+    /// rendered `name=value`. Hand-rolled on `tracing`'s own trait so the
+    /// crate needs no subscriber dependency for one test.
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for EventCapture {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
         }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    line.push_str(&format!("{}={value:?} ", field.name()));
+                },
+            );
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), line));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A process-global subscriber interested in every callsite that
+    /// enables no event. Without one, a sibling test thread that first
+    /// reaches a WARN callsite with no subscriber of its own caches
+    /// `Interest::never` for it, and can do so after the capture below has
+    /// rebuilt the cache — silencing the very line the capture looks for.
+    /// Interested-but-disabled keeps every callsite open without recording
+    /// a sibling's events.
+    struct InterestKeeper;
+
+    impl tracing::Subscriber for InterestKeeper {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn keep_every_callsite_interested() {
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            let _ = tracing::subscriber::set_global_default(InterestKeeper);
+        });
+    }
+
+    /// The WARN lines of a refused request, a refused hop, and a fetch
+    /// that sent plaintext under the opt-in — each naming what an operator
+    /// greps for: the remedy on a refusal, the mapping on the signal.
+    #[test]
+    fn each_refusal_and_the_signal_log_a_warn_naming_what_to_do() {
+        keep_every_callsite_interested();
+        let capture = EventCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".as_slice()))
+                    .mount(&server)
+                    .await;
+                let proxy = proxy_for(&server);
+                let refused =
+                    mapping_with_insecure(&server.uri(), "", UpstreamAuth::Anonymous, false);
+                assert!(proxy
+                    .fetch_blob(refused, "p".into(), "sha256:abc".into())
+                    .await
+                    .is_err());
+                let consenting = mapping(&server.uri(), "", UpstreamAuth::Anonymous);
+                proxy
+                    .fetch_blob(consenting, "p".into(), "sha256:abc".into())
+                    .await
+                    .expect("consented plaintext fetch");
+
+                let (proxy, m) =
+                    https_origin_redirecting_to(format!("{}/pkg.tgz", server.uri()), false).await;
+                assert!(proxy.fetch_artifact(m, "/pkg.tgz".into()).await.is_err());
+            });
+
+        let lines = capture.0.lock().unwrap().clone();
+        let warn_containing = |needle: &str| {
+            lines
+                .iter()
+                .find(|(level, line)| *level == tracing::Level::WARN && line.contains(needle))
+                .map(|(_, line)| line.clone())
+                .unwrap_or_else(|| panic!("no WARN containing {needle:?} in {lines:#?}"))
+        };
+        let request = warn_containing("refusing a plaintext upstream request");
+        assert!(request.contains("insecureUpstreamUrl: true"), "{request}");
+        assert!(request.contains("mapping_id="), "{request}");
+        assert!(request.contains("upstream=_default"), "{request}");
+        assert!(
+            request.contains("request_origin=http://127.0.0.1"),
+            "{request}"
+        );
+        let hop = warn_containing("upstream redirect hop refused");
+        assert!(hop.contains("insecureUpstreamUrl: true"), "{hop}");
+        assert!(hop.contains("requested_origin=https://127.0.0.1"), "{hop}");
+        assert!(hop.contains("hop_origin=http://127.0.0.1"), "{hop}");
+        let signal = warn_containing("let a plaintext (non-https) request through");
+        assert!(signal.contains(r#"format="oci""#), "{signal}");
+        assert!(signal.contains("mapping_id="), "{signal}");
+        assert!(signal.contains("upstream=_default"), "{signal}");
+    }
+
+    /// A send made outside any logical fetch carries no mapping's consent
+    /// into the policy, and is judged as consenting to nothing: a
+    /// plaintext hop is refused.
+    #[tokio::test]
+    async fn a_hop_judged_with_no_consent_in_scope_is_refused() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+        let origin = MockServer::start().await;
+        mount_redirect(&origin, &format!("{}/elsewhere", target.uri())).await;
+        let proxy = proxy_for(&origin);
+        let err = proxy
+            .client
+            .get(format!("{}/pkg.tgz", origin.uri()))
+            .send()
+            .await
+            .expect_err("a plaintext hop with no consent in scope must be refused");
+        assert_is_a_plaintext_refusal(&map_reqwest_send_error(&err));
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 
     // -- Per-format instances ------------------------------------------
@@ -8393,7 +9293,7 @@ mod tests {
             ..HttpUpstreamProxyConfig::new("oci")
         };
         let proxy = HttpUpstreamProxy::new(cfg, Arc::new(AnonymousFallbackPort)).unwrap();
-        let m = mapping("https://pypi.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://pypi.org");
         let absolute = format!("http://localhost:{}/pkg.tgz", server.address().port());
 
         // `ArtifactFetch` carries a stream and is not `Debug`.
@@ -8480,7 +9380,7 @@ mod tests {
         // intentional: an absolute URL must NOT be composed onto the
         // mapping base. If `fetch_artifact_url` mistakenly re-composed,
         // the mock above would not match and the test would 404.
-        let m = mapping("https://pypi.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://pypi.org");
         let absolute = format!(
             "{}/files/files.pythonhosted.org/foo-1.0.tar.gz",
             server.uri()
@@ -8771,6 +9671,15 @@ mod tests {
     /// Returns the bound `SocketAddr`. Single response shape for the
     /// TLS tests: GET on any path → 200 with body `b"tls-ok"`.
     async fn tls_test_server(fixture: &TlsFixture) -> SocketAddr {
+        tls_server_with(
+            fixture,
+            axum::Router::new().fallback(|| async { (StatusCode::OK, "tls-ok") }),
+        )
+        .await
+    }
+
+    /// [`tls_test_server`] serving `app` instead of the fixed `tls-ok`.
+    async fn tls_server_with(fixture: &TlsFixture, app: axum::Router) -> SocketAddr {
         // axum-server's RustlsConfig::from_pem panics if no
         // process-level rustls crypto provider is installed. Install
         // aws-lc-rs lazily — `install_default` is idempotent on the
@@ -8800,8 +9709,6 @@ mod tests {
             .set_nonblocking(true)
             .expect("set non-blocking");
 
-        let app: axum::Router =
-            axum::Router::new().fallback(|| async { (StatusCode::OK, "tls-ok") });
         tokio::spawn(async move {
             let _ = axum_server::from_tcp_rustls(std_listener, tls_config)
                 .expect("from_tcp_rustls with a non-blocking std listener")
@@ -11757,7 +12664,7 @@ mod tests {
             .await;
 
         let proxy = production_proxy_with_hop_cap(5);
-        let m = mapping("https://pypi.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://pypi.org");
         let absolute = format!("{}/poisoned-index/foo-1.0.tar.gz", redirector.uri());
 
         let Err(err) = proxy.fetch_artifact_url(&m, &absolute, &absolute).await else {
@@ -11789,7 +12696,7 @@ mod tests {
             .await;
 
         let proxy = production_proxy_with_hop_cap(5);
-        let m = mapping("https://registry.npmjs.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://registry.npmjs.org");
         let absolute = format!("{}/idx/pkg.tgz", redirector.uri());
 
         let Err(err) = proxy.fetch_artifact_url(&m, &absolute, &absolute).await else {
@@ -11830,7 +12737,7 @@ mod tests {
             .await;
 
         let proxy = proxy_with_redirect_test_allowlist(&[&redirector, &cdn], 5);
-        let m = mapping("https://pypi.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://pypi.org");
         let absolute = format!("{}/index/foo-1.0.tar.gz", redirector.uri());
 
         let fetch = proxy
@@ -11915,7 +12822,7 @@ mod tests {
     async fn nonroutable_redirect_hop_is_refused_on_a_foreign_origin_dial() {
         let (redirector, target) = nonroutable_hop_pair().await;
         let proxy = production_proxy_with_hop_cap(5);
-        let m = mapping("https://pypi.org", "", UpstreamAuth::Anonymous);
+        let m = https_mapping_consenting_to_plaintext("https://pypi.org");
         let absolute = format!("{}/start", redirector.uri());
 
         let Err(err) = proxy.fetch_artifact_url(&m, &absolute, &absolute).await else {

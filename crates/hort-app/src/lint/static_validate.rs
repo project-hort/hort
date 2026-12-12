@@ -375,6 +375,25 @@ pub(crate) const RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER: &str =
 pub(crate) const RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER: &str =
     "upstream_name_prefix_requires_consumer";
 
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// repository declares a plaintext (`http://`) `proxy.indexUpstreamUrl`
+/// whose catch-all `UpstreamMapping` does not carry `insecureUpstreamUrl:
+/// true`, or carries TLS material. The index documents are fetched through
+/// that mapping re-pointed at the override, so the override would carry the
+/// mapping's credential in the clear without the operator's opt-in — and a
+/// mapping carrying TLS material cannot be re-pointed at a plaintext URL at
+/// all, opt-in or not, because that material requires https.
+///
+/// **Not retired by a future implementation**: a plaintext index is a
+/// credential-leak surface under any implementation, and the opt-in is the
+/// only switch (ADR 0010). One increment per offending repository. Catalog
+/// entry update ships in the same change (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_INDEX_UPSTREAM_URL_PLAINTEXT_REQUIRES_OPT_IN: &str =
+    "index_upstream_url_plaintext_requires_opt_in";
+
 /// The snapshot-free apply-config lint rules.
 ///
 /// The discriminant is carried on every [`LintFinding`] so the apply
@@ -542,6 +561,20 @@ pub enum LinterRule {
     /// Appended after row 20, and formerly part of row 0, for row 20's
     /// reasons.
     UpstreamNamePrefixRequiresConsumer,
+    /// Row 22 — a repository declaring a plaintext (`http://`)
+    /// `proxy.indexUpstreamUrl` whose catch-all `UpstreamMapping` does not
+    /// carry `insecureUpstreamUrl: true` (or which has no catch-all mapping
+    /// at all), or carries TLS material, which requires https whatever the
+    /// opt-in says. Reject + metric. Pure function of the desired state, so
+    /// it needs no composition-root set.
+    ///
+    /// The cross-object half of the rule a plaintext `upstreamUrl` already
+    /// meets per envelope in row 0: one envelope cannot see whether the
+    /// mapping the override travels through has opted in. Appended after
+    /// row 21 for row 9's own reason — apply aborts on the first row with
+    /// error findings, so appending is the only placement that leaves every
+    /// existing config's reject message exactly as it was.
+    IndexUpstreamUrlPlaintextRequiresOptIn,
 }
 
 impl LinterRule {
@@ -599,6 +632,9 @@ impl LinterRule {
             }
             Self::UpstreamNamePrefixRequiresConsumer => {
                 Some(RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER)
+            }
+            Self::IndexUpstreamUrlPlaintextRequiresOptIn => {
+                Some(RULE_INDEX_UPSTREAM_URL_PLAINTEXT_REQUIRES_OPT_IN)
             }
             Self::SaIssuerFk
             | Self::UnderConstrainedFederatedIdentities
@@ -1166,6 +1202,18 @@ impl StaticConfigValidator {
         ) {
             report.errors.push(LintFinding::error(
                 LinterRule::UpstreamNamePrefixRequiresConsumer,
+                err.to_string(),
+            ));
+        }
+
+        // Row 22 — a plaintext index override the catch-all mapping has not
+        // opted into: the override would carry that mapping's credential in
+        // the clear. Appended after row 21 for row 9's own reason.
+        for err in
+            hort_config::desired::validate_index_upstream_url_plaintext_requires_opt_in(desired)
+        {
+            report.errors.push(LintFinding::error(
+                LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
                 err.to_string(),
             ));
         }
@@ -4359,6 +4407,105 @@ mod tests {
         assert_eq!(
             LinterRule::UpstreamNamePrefixRequiresConsumer.metric_rule(),
             Some("upstream_name_prefix_requires_consumer"),
+        );
+    }
+
+    /// A cargo proxy with a plaintext index override, and its catch-all
+    /// mapping carrying the given opt-in.
+    fn plaintext_index_desired(opted_in: bool) -> DesiredState {
+        let mut repo = repo_env("crates-mirror", "cargo");
+        repo.spec.proxy = Some(hort_config::repository::ProxySpec {
+            upstream_url: "https://example.com".into(),
+            index_upstream_url: Some("http://index.internal".into()),
+        });
+        let mut mapping =
+            upstream_mapping_env("crates-um", "crates-mirror", "https://crates.io", false);
+        mapping.spec.path_prefix = String::new();
+        mapping.spec.insecure_upstream_url = opted_in;
+        DesiredState {
+            repositories: vec![repo],
+            upstream_mappings: vec![mapping],
+            ..Default::default()
+        }
+    }
+
+    /// Row 22 at the validator: a plaintext index override is an error
+    /// unless the catch-all mapping it travels through carries the opt-in.
+    #[test]
+    fn row22_rejects_a_plaintext_index_override_without_the_opt_in() {
+        let report = oci_validator().validate(&plaintext_index_desired(false));
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`crates-mirror`"), "{}", findings[0]);
+        assert!(findings[0].contains("`crates-um`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("insecureUpstreamUrl: true"),
+            "{}",
+            findings[0]
+        );
+
+        let report = oci_validator().validate(&plaintext_index_desired(true));
+        assert!(
+            findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn).is_empty(),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    /// Row 22's TLS half at the validator: a catch-all carrying TLS
+    /// material cannot be re-pointed at a plaintext override even under
+    /// the opt-in — the runtime's `with_upstream_url` refuses it on every
+    /// pull — so the bundle is an error, and its message names the
+    /// conflict rather than the opt-in already set.
+    #[test]
+    fn row22_rejects_a_plaintext_index_override_through_a_catch_all_carrying_tls_material() {
+        let mut desired = plaintext_index_desired(true);
+        desired.upstream_mappings[0].spec.pinned_cert_sha256 = Some("a".repeat(64));
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`crates-um`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("carries TLS material (pinnedCertSha256)"),
+            "{}",
+            findings[0]
+        );
+        assert!(
+            !findings[0].contains("Set insecureUpstreamUrl: true"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    /// Row 22 is appended after row 21: a bundle tripping both rejects
+    /// with row 21's message first.
+    #[test]
+    fn row22_is_appended_after_row21() {
+        let mut desired = plaintext_index_desired(false);
+        desired.repositories.push(repo_env("npm-mirror", "npm"));
+        desired
+            .upstream_mappings
+            .push(prefixed_mapping("npm-um", "npm-mirror"));
+        let rules: Vec<LinterRule> = oci_validator()
+            .validate(&desired)
+            .errors
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
+                LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+            ]
+        );
+    }
+
+    #[test]
+    fn row22_emits_its_catalogued_linter_metric() {
+        assert_eq!(
+            LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn.metric_rule(),
+            Some("index_upstream_url_plaintext_requires_opt_in"),
         );
     }
 

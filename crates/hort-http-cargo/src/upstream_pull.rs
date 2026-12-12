@@ -173,12 +173,36 @@ pub(crate) async fn try_upstream_crate_pull(
     // template) so mapping.upstream_url does not affect it regardless
     // (see fetch_artifact absolute-URL bypass in
     // hort_domain::ports::upstream_proxy).
+    //
+    // Derived through the mapping's checked constructor, never by
+    // assigning the field: the index mapping carries the serving
+    // mapping's credential to the override host, so a plaintext override
+    // the mapping has not opted into must be refused here rather than
+    // become the origin the adapter attaches that credential to. Surfaced
+    // as the config leg's failure — it is the leg that cannot be fetched,
+    // and the same stage the adapter's own refusal would report.
+    //
+    // The constructor's error is the reason, logged as it stands: the
+    // refusal can be any invariant `with_upstream_url` re-runs — the
+    // missing opt-in, TLS material that requires https and that no opt-in
+    // lifts, a URL that does not parse — and only the error knows which,
+    // so it carries the remedy where there is one and this line adds none.
     let index_mapping = match repo.index_upstream_url.as_deref() {
-        Some(idx) => {
-            let mut m = mapping.clone();
-            m.upstream_url = idx.to_string();
-            m
-        }
+        Some(idx) => match mapping.with_upstream_url(idx) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    mapping_id = %mapping.id,
+                    "Cargo index override cannot be fetched through the repository's \
+                     catch-all UpstreamMapping: {e}"
+                );
+                return Err(UpstreamPullError::MetadataFetchFailed {
+                    stage: "config",
+                    err: e.to_string(),
+                });
+            }
+        },
         None => mapping.clone(),
     };
 
@@ -840,10 +864,40 @@ mod tests {
         path_prefix: &str,
         not_found_cache_seconds: Option<u32>,
     ) -> Uuid {
-        let id = Uuid::new_v4();
+        seed_mapping_with(mocks, repo_id, path_prefix, not_found_cache_seconds, false)
+    }
+
+    /// The catch-all `https://crates.io` mapping, with the operator's
+    /// plaintext opt-in as given.
+    fn seed_mapping_with(
+        mocks: &MockPorts,
+        repo_id: Uuid,
+        path_prefix: &str,
+        not_found_cache_seconds: Option<u32>,
+        insecure_upstream_url: bool,
+    ) -> Uuid {
+        let mapping = crates_io_mapping(
+            repo_id,
+            path_prefix,
+            not_found_cache_seconds,
+            insecure_upstream_url,
+        );
+        let id = mapping.id;
+        mocks.upstream_resolver.insert(mapping);
+        id
+    }
+
+    /// The `https://crates.io` mapping [`seed_mapping_with`] seeds, for a
+    /// test that changes a field before seeding it.
+    fn crates_io_mapping(
+        repo_id: Uuid,
+        path_prefix: &str,
+        not_found_cache_seconds: Option<u32>,
+        insecure_upstream_url: bool,
+    ) -> RepositoryUpstreamMapping {
         let now = Utc::now();
-        mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
-            id,
+        RepositoryUpstreamMapping {
+            id: Uuid::new_v4(),
             repository_id: repo_id,
             path_prefix: path_prefix.into(),
             upstream_url: "https://crates.io".into(),
@@ -852,7 +906,7 @@ mod tests {
             secret_ref: None,
             managed_by: ManagedBy::Local,
             managed_by_digest: None,
-            insecure_upstream_url: false,
+            insecure_upstream_url,
             trust_upstream_publish_time: false,
             mtls_cert_ref: None,
             mtls_key_ref: None,
@@ -862,8 +916,7 @@ mod tests {
             not_found_cache_seconds,
             created_at: now,
             updated_at: now,
-        });
-        id
+        }
     }
 
     fn handle() -> metrics_exporter_prometheus::PrometheusHandle {
@@ -1873,6 +1926,155 @@ mod tests {
                 (override_host.clone(), "/config.json".to_string()),
                 (override_host, "/se/rd/serde".to_string()),
             ]
+        );
+    }
+
+    /// A plaintext index override the serving mapping has not opted into
+    /// is refused before any index document is asked for. The index
+    /// mapping carries the serving mapping's credential to the override
+    /// host, so the refusal is what keeps that credential off a plaintext
+    /// request; it surfaces as the config leg's failure, the stage the
+    /// adapter's own refusal would report.
+    #[tokio::test]
+    async fn a_plaintext_index_override_without_the_opt_in_is_never_fetched() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let mut repo = cargo_repo("crates-plaintext-index");
+        repo.index_upstream_url = Some("http://internal-index.example.com".to_string());
+        mocks.repositories.insert(repo.clone());
+        seed_mapping(&mocks, repo.id, "");
+
+        let body = b"the actual crate body".to_vec();
+        mocks
+            .upstream_proxy
+            .insert_metadata("", "/config.json", CRATES_IO_CONFIG.to_vec());
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            "/se/rd/serde",
+            ndjson_entry("serde", "1.0.214", &sha256_hex(&body)),
+        );
+        mocks
+            .upstream_proxy
+            .insert_artifact("", &artifact_path("serde", "1.0.214"), body);
+
+        match try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.214").await {
+            Err(UpstreamPullError::MetadataFetchFailed { stage, err }) => {
+                assert_eq!(stage, "config");
+                assert!(err.contains("insecure_upstream_url=true"), "{err}");
+            }
+            other => panic!("expected the config leg to be refused, got {other:?}"),
+        }
+        assert_eq!(
+            mocks.upstream_proxy.metadata_calls(),
+            0,
+            "no index document may be asked for through a refused override"
+        );
+    }
+
+    /// The same override under the opt-in is fetched from the override
+    /// host — the refusal above is the opt-in's absence, not the scheme.
+    #[tokio::test]
+    async fn a_plaintext_index_override_under_the_opt_in_is_fetched_from_the_override_host() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let mut repo = cargo_repo("crates-plaintext-index-opted-in");
+        repo.index_upstream_url = Some("http://internal-index.example.com".to_string());
+        mocks.repositories.insert(repo.clone());
+        seed_mapping_with(&mocks, repo.id, "", None, true);
+
+        let body = b"the actual crate body".to_vec();
+        mocks
+            .upstream_proxy
+            .insert_metadata("", "/config.json", CRATES_IO_CONFIG.to_vec());
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            "/se/rd/serde",
+            ndjson_entry("serde", "1.0.214", &sha256_hex(&body)),
+        );
+        mocks
+            .upstream_proxy
+            .insert_artifact("", &artifact_path("serde", "1.0.214"), body);
+
+        try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.214")
+            .await
+            .expect("an opted-in plaintext override is fetched");
+        let override_host = "http://internal-index.example.com".to_string();
+        assert_eq!(
+            mocks.upstream_proxy.metadata_fetch_log(),
+            vec![
+                (override_host.clone(), "/config.json".to_string()),
+                (override_host, "/se/rd/serde".to_string()),
+            ]
+        );
+    }
+
+    /// A refused override logs the constructor's own reason, not a remedy
+    /// the hint cannot know. The catch-all here already opted in and
+    /// carries a pinned certificate: the refusal is that TLS material
+    /// requires https, which the opt-in does not lift, so a line telling
+    /// the operator to set `insecureUpstreamUrl` would name a flag that is
+    /// already set.
+    #[test]
+    fn a_refused_index_override_logs_the_constructor_s_reason() {
+        install_global_passthrough_subscriber();
+        let _serial = TRACING_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let layer = CapturingLayer::default();
+        let captured = layer.records.clone();
+        let subscriber = Registry::default().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (result, metadata_calls) = rt.block_on(async {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let mut repo = cargo_repo("crates-pinned-plaintext-index");
+            repo.index_upstream_url = Some("http://internal-index.example.com".to_string());
+            mocks.repositories.insert(repo.clone());
+            let mut mapping = crates_io_mapping(repo.id, "", None, true);
+            mapping.pinned_cert_sha256 = Some("a".repeat(64));
+            mocks.upstream_resolver.insert(mapping);
+
+            let result = try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.214").await;
+            (result, mocks.upstream_proxy.metadata_calls())
+        });
+
+        match result {
+            Err(UpstreamPullError::MetadataFetchFailed { stage, err }) => {
+                assert_eq!(stage, "config");
+                assert!(err.contains("require https"), "{err}");
+            }
+            other => panic!("expected the config leg to be refused, got {other:?}"),
+        }
+        assert_eq!(metadata_calls, 0, "a refused override fetches nothing");
+
+        let records = captured.lock().unwrap();
+        let hint = records
+            .iter()
+            .find(|(lvl, msg)| *lvl == tracing::Level::WARN && msg.contains("Cargo index override"))
+            .map(|(_, msg)| msg.clone())
+            .unwrap_or_else(|| panic!("no index-override WARN; captured: {records:?}"));
+        // The capture joins every field into one line, and the `error`
+        // field carried the reason before this change too — so pin the
+        // reason where it follows the message's own words, which only the
+        // message can produce.
+        assert!(
+            hint.contains(
+                "catch-all UpstreamMapping: validation: RepositoryUpstreamMapping carries \
+                 mTLS / CA-bundle / cert-pinning material"
+            ),
+            "the hint's message must carry the constructor's reason: {hint}"
+        );
+        assert!(
+            hint.contains("these fields require https, and insecure_upstream_url does not lift"),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("set insecureUpstreamUrl: true"),
+            "the opt-in is already set; the hint must not name it as the remedy: {hint}"
         );
     }
 
