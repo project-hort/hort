@@ -42,19 +42,21 @@ use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
-    SupportedProtocolVersion,
+    ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as RustlsError, RootCertStore,
+    SignatureScheme, SupportedProtocolVersion, WantsVerifier,
 };
 
 /// Explicit TLS version pin for the outbound rustls client configuration.
 ///
-/// Replaces the version-implicit `ClientConfig::builder()` (which folds
-/// in `versions::DEFAULT_VERSIONS` from rustls — currently TLS 1.3 +
+/// Passed to `with_protocol_versions` in place of
+/// `with_safe_default_protocol_versions()`, which folds in
+/// `versions::DEFAULT_VERSIONS` from rustls — currently TLS 1.3 +
 /// TLS 1.2, but a future rustls release could broaden that set without
-/// our involvement). The explicit pin is BSI TR-02102-2 §3 Recommendation
+/// our involvement. The explicit pin is BSI TR-02102-2 §3 Recommendation
 /// 1: only TLS 1.3 (preferred) and TLS 1.2 (still required for
 /// enterprise registries that have not retired 1.2). TLS 1.0 / 1.1 / SSL
 /// are categorically forbidden — neither rustls nor any policy here
@@ -259,10 +261,12 @@ fn parse_private_key_pem(pem_bytes: &[u8]) -> DomainResult<PrivateKeyDer<'static
 /// `ca_bundle_ref`. This order means later additions are additive on top
 /// of the OS set, not replacing it.
 ///
-/// Returns an error if the rustls process-default crypto provider is
-/// not installed and the `ring` crate-feature is not active. We install
-/// the `ring` provider lazily on first call; subsequent calls observe
-/// the same install.
+/// The crypto provider is aws-lc-rs, named at the call site through
+/// [`outbound_crypto_provider`] for both the WebPKI verifier and the
+/// config, so neither resolves the process-wide default. The function
+/// also installs aws-lc-rs as that default for the consumers that do read
+/// it — see [`install_default_crypto_provider`]; the config built here
+/// does not depend on that install having succeeded.
 pub(crate) fn build_rustls_client_config(
     material: &ResolvedTlsMaterial,
     extra_anchors: Option<&ExtraTrustAnchors>,
@@ -344,11 +348,17 @@ pub(crate) fn build_rustls_client_config(
         "augmented root store built"
     );
 
+    // One provider for both halves: the verifier's signature algorithms
+    // and the config's cipher suites and key-exchange groups come from
+    // the same backend.
+    let provider = outbound_crypto_provider();
+
     // WebPKI verifier — chain trust + name validation. The custom
     // `PinningVerifier` (when configured) wraps this and adds the
     // thumbprint check; without pinning we expose this verifier
     // directly so the augmented `roots` are honoured.
-    let webpki: Arc<WebPkiServerVerifier> = WebPkiServerVerifier::builder(Arc::new(roots))
+    let roots = Arc::new(roots);
+    let webpki = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
         .build()
         .map_err(|e| {
             tls_classified_error(
@@ -362,11 +372,7 @@ pub(crate) fn build_rustls_client_config(
         Some(pin_hex) => Arc::new(PinningVerifier::new(webpki, pin_hex)?),
     };
 
-    // Explicit TLS 1.3 + TLS 1.2 version pin (see OUTBOUND_TLS_PROTOCOL_VERSIONS).
-    // BSI TR-02102-2 §3 Recommendation 1. Using the version-implicit
-    // `builder()` would defer the policy to rustls' shifting
-    // `DEFAULT_VERSIONS`, which is exactly the dependency we want to remove.
-    let builder = ClientConfig::builder_with_protocol_versions(OUTBOUND_TLS_PROTOCOL_VERSIONS)
+    let builder = outbound_config_builder(provider)?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
@@ -417,11 +423,71 @@ impl CloneOptional<PrivateKeyDer<'static>> for Option<PrivateKeyDer<'static>> {
     }
 }
 
-/// Install the rustls process-default crypto provider exactly once.
-/// `install_default` is idempotent on the success path: the second call
-/// returns `Err(_)` carrying the already-installed provider, which we
-/// silently ignore. Concurrent first-call races are handled by rustls
-/// internally (atomic `OnceLock`).
+/// The crypto provider every outbound rustls object on this path is built
+/// with: aws-lc-rs, the workspace's single rustls backend, named here
+/// rather than resolved from the process-wide default.
+///
+/// The claim this makes is bounded. In this dependency graph rustls' only
+/// enabled provider feature is `aws_lc_rs` (`ring` reaches the lockfile
+/// through test-only `rcgen` and does not enable rustls' `ring` feature),
+/// so a constructor that resolves the process default would also arrive
+/// at aws-lc-rs — provided aws-lc-rs is what got installed.
+/// [`install_default_crypto_provider`] discards its result, so had another
+/// crate installed a different provider first, a default-resolving
+/// constructor would use that one without saying so. Naming the provider
+/// removes the dependence on installation order and on which crate
+/// installed first; it is not a fix for a fault observable today.
+fn outbound_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Start the outbound `ClientConfig` from `provider`, pinned to
+/// [`OUTBOUND_TLS_PROTOCOL_VERSIONS`] — never
+/// `with_safe_default_protocol_versions()`, which would hand the version
+/// policy back to rustls' `DEFAULT_VERSIONS` (see the constant).
+///
+/// `with_protocol_versions` is fallible: rustls refuses a provider whose
+/// cipher suites or key-exchange groups cannot serve the pinned versions.
+/// aws-lc-rs's defaults with the TLS 1.3 + 1.2 pin never hit that, but it
+/// is a local configuration incompatibility, so it is classified like this
+/// file's other build failures rather than unwrapped.
+fn outbound_config_builder(
+    provider: Arc<CryptoProvider>,
+) -> DomainResult<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(OUTBOUND_TLS_PROTOCOL_VERSIONS)
+        .map_err(|e| {
+            tls_classified_error(
+                UpstreamErrorKind::NetworkError,
+                &format!("rustls provider rejected the outbound protocol versions: {e}"),
+            )
+        })
+}
+
+/// Install aws-lc-rs as the rustls process-default crypto provider.
+///
+/// Nothing built in this file needs it: [`build_rustls_client_config`]
+/// names its provider through [`outbound_crypto_provider`]. Nor does any
+/// consumer in this dependency graph demonstrably need it: reqwest falls
+/// back to aws-lc-rs itself when no default is installed, async-nats'
+/// TLS path without an extra CA bundle resolves from rustls' crate
+/// features, and axum-server is a dev-dependency whose own test installs
+/// a default for itself. The placement cannot serve the shared reqwest
+/// client either — that one is built at construction, while this call
+/// runs on the first per-mapping cache miss.
+///
+/// It stays because removing it is a census of every present and future
+/// process-default consumer rather than a one-line deletion, and because
+/// a consumer that does resolve the default should get this backend
+/// rather than whichever crate installed first.
+///
+/// `install_default` succeeds once per process; every later call returns
+/// `Err` handing back the provider it **refused** — not the one already
+/// in place, which only `CryptoProvider::get_default()` shows — and that
+/// result is discarded. So this guarantees that *a* default exists, not
+/// that it is aws-lc-rs, which is why nothing above relies on it.
+/// Concurrent first calls are resolved inside rustls (an atomic
+/// `OnceLock`).
 fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
@@ -589,14 +655,14 @@ mod tests {
         // store. The pinning-verifier unit tests only exercise the
         // constructor's hex-validation path, so a "real but never invoked"
         // inner verifier is fine. Using the same OS roots source as
-        // production keeps the test trust posture consistent (ADR 0010).
-        install_default_crypto_provider();
+        // production keeps the test trust posture consistent (ADR 0010),
+        // and so does building it with the production provider.
         let mut roots = RootCertStore::empty();
         let native_result = rustls_native_certs::load_native_certs();
         for cert in native_result.certs {
             let _ = roots.add(cert);
         }
-        WebPkiServerVerifier::builder(Arc::new(roots))
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), outbound_crypto_provider())
             .build()
             .expect("WebPKI verifier with OS native roots builds")
     }
@@ -741,6 +807,217 @@ mod tests {
             OUTBOUND_TLS_PROTOCOL_VERSIONS[1].version,
             rustls::ProtocolVersion::TLSv1_2,
             "TLS 1.2 must be the second entry in the pin",
+        );
+    }
+
+    /// The config [`build_rustls_client_config`] returns when handed no
+    /// TLS material, built against the OS trust store.
+    ///
+    /// **Production never builds this shape.** A mapping without TLS
+    /// fields takes the reqwest-built client and never reaches that
+    /// function. Neither the provider nor the version step reads the
+    /// material, so the witnesses below are about the same code the
+    /// per-mapping path runs — but the default pull-through client is a
+    /// *different* client, built by reqwest, and nothing here says
+    /// anything about it.
+    fn build_default_posture_config() -> ClientConfig {
+        let material = ResolvedTlsMaterial {
+            ca_certs_der: Vec::new(),
+            mtls_cert_chain_der: Vec::new(),
+            mtls_key_der: None,
+            pin_sha256_lower_hex: None,
+        };
+        build_rustls_client_config(&material, None)
+            .expect("the production config builds against the OS trust store")
+    }
+
+    // ---- Crypto provider ---------------------
+    //
+    // The provider is witnessed through its key-exchange groups, never its
+    // cipher suites: aws-lc-rs and ring list the same TLS 1.3 / 1.2 suite
+    // IDs, and `SupportedCipherSuite` equality compares those IDs, so a
+    // cipher-suite comparison passes with the wrong provider. aws-lc-rs's
+    // default groups carry the X25519MLKEM768 hybrid; ring's do not.
+    //
+    // What this pins: the config the production path builds carries
+    // aws-lc-rs's default key-exchange groups, in aws-lc-rs's preference
+    // order. What it cannot see: whether the provider was named at the call
+    // site or resolved from a process default that happens to be aws-lc-rs
+    // too — the two agree in this test binary. The deprecation lint closes
+    // the six default-resolving *constructors*; it does not hold this
+    // property, because `CryptoProvider::get_default()` is public and not
+    // deprecated, so a body resolving through it would pass `-D warnings`
+    // unchanged. Reviewing the call site is what holds it.
+
+    #[test]
+    fn outbound_client_config_carries_the_aws_lc_rs_key_exchange_groups() {
+        let config = build_default_posture_config();
+        let configured: Vec<rustls::NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let aws_lc_rs: Vec<rustls::NamedGroup> = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+
+        // Counter-assertion: the reference holds a group ring's default
+        // provider lacks, so a config built with ring could not match it.
+        assert!(
+            aws_lc_rs.contains(&rustls::NamedGroup::X25519MLKEM768),
+            "the reference must hold the post-quantum hybrid that tells the \
+             providers apart; got {aws_lc_rs:?}",
+        );
+        assert_eq!(
+            configured, aws_lc_rs,
+            "the outbound config must carry aws-lc-rs's default key-exchange groups",
+        );
+    }
+
+    #[test]
+    fn outbound_config_builder_classifies_a_provider_that_cannot_serve_the_pin() {
+        // No cipher suite at all, so none for TLS 1.3 or TLS 1.2: rustls
+        // refuses the version step. The refusal must come back as this
+        // file's classified error, not a panic.
+        let provider = CryptoProvider {
+            cipher_suites: Vec::new(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let err = outbound_config_builder(Arc::new(provider))
+            .expect_err("a provider with no cipher suites cannot serve the version pin");
+        let DomainError::Invariant(msg) = err else {
+            panic!("expected a classified invariant error, got {err:?}");
+        };
+        let expected_prefix = format!("upstream:{}:", UpstreamErrorKind::NetworkError.as_str());
+        assert!(
+            msg.starts_with(&expected_prefix),
+            "the error must carry the {expected_prefix} sentinel; got {msg}",
+        );
+        assert!(
+            msg.contains("outbound protocol versions"),
+            "the error must name the step that failed; got {msg}",
+        );
+    }
+
+    // ---- TLS version pin, on the wire ---------
+    //
+    // `ClientConfig` exposes no version list, but a connection shows it:
+    // the first ClientHello a `ClientConnection` writes carries the
+    // `supported_versions` extension (RFC 8446 §4.2.1), and that list is
+    // what an upstream is offered. No server and no network — `write_tls`
+    // into a buffer.
+    //
+    // The limit of this test: rustls' `DEFAULT_VERSIONS` are today the
+    // same TLS 1.3 + TLS 1.2, so it also passes if the pin is replaced by
+    // `with_safe_default_protocol_versions()`. It cannot tell the pin from
+    // the default now; it fails the day a rustls release widens its
+    // defaults while the outbound path follows them, which is the risk the
+    // pin exists for. Reviewing the call site remains the check on the
+    // pin itself.
+
+    /// Reads TLS's length-prefixed fields off the front of a byte slice.
+    struct WireReader<'a>(&'a [u8]);
+
+    impl<'a> WireReader<'a> {
+        fn take(&mut self, n: usize) -> &'a [u8] {
+            let (head, tail) = self
+                .0
+                .split_at_checked(n)
+                .expect("ClientHello ends before a field it declares");
+            self.0 = tail;
+            head
+        }
+
+        fn u16(&mut self) -> u16 {
+            let bytes = self.take(2);
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        }
+
+        /// A field whose length is a leading `u8`.
+        fn u8_prefixed(&mut self) -> &'a [u8] {
+            let len = usize::from(self.take(1)[0]);
+            self.take(len)
+        }
+
+        /// A field whose length is a leading `u16`.
+        fn u16_prefixed(&mut self) -> &'a [u8] {
+            let len = usize::from(self.u16());
+            self.take(len)
+        }
+    }
+
+    /// The versions the first ClientHello written with `config` offers in
+    /// its `supported_versions` extension.
+    fn client_hello_supported_versions(config: ClientConfig) -> Vec<rustls::ProtocolVersion> {
+        let server_name =
+            ServerName::try_from("upstream.example").expect("a static DNS name parses");
+        let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+            .expect("the client connection starts");
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire)
+            .expect("the first flight is written to the buffer");
+
+        // TLS record: content type, legacy record version, u16-prefixed body.
+        let mut record = WireReader(&wire);
+        assert_eq!(
+            record.take(1),
+            [0x16],
+            "the first record must be a handshake"
+        );
+        record.take(2);
+        // Handshake: message type, u24 length, body.
+        let mut handshake = WireReader(record.u16_prefixed());
+        assert_eq!(
+            handshake.take(1),
+            [0x01],
+            "the first message must be a ClientHello"
+        );
+        let len = handshake.take(3);
+        let len = usize::from(len[0]) << 16 | usize::from(len[1]) << 8 | usize::from(len[2]);
+        // ClientHello: legacy_version, random, session id, cipher suites,
+        // compression methods, then the extensions.
+        let mut hello = WireReader(handshake.take(len));
+        hello.take(2 + 32);
+        hello.u8_prefixed();
+        hello.u16_prefixed();
+        hello.u8_prefixed();
+        let mut extensions = WireReader(hello.u16_prefixed());
+
+        const SUPPORTED_VERSIONS: u16 = 0x002b;
+        while !extensions.0.is_empty() {
+            let extension_type = extensions.u16();
+            let mut data = WireReader(extensions.u16_prefixed());
+            if extension_type == SUPPORTED_VERSIONS {
+                // ClientHello form: a u8-prefixed list of u16 versions.
+                let mut list = WireReader(data.u8_prefixed());
+                let mut versions = Vec::new();
+                while !list.0.is_empty() {
+                    versions.push(rustls::ProtocolVersion::from(list.u16()));
+                }
+                return versions;
+            }
+        }
+        panic!("the ClientHello carries no supported_versions extension");
+    }
+
+    #[test]
+    fn outbound_client_hello_offers_exactly_tls13_and_tls12() {
+        let offered = client_hello_supported_versions(build_default_posture_config());
+        assert_eq!(
+            offered.len(),
+            2,
+            "the ClientHello must offer exactly TLS 1.3 + TLS 1.2; got {offered:?}",
+        );
+        assert!(
+            offered.contains(&rustls::ProtocolVersion::TLSv1_3),
+            "the ClientHello must offer TLS 1.3; got {offered:?}",
+        );
+        assert!(
+            offered.contains(&rustls::ProtocolVersion::TLSv1_2),
+            "the ClientHello must offer TLS 1.2; got {offered:?}",
         );
     }
 }

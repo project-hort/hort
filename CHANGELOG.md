@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Outbound TLS 1.3 handshakes now send a P-384 key share beside the post-quantum
+  one, in place of X25519, at a small per-handshake cost (#500).
+
 - The provenance-misrejection repair now refuses a provenance disproof recorded
   without its rejection, even beside a verification, and reaches a row whose
   earlier rejection was lifted; a pre-0.14 corruption tombstone is now held as
