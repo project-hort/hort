@@ -125,16 +125,27 @@ fn test_pki(label: &str) -> TestPki {
 
 /// Server-side rustls config presenting `pki`'s leaf.
 ///
-/// `ServerConfig::builder()` takes the provider this crate's async-nats
-/// feature selection compiled rustls with — deliberately, so the listener
-/// cannot drift to a backend the crate does not ship. The *client* side,
-/// `build_nats_rustls_config`, is the half that names its provider
-/// explicitly; a completed handshake means the two interoperated.
+/// The listener names aws-lc-rs explicitly, as `build_nats_rustls_config`
+/// does on the client side: both halves use the workspace's single rustls
+/// provider, so a completed handshake is not evidence that two different
+/// backends interoperate. What it proves is that the production client
+/// config works against a CA-signed leaf whose CA arrives through the
+/// extra trust anchors.
+///
+/// Naming the provider also keeps the listener independent of the process
+/// default, which nothing on this test's path installs before the config
+/// is built: a default-resolving constructor would fall back to rustls'
+/// crate features, and with more than one provider feature enabled it
+/// panics rather than pick one.
 fn server_config(pki: &TestPki) -> ServerConfig {
-    ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(pki.leaf_chain.clone(), pki.leaf_key.clone_key())
-        .expect("server config accepts the rcgen leaf + key")
+    ServerConfig::builder_with_provider(Arc::new(
+        async_nats::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs serves rustls' default protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(pki.leaf_chain.clone(), pki.leaf_key.clone_key())
+    .expect("server config accepts the rcgen leaf + key")
 }
 
 /// What the fake broker observed on its single connection.
