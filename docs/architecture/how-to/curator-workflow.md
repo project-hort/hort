@@ -848,7 +848,9 @@ transition appends its own audit event naming what drove it — the policy
 change where one did, the requesting operator where an operator invoked
 the pass (below) — and the pass surfaces an outcome breakdown
 (`released` / `re_held` / `unchanged` / `not_judged`, which together
-equal the population it walked) — see
+equal the population it **judged** — an artifact the loosening half moved
+is judged there, and the tightening half walks past it rather than
+judging it a second time) — see
 `hort_policy_reevaluation_artifacts_total` /
 `hort_policy_reevaluation_population` in the
 [metrics catalog](../../metrics-catalog.md).

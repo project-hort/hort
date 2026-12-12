@@ -4926,6 +4926,13 @@ pub struct MockStoragePort {
     /// attempt rather than recovering on the second. Used to drive the
     /// post-proxy bundle re-read failure arm.
     inject_get_error: Mutex<std::collections::HashSet<ContentHash>>,
+    /// Hashes that serve their stored content for a number of further
+    /// `get`s and are then gone: every later `get` resolves
+    /// `Err(NotFound)`. A blob that one reader read whole and a later
+    /// reader of the same record cannot — the CAS losing it in between —
+    /// so a test can make two readings of one record diverge. See
+    /// [`MockStoragePort::lose_after_reads`].
+    lose_after_reads: Mutex<HashMap<ContentHash, usize>>,
     /// Counter incremented on every `get` call — regardless of hit or
     /// miss. Tests that assert "this code path never reads CAS" (e.g.
     /// the provenance cascade re-drive gate: a cascaded constituent's
@@ -4984,6 +4991,7 @@ impl MockStoragePort {
             inject_put_error_after: Mutex::new(None),
             inject_get_truncated: Mutex::new(HashMap::new()),
             inject_get_error: Mutex::new(std::collections::HashSet::new()),
+            lose_after_reads: Mutex::new(HashMap::new()),
             inject_size_of_error: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -5055,6 +5063,14 @@ impl MockStoragePort {
     /// one-shot failure would simply recover on the second attempt.
     pub fn fail_get_persistent(&self, hash: ContentHash) {
         self.inject_get_error.lock().unwrap().insert(hash);
+    }
+
+    /// Serve `hash` for the next `reads` `get`s, then lose it: every
+    /// later `get` for it is `Err(NotFound)`, permanently. The stored
+    /// content is untouched until then, so the reads it does serve are
+    /// ordinary ones.
+    pub fn lose_after_reads(&self, hash: ContentHash, reads: usize) {
+        self.lose_after_reads.lock().unwrap().insert(hash, reads);
     }
 
     /// Return a snapshot of all stored content hashes.
@@ -5263,7 +5279,15 @@ impl StoragePort for MockStoragePort {
         // orchestrator's `fetch_bundles` loop), driving the post-proxy
         // bundle re-read failure arm. Checked first so it dominates the
         // truncation / tampered / stored-content paths.
-        if self.inject_get_error.lock().unwrap().contains(hash) {
+        let lost = match self.lose_after_reads.lock().unwrap().get_mut(hash) {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
+        if lost || self.inject_get_error.lock().unwrap().contains(hash) {
             let hash_display = hash.to_string();
             return Box::pin(async move {
                 Err(DomainError::NotFound {
