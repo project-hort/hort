@@ -11,7 +11,7 @@ vulnerabilities:
   # set too late leaves a suppression standing in a list that also reaches the
   # blocking gates, and nothing says so.
   - id: CVE-2026-99362
-    expired_at: 2026-12-15
+    expired_at: 2027-01-15
     statement: >-
       linux-libc-dev contains kernel headers, not the in-kernel NFS server
       affected by this vulnerability. The package enters through the
@@ -19,3 +19,15 @@ vulnerabilities:
       contain it. In the reporting pipeline, both built-image scans found no
       fixable CRITICAL. Upstream must rebuild rust with fixed linux-libc-dev
       before the pin can move.
+  - id: CVE-2026-139281
+    expired_at: 2027-01-15
+    statement: >-
+      The same package, image and reasoning as the entry above, a month after
+      it: linux-libc-dev carries kernel headers, not the running kernel whose
+      IPv6 fragment-header handling this vulnerability names, and nothing in
+      the builder stage executes it. It enters through the digest-pinned rust
+      builder image, and the multi-stage build copies exactly the two stripped
+      binaries out of that stage — in the reporting pipeline the distroless
+      runtime image was scanned separately and found CLEAN, so no package of
+      the builder reaches a published artifact. Fixed upstream in 6.12.121-1;
+      the pin can move once the rust image is rebuilt with it.
