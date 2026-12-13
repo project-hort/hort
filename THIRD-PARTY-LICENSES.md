@@ -24,7 +24,7 @@ the result instead.
 | prost-types | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost | 0.14.3 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | async-nats | 0.53.0 | Apache-2.0 | https://github.com/nats-io/nats.rs |
-| aws-lc-sys | 0.47.0 | Apache-2.0 | https://github.com/aws/aws-lc-rs |
+| aws-lc-sys | 0.48.0 | Apache-2.0 | https://github.com/aws/aws-lc-rs |
 | blake3 | 1.8.9 | Apache-2.0 | https://github.com/BLAKE3-team/BLAKE3 |
 | constant_time_eq | 0.6.2 | Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
 | kube-client | 4.2.1 | Apache-2.0 | https://github.com/kube-rs/kube |
@@ -43,7 +43,7 @@ the result instead.
 | subtle | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | curve25519-dalek | 5.1.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek |
 | ed25519-dalek | 3.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek |
-| aws-lc-sys | 0.47.0 | BSD-3-Clause | https://github.com/aws/aws-lc-rs |
+| aws-lc-sys | 0.48.0 | BSD-3-Clause | https://github.com/aws/aws-lc-rs |
 | sha1_smol | 1.0.1 | BSD-3-Clause | https://github.com/mitsuhiko/sha1-smol |
 | encoding_rs | 0.8.35 | BSD-3-Clause | https://github.com/hsivonen/encoding_rs |
 | webpki-roots | 1.0.10 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
@@ -51,8 +51,8 @@ the result instead.
 | untrusted | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
 | simple_asn1 | 0.6.4 | ISC | https://github.com/acw/simple_asn1 |
 | rustls-webpki | 0.103.16 | ISC | https://github.com/rustls/webpki |
-| aws-lc-rs | 1.19.0 | ISC | https://github.com/aws/aws-lc-rs |
-| aws-lc-sys | 0.47.0 | ISC | https://github.com/aws/aws-lc-rs |
+| aws-lc-rs | 1.20.0 | ISC | https://github.com/aws/aws-lc-rs |
+| aws-lc-sys | 0.48.0 | ISC | https://github.com/aws/aws-lc-rs |
 | dotenvy | 0.15.7 | MIT | https://github.com/allan2/dotenvy |
 | quanta | 0.12.6 | MIT | https://github.com/metrics-rs/quanta |
 | atomic-waker | 1.1.2 | MIT | https://github.com/smol-rs/atomic-waker |
@@ -471,7 +471,7 @@ the result instead.
 | security-framework | 3.7.0 | MIT | https://github.com/kornelski/rust-security-framework |
 | chunked_transfer | 1.5.0 | MIT | https://github.com/frewsxcv/rust-chunked-transfer |
 | jsonwebtoken | 12.0.0 | MIT | https://github.com/Keats/jsonwebtoken |
-| aws-lc-sys | 0.47.0 | MIT | https://github.com/aws/aws-lc-rs |
+| aws-lc-sys | 0.48.0 | MIT | https://github.com/aws/aws-lc-rs |
 | webbrowser | 1.2.8 | MIT | https://github.com/amodm/webbrowser-rs |
 | derive_more-impl | 2.1.1 | MIT | https://github.com/JelteF/derive_more |
 | derive_more | 2.1.1 | MIT | https://github.com/JelteF/derive_more |
@@ -2697,7 +2697,7 @@ limitations under the License.
 
 ```
 
-### aws-lc-sys 0.47.0 — Apache-2.0
+### aws-lc-sys 0.48.0 — Apache-2.0
 
 Repository: https://github.com/aws/aws-lc-rs
 
@@ -4041,7 +4041,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ```
 
-### aws-lc-sys 0.47.0 — BSD-3-Clause
+### aws-lc-sys 0.48.0 — BSD-3-Clause
 
 Repository: https://github.com/aws/aws-lc-rs
 
@@ -4272,7 +4272,7 @@ third-party/chromium/LICENSE.
 
 ```
 
-### aws-lc-rs 1.19.0 — ISC
+### aws-lc-rs 1.20.0 — ISC
 
 Repository: https://github.com/aws/aws-lc-rs
 
@@ -4288,7 +4288,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot; AND ISC DISCLAIMS ALL WARRANTIES WITH
 
 ```
 
-### aws-lc-sys 0.47.0 — ISC
+### aws-lc-sys 0.48.0 — ISC
 
 Repository: https://github.com/aws/aws-lc-rs
 
@@ -17144,7 +17144,7 @@ SOFTWARE.
 
 ```
 
-### aws-lc-sys 0.47.0 — MIT
+### aws-lc-sys 0.48.0 — MIT
 
 Repository: https://github.com/aws/aws-lc-rs
 
