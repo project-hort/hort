@@ -10,12 +10,16 @@ use std::cmp::Ordering;
 
 use hort_domain::ports::format_handler::VersionOrdering;
 
+use crate::version_number::Decimal;
+
 /// Semver-ish version ordering for npm, and for Cargo through its
 /// [`CargoSemverOrdering`](crate::cargo::CargoSemverOrdering) alias.
 ///
 /// Parses `MAJOR.MINOR.PATCH(-prerelease)?(+build)?` and orders per
 /// [semver.org §11](https://semver.org/#spec-item-11): numeric segments
-/// compared as integers; missing minor/patch treated as 0; a pre-release
+/// compared as integers of any width (SemVer bounds none, so
+/// `18446744073709551616.0.0` is a valid version above `1.0.0`, not a
+/// malformed one); missing minor/patch treated as 0; a pre-release
 /// version has *lower* precedence than the same version without one
 /// (`1.0.0-alpha < 1.0.0`); build metadata (`+...`) is ignored for
 /// precedence (§10).
@@ -67,9 +71,9 @@ impl VersionOrdering for NpmSemverOrdering {
 /// [`NpmSemverOrdering`] only.
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedNpmVersion {
-    major: u64,
-    minor: u64,
-    patch: u64,
+    major: Decimal,
+    minor: Decimal,
+    patch: Decimal,
     /// Pre-release identifiers (`-alpha.1` → `["alpha", "1"]`). Empty
     /// for a release version. A non-empty `prerelease` sorts BEFORE an
     /// empty one at the same major.minor.patch (§11.4).
@@ -78,7 +82,7 @@ struct ParsedNpmVersion {
 
 #[derive(Debug, PartialEq, Eq)]
 enum PrereleaseIdent {
-    Numeric(u64),
+    Numeric(Decimal),
     Alphanumeric(String),
 }
 
@@ -104,15 +108,16 @@ impl ParsedNpmVersion {
 
         // Parse the numeric core. Up to three dotted segments;
         // missing segments default to 0.
+        // Leading zeros are tolerated and dropped (`01.0.0` is `1.0.0`).
         let mut segs = core.split('.');
-        let major: u64 = segs.next()?.parse().ok()?;
-        let minor: u64 = match segs.next() {
-            Some(s) => s.parse().ok()?,
-            None => 0,
+        let major = Decimal::parse(segs.next()?)?;
+        let minor = match segs.next() {
+            Some(s) => Decimal::parse(s)?,
+            None => Decimal::zero(),
         };
-        let patch: u64 = match segs.next() {
-            Some(s) => s.parse().ok()?,
-            None => 0,
+        let patch = match segs.next() {
+            Some(s) => Decimal::parse(s)?,
+            None => Decimal::zero(),
         };
         if segs.next().is_some() {
             // More than three dotted segments — reject as malformed.
@@ -130,10 +135,7 @@ impl ParsedNpmVersion {
                         && seg.bytes().all(|b| b.is_ascii_digit())
                         && !(seg.len() > 1 && seg.starts_with('0'))
                     {
-                        match seg.parse::<u64>() {
-                            Ok(n) => PrereleaseIdent::Numeric(n),
-                            Err(_) => PrereleaseIdent::Alphanumeric(seg.to_string()),
-                        }
+                        PrereleaseIdent::Numeric(Decimal::from_digit_run(seg))
                     } else {
                         PrereleaseIdent::Alphanumeric(seg.to_string())
                     }
@@ -210,6 +212,8 @@ impl PartialOrd for ParsedNpmVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::version_ordering_laws::assert_order_laws;
 
     // ---------- NpmSemverOrdering ----------
 
@@ -326,10 +330,142 @@ mod tests {
         assert!(!NpmSemverOrdering.is_prerelease("not-a-version"));
     }
 
-    /// An all-digit prerelease identifier too large for `u64` is read as
-    /// alphanumeric rather than rejected: the parse stays total.
+    /// Version strings the npm order laws and the `semver` cross-check run
+    /// over: SemVer §11's example chain, the tolerated spellings (a `v`
+    /// prefix, a missing minor or patch, a leading-zero identifier), build
+    /// metadata, widths past `u64::MAX`, and the malformed bucket.
+    fn npm_corpus() -> Vec<&'static str> {
+        vec![
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "2.0.0",
+            "2.1.0",
+            "2.1.1",
+            "1.9.0",
+            "1.10.0",
+            "0.0.0",
+            "1",
+            "1.2",
+            "v1.0.0",
+            "V2.0.0",
+            "1.0.0+a",
+            "1.0.0+b",
+            "1.0.0-rc.1+build.5",
+            "1.0.0-0",
+            "1.0.0-1",
+            "1.0.0-01",
+            "1.0.0-alpha-1",
+            "01.0.0",
+            "18446744073709551616.0.0",
+            "18446744073709551615.0.0",
+            "1.0.0-99999999999999999999",
+            "1.0.0-100000000000000000000",
+            "1.0.0-",
+            "1.0.0.0",
+            "",
+            "not-a-version",
+            "also-bad",
+        ]
+    }
+
+    /// SemVer §11's own example: each entry has lower precedence than the
+    /// next.
     #[test]
-    fn npm_semver_prerelease_identifier_overflowing_u64_does_not_fail_the_parse() {
+    fn npm_semver_spec_example_is_strictly_ascending() {
+        let chain = &npm_corpus()[..8];
+        assert_eq!(chain.last(), Some(&"1.0.0"));
+        for (i, lower) in chain.iter().enumerate() {
+            for upper in &chain[i + 1..] {
+                assert_eq!(
+                    cmp(lower, upper),
+                    Ordering::Less,
+                    "expected {lower} < {upper}"
+                );
+            }
+        }
+    }
+
+    /// The port's contract over the corpus: reflexive, antisymmetric and
+    /// transitive, tolerated spellings and the malformed bucket included.
+    #[test]
+    fn npm_semver_obeys_the_order_laws_over_its_corpus() {
+        assert_order_laws(&NpmSemverOrdering, &npm_corpus());
+    }
+
+    /// Every strictly valid SemVer version in the corpus orders as the
+    /// `semver` crate's precedence orders it (§11, build metadata ignored).
+    #[test]
+    fn npm_semver_agrees_with_the_semver_crate_on_strict_versions() {
+        let strict: Vec<(&str, semver::Version)> = npm_corpus()
+            .into_iter()
+            .filter_map(|v| semver::Version::parse(v).ok().map(|parsed| (v, parsed)))
+            .collect();
+        assert!(
+            strict.len() >= 15,
+            "the corpus's strict versions are checked"
+        );
+        for (a, theirs_a) in &strict {
+            for (b, theirs_b) in &strict {
+                assert_eq!(
+                    cmp(a, b),
+                    theirs_a.cmp_precedence(theirs_b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    /// SemVer §2 and §11 bound no numeric component: a core version past
+    /// `u64::MAX` is valid and orders by magnitude, never into the
+    /// malformed bucket below `1.0.0`.
+    #[test]
+    fn npm_semver_core_components_have_no_width_limit() {
+        // u64::MAX is 18446744073709551615.
+        assert_eq!(cmp("18446744073709551616.0.0", "1.0.0"), Ordering::Greater);
+        assert_eq!(
+            cmp("18446744073709551616.0.0", "18446744073709551615.0.0"),
+            Ordering::Greater
+        );
+        assert_eq!(cmp("1.18446744073709551616.0", "1.9.0"), Ordering::Greater);
+        assert_eq!(cmp("1.0.18446744073709551616", "1.0.9"), Ordering::Greater);
+        assert_eq!(
+            cmp("018446744073709551616.0.0", "18446744073709551616.0.0"),
+            Ordering::Equal
+        );
+        assert!(NpmSemverOrdering.is_prerelease("18446744073709551616.0.0-rc.1"));
+    }
+
+    /// SemVer §11.4.1: numeric pre-release identifiers compare
+    /// numerically at any width — not lexically, as an alphanumeric
+    /// identifier would.
+    #[test]
+    fn npm_semver_numeric_prerelease_identifiers_have_no_width_limit() {
+        assert_eq!(
+            cmp("1.0.0-99999999999999999999", "1.0.0-100000000000000000000"),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp(
+                "1.0.0-alpha.18446744073709551616",
+                "1.0.0-alpha.18446744073709551615"
+            ),
+            Ordering::Greater
+        );
+        // Still numeric, so still below an alphanumeric identifier.
+        assert_eq!(cmp("1.0.0-99999999999999999999", "1.0.0-a"), Ordering::Less);
+    }
+
+    /// An all-digit prerelease identifier past `u64::MAX` is still a
+    /// numeric identifier: above a smaller numeric one, and its version
+    /// still a pre-release below the release.
+    #[test]
+    fn npm_semver_prerelease_identifier_past_u64_stays_numeric() {
         let huge = "1.0.0-99999999999999999999999";
         assert_eq!(cmp(huge, "1.0.0-1"), Ordering::Greater);
         assert_eq!(cmp(huge, "1.0.0"), Ordering::Less);

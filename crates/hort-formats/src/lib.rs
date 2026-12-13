@@ -75,6 +75,17 @@ pub(crate) mod sbom_helpers;
 // (`parse_upstream_checksum`, `extract_upstream_versions`,
 // `extract_dependency_specs`). See ADR 0026.
 pub(crate) mod stream_helpers;
+// The arbitrary-width numeric component the version orderings compare.
+pub(crate) mod version_number;
+// The order laws every `VersionOrdering` owes its consumers, as shared
+// test assertions.
+#[cfg(test)]
+pub(crate) mod version_ordering_laws;
+// Version selection at the prefetch planner, through every format's real
+// comparator, is a function of the version set and not of listing order.
+#[cfg(test)]
+#[path = "version_selection_tests.rs"]
+mod version_selection_tests;
 
 /// The compiled-in format-handler registry, keyed by the handler key
 /// each composition root looks a format up under —
