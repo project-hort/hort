@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-13
+
 ### Added
 
 - `POST /api/v1/admin/tasks/policy-reevaluation` (`hort-cli admin task invoke
@@ -164,9 +166,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every 15 minutes — each run deleted every staged upload and failed pushes in
   flight. `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
   now refuses boot (#470).
-- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650, reachable
-  wherever hort parses JSON it did not author — upstream registry metadata and
-  client request bodies.
 - A policy re-evaluation can no longer release a rejected artifact whose
   observation window ends while the pass runs without its `provenanceMode:
   required` signature verified; its audit record now names the status reached (#487).
@@ -182,6 +181,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status contradicts its event history is refused instead, so its
   `policy-reevaluation` job fails naming it; the stranded-artifacts how-to says
   what to do about each shape (#491).
+
+## [0.19.1] - 2026-12-08
+
+### Security
+
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Both are
+  reachable wherever hort parses JSON it did not author — upstream registry
+  metadata and client request bodies — so operators on 0.19.0 should upgrade.
 
 ## [0.19.0] - 2026-12-04
 
