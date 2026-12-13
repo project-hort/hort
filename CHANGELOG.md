@@ -86,6 +86,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Maven version sets that Maven itself orders in a cycle (`MNG-6568`) — a flat
+  unknown qualifier such as `.BUILD-SNAPSHOT` beside a pre-release of the same
+  base, as Spring names its artifacts — no longer fail their `maven-metadata.xml`
+  request, and version selection no longer depends on the order versions were
+  read in. `<latest>` moves only for a set holding such a pair (#502).
+- PyPI accepts every version spelling PEP 440 normalizes (`1.0-1`, `1.0rev1`,
+  `1.0.rc1`) and sorts an invalid one such as `1.0+` below every valid version;
+  npm, Cargo and PyPI compare numbers past 2^64 by value (#502).
+
 - A scan-policy re-evaluation pass no longer re-holds an artifact it just released;
   re-holds taken on unusable findings are named as `summary_fallback_re_held` (#495).
 

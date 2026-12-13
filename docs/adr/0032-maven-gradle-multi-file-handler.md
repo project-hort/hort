@@ -346,7 +346,9 @@ open item, not smoothed over: issue #235.
   + `resolve_mutable_version`), `coords.rs` (path build/parse + validation),
   `snapshot.rs` (timestamped-filename grammar + resolution), `metadata.rs`
   (`MavenMetadataXmlBuilder`), `version_ordering.rs` (`MavenVersionOrdering`,
-  the ComparableVersion port).
+  the ComparableVersion port — exact except on the pairs where
+  `ComparableVersion` is itself cyclic, which a total order cannot keep;
+  see the comparator).
 - `crates/hort-http-maven/` — `lib.rs` (routes + hosted PUT/GET + dispatch),
   `serve.rs` (metadata Source → Filter → Builder), `sidecar.rs` (on-demand
   checksum sidecars), `upstream_pull.rs` (verified pull-through, ADR 0033).

@@ -27,7 +27,9 @@
 //!    - older than Hort's newest held → emits
 //!      `hort_prefetch_skipped_total{reason="not_newer"}` per version.
 //!    - otherwise: a candidate.
-//! 5. Sorts candidates descending by ordering, takes the top
+//! 5. Sorts candidates descending by ordering — two spellings of one
+//!    version that compare `Equal` by their string, so the selection does
+//!    not depend on the order upstream listed them — takes the top
 //!    `policy.depth`, and emits
 //!    `hort_prefetch_enqueued_total{trigger}` once per planned version.
 //! 6. Returns [`PrefetchPlan`] with the version list — newest first.
@@ -302,11 +304,13 @@ impl PrefetchUseCase {
                 already_held += 1;
                 continue;
             }
-            // Older or equal to Hort's newest held → not_newer. Strictly:
-            // we want "strictly newer than newest held". `Ordering::Equal`
-            // falls through the held_set check above (equal-version
-            // would have been already_held), so this branch only
-            // triggers for `Less`.
+            // Older or equal to Hort's newest held → not_newer. We want
+            // "strictly newer than newest held", and `Ordering::Equal`
+            // does reach here: the held-set check above compares version
+            // *strings*, so a held `1` and an upstream `1.0` — one
+            // version in two spellings — passes it and compares `Equal`
+            // against the newest held. Counting it not_newer is the
+            // intended answer for that case as much as for `Less`.
             if let Some(newest) = held_newest {
                 if matches!(
                     ordering.compare(v, newest),
@@ -327,8 +331,11 @@ impl PrefetchUseCase {
         }
 
         // ----- Sort + cap to `depth` ----------------------------------
-        // Descending by ordering — the newest `depth` win.
-        candidates.sort_by(|a, b| ordering.compare(b, a));
+        // Descending by ordering — the newest `depth` win. Two spellings
+        // of one version (`1` and `1.0`) compare `Equal`; breaking that tie
+        // on the string makes which of them survive the truncation a
+        // function of the upstream version set, not of its listing order.
+        candidates.sort_by(|a, b| ordering.compare(b, a).then_with(|| b.cmp(a)));
         candidates.truncate(policy.depth as usize);
 
         if candidates.is_empty() {
@@ -449,6 +456,53 @@ mod tests {
     }
 
     // ---------- early exits ----------
+
+    /// Orders dotted numbers numerically with trailing zeros insignificant
+    /// and *no* tie-break, so `1` and `1.0` compare `Equal` — the shape of
+    /// every real format comparator, which `DottedNumericOrdering` (total
+    /// over distinct strings) cannot exercise.
+    struct TrailingZerosInsignificant;
+
+    impl VersionOrdering for TrailingZerosInsignificant {
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            let key = |v: &str| {
+                let mut parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+                while parts.last() == Some(&0) {
+                    parts.pop();
+                }
+                parts
+            };
+            key(a).cmp(&key(b))
+        }
+    }
+
+    /// Spellings of one version that compare `Equal` survive the depth
+    /// truncation by their string, so every listing order of the same
+    /// upstream set plans the same versions in the same order.
+    #[test]
+    fn equal_spellings_are_selected_independently_of_listing_order() {
+        let repo = repo_with_policy(
+            "ties",
+            enabled_policy(vec![PrefetchTrigger::OnDistTagMove], 2),
+        );
+        let listings: [&[&str]; 4] = [
+            &["2", "2.0", "2.0.0", "1"],
+            &["2.0.0", "2.0", "2", "1"],
+            &["1", "2.0", "2.0.0", "2"],
+            &["2.0", "1", "2", "2.0.0"],
+        ];
+        for listing in listings {
+            let plan = PrefetchUseCase::new().plan(
+                &repo,
+                "pkg",
+                PrefetchTrigger::OnDistTagMove,
+                listing,
+                &[],
+                &TrailingZerosInsignificant,
+            );
+            assert_eq!(plan.versions, vec!["2.0.0", "2.0"], "listed as {listing:?}");
+        }
+    }
 
     /// Disabled policy → empty plan + `skipped{reason=disabled}` fires
     /// once, never twice and never per-version.

@@ -11,50 +11,74 @@ use std::cmp::Ordering;
 
 use hort_domain::ports::format_handler::VersionOrdering;
 
+use crate::version_number::Decimal;
+
 /// [PEP 440][pep440] version ordering for PyPI.
 ///
-/// Supports the public-version layout
-/// `[N!]N(.N)*[{a|b|c|rc|alpha|beta|pre|preview}N][.postN][.devN]`:
+/// Parses the public-version layout
+/// `[N!]N(.N)*[{a|b|rc}N][.postN][.devN][+local]` in every spelling PEP 440
+/// §Normalization admits, which is the grammar of `packaging`'s
+/// `VERSION_PATTERN` (PyPI's reference implementation):
 ///
-/// - **Epoch** (`N!`) — leading `N!` (default 0). Higher epoch wins
-///   absolutely; a present epoch sorts above an absent (default-0) one
-///   only when its numeric value exceeds 0.
-/// - **Release segment** (`N(.N)*`) — arbitrary count of dotted
-///   non-negative integers; trailing zeros are insignificant
-///   (`1.0` == `1.0.0`); fewer segments are zero-padded for comparison
-///   (PEP 440 §Final releases).
-/// - **Pre-release** (`a/alpha`, `b/beta`, `c/rc/pre/preview`) — sorts
-///   *below* the corresponding release (`1.0a1 < 1.0`). Order between
-///   markers: `a < b < c == rc == pre == preview`. PyPI normalises
-///   `alpha → a`, `beta → b`, `c/pre/preview → rc`; we apply the same
-///   normalisation before comparing (PEP 440 §Pre-release spelling).
-/// - **Post-release** (`.postN`) — sorts *above* the corresponding
-///   release (`1.0 < 1.0.post1`).
-/// - **Dev-release** (`.devN`) — sorts *below* both pre-release and
-///   release at the same triplet (`1.0.dev1 < 1.0a1 < 1.0`).
+/// - **Case and whitespace** — case-insensitive; leading and trailing
+///   whitespace ignored; an optional leading `v`.
+/// - **Epoch** (`N!`) — default 0. Higher epoch wins absolutely.
+/// - **Release segment** (`N(.N)*`) — any count of dotted non-negative
+///   integers; trailing zeros are insignificant (`1.0` == `1.0.0`).
+/// - **Pre-release** — `a`/`alpha`, `b`/`beta`, `rc`/`c`/`pre`/`preview`,
+///   normalized to `a < b < rc`; sorts *below* the release
+///   (`1.0a1 < 1.0`). A separator (`.`, `-`, `_`) may stand before the
+///   signifier and between it and its number (`1.0-rc.1` == `1.0rc1`).
+/// - **Post-release** — `post`/`rev`/`r`, with the same separators, or
+///   the implicit `-N` (`1.0-1` == `1.0.post1`); sorts *above* the release.
+///   The implicit form is position-sensitive: `-1` is a post release only
+///   where a post release may stand, while `-rc1` is a pre-release
+///   separator — which is why this is a grammar and not a punctuation
+///   rewrite.
+/// - **Dev-release** — `dev`, same separators; sorts below a pre-release
+///   and release of the same version (`1.0.dev1 < 1.0a1 < 1.0`), and a
+///   pre or post with a dev sorts just below the same without one.
+/// - **Implicit numbers** — a signifier with no number reads as `0`
+///   (`1.0a` == `1.0a0`).
+/// - **Width** — every numeric component (epoch, release, pre, post, dev,
+///   a numeric local segment) is an integer of any width, as PEP 440
+///   bounds none; leading zeros are insignificant (`01.0` == `1.0`).
+/// - **Local version** (`+label`) — one or more ASCII alphanumeric
+///   segments separated by `.`, `-` or `_`; a version *with* a local label
+///   sorts above the same version without one; segment by segment, a
+///   numeric segment outranks an alphanumeric one and alphanumerics
+///   compare lexically. An upstream PyPI simple index does not advertise
+///   local versions (they exist for private builds), so this is mainly
+///   defensive.
 ///
-/// Implicit pre/post/dev numbers (`1.0a`, `1.0.post`, `1.0.dev`) default
-/// to `0` (PEP 440 §Implicit pre-release number).
+/// The comparison is `packaging`'s sort key: epoch, release, then the
+/// pre/post/dev tiers, then the local label.
 ///
-/// **Local versions** (`1.0+localpart`) — PEP 440 reserves them; we
-/// follow PEP 440 §Local version identifiers: the local part is
-/// compared by parsing it as a sequence of dot-separated segments where
-/// numeric segments outrank alphanumeric ones. A version *with* a local
-/// part sorts above the same version *without*. In practice an upstream
-/// PyPI simple index does not advertise local versions (they exist for
-/// private builds), so this branch is mainly defensive.
+/// **Malformed bucket.** A string the grammar refuses — `1.0+` (an empty
+/// local label), `1.0-`, `not-a-version` — is not a PEP 440 version. It
+/// still has to land somewhere, so it forms its own class below every
+/// valid version, ordered bytewise within the class. A single weird
+/// upstream entry therefore never breaks the serve-side filter, and the
+/// order stays total over every string.
 ///
-/// **Robustness over strictness.** Malformed input degrades to a
-/// lexicographic fallback, never panic — mirrors the
-/// [`NpmSemverOrdering`](crate::npm::NpmSemverOrdering) policy. A single weird upstream entry must
-/// never break the serve-side filter.
+/// **Not supported,** two corners, both of which land the string in the
+/// malformed bucket. `packaging` matches the grammar case-insensitively
+/// under Python's Unicode case folding, so a few non-ASCII characters that
+/// fold to an ASCII letter (U+212A KELVIN SIGN and U+004B for `k`, U+017F
+/// LATIN SMALL LETTER LONG S and U+0130 LATIN CAPITAL LETTER I WITH DOT
+/// ABOVE among them) are accepted there in a signifier or local label;
+/// here case folding is ASCII-only. And the whitespace this parser trims
+/// is Rust's `char::is_whitespace`, while Python's `\s` also matches
+/// U+001C to U+001F, so a version wrapped in those four control
+/// characters is accepted by the PEP's own regex and refused here.
 ///
 /// Hand-rolled rather than built on the `pep440_rs` crate this crate uses
 /// for specifier resolution: the need here is *ordering only*, and it has
 /// to be total over whatever the upstream index advertises — a version
 /// string a strict parser refuses still has to land somewhere, not fail
 /// the serve path. Consistent with the npm comparator for the same
-/// reason.
+/// reason. `pep440_rs` is the independent implementation the tests hold
+/// this one against.
 ///
 /// [pep440]: https://peps.python.org/pep-0440/
 #[derive(Debug, Default, Clone, Copy)]
@@ -62,38 +86,67 @@ pub struct Pep440Ordering;
 
 impl VersionOrdering for Pep440Ordering {
     fn compare(&self, a: &str, b: &str) -> Ordering {
-        let pa = ParsedPep440Version::parse(a);
-        let pb = ParsedPep440Version::parse(b);
-        match (pa, pb) {
-            (Some(pa), Some(pb)) => pa.cmp(&pb),
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (None, None) => a.cmp(b),
+        Pep440SortKey::of(a).cmp(&Pep440SortKey::of(b))
+    }
+}
+
+/// Where a version string sorts: its class, then its place in the class.
+///
+/// The variant order is the class order — a malformed string sorts below
+/// every valid version.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pep440SortKey<'a> {
+    /// Refused by the grammar: ordered bytewise among its class.
+    Malformed(&'a [u8]),
+    /// A valid PEP 440 version.
+    Valid(ParsedPep440Version),
+}
+
+impl<'a> Pep440SortKey<'a> {
+    fn of(version: &'a str) -> Self {
+        match ParsedPep440Version::parse(version) {
+            Some(parsed) => Self::Valid(parsed),
+            None => Self::Malformed(version.as_bytes()),
         }
     }
 }
 
-/// Parsed PEP 440 version. Internal — exposed through [`Pep440Ordering`] only.
-#[derive(Debug, PartialEq, Eq)]
+/// A parsed PEP 440 version, as `packaging`'s sort key. The field order is
+/// the comparison order and every field's type orders as PEP 440 requires,
+/// so the derived `Ord` is the PEP 440 order.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ParsedPep440Version {
-    epoch: u64,
-    /// Release segments with trailing zeros stripped (so `1.0.0` and
-    /// `1.0` normalise to `[1]`). Comparison zero-pads the shorter
-    /// side at compare time.
-    release: Vec<u64>,
-    /// `None` for a final release; `Some` for an `a`/`b`/`rc` marker.
-    /// Pre-release sorts *below* release at the same epoch+release.
-    pre: Option<(Pep440PreKind, u64)>,
-    /// `None` for non-post; `Some(N)` for `.postN`. Post-release sorts
-    /// *above* release at the same epoch+release.
-    post: Option<u64>,
-    /// `None` for non-dev; `Some(N)` for `.devN`. Dev-release sorts
-    /// *below* pre, release, and post at the same epoch+release.
-    dev: Option<u64>,
-    /// Local version part (`+local.parts`), already split on `.`.
-    /// Empty when absent. A non-empty `local` sorts above an empty one
-    /// at the same public version (PEP 440 §Local version semantics).
-    local: Vec<Pep440LocalSegment>,
+    epoch: Decimal,
+    /// Release segments with every trailing zero stripped (`1.0.0` and
+    /// `1.0` are both `[1]`, `0.0` is `[]`). Stripped, comparing as a
+    /// sequence — a proper prefix first — is comparing zero-padded.
+    release: Vec<Decimal>,
+    pre: Pep440PreRank,
+    /// `None` sorts below every post release.
+    post: Option<Decimal>,
+    dev: Pep440DevRank,
+    /// `None` sorts below every local label.
+    local: Option<Vec<Pep440LocalSegment>>,
+}
+
+/// The pre-release tier. The variant order is the tier order.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pep440PreRank {
+    /// A dev release with neither a pre nor a post release (`1.0.dev1`):
+    /// below every pre-release of the same version.
+    DevOnly,
+    /// A pre-release.
+    Pre(Pep440PreKind, Decimal),
+    /// No pre-release: a final or post release.
+    Release,
+}
+
+/// The dev-release tier. The variant order is the tier order: a dev
+/// release sorts below the same version without one.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pep440DevRank {
+    Dev(Decimal),
+    NoDev,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -102,367 +155,223 @@ enum Pep440PreKind {
     Alpha,
     /// `b` / `beta`
     Beta,
-    /// `c` / `rc` / `pre` / `preview`
+    /// `rc` / `c` / `pre` / `preview`
     Rc,
 }
 
-/// PEP 440 local-version segment. Per §Local version semantics, numeric
-/// segments outrank alphanumeric ones (the spec wording is "numeric
-/// segments are always greater than alphanumeric segments" when ordering
-/// a local part). `Ord` derive on this enum places `Alphanumeric < Numeric`
-/// — the variant order is load-bearing.
+/// PEP 440 local-version segment. Per §Local version identifiers, numeric
+/// segments outrank alphanumeric ones; the variant order is that order.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Pep440LocalSegment {
     Alphanumeric(String),
-    Numeric(u64),
+    Numeric(Decimal),
 }
 
+/// The pre-release signifiers in the order `packaging`'s pattern tries
+/// them — a longer spelling before its own prefix.
+const PRE_SIGNIFIERS: [(&str, Pep440PreKind); 8] = [
+    ("alpha", Pep440PreKind::Alpha),
+    ("a", Pep440PreKind::Alpha),
+    ("beta", Pep440PreKind::Beta),
+    ("b", Pep440PreKind::Beta),
+    ("preview", Pep440PreKind::Rc),
+    ("pre", Pep440PreKind::Rc),
+    ("c", Pep440PreKind::Rc),
+    ("rc", Pep440PreKind::Rc),
+];
+
+/// The post-release signifiers, in the same order discipline.
+const POST_SIGNIFIERS: [&str; 3] = ["post", "rev", "r"];
+
 impl ParsedPep440Version {
+    /// Parse `input` against `packaging`'s `VERSION_PATTERN`, or `None` if
+    /// the grammar refuses it.
+    ///
+    /// The pattern's only optional pieces that could be read more than one
+    /// way are the separators. A separator before a signifier is taken only
+    /// when the signifier follows it; a separator after a signifier is
+    /// taken whenever present, as the pattern's greedy `[-_\.]?` takes it —
+    /// what follows a signifier (another signifier's optional separator, a
+    /// `-N` post release, `+`, the end) parses the same either way, so the
+    /// greedy reading never refuses a string the pattern accepts.
     fn parse(input: &str) -> Option<Self> {
-        // Strip an optional leading `v` / `V` (PEP 440 §Preceding v
-        // character — explicitly tolerated).
-        let input = input.strip_prefix(['v', 'V']).unwrap_or(input);
+        let lowered = input.trim().to_ascii_lowercase();
+        let mut cursor = Cursor::new(&lowered);
+        cursor.eat("v");
 
-        // Split off the local part (`+...`).
-        let (public, local_str) = match input.split_once('+') {
-            Some((p, l)) => (p, Some(l)),
-            None => (input, None),
-        };
-
-        // Parse the epoch (`N!`) if present.
-        let (epoch, rest) = match public.split_once('!') {
-            Some((e, r)) => (e.parse::<u64>().ok()?, r),
-            None => (0, public),
-        };
-
-        // The public part is now `release[pre][post][dev]`. PEP 440
-        // makes the separators flexible (`.post1`, `-post1`, `_post1`,
-        // and `post1` all accepted; same for pre/dev). Normalise to
-        // lowercase and substitute long spellings for short ones, then
-        // split off post/dev by suffix scan.
-        let normalised = pep440_normalise_public(rest);
-
-        // Pop dev: `.devN` (after normalisation, always `.dev` then digits).
-        let (without_dev, dev) = pep440_pop_suffix(&normalised, ".dev");
-        // Pop post: `.postN`.
-        let (without_post, post) = pep440_pop_suffix(without_dev, ".post");
-        // Pop pre: `a`/`b`/`rc` followed by digits (no leading `.`).
-        let (release_str, pre) = pep440_pop_pre(without_post);
-
-        // Parse the release segments.
-        let release_raw: Vec<u64> = release_str
-            .split('.')
-            .map(str::parse::<u64>)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        if release_raw.is_empty() {
+        let epoch = cursor.epoch();
+        if !cursor.digit_at(0) {
             return None;
         }
-        // Strip trailing zeros — `1.0.0` and `1.0` compare equal at the
-        // release segment (PEP 440 §Insignificant trailing zeros).
-        let mut release = release_raw;
-        while release.len() > 1 && *release.last().unwrap() == 0 {
+        let mut release = vec![cursor.number()];
+        while cursor.peek(0) == Some(b'.') && cursor.digit_at(1) {
+            cursor.advance(1);
+            release.push(cursor.number());
+        }
+        while release.last().is_some_and(Decimal::is_zero) {
             release.pop();
         }
 
-        // Parse the local part — PEP 440 §Local version segments split
-        // on `.` (and accept `-` / `_` as equivalent — normalise to `.`).
-        let local: Vec<Pep440LocalSegment> = local_str
-            .map(|s| {
-                s.to_lowercase()
-                    .replace(['-', '_'], ".")
-                    .split('.')
-                    .filter(|seg| !seg.is_empty())
-                    .map(|seg| match seg.parse::<u64>() {
-                        Ok(n) => Pep440LocalSegment::Numeric(n),
-                        Err(_) => Pep440LocalSegment::Alphanumeric(seg.to_string()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pre = cursor.pre();
+        let post = cursor.post();
+        let dev = cursor.signified(&["dev"]).map(|(_, n)| n);
+        let local = if cursor.eat("+") {
+            Some(cursor.local()?)
+        } else {
+            None
+        };
+        if !cursor.at_end() {
+            return None;
+        }
 
+        let pre = match (pre, &post, &dev) {
+            (Some((kind, n)), _, _) => Pep440PreRank::Pre(kind, n),
+            (None, None, Some(_)) => Pep440PreRank::DevOnly,
+            (None, _, _) => Pep440PreRank::Release,
+        };
         Some(Self {
             epoch,
             release,
             pre,
             post,
-            dev,
+            dev: dev.map_or(Pep440DevRank::NoDev, Pep440DevRank::Dev),
             local,
         })
     }
 }
 
-impl Ord for ParsedPep440Version {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Epoch dominates.
-        match self.epoch.cmp(&other.epoch) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
+/// A position in a lowercased version string.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
 
-        // Release segments — zero-pad the shorter side.
-        let max_len = self.release.len().max(other.release.len());
-        for i in 0..max_len {
-            let a = self.release.get(i).copied().unwrap_or(0);
-            let b = other.release.get(i).copied().unwrap_or(0);
-            match a.cmp(&b) {
-                Ordering::Equal => {}
-                ord => return ord,
+impl<'a> Cursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self, ahead: usize) -> Option<u8> {
+        self.bytes.get(self.pos + ahead).copied()
+    }
+
+    /// Whether the byte `ahead` of here is an ASCII digit.
+    fn digit_at(&self, ahead: usize) -> bool {
+        self.peek(ahead).is_some_and(|b| b.is_ascii_digit())
+    }
+
+    fn advance(&mut self, by: usize) {
+        self.pos += by;
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+
+    /// Consume `literal` if it is next.
+    fn eat(&mut self, literal: &str) -> bool {
+        let matches = self.bytes[self.pos..].starts_with(literal.as_bytes());
+        if matches {
+            self.advance(literal.len());
+        }
+        matches
+    }
+
+    /// Consume one `.`, `-` or `_` if it is next.
+    fn eat_separator(&mut self) -> bool {
+        let matches = matches!(self.peek(0), Some(b'.' | b'-' | b'_'));
+        if matches {
+            self.advance(1);
+        }
+        matches
+    }
+
+    /// Consume the run of ASCII digits starting here, possibly empty.
+    fn digit_run(&mut self) -> &'a str {
+        let start = self.pos;
+        while self.digit_at(0) {
+            self.advance(1);
+        }
+        // Only ASCII digits were consumed, so the slice is UTF-8.
+        std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or_default()
+    }
+
+    /// The number starting here; zero when no digit is next, which is
+    /// PEP 440's implicit number where one is optional.
+    fn number(&mut self) -> Decimal {
+        Decimal::from_digit_run(self.digit_run())
+    }
+
+    /// `N!` if present, `0` otherwise.
+    fn epoch(&mut self) -> Decimal {
+        let start = self.pos;
+        let run = self.digit_run();
+        if !run.is_empty() && self.eat("!") {
+            return Decimal::from_digit_run(run);
+        }
+        self.pos = start;
+        Decimal::zero()
+    }
+
+    /// `[-_.]? signifier [-_.]? N?` for the first of `signifiers` that is
+    /// next: the signifier's index and its number, `0` when it has none
+    /// (PEP 440's implicit number). `None`, with nothing consumed, when no
+    /// signifier is next.
+    fn signified(&mut self, signifiers: &[&str]) -> Option<(usize, Decimal)> {
+        let start = self.pos;
+        self.eat_separator();
+        let Some(index) = signifiers.iter().position(|s| self.eat(s)) else {
+            self.pos = start;
+            return None;
+        };
+        self.eat_separator();
+        Some((index, self.number()))
+    }
+
+    /// The pre-release, if one is next.
+    fn pre(&mut self) -> Option<(Pep440PreKind, Decimal)> {
+        let spellings = PRE_SIGNIFIERS.map(|(spelling, _)| spelling);
+        self.signified(&spellings)
+            .map(|(index, n)| (PRE_SIGNIFIERS[index].1, n))
+    }
+
+    /// The post release, if one is next: the implicit `-N`, or a signified
+    /// one.
+    fn post(&mut self) -> Option<Decimal> {
+        if self.peek(0) == Some(b'-') && self.digit_at(1) {
+            self.advance(1);
+            return Some(self.number());
+        }
+        self.signified(&POST_SIGNIFIERS).map(|(_, n)| n)
+    }
+
+    /// A local label: one or more ASCII alphanumeric segments separated by
+    /// single `.`, `-` or `_`, running to the end of the string. `None` if
+    /// a segment is empty.
+    fn local(&mut self) -> Option<Vec<Pep440LocalSegment>> {
+        let mut segments = Vec::new();
+        loop {
+            let start = self.pos;
+            while self.peek(0).is_some_and(|b| b.is_ascii_alphanumeric()) {
+                self.advance(1);
+            }
+            // Only ASCII alphanumerics were consumed, so the slice is UTF-8.
+            let segment = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or_default();
+            if segment.is_empty() {
+                return None;
+            }
+            segments.push(match Decimal::parse(segment) {
+                Some(n) => Pep440LocalSegment::Numeric(n),
+                None => Pep440LocalSegment::Alphanumeric(segment.to_string()),
+            });
+            if !self.eat_separator() {
+                return Some(segments);
             }
         }
-
-        // Same epoch + release: pre / post / dev decide. The PEP 440
-        // ordering at this level is:
-        //
-        //   .devN  <  aN[.devM]  <  bN[.devM]  <  rcN[.devM]  <
-        //     (release)  <  .postN[.devM]
-        //
-        // (i.e. a bare `.devN` with NO pre / post sorts strictly
-        // *below* every pre-release; a pre with its own `.devM` sorts
-        // immediately below the same pre without the dev; same for
-        // post.) Canonicalise each side to a comparable key and compare
-        // lexicographically.
-        let a_key = pep440_postpredev_key(self);
-        let b_key = pep440_postpredev_key(other);
-        match a_key.cmp(&b_key) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-
-        // Local version — present-outranks-absent; otherwise per-segment.
-        match (self.local.is_empty(), other.local.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => self.local.cmp(&other.local),
-        }
     }
-}
-
-impl PartialOrd for ParsedPep440Version {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Lower-case and rewrite the long PEP 440 pre-release spellings to
-/// their canonical short forms so the suffix-scan loop has a fixed
-/// alphabet. Also normalises the separators around `post` / `dev` to
-/// `.` (PEP 440 accepts `-` / `_` / nothing equivalently — §Preceding
-/// and trailing separators).
-fn pep440_normalise_public(s: &str) -> String {
-    let lower = s.to_lowercase();
-    // Substitute long pre-release spellings. Order matters: longer
-    // strings first so `alpha` doesn't get half-rewritten by `a`.
-    // `preview` must run before `pre`, and the deprecated bare `c`
-    // marker is canonicalised separately by [`pep440_canonicalise_c`]
-    // so it doesn't accidentally smash the `c` already inside `rc`
-    // (a naive `.replace('c', "rc")` here would turn `rc` into `rrc`).
-    let lower = lower
-        .replace("alpha", "a")
-        .replace("beta", "b")
-        .replace("preview", "rc")
-        .replace("pre", "rc");
-    let lower = pep440_canonicalise_c(&lower);
-    // Normalise the separators *around* `post` and `dev` (PEP 440 admits
-    // `.post`, `-post`, `_post`, `post`).
-    let lower = lower
-        .replace("_post", ".post")
-        .replace("-post", ".post")
-        .replace("_dev", ".dev")
-        .replace("-dev", ".dev");
-    // A bare `postN` / `devN` (no separator at all) — accept by
-    // injecting a `.` before the marker. The release segment never
-    // contains the letters `p` or `d`, so a search for `post` / `dev`
-    // not preceded by `.` is unambiguous.
-    let lower = pep440_inject_dot_before(&lower, "post");
-    pep440_inject_dot_before(&lower, "dev")
-}
-
-/// Rewrite the deprecated bare-`c` pre-release marker into the canonical
-/// `rc` spelling **without** mangling the `c` inside an existing `rc`.
-///
-/// PEP 440 §Pre-release spelling treats `c`, `rc`, `pre`, `preview` as
-/// equivalent. The normaliser handles `pre` and `preview` with straight
-/// string substitutions; the bare `c` needs the position check below to
-/// avoid the naive `.replace('c', "rc")` pitfall — that pitfall would
-/// turn the already-canonical `rc` into `rrc`, which then refuses to
-/// parse as a pre-release marker. A standalone `c` is one preceded by an
-/// ascii digit or a separator (`.` / `-` / `_`); the `c` inside `rc` is
-/// preceded by `r` (an ascii letter), so we skip it. The deprecated
-/// trailing-letter case (`1.0c`) is also covered: position 3 is preceded
-/// by `0`, a digit.
-fn pep440_canonicalise_c(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 2);
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'c' {
-            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-            let is_standalone = match prev {
-                None => true,
-                Some(p) => p.is_ascii_digit() || matches!(p, b'.' | b'-' | b'_'),
-            };
-            if is_standalone {
-                out.push_str("rc");
-                continue;
-            }
-        }
-        out.push(b as char);
-    }
-    out
-}
-
-/// If `marker` appears in `s` without a preceding `.`, inject one.
-/// Used by [`pep440_normalise_public`] to canonicalise `1.0post1` →
-/// `1.0.post1`.
-fn pep440_inject_dot_before(s: &str, marker: &str) -> String {
-    let Some(pos) = s.find(marker) else {
-        return s.to_string();
-    };
-    if pos == 0 {
-        return s.to_string();
-    }
-    let prev = s.as_bytes()[pos - 1];
-    if prev == b'.' {
-        return s.to_string();
-    }
-    // Don't inject if the previous byte is a letter — that means it's
-    // part of another token (e.g. the `pre` substring inside `preview`,
-    // which the normaliser already rewrote anyway). The normaliser
-    // ensures only canonical short forms reach this function.
-    if prev.is_ascii_alphabetic() {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len() + 1);
-    out.push_str(&s[..pos]);
-    out.push('.');
-    out.push_str(&s[pos..]);
-    out
-}
-
-/// Look for `.{marker}` followed by an optional integer. If found,
-/// strip the suffix and return the parsed integer (default `0` if the
-/// integer is absent — PEP 440 §Implicit pre-release number).
-fn pep440_pop_suffix<'a>(s: &'a str, marker: &str) -> (&'a str, Option<u64>) {
-    let Some(pos) = s.rfind(marker) else {
-        return (s, None);
-    };
-    let rest = &s[pos + marker.len()..];
-    if rest.is_empty() {
-        return (&s[..pos], Some(0));
-    }
-    match rest.parse::<u64>() {
-        Ok(n) => (&s[..pos], Some(n)),
-        // Trailing junk after the marker — refuse to pop; the caller
-        // sees the whole string and treats it as malformed at the
-        // release-parse step (which then fails and the comparator
-        // falls back to lex).
-        Err(_) => (s, None),
-    }
-}
-
-/// Pop a pre-release marker (`a`/`b`/`rc`) from the end of `s`. Returns
-/// the residual + parsed `(kind, number)`. Implicit number defaults to
-/// `0`. The normaliser already rewrote long spellings (`alpha`/`beta`/
-/// `pre`/`preview`/`c`) to the short forms, so the scan only needs
-/// `a` / `b` / `rc`.
-fn pep440_pop_pre(s: &str) -> (&str, Option<(Pep440PreKind, u64)>) {
-    for (marker, kind) in [
-        ("rc", Pep440PreKind::Rc),
-        ("b", Pep440PreKind::Beta),
-        ("a", Pep440PreKind::Alpha),
-    ] {
-        if let Some(pos) = s.rfind(marker) {
-            // The marker must be preceded by a digit or end-of-release
-            // (never by another letter — that means it's mid-token).
-            if pos > 0 {
-                let prev = s.as_bytes()[pos - 1];
-                if !prev.is_ascii_digit() && prev != b'.' {
-                    continue;
-                }
-            }
-            let rest = &s[pos + marker.len()..];
-            if rest.is_empty() {
-                return (&s[..pos], Some((kind, 0)));
-            }
-            if let Ok(n) = rest.parse::<u64>() {
-                return (&s[..pos], Some((kind, n)));
-            }
-            // Trailing junk — fall through, not a pre marker.
-        }
-    }
-    (s, None)
-}
-
-/// Compute the PEP 440 post/pre/dev ordering key for a parsed version.
-///
-/// At the same epoch+release the order is:
-///
-/// ```text
-///   .devN  <  aN[.devM]  <  bN[.devM]  <  rcN[.devM]  <
-///     (release)  <  .postN[.devM]
-/// ```
-///
-/// Encoded as `(pre_tier, pre_num, post_tier, post_num, dev_tier, dev_num)`:
-///
-/// - **`pre_tier`** — a *three-way* tier ordered `dev_only < real_pre <
-///   no_pre_no_dev`:
-///     - `0` for "dev-only at release level" (no pre, no post, has dev).
-///       This is what makes `1.0.dev1 < 1.0a1`: the bare `.devN` sorts
-///       below ALL pres at the same release.
-///     - `1` + the pre kind's discriminant for a real pre — `a` (1.0),
-///       `b` (1.1), `rc` (1.2). Tuple-coded as `(1, kind_disc)` so the
-///       lex compare reproduces `a < b < rc`.
-///     - `2` for "no pre" — either a final release or a post-release.
-///       Final/post are separated by `post_tier`, not here.
-///
-///   `pre_num` is the pre number for tier-1, zero otherwise.
-/// - **`post_tier`** — `0` if no post, `1` if a post is present. Orders
-///   post-release ABOVE the corresponding release (pre is irrelevant —
-///   PEP 440 §Post-releases). `post_num` is the post number or zero.
-/// - **`dev_tier`** — `0` if a dev is present, `1` otherwise. Orders a
-///   dev-bearing version BELOW the non-dev version with the same
-///   pre/post key (so `1.0a1.dev1 < 1.0a1` and `1.0.post1.dev1 <
-///   1.0.post1`). `dev_num` is the dev number or zero.
-///
-/// The lexicographic compare of the four-tuples therefore reproduces
-/// PEP 440's section ordering exactly. The dev-only tier (`pre_tier=0`)
-/// uses `dev_num` directly through the `dev_tier`/`dev_num` slot so two
-/// dev-only versions order by their dev numbers.
-fn pep440_postpredev_key(v: &ParsedPep440Version) -> (u8, u8, u64, u8, u64, u8, u64) {
-    // Pre tier — three-way as documented above.
-    let (pre_tier, pre_kind_disc, pre_num) = match (&v.pre, &v.post, &v.dev) {
-        // No pre, no post, has dev: dev-only at release level — sorts
-        // BELOW every pre at the same release.
-        (None, None, Some(_)) => (0u8, 0u8, 0u64),
-        // Real pre (with or without dev/post).
-        (Some((kind, n)), _, _) => {
-            let disc: u8 = match kind {
-                Pep440PreKind::Alpha => 0,
-                Pep440PreKind::Beta => 1,
-                Pep440PreKind::Rc => 2,
-            };
-            (1u8, disc, *n)
-        }
-        // No pre — final/release or post-release. Post-release is
-        // disambiguated by `post_tier` below; this tier alone is "above
-        // every pre".
-        (None, _, _) => (2u8, 0u8, 0u64),
-    };
-    let post_tier: u8 = if v.post.is_some() { 1 } else { 0 };
-    let post_num = v.post.unwrap_or(0);
-    // dev_tier: 0 if dev is present (sorts BELOW non-dev), 1 otherwise.
-    let dev_tier: u8 = if v.dev.is_some() { 0 } else { 1 };
-    let dev_num = v.dev.unwrap_or(0);
-    (
-        pre_tier,
-        pre_kind_disc,
-        pre_num,
-        post_tier,
-        post_num,
-        dev_tier,
-        dev_num,
-    )
 }
 
 #[cfg(test)]
@@ -473,10 +382,162 @@ mod tests {
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 
+    use crate::version_ordering_laws::assert_order_laws;
+
     // ---------- Pep440Ordering ----------
 
     fn pep(a: &str, b: &str) -> Ordering {
         Pep440Ordering.compare(a, b)
+    }
+
+    /// Assert `a == b` in both directions.
+    fn assert_pep_eq(a: &str, b: &str) {
+        assert_eq!(pep(a, b), Ordering::Equal, "expected {a:?} == {b:?}");
+        assert_eq!(pep(b, a), Ordering::Equal, "expected {b:?} == {a:?}");
+    }
+
+    /// Whether `version` sorts as a valid PEP 440 version rather than in
+    /// the malformed bucket — read off the key `compare` orders by.
+    fn is_valid(version: &str) -> bool {
+        matches!(Pep440SortKey::of(version), Pep440SortKey::Valid(_))
+    }
+
+    /// `packaging`'s `VERSIONS` ordering list (its `tests/test_version.py`),
+    /// ascending, under epoch 0 and then epoch 1.
+    fn packaging_reference_list() -> Vec<String> {
+        let base = [
+            "1.0.dev456",
+            "1.0a1",
+            "1.0a2.dev456",
+            "1.0a12.dev456",
+            "1.0a12",
+            "1.0b1.dev456",
+            "1.0b2",
+            "1.0b2.post345.dev456",
+            "1.0b2.post345",
+            "1.0b2-346",
+            "1.0c1.dev456",
+            "1.0c1",
+            "1.0rc2",
+            "1.0c3",
+            "1.0",
+            "1.0.post456.dev34",
+            "1.0.post456",
+            "1.1.dev1",
+            "1.2+123abc",
+            "1.2+123abc456",
+            "1.2+abc",
+            "1.2+abc123",
+            "1.2+abc123def",
+            "1.2+1234.abc",
+            "1.2+123456",
+            "1.2.r32+123456",
+            "1.2.rev33+123456",
+        ];
+        base.iter()
+            .map(ToString::to_string)
+            .chain(base.iter().map(|v| format!("1!{v}")))
+            .collect()
+    }
+
+    /// Version strings the PyPI order laws and the independent-implementation
+    /// check run over: the reference list, the normalization table, the
+    /// malformed bucket, and real-world shapes.
+    fn pep440_corpus() -> Vec<String> {
+        let mut corpus = packaging_reference_list();
+        corpus.extend(
+            [
+                "1.0.rc1",
+                "1.0-rc1",
+                "1.0_rc1",
+                "1.0rc1",
+                "1.0rc.1",
+                "1.0.post-1",
+                "1.0.post1",
+                "1.0.dev_1",
+                "1.0.dev1",
+                " 1.0 ",
+                "1.0",
+                "1.0.0",
+                "1",
+                "0",
+                "0.0",
+                "0.1",
+                "v1.0",
+                "V2.0",
+                "1.0rev1",
+                "1.0.r1",
+                "1.0-1",
+                "1.0-1.dev2",
+                "1.0+",
+                "1.0+local",
+                "1.0+abc.",
+                "1.0+ubuntu-1",
+                "1.0+ubuntu.1",
+                "1.0+ubuntu_1",
+                "1.0a",
+                "1.0a0",
+                "1.0.post",
+                "1.0.dev",
+                "1.0alpha1",
+                "1.0beta1",
+                "1.0c1",
+                "1.0pre1",
+                "1.0preview1",
+                "1!1.0",
+                "0!2.0",
+                "2.0",
+                "10.0",
+                "1.10",
+                "1.9",
+                "1.0.0.0.1",
+                "2.0a1",
+                "1.0post1",
+                "1.0dev1",
+                "not-a-version",
+                "also-bad",
+                "1.0-",
+                "",
+                "1.0.",
+                "1..0",
+                "1.0a1.b2",
+                "1.0+007",
+                "1.0+7",
+                "1.0.post1.dev1+abc.5",
+                "0!1.0",
+                "!1.0",
+                "1.0.foo",
+                "1.0a.",
+                "1.0.dev.",
+                "1.0a.post1",
+                "1.0a.-1",
+                "1.0.post.-1",
+                "1.0+abc def",
+                "1.0+ABC-1_x",
+                "1.0+abc.1.x",
+                "1.0+abc",
+                "1.0+abc.1",
+                "1.0r",
+                "1.0-r-1",
+                "1.0rev1",
+                "1.0b2-346",
+                "1.0-alpha",
+                "1.0.a.1",
+                "1.0_c-1",
+                "1.0-preview.2",
+                "1.0RC1",
+                "1.0-rc1.post2.dev3",
+                "1.0-1-1",
+                "1.0rc1-1",
+                "1.0.post1-1",
+                "2012.04.01",
+                "1.0a1-dev",
+                "1.0-dev",
+            ]
+            .iter()
+            .map(ToString::to_string),
+        );
+        corpus
     }
 
     #[test]
@@ -615,10 +676,10 @@ mod tests {
         // IncludePending: never-ingested versions stay; hort-known
         // non-servable versions get dropped. The `latest` is the
         // PEP 440 max over the *served* set.
-        let upstream = ["1.0", "1.0.dev1", "2.0a1", "2.0"];
+        let upstream = ["1.0", "1.0.dev1", "10.0a1", "9.0", "10.0"];
         let status = vec![
-            // 2.0 quarantined: drop it.
-            ("2.0".to_string(), QuarantineStatus::Quarantined),
+            // 10.0 quarantined: drop it.
+            ("10.0".to_string(), QuarantineStatus::Quarantined),
         ];
         let out = filter_served_versions(
             &upstream,
@@ -627,12 +688,14 @@ mod tests {
             &Pep440Ordering,
         );
         assert!(
-            !out.served.contains("2.0"),
-            "2.0 quarantined must be dropped"
+            !out.served.contains("10.0"),
+            "10.0 quarantined must be dropped"
         );
-        // 2.0a1 stays (never ingested → not known non-servable). PEP 440
-        // max over {1.0, 1.0.dev1, 2.0a1} is 2.0a1.
-        assert_eq!(out.latest, Some("2.0a1".to_string()));
+        // 10.0a1 stays (never ingested → not known non-servable). PEP 440
+        // max over {1.0, 1.0.dev1, 10.0a1, 9.0} is 10.0a1, where the
+        // lexicographic max — and so a comparator that ties everything,
+        // over the lexicographically ordered served set — is 9.0.
+        assert_eq!(out.latest, Some("10.0a1".to_string()));
     }
 
     /// A local version outranks its absence, from either side of the
@@ -650,20 +713,207 @@ mod tests {
         assert_eq!(pep("1.0dev1", "1.0.dev1"), Ordering::Equal);
     }
 
-    /// The normaliser's helpers on the inputs the comparisons above do
-    /// not reach: a marker at the very start, a marker inside a word, a
-    /// bare `c` at the start, and trailing junk after a marker.
+    /// PEP 440 §Normalization: a separator is permitted before a pre,
+    /// post or dev signifier *and* between the signifier and its number,
+    /// and surrounding whitespace is ignored. Each row equals its
+    /// canonical spelling.
     #[test]
-    fn pep440_normaliser_helpers_leave_unrecognised_shapes_alone() {
-        assert_eq!(pep440_inject_dot_before("post1", "post"), "post1");
-        assert_eq!(pep440_inject_dot_before("1.0apost1", "post"), "1.0apost1");
-        assert_eq!(pep440_inject_dot_before("1.0post1", "post"), "1.0.post1");
-        assert_eq!(pep440_canonicalise_c("c1"), "rc1");
-        assert_eq!(
-            pep440_pop_suffix("1.0.post1x", ".post"),
-            ("1.0.post1x", None)
+    fn pep440_normalization_table_equals_the_canonical_spelling() {
+        for (spelled, canonical) in [
+            ("1.0.rc1", "1.0rc1"),
+            ("1.0-rc1", "1.0rc1"),
+            ("1.0_rc1", "1.0rc1"),
+            ("1.0rc.1", "1.0rc1"),
+            ("1.0.post-1", "1.0.post1"),
+            ("1.0.dev_1", "1.0.dev1"),
+            (" 1.0 ", "1.0"),
+            ("\t1.0\n", "1.0"),
+            ("1.0-alpha", "1.0a0"),
+            ("1.0.a.1", "1.0a1"),
+            ("1.0_c-1", "1.0rc1"),
+            ("1.0-preview.2", "1.0rc2"),
+            ("1.0RC1", "1.0rc1"),
+        ] {
+            assert_pep_eq(spelled, canonical);
+        }
+    }
+
+    /// PEP 440 §Post release spelling: `rev` and `r` are post signifiers.
+    #[test]
+    fn pep440_rev_and_r_spell_a_post_release() {
+        assert_pep_eq("1.0rev1", "1.0.post1");
+        assert_pep_eq("1.0.r1", "1.0.post1");
+        assert_pep_eq("1.0-r-1", "1.0.post1");
+        assert_pep_eq("1.0r", "1.0.post0");
+    }
+
+    /// PEP 440 §Implicit post releases: `-N` directly after the release
+    /// (or after a pre-release) is a post release. Position decides it:
+    /// a `-` before a signifier is that signifier's separator instead.
+    #[test]
+    fn pep440_implicit_post_release_is_position_sensitive() {
+        assert_pep_eq("1.0-1", "1.0.post1");
+        assert_pep_eq("1.0b2-346", "1.0b2.post346");
+        assert_pep_eq("1.0-1.dev2", "1.0.post1.dev2");
+        assert_eq!(pep("1.0-1", "1.0"), Ordering::Greater);
+        // `-rc1` is a pre-release separator, not a post.
+        assert_eq!(pep("1.0-rc1", "1.0"), Ordering::Less);
+        // A bare `-` with no number is neither.
+        assert!(!is_valid("1.0-"));
+    }
+
+    /// PEP 440 requires a non-empty local label, so `1.0+` is malformed —
+    /// below every valid version, `1.0` included — rather than `1.0`
+    /// with an empty local part.
+    #[test]
+    fn pep440_empty_local_label_is_malformed() {
+        assert!(!is_valid("1.0+"));
+        assert_eq!(pep("1.0+", "1.0"), Ordering::Less);
+        assert_eq!(pep("1.0", "1.0+"), Ordering::Greater);
+        assert_eq!(pep("1.0+", "0"), Ordering::Less);
+        for malformed in ["1.0+abc.", "1.0+a..b", "1.0+.a", "1.0+a+b", "1.0+a b"] {
+            assert!(
+                !is_valid(malformed),
+                "{malformed:?} has an invalid local label"
+            );
+        }
+    }
+
+    /// The ascending order `packaging`'s own test suite pins — PyPI's
+    /// reference implementation of PEP 440 — under each epoch: every
+    /// earlier entry sorts strictly below every later one.
+    #[test]
+    fn pep440_packaging_reference_list_is_strictly_ascending() {
+        let list = packaging_reference_list();
+        for (i, lower) in list.iter().enumerate() {
+            for upper in &list[i + 1..] {
+                assert_eq!(
+                    pep(lower, upper),
+                    Ordering::Less,
+                    "expected {lower} < {upper}"
+                );
+                assert_eq!(
+                    pep(upper, lower),
+                    Ordering::Greater,
+                    "expected {upper} > {lower}"
+                );
+            }
+        }
+    }
+
+    /// The port's contract over the corpus: reflexive, antisymmetric and
+    /// transitive, the malformed bucket and the widths `pep440_rs` cannot
+    /// represent included.
+    #[test]
+    fn pep440_obeys_the_order_laws_over_its_corpus() {
+        let mut corpus = pep440_corpus();
+        corpus.extend(
+            [
+                "18446744073709551616.0",
+                "18446744073709551616!1.0",
+                "1.0a18446744073709551616",
+                "1.0.post18446744073709551616",
+                "1.0.dev18446744073709551616",
+                "1.0+999999999999999999999",
+                "1.0+18446744073709551615",
+                "\u{a0}1.0\u{a0}",
+                "1.0+\u{212a}",
+            ]
+            .iter()
+            .map(ToString::to_string),
         );
-        assert_eq!(pep440_pop_pre("a1"), ("", Some((Pep440PreKind::Alpha, 1))));
-        assert_eq!(pep440_pop_pre("1.0a1x"), ("1.0a1x", None));
+        let corpus: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        assert_order_laws(&Pep440Ordering, &corpus);
+    }
+
+    /// The unsupported corner the type docs state: a non-ASCII character
+    /// that Python's case folding maps to an ASCII letter is malformed here.
+    #[test]
+    fn pep440_non_ascii_case_folding_is_not_supported() {
+        assert!(!is_valid("1.0+\u{212a}"));
+        assert_eq!(pep("1.0+\u{212a}", "0"), Ordering::Less);
+        assert!(!is_valid("1.0.po\u{17f}t1"));
+        assert!(is_valid("\u{a0}1.0\u{a0}"), "Unicode whitespace is trimmed");
+    }
+
+    /// Every version the corpus holds orders exactly as `pep440_rs` — an
+    /// independent PEP 440 implementation — orders it, and is accepted
+    /// exactly when `pep440_rs` accepts it.
+    #[test]
+    fn pep440_agrees_with_an_independent_implementation() {
+        let corpus = pep440_corpus();
+        for a in &corpus {
+            let theirs_a = a.parse::<pep440_rs::Version>();
+            assert_eq!(is_valid(a), theirs_a.is_ok(), "validity of {a:?}");
+            let Ok(theirs_a) = theirs_a else { continue };
+            for b in &corpus {
+                if let Ok(theirs_b) = b.parse::<pep440_rs::Version>() {
+                    assert_eq!(pep(a, b), theirs_a.cmp(&theirs_b), "{a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    /// PEP 440 bounds no numeric component. A valid version past
+    /// `u64::MAX` orders by magnitude in every numeric position — epoch,
+    /// release, pre, post, dev and a numeric local segment — never into
+    /// the malformed bucket, and a numeric local segment stays numeric.
+    #[test]
+    fn pep440_numeric_components_have_no_width_limit() {
+        // u64::MAX is 18446744073709551615.
+        let huge = "18446744073709551616";
+        assert_eq!(pep(&format!("{huge}.0"), "1.0"), Ordering::Greater);
+        assert_eq!(
+            pep(&format!("1.{huge}"), "1.18446744073709551615"),
+            Ordering::Greater
+        );
+        assert_eq!(pep(&format!("{huge}!1.0"), "1!1.0"), Ordering::Greater);
+        assert_eq!(pep(&format!("1.0a{huge}"), "1.0a1"), Ordering::Greater);
+        assert_eq!(pep(&format!("1.0a{huge}"), "1.0b1"), Ordering::Less);
+        assert_eq!(
+            pep(&format!("1.0.post{huge}"), "1.0.post1"),
+            Ordering::Greater
+        );
+        assert_eq!(pep(&format!("1.0-{huge}"), "1.0.post1"), Ordering::Greater);
+        assert_eq!(
+            pep(&format!("1.0.dev{huge}"), "1.0.dev1"),
+            Ordering::Greater
+        );
+        assert_eq!(pep(&format!("1.0.dev{huge}"), "1.0a1"), Ordering::Less);
+        assert_eq!(
+            pep("1.0+999999999999999999999", "1.0+abc"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            pep("1.0+999999999999999999999", "1.0+18446744073709551615"),
+            Ordering::Greater
+        );
+        assert_pep_eq(&format!("0{huge}.0"), huge);
+    }
+
+    /// The grammar's edges the comparisons above do not reach: digits
+    /// without a `!` are the release, not an epoch; a separator is taken
+    /// before a signifier only when the signifier follows, and after one
+    /// whenever present; a local label runs to the end.
+    #[test]
+    fn pep440_grammar_edges() {
+        assert_pep_eq("0!1.0", "1.0");
+        assert!(!is_valid("!1.0"));
+        assert!(!is_valid(""));
+        assert!(!is_valid("v"));
+        assert!(!is_valid("1!"));
+        assert!(!is_valid("a1"));
+        assert!(!is_valid("1.0.foo"));
+        assert!(!is_valid("1.0."));
+        assert_pep_eq("1.0a.", "1.0a0");
+        assert_pep_eq("1.0.dev.", "1.0.dev0");
+        assert_pep_eq("1.0a.post1", "1.0a0.post1");
+        assert_pep_eq("1.0a.-1", "1.0a0.post1");
+        assert!(!is_valid("1.0.post.-1"));
+        assert!(!is_valid("1.0a1.b2"));
+        assert!(!is_valid("1.0+abc def"));
+        assert_pep_eq("1.0+ABC-1_x", "1.0+abc.1.x");
+        assert_eq!(pep("1.0+abc", "1.0+abc.1"), Ordering::Less);
+        assert_pep_eq("1.0+007", "1.0+7");
     }
 }

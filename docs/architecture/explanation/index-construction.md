@@ -355,7 +355,12 @@ is npm's, under an alias); each handler answers its own through
 version strings the way the format's own resolver would, and degrade
 to a lexicographic fallback on malformed input rather than panicking
 — one weird upstream version string must never take down the serve
-path.
+path. Maven is the one deliberate departure: `ComparableVersion` is
+not a total order (`MNG-6568`), a sort over an inconsistent comparator
+fails the request outright, and the port's contract is a consistent
+order over every string — so on the pairs that lie on one of those
+cycles, and only there, hort's order is its own. The comparator states
+which edge changes.
 
 ## Filtering happens at serve time
 
