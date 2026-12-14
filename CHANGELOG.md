@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-14
+
+### Security
+
+- `ecdsa` 0.17.1 closes RUSTSEC-2026-0675, in which a P-521 prehash signature
+  reuses its RFC 6979 nonce and discloses the signing key. hort signs with
+  ed25519 and accepts no P-521 JWT, so 0.20.0 was not exposed; upgrade at your
+  convenience.
+
 ## [0.20.0] - 2026-12-13
 
 ### Added
