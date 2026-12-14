@@ -159,16 +159,17 @@ spec:
   replicationPriority: on_demand
 ```
 
-**Serve-supported formats: `npm`, `pypi`, `cargo`, `maven`, `gradle`.** A
-`type: virtual` repo on any other format (`oci`, …) is **rejected at
-apply** (`virtual_repository_requires_virtual_serve`) — its
-`virtualMembers` would be accepted but never served (the ADR 0015
-inert-field guard). The supported set is whatever the inbound crates the
-binary mounts declare they serve virtually — each serving crate's
-`VIRTUAL_SERVE_FORMATS`, unioned in
-`crates/hort-server/src/format_capabilities.rs` — and the rejection
-message lists it, so the message, not this paragraph, is authoritative
-for the binary you run. `hort-server validate-config` catches the
+**Serve-supported formats: `npm`, `yarn`, `pnpm`, `pypi`, `poetry`,
+`cargo`, `maven`, `gradle`.** A `type: virtual` repo on any other format
+(`oci`, …) is **rejected at apply**
+(`virtual_repository_requires_virtual_serve`) — its `virtualMembers`
+would be accepted but never served (the ADR 0015 inert-field guard). The
+supported set is derived in `crates/hort-server/src/format_capabilities.rs`:
+each serving crate the binary mounts states whether its protocol serves
+virtuals, and every format the handler registry files under such a
+protocol — its aliases included — is admitted. The rejection message
+lists the set, so the message, not this paragraph, is authoritative for
+the binary you run. `hort-server validate-config` catches the
 declaration offline.
 
 Members must reference other ArtifactRepository objects in the same
@@ -179,14 +180,20 @@ virtual itself `Local`. A member that is itself `type: virtual` is rejected
 
 **Every member must declare the virtual's own `format`.** A member on
 another format is an apply-time rejection
-(`virtual_member_format_not_enforced`): there is no
-format-compatibility model — neither apply nor serve-time member
-resolution compared the two — so such a member is resolved for the
-virtual's format regardless, and a non-proxy one additionally **owns**
-the names it holds there (the pinning rule below), suppressing the
-virtual's other members for every one of them while serving nothing the
-client can install. A cross-format aggregate is one virtual per format,
-not one virtual over several.
+(`virtual_member_format_not_enforced`), and apply is the only place the
+two are compared for equality. Serve-time member resolution checks only
+that a member's format belongs to the protocol serving the virtual. A
+member of another protocol (a `pypi` member in an `npm` virtual) makes
+every request that resolves the virtual's members fail with a server
+error rather than be served from the other members, for every caller who
+can read that member. A caller who cannot read it is served from the
+members it can see, and a request that reads only the virtual itself (a
+cargo `config.json`, the PyPI root index) is unaffected. A member of a
+sibling format of the same protocol (a `yarn` member in an `npm` virtual)
+is resolved for the virtual's format and, if non-proxy, **owns** the
+names it holds there (the pinning rule below), suppressing the virtual's
+other members for every one of them. A cross-format aggregate is one
+virtual per format, not one virtual over several.
 
 > **⚠️ Member order is load-bearing — and repo type is the ownership
 > signal.** `virtualMembers` is an **ordered priority list** (index 0 =

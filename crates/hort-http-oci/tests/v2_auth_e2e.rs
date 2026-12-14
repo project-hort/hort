@@ -351,6 +351,9 @@ fn build_harness_with_lockout(lockout: PatLockoutConfig) -> Harness {
         users_for_auth.clone(),
         rbac.clone(),
         ctx.repository_access_use_case.clone(),
+        ctx.served_formats
+            .for_protocol(&RepositoryFormat::Oci)
+            .clone(),
         signing_key.clone(),
         cfg,
     ));

@@ -29,11 +29,11 @@
 //! covers the formats with no upstream-index cache (OCI/Docker, Maven,
 //! Helm, RPM, Debian, …) and `bower` / `conda`, which no handler claims.
 //! The latter is unreachable in practice: this is entered only after an
-//! `ArtifactRejected` on an existing artifact, and ingest refuses coords
-//! whose format differs from the repository's, so a repository whose
-//! format no handler serves holds no artifact to reject. A format that
-//! gains an upstream-index cache overrides the member and joins with no
-//! edit here.
+//! `ArtifactRejected` on an existing artifact, and ingest admits a write
+//! only through a handler that declares the repository's format, so a
+//! repository whose format no handler declares holds no artifact to
+//! reject. A format that gains an upstream-index cache overrides the
+//! member and joins with no edit here.
 //!
 //! # Best-effort, not load-bearing
 //!
@@ -198,8 +198,8 @@ mod tests {
 
     use super::*;
     use crate::use_cases::test_support::{
-        sample_repository, MockRepositoryRepository, MockRepositoryUpstreamMappingRepository,
-        StubFormatHandler,
+        sample_repository, shipped_aliases, shipped_keys_speaking, MockRepositoryRepository,
+        MockRepositoryUpstreamMappingRepository, StubFormatHandler,
     };
 
     // -----------------------------------------------------------------
@@ -327,30 +327,36 @@ mod tests {
         }
     }
 
-    /// A registry the way `hort-formats` builds one: each handler under
-    /// its own key and under every alias key, as the same `Arc`. `keyed`
-    /// handlers keep an upstream-index cache whose rows are
-    /// `{prefix}:{mapping_id}:{raw_name}`; `unkeyed` ones keep none.
+    /// A registry the way `hort-formats` builds one: each shipped
+    /// protocol's stub under its own key and under every alias key its
+    /// handler declares, as the same `Arc`. `keyed` protocols keep an
+    /// upstream-index cache whose rows are `{prefix}:{mapping_id}:{raw_name}`;
+    /// `unkeyed` ones keep none.
     fn handlers(
-        keyed: &[(&'static [&'static str], &'static str)],
+        keyed: &[(&'static str, &'static str)],
         unkeyed: &[&'static str],
     ) -> HashMap<String, Arc<dyn FormatHandler>> {
         let mut registry: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-        for (keys, prefix) in keyed {
-            let handler: Arc<dyn FormatHandler> =
-                Arc::new(StubFormatHandler::new(keys[0]).with_projection_key_prefix(prefix));
-            for key in *keys {
-                registry.insert((*key).to_owned(), handler.clone());
+        let protocols = keyed
+            .iter()
+            .map(|(protocol, prefix)| {
+                let stub = StubFormatHandler::shipped(protocol).with_projection_key_prefix(prefix);
+                (*protocol, Arc::new(stub) as Arc<dyn FormatHandler>)
+            })
+            .chain(unkeyed.iter().map(|protocol| {
+                let stub = StubFormatHandler::shipped(protocol);
+                (*protocol, Arc::new(stub) as Arc<dyn FormatHandler>)
+            }));
+        for (protocol, handler) in protocols {
+            for key in shipped_keys_speaking(protocol) {
+                registry.insert(key, Arc::clone(&handler));
             }
-        }
-        for key in unkeyed {
-            registry.insert((*key).to_owned(), Arc::new(StubFormatHandler::new(key)));
         }
         registry
     }
 
     fn npm_handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
-        handlers(&[(&["npm", "yarn", "pnpm"], "npm_packument_proj")], &[])
+        handlers(&[("npm", "npm_packument_proj")], &[])
     }
 
     fn build_invalidator(
@@ -427,7 +433,7 @@ mod tests {
             repo.clone(),
             vec![m.clone()],
             eph.clone(),
-            handlers(&[(&["pypi", "poetry"], "pypi_simple_proj")], &[]),
+            handlers(&[("pypi", "pypi_simple_proj")], &[]),
         );
 
         let evicted = inv
@@ -457,7 +463,7 @@ mod tests {
             repo.clone(),
             vec![m.clone()],
             eph.clone(),
-            handlers(&[(&["cargo"], "cargo_index_proj")], &[]),
+            handlers(&[("cargo", "cargo_index_proj")], &[]),
         );
 
         let evicted = inv
@@ -475,7 +481,7 @@ mod tests {
     /// repository evicts the packument row npm wrote.
     #[tokio::test]
     async fn an_alias_format_evicts_through_the_handler_it_is_served_by() {
-        for alias in [RepositoryFormat::Yarn, RepositoryFormat::Pnpm] {
+        for alias in shipped_aliases("npm") {
             let repo = make_repo(alias.clone());
             let m = make_mapping(repo.id);
             let eph = Arc::new(TestEphemeralStore::new());
@@ -497,9 +503,9 @@ mod tests {
     /// dispatch this replaced, which routed `bower` to the npm key and
     /// `conda` to the PyPI key. It drops no reachable behaviour: this is
     /// entered only after an `ArtifactRejected` on an existing artifact,
-    /// and ingest refuses coords whose format differs from the
-    /// repository's, so a `bower` or `conda` repository (no handler
-    /// stamps either format on coords) holds no artifact to reject — see
+    /// and ingest admits a write only through a handler that declares the
+    /// repository's format, so a `bower` or `conda` repository (no handler
+    /// declares either) holds no artifact to reject — see
     /// `ingest_use_case`'s `a_repository_no_handler_serves_cannot_hold_an_artifact`.
     #[tokio::test]
     async fn a_format_no_handler_serves_yields_no_keys() {
@@ -515,10 +521,7 @@ mod tests {
                 vec![m.clone()],
                 eph.clone(),
                 handlers(
-                    &[
-                        (&["npm", "yarn", "pnpm"], "npm_packument_proj"),
-                        (&["pypi", "poetry"], "pypi_simple_proj"),
-                    ],
+                    &[("npm", "npm_packument_proj"), ("pypi", "pypi_simple_proj")],
                     &[],
                 ),
             );
@@ -593,7 +596,7 @@ mod tests {
             repo.clone(),
             vec![m],
             eph.clone(),
-            handlers(&[], &["oci", "maven", "gradle"]),
+            handlers(&[], &["oci", "maven"]),
         );
 
         let evicted = inv

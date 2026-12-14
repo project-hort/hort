@@ -742,6 +742,9 @@ mod federation_sa {
             mocks.users.clone() as Arc<dyn UserRepository>,
             rbac.clone(),
             ctx.repository_access_use_case.clone(),
+            ctx.served_formats
+                .for_protocol(&RepositoryFormat::Oci)
+                .clone(),
             cli_session_signer_key(),
             OciTokenExchangeConfig::new("https://hort.test/v2/auth".into(), "hort.test".into()),
         ));

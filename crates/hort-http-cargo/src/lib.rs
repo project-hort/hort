@@ -25,8 +25,10 @@ use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
+use hort_domain::serving::ServedFormatsByProtocol;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::cargo::CargoFormatHandler;
+use hort_http_core::serving::ServingProtocol;
 
 use hort_http_core::artifact_gate::non_servable_response;
 use hort_http_core::authz::write::{reject_write_to_virtual, resolve_actor_user_id};
@@ -56,18 +58,29 @@ use crate::publish_metadata::PublishMetadata;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Cargo;
 
-/// The repository formats this crate declares it serves as a
-/// `type: virtual` repository — the fact gitops apply checks a virtual's
-/// `format` against, through the union the composition root assembles
-/// from every mounted serving crate.
+/// This crate's serving protocol: every repository its routes resolve is
+/// scoped by the formats it serves ([`AppContext::served_by`]), so a key
+/// naming a repository of another protocol answers as a missing key.
 ///
-/// `cargo`, the format whose upstream-proxy instance this crate reads
-/// (`UPSTREAM_PROXY_FORMAT`): its crate download and sparse-index
-/// handlers branch on `RepositoryType::Virtual` into member resolution
-/// (`serve_virtual_cargo_crate`, and `VirtualCargoSource` for the index;
-/// ADR 0031). This crate states no other format as its own, so it
-/// declares no other.
-pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
+/// Public for the composition root, which reads the protocol and
+/// [`ServingProtocol::SERVES_VIRTUAL`] from it to derive the formats gitops
+/// apply admits a `type: virtual` repository for — the same constant
+/// expressions the routes read, so the two cannot be stated apart.
+pub struct CargoProtocol;
+
+impl ServingProtocol for CargoProtocol {
+    const FORMAT: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+    /// Its crate download and sparse-index handlers branch on
+    /// `RepositoryType::Virtual` into member resolution
+    /// (`serve_virtual_cargo_crate`, and `VirtualCargoSource` for the index;
+    /// ADR 0031).
+    const SERVES_VIRTUAL: bool = true;
+}
+
+/// The served-format set this crate's routes resolve repositories through.
+pub(crate) fn served(ctx: &AppContext) -> &hort_domain::serving::ServedFormats {
+    ctx.served_by::<CargoProtocol>()
+}
 
 /// The protocol whose pull-through reads a proxy repository's
 /// `index_upstream_url` — the fact gitops apply checks a repository
@@ -114,6 +127,11 @@ pub(crate) mod index_source;
 // hosted `IndexSource` reads back.
 pub(crate) mod publish_metadata;
 pub(crate) mod serve;
+// A route of this protocol answers for another protocol's repository as
+// it answers for a missing one.
+#[cfg(test)]
+#[path = "protocol_gate_tests.rs"]
+mod protocol_gate_tests;
 
 /// Build the Cargo route tree with the default publish body limit.
 ///
@@ -129,8 +147,11 @@ pub(crate) mod serve;
 ///
 /// Delegates to [`cargo_routes_with_publish_limit`], so the router it
 /// returns has passed the same upstream-proxy assertion.
-pub fn cargo_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
-    cargo_routes_with_publish_limit(upstream_proxy, CARGO_PUBLISH_BODY_LIMIT)
+pub fn cargo_routes(
+    upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
+) -> Router<Arc<AppContext>> {
+    cargo_routes_with_publish_limit(upstream_proxy, served_formats, CARGO_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the Cargo route tree with a custom publish body limit (in bytes).
@@ -165,12 +186,21 @@ pub fn cargo_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppCon
 ///
 /// # Panics
 ///
-/// When `upstream_proxy` has no instance for cargo.
+/// When `upstream_proxy` has no instance for cargo, or
+/// `served_formats` has no set for it.
+///
+/// `served_formats` is the map the mounted routes resolve every
+/// repository through (`AppContext.served_formats`, via
+/// [`AppContext::served_by`] with this crate's protocol) — the composition root
+/// passes the context's own, and the builder asserts it holds cargo's
+/// set for the same reason it asserts the proxy.
 pub fn cargo_routes_with_publish_limit(
     upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
     limit: usize,
 ) -> Router<Arc<AppContext>> {
     upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
+    served_formats.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new()
         .route("/{repo_key}/config.json", get(config_json))
         .route(
@@ -239,7 +269,7 @@ async fn config_json(
     // visibility. The principal is not needed for this path.
     let repo = ctx
         .repository_access_use_case
-        .find_by_key_unchecked(&repo_key)
+        .find_by_key_unchecked(served(&ctx), &repo_key)
         .await?
         .ok_or_else(|| {
             ApiError::from(hort_app::error::AppError::Domain(
@@ -420,7 +450,7 @@ async fn download(
         .map(AuthenticatedPrincipal::as_caller);
     let (_repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path(&repo_key, &artifact_path, actor)
+        .find_visible_by_path(served(&ctx), &repo_key, &artifact_path, actor)
         .await
     {
         Ok(pair) => pair,
@@ -435,7 +465,7 @@ async fn download(
             // legitimate miss — anti-enumeration preserved).
             let repo = ctx
                 .repository_access_use_case
-                .resolve(&repo_key, actor, AccessLevel::Read)
+                .resolve(served(&ctx), &repo_key, actor, AccessLevel::Read)
                 .await?;
             match repo.repo_type {
                 RepositoryType::Proxy => {
@@ -558,6 +588,7 @@ async fn serve_virtual_cargo_crate(
     let resolved: Option<VirtualMemberDownload> = ctx
         .virtual_resolution_use_case
         .resolve_download(
+            served(ctx),
             virtual_repo,
             actor,
             // Phase 1 — non-proxy name presence (reuses the member's own
@@ -590,7 +621,10 @@ async fn serve_virtual_cargo_crate(
 /// Non-proxy member name presence for the download pinning decision
 /// (ADR 0031 rule 2b). Reuses the member's own [`IndexSource`] — the same
 /// path the index aggregation uses — so the ownership signal is identical
-/// across the index and download paths. Only invoked for non-proxy members.
+/// across the index and download paths. Only invoked for non-proxy members; a
+/// member this protocol does not speak never reaches it — member resolution
+/// refuses the virtual before reading any member — so a `NotFound` here is
+/// the member's own absence, never the served-set gate's.
 async fn cargo_member_name_presence(
     ctx: &Arc<AppContext>,
     member: &hort_domain::entities::repository::Repository,
@@ -634,7 +668,7 @@ async fn cargo_member_coord_fetch(
     // Local CAS hit on the member (any type) → authoritative.
     match ctx
         .artifact_use_case
-        .find_visible_by_path(&member.key, artifact_path, actor)
+        .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
         .await
     {
         Ok((_repo, artifact)) => return Ok(Some(VirtualMemberDownload::Found(Box::new(artifact)))),
@@ -646,6 +680,8 @@ async fn cargo_member_coord_fetch(
         })) => {}
         // Member vanished between resolve and fetch (Repository NotFound) →
         // treat as absent (continue the walk); other infra errors propagate.
+        // Never a member this protocol does not speak: member resolution
+        // refuses that virtual before any member is read.
         Err(hort_app::error::AppError::Domain(hort_domain::error::DomainError::NotFound {
             ..
         })) => return Ok(None),
@@ -662,7 +698,7 @@ async fn cargo_member_coord_fetch(
         Ok(_artifact) => {
             let (_repo, artifact) = ctx
                 .artifact_use_case
-                .find_visible_by_path(&member.key, artifact_path, actor)
+                .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
                 .await?;
             Ok(Some(VirtualMemberDownload::Found(Box::new(artifact))))
         }
@@ -686,6 +722,37 @@ async fn cargo_member_coord_fetch(
 // PUT /{repo_key}/api/v1/crates/new
 // ---------------------------------------------------------------------------
 
+/// The coordinates a cargo publish is ingested under.
+///
+/// The stored path comes from the single SSOT constructor
+/// (`crates/{n}/{v}/{n}-{v}.crate`, `n` lowercased), the exact string
+/// `parse_download_path` and the download handler produce; cargo derives the
+/// filename from name and version, so `filename = None`. `name_as_published`
+/// keeps the crate name as it appeared in the publish metadata, before
+/// cargo's case-folding normalisation.
+///
+/// `format` is the resolved repository's, not the protocol's key: ingest
+/// requires it, and a key registered to the cargo handler later is served by
+/// this same route.
+fn publish_coords(
+    handler: &CargoFormatHandler,
+    repository_format: &RepositoryFormat,
+    raw_name: &str,
+    version: &str,
+) -> Result<ArtifactCoords, ApiError> {
+    let path = handler
+        .build_artifact_logical_path(raw_name, version, None)
+        .map_err(ApiError::from)?;
+    Ok(ArtifactCoords {
+        name: handler.normalize_name(raw_name),
+        name_as_published: raw_name.to_string(),
+        version: Some(version.to_string()),
+        path,
+        format: repository_format.clone(),
+        metadata: serde_json::Value::Null,
+    })
+}
+
 async fn publish(
     State(ctx): State<Arc<AppContext>>,
     BoundedPath(repo_key): BoundedPath<String>,
@@ -706,7 +773,7 @@ async fn publish(
     let actor = principal.as_deref().map(AuthenticatedPrincipal::as_caller);
     let repo = ctx
         .repository_access_use_case
-        .resolve(&repo_key, actor, AccessLevel::Read)
+        .resolve(served(&ctx), &repo_key, actor, AccessLevel::Read)
         .await?;
 
     // Gate write on authorization. See
@@ -776,27 +843,7 @@ async fn publish(
     let payload_metadata = metadata.to_index_metadata();
 
     let handler = CargoFormatHandler;
-    let raw_name = metadata.name.clone();
-    let normalized = handler.normalize_name(&metadata.name);
-    let version = metadata.vers;
-    // The canonical stored path comes from the single SSOT constructor
-    // (`crates/{n}/{v}/{n}-{v}.crate`, `n` lowercased), the
-    // exact string `parse_download_path` + the download handler produce.
-    // cargo derives the filename from name+version, so `filename = None`.
-    let path = handler
-        .build_artifact_logical_path(&raw_name, &version, None)
-        .map_err(ApiError::from)?;
-
-    let coords = ArtifactCoords {
-        name: normalized,
-        // Raw crate name as it appeared in publish metadata, before
-        // cargo's case-folding normalisation.
-        name_as_published: raw_name,
-        version: Some(version),
-        path,
-        format: RepositoryFormat::Cargo,
-        metadata: serde_json::Value::Null,
-    };
+    let coords = publish_coords(&handler, &repo.format, &metadata.name, &metadata.vers)?;
 
     let stream: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
         Box::new(std::io::Cursor::new(crate_bytes.to_vec()));
@@ -1003,7 +1050,52 @@ mod tests {
     #[test]
     #[should_panic(expected = "read path for format cargo built with no upstream proxy wired")]
     fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
-        let _ = cargo_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
+        let _ = cargo_routes(
+            &UpstreamProxyByFormat::new(std::iter::empty()),
+            &ServedFormatsByProtocol::derive(&hort_formats::compiled_in_format_handlers()),
+        );
+    }
+
+    /// The route tree refuses to be built over a served-format map that has
+    /// no set for cargo, and says which protocol is missing: every
+    /// repository its routes resolve is scoped by that set, so a mount
+    /// without it fails at boot rather than on its first request.
+    #[tokio::test]
+    #[should_panic(expected = "routes for protocol cargo built with no served-format set")]
+    async fn routes_refuse_to_mount_without_this_crates_served_formats() {
+        let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle();
+        let (ctx, _mocks) = build_mock_ctx(handle);
+        let _ = cargo_routes(
+            &ctx.upstream_proxy,
+            &ServedFormatsByProtocol::declared(std::iter::empty()),
+        );
+    }
+
+    /// A publish is ingested under the format of the repository it was
+    /// resolved to — handed in, never the protocol's key — so a key the
+    /// registry comes to map to the cargo handler is stored under its own
+    /// format with no edit here. Name normalisation and the stored path are
+    /// the handler's and do not depend on it.
+    #[test]
+    fn publish_coords_carry_the_repository_format_they_are_handed() {
+        let handler = CargoFormatHandler;
+        let alias = RepositoryFormat::Other("future-cargo-alias".into());
+
+        let built = publish_coords(&handler, &alias, "Serde_Json", "1.0.0").ok();
+
+        let expected = ArtifactCoords {
+            name: handler.normalize_name("Serde_Json"),
+            name_as_published: "Serde_Json".to_string(),
+            version: Some("1.0.0".to_string()),
+            path: handler
+                .build_artifact_logical_path("Serde_Json", "1.0.0", None)
+                .unwrap(),
+            format: alias,
+            metadata: serde_json::Value::Null,
+        };
+        assert_eq!(built, Some(expected));
     }
 
     use std::sync::Arc;
@@ -1083,7 +1175,10 @@ mod tests {
     fn router(ctx: Arc<AppContext>) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/cargo", cargo_routes(&ctx.upstream_proxy))
+            .nest(
+                "/cargo",
+                cargo_routes(&ctx.upstream_proxy, &ctx.served_formats),
+            )
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -1095,7 +1190,7 @@ mod tests {
         Router::new()
             .nest(
                 "/cargo",
-                cargo_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+                cargo_routes_with_publish_limit(&ctx.upstream_proxy, &ctx.served_formats, limit),
             )
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
@@ -1911,7 +2006,10 @@ mod tests {
         fn router_for(ctx: Arc<AppContext>) -> Router {
             let trust_cfg = ctx.trust_config.clone();
             Router::new()
-                .nest("/cargo", cargo_routes(&ctx.upstream_proxy))
+                .nest(
+                    "/cargo",
+                    cargo_routes(&ctx.upstream_proxy, &ctx.served_formats),
+                )
                 .layer(hort_http_core::middleware::trust::request_trust_layer(
                     trust_cfg,
                 ))
@@ -2571,14 +2669,60 @@ mod tests {
             assert_eq!(&body[..], b"from-a");
         }
 
-        /// Every format this crate declares it serves virtually is served
-        /// through a virtual: the declaration is what gitops apply admits a
-        /// `type: virtual` repository against, so a format in it that this
-        /// crate did not serve would be accepted and never served.
+        /// An authoritative proxy member whose upstream serves bytes that
+        /// disagree with the index's advertised `cksum` surfaces its own
+        /// `502` through the virtual, and the bytes are never served. The
+        /// hosted member holds another name, so it owns nothing here and the
+        /// proxy is the authoritative member.
         #[tokio::test]
-        async fn every_declared_virtual_format_is_served_through_a_virtual() {
-            assert_eq!(VIRTUAL_SERVE_FORMATS, [RepositoryFormat::Cargo]);
-            for format in VIRTUAL_SERVE_FORMATS {
+        async fn virtual_download_proxy_member_tampered_surfaces_502() {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let proxy = proxy_member(&mocks, "cargo-proxy");
+            seed_upstream_crate(&mocks, "evilcrate", "1.0.0", b"lying-bytes");
+            mocks.upstream_proxy.insert_artifact(
+                "",
+                &artifact_url("evilcrate", "1.0.0"),
+                b"actual-bytes".to_vec(),
+            );
+            let private = hosted_member_with_crate(
+                &mocks,
+                "cargo-private",
+                "othercrate",
+                "1.0.0",
+                b"x",
+                QuarantineStatus::Released,
+            );
+            virtual_member_repo(&mocks, "cargo-virt", &[&private, &proxy]);
+
+            let res = get_download(
+                ctx,
+                "/cargo/cargo-virt/api/v1/crates/evilcrate/1.0.0/download",
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                res.headers()
+                    .get("X-Hort-Reason")
+                    .and_then(|v| v.to_str().ok()),
+                Some("upstream-checksum-mismatch"),
+            );
+        }
+
+        /// Every format a `type: virtual` repository of this protocol may be
+        /// declared with is served through one. Apply admits a virtual for
+        /// each key the handler registry files under a protocol whose crate
+        /// states `SERVES_VIRTUAL`, so the loop runs over that derived set
+        /// and not a list of its own: an alias the handler gains becomes a
+        /// case here, and is either served or fails here.
+        #[tokio::test]
+        async fn every_derived_virtual_format_is_served_through_a_virtual() {
+            const { assert!(<CargoProtocol as ServingProtocol>::SERVES_VIRTUAL) };
+            let formats =
+                hort_formats::test_support::compiled_in_formats_speaking(&UPSTREAM_PROXY_FORMAT);
+            // Guards an empty loop without restating the handler's aliases:
+            // cargo declares none today, and one it gains joins the loop.
+            assert!(formats.contains(&UPSTREAM_PROXY_FORMAT), "{formats:?}");
+            for format in &formats {
                 let (ctx, mocks) = build_mock_ctx(handle());
                 let mut a = hosted_member_with_crate(
                     &mocks,
@@ -2699,6 +2843,68 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "owned name: the attacker's proxy-only version is NOT served"
             );
+        }
+
+        /// The new-version pinning fixture above with one change: the
+        /// non-proxy owner declares a format the cargo protocol does not
+        /// speak. A member the protocol cannot read is not a member that
+        /// lacks the name — reading it as absent would hand the owner's name
+        /// to the proxy's upstream, which is the substitution the pinning
+        /// rule exists to close. The virtual refuses the request instead,
+        /// before any member is read, so the proxy's upstream is never asked.
+        fn unserved_owner_fixture() -> (Arc<AppContext>, MockPorts) {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let mut owner = hosted_member_with_crate(
+                &mocks,
+                "cargo-private",
+                "internalpkg",
+                "1.0.0",
+                b"legit",
+                QuarantineStatus::Released,
+            );
+            owner.format = RepositoryFormat::Pypi;
+            mocks.repositories.insert(owner.clone());
+            let proxy = proxy_member(&mocks, "cargo-proxy");
+            seed_upstream_crate(&mocks, "internalpkg", "9.9.9", b"ATTACKER-PAYLOAD");
+            let mut virt = virtual_member_repo(&mocks, "cargo-virt", &[&owner, &proxy]);
+            // So an upstream version the index aggregated would be listed
+            // rather than filtered as never ingested.
+            virt.index_mode = hort_domain::entities::repository::IndexMode::IncludePending;
+            mocks.repositories.insert(virt);
+            (ctx, mocks)
+        }
+
+        /// What the virtual answers when a member is withheld: the opaque
+        /// server error, naming neither the member nor its format, with no
+        /// member read and the proxy's upstream never contacted.
+        async fn assert_refused_unread(res: Response, mocks: &MockPorts) {
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(!body.contains("ATTACKER-PAYLOAD"), "{body}");
+            assert!(!body.contains("pypi"), "the member's format leaks: {body}");
+            assert!(!body.contains("cargo-private"), "the member leaks: {body}");
+            assert_eq!(mocks.upstream_proxy.metadata_calls(), 0);
+            assert_eq!(mocks.upstream_proxy.artifact_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn virtual_download_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            let res = get_download(
+                ctx,
+                "/cargo/cargo-virt/api/v1/crates/internalpkg/9.9.9/download",
+            )
+            .await;
+            assert_refused_unread(res, &mocks).await;
+        }
+
+        #[tokio::test]
+        async fn virtual_index_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            let res = get_download(ctx, "/cargo/cargo-virt/in/te/internalpkg").await;
+            assert_refused_unread(res, &mocks).await;
         }
 
         #[tokio::test]

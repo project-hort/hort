@@ -264,29 +264,43 @@ pub fn build_router_with_oci_config(
         // ("flag-off short-circuits").
         .merge(hort_http_events::router())
         // Each format builder is handed the registry its routes will read
-        // through `ctx.upstream_proxy` and asserts its own format's
-        // instance is wired before it builds anything (the OCI builder
-        // below reads the same registry off `ctx`). A format mounted here
-        // without its instance in `build_app_context` therefore fails
-        // boot, naming the format, rather than its first proxied request.
+        // through `ctx.upstream_proxy`, and the served-format map they
+        // resolve repositories through (`ctx.served_formats`), and asserts
+        // its own protocol's entry in both before it builds anything (the
+        // OCI builder below reads both off `ctx`). A format mounted here
+        // without them in `build_app_context` therefore fails boot,
+        // naming the format, rather than its first request.
         .nest(
             "/cargo",
             hort_http_cargo::cargo_routes_with_publish_limit(
                 &ctx.upstream_proxy,
+                &ctx.served_formats,
                 cargo_publish_limit,
             ),
         )
         .nest(
             "/npm",
-            hort_http_npm::npm_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
+            hort_http_npm::npm_routes_with_publish_limit(
+                &ctx.upstream_proxy,
+                &ctx.served_formats,
+                publish_limit,
+            ),
         )
         .nest(
             "/pypi",
-            hort_http_pypi::pypi_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
+            hort_http_pypi::pypi_routes_with_publish_limit(
+                &ctx.upstream_proxy,
+                &ctx.served_formats,
+                publish_limit,
+            ),
         )
         .nest(
             "/maven",
-            hort_http_maven::maven_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit),
+            hort_http_maven::maven_routes_with_publish_limit(
+                &ctx.upstream_proxy,
+                &ctx.served_formats,
+                publish_limit,
+            ),
         );
     // Control-plane placement.
     //
@@ -555,6 +569,7 @@ mod tests {
     fn seed_pypi_fixture(mocks: &hort_http_core::test_support::MockPorts) {
         let mut repo = sample_repository();
         repo.key = "pypi-test".to_string();
+        repo.format = hort_domain::entities::repository::RepositoryFormat::Pypi;
         mocks.repositories.insert(repo.clone());
 
         let mut artifact = sample_artifact(QuarantineStatus::None);

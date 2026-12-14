@@ -517,6 +517,17 @@ pub fn match_back(bytes: &[u8], at: usize, open: u8, close: u8) -> Option<usize>
 /// `const`, `unsafe`, `extern "C"` — whose string literal is already
 /// blanked to spaces).
 pub fn preceding_attrs(blanked: &str, fn_at: usize) -> Vec<String> {
+    preceding_attr_spans(blanked, fn_at)
+        .into_iter()
+        .map(|(from, to)| blanked[from..to].to_string())
+        .collect()
+}
+
+/// [`preceding_attrs`] as byte spans, nearest first. Both passes of
+/// [`production_region`] preserve offsets, so a span also addresses the
+/// original source — which is where an attribute's string argument
+/// (`#[path = "…"]`, `feature = "…"`) can still be read.
+pub fn preceding_attr_spans(blanked: &str, fn_at: usize) -> Vec<(usize, usize)> {
     let bytes = blanked.as_bytes();
     let mut attrs = Vec::new();
     let mut i = fn_at;
@@ -537,7 +548,7 @@ pub fn preceding_attrs(blanked: &str, fn_at: usize) -> Vec<String> {
                 if open == 0 || bytes[open - 1] != b'#' {
                     break;
                 }
-                attrs.push(blanked[open - 1..i].to_string());
+                attrs.push((open - 1, i));
                 i = open - 1;
             }
             b')' => {
@@ -728,12 +739,33 @@ pub fn item_delimiter(bytes: &[u8], from: usize) -> Option<(usize, u8)> {
 /// `pub mod test_support;` declaration, a `wrap_for_test` constructor),
 /// and treating it as a test marker would blank production code.
 pub fn blank_cfg_test_items(blanked: &str) -> String {
+    blank_attributed_items(
+        blanked,
+        blanked
+            .match_indices(CFG_TEST)
+            .map(|(at, attr)| (at, at + attr.len())),
+    )
+}
+
+/// Blank every item one of `attrs` applies to — each an attribute's
+/// `(start, end)` offsets in `blanked`, in ascending order — leaving the
+/// rest of the file. [`blank_cfg_test_items`] is this over every
+/// `#[cfg(test)]`; a guard that reads a further attribute as test-only
+/// locates it itself (an attribute carrying a string argument has to be
+/// found in the original source, since `blanked` has lost the string) and
+/// passes the offsets here, so the item boundaries are this function's
+/// alone. An attribute inside an item already blanked is skipped.
+pub fn blank_attributed_items(
+    blanked: &str,
+    attrs: impl IntoIterator<Item = (usize, usize)>,
+) -> String {
     let bytes = blanked.as_bytes();
     let mut out = bytes.to_vec();
     let mut cursor = 0usize;
-    while let Some(found) = blanked[cursor..].find(CFG_TEST) {
-        let at = cursor + found;
-        let after_attr = at + CFG_TEST.len();
+    for (at, after_attr) in attrs {
+        if at < cursor {
+            continue;
+        }
         let end = match item_delimiter(bytes, after_attr) {
             // A block item: the attribute covers it to the matching brace.
             Some((brace, b'{')) => match block_end(bytes, brace) {
@@ -767,4 +799,92 @@ pub fn blank_cfg_test_items(blanked: &str) -> String {
 /// survive both passes.
 pub fn production_region(source: &str) -> String {
     blank_cfg_test_items(&blank_noncode(source))
+}
+
+/// Every enablement of a `test-support` feature outside a
+/// `[dev-dependencies]` table, in the workspace's root `Cargo.toml` or a
+/// `crates/*/Cargo.toml`, as `<manifest>: <line>`, sorted.
+///
+/// Code gated on that feature is test code in every build that exists only
+/// while this is empty: a shipped binary is built without dev-dependencies,
+/// so a feature enabled from nowhere else is never on in one. A guard that
+/// reads such code as test code rests on that, and asserts it through here.
+///
+/// **Both manifests matter.** A `features = ["test-support"]` on an entry
+/// of the root's `[workspace.dependencies]` reaches every member that
+/// inherits the entry with `workspace = true`, from whichever table it
+/// inherits it — and the root has no dev-only table at all, so any
+/// enablement there is one. **Both spellings matter.** A dependency entry
+/// enables the feature as `"test-support"`; a `[features]` entry forwards it
+/// as `"<crate>/test-support"` (or `"<crate>?/test-support"`), and a forward
+/// from `default`, or from any feature a shipped build turns on, enables it
+/// just the same. Every forward is reported except the one from the
+/// crate's own `test-support` feature, which is the feature itself.
+///
+/// A lexical check of the manifests, not a resolved feature graph — the
+/// guards have no cargo-metadata dependency. It reads the table headings in
+/// file order and asks which one an enablement sits under, which is exactly
+/// how the manifests are written. A forward from a feature no shipped build
+/// enables is reported too: the check cannot tell, and a false positive is
+/// a review conversation where a miss would be a silent change. What it
+/// cannot see is a build that asks for the feature on its own command line
+/// (`--features`, `--all-features`).
+pub fn test_support_enabled_outside_dev_dependencies(root: &Path) -> Vec<String> {
+    let mut manifests = vec![root.join("Cargo.toml")];
+    let entries = fs::read_dir(root.join("crates")).expect("crates/ exists under the root");
+    manifests.extend(
+        entries
+            .flatten()
+            .map(|entry| entry.path().join("Cargo.toml")),
+    );
+    let mut offenders: Vec<String> = Vec::new();
+    for manifest in manifests {
+        let Ok(source) = fs::read_to_string(&manifest) else {
+            continue;
+        };
+        let rel = manifest
+            .strip_prefix(root)
+            .expect("a manifest under the workspace root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        offenders.extend(test_support_enablements(&rel, &source));
+    }
+    offenders.sort();
+    offenders
+}
+
+/// [`test_support_enabled_outside_dev_dependencies`] over one manifest's
+/// text: every enablement of a `test-support` feature in `source` outside a
+/// `[dev-dependencies]` table, as `<rel>: <line>`, in file order.
+pub fn test_support_enablements(rel: &str, source: &str) -> Vec<String> {
+    let mut offenders = Vec::new();
+    // An enablement counts as dev-only when the nearest preceding table
+    // heading is a dev-dependencies one.
+    let mut dev_only = false;
+    // Inside the crate's own `test-support = [ … ]` declaration, which may
+    // span lines: what it lists are the feature's own forwards.
+    let mut in_declaration = false;
+    for line in source.lines() {
+        // A trailing comment is not an enablement, so it comes off before
+        // the line is read.
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if in_declaration {
+            in_declaration = !trimmed.contains(']');
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            dev_only = trimmed.contains("dev-dependencies");
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        if key == "test-support" || key == "\"test-support\"" {
+            in_declaration = trimmed.contains('[') && !trimmed.contains(']');
+            continue;
+        }
+        let enables = trimmed.contains("\"test-support\"") || trimmed.contains("/test-support\"");
+        if enables && !dev_only {
+            offenders.push(format!("{rel}: {trimmed}"));
+        }
+    }
+    offenders
 }

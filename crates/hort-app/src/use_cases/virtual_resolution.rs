@@ -12,11 +12,23 @@
 //! - **Anti-enumeration (ADR 0021).** Each member is resolved with the *same*
 //!   caller; a member the caller cannot Read is **skipped**, not errored — a
 //!   public virtual must not leak a private member's existence. Read denial
-//!   collapses to `NotFound` in [`RepositoryAccessUseCase::resolve_by_id`], so
-//!   "skip" is "treat as absent".
+//!   collapses to `NotFound` in
+//!   [`RepositoryAccessUseCase::resolve_by_id_any_format`], so "skip" is
+//!   "treat as absent".
 //! - **No nested virtuals (ADR 0031 rule 5).** A member that is itself
 //!   `Virtual` is skipped defensively; apply-time validation already rejects
 //!   nested virtuals, so this only guards against a stale edge.
+//! - **Scoped to the serving protocol.** Every method that hands a member
+//!   out takes the [`ServedFormats`] of the protocol the virtual is served
+//!   through, and classifies each member against it here, in the core,
+//!   before any format's member closure runs. A member the protocol does not
+//!   speak is **not** a member that lacks a name: treating it as absent
+//!   would drop it from the name-ownership question and let a
+//!   lower-priority proxy serve a name it owns (ADR 0031 rule 2b). The
+//!   virtual is refused instead (`Withheld::Unserved`). Member resolution
+//!   therefore uses the access use case's unscoped sibling and decides the
+//!   protocol question itself, because the scoped one answers a refused
+//!   member with the same `NotFound` an invisible one gets.
 //!
 //! This is a read path: it threads `Option<&CallerPrincipal>` and enforces
 //! per-member visibility itself (there is no middleware defence-in-depth for
@@ -30,6 +42,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{Repository, RepositoryType};
 use hort_domain::error::DomainError;
 use hort_domain::ports::repository_repository::RepositoryRepository;
+use hort_domain::serving::ServedFormats;
 
 use crate::error::{AppError, AppResult};
 use crate::use_cases::index_serve::{
@@ -54,12 +67,83 @@ use crate::use_cases::repository_access::{AccessLevel, RepositoryAccessUseCase};
 ///   (ADR 0031 rule 2b).
 ///
 /// The per-format closure maps its name lookup into this: a "name absent
-/// here" miss → `Absent`, an infrastructure error → `Unavailable`.
+/// here" miss → `Absent`, an infrastructure error → `Unavailable`. A member
+/// the serving protocol does not speak never reaches the closure — the core
+/// refuses the virtual first (`Withheld::Unserved`) — so `Absent` is never
+/// the answer for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberNamePresence {
     Present,
     Absent,
     Unavailable,
+}
+
+/// Why the protocol a virtual repository is served through may not read
+/// one of its members.
+///
+/// The classification every member is given as it is resolved, before any
+/// format's member closure runs, and the one input a member's verdict is
+/// read from ([`admit_members`]). An enum rather than a `bool` because each
+/// reason wants its own verdict: a reason added here is an arm the verdict
+/// has to answer for, not a second meaning folded into the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Withheld {
+    /// The protocol does not speak the member's format
+    /// ([`ServedFormats::speaks`]).
+    ///
+    /// Apply refuses a member whose format differs from its virtual's, so
+    /// this is a stored membership no apply writes. The virtual is then a
+    /// configuration its route cannot serve, and the verdict is to refuse
+    /// the request — never to serve the members it can read, and never to
+    /// read this one as absent, which would hand the names it owns to a
+    /// lower-priority proxy.
+    Unserved,
+}
+
+/// The classification of `member` against the protocol serving its virtual.
+fn withheld(served: &ServedFormats, member: &Repository) -> Option<Withheld> {
+    (!served.speaks(&member.format)).then_some(Withheld::Unserved)
+}
+
+/// The verdict on a virtual's resolved members: every one of them, when
+/// none is withheld, or the refusal that stops the request before any
+/// member is read.
+///
+/// The refusal is the same for a proxy member as for a non-proxy one. A
+/// proxy never owns a name, so leaving an unserved one out would not open
+/// the confusion window — but it would serve a virtual whose membership
+/// the route cannot speak as if that membership were smaller, with nothing
+/// telling the operator, and a stored membership no apply writes is the
+/// thing to surface rather than to work around.
+///
+/// The refusal is `DomainError::Invariant`, which the HTTP boundary answers
+/// with an opaque `500` and logs in full: the client is told neither the
+/// member nor its format, and it is never the `NotFound` a format crate
+/// reads as "this member does not have it".
+fn admit_members(
+    served: &ServedFormats,
+    virtual_repo: &Repository,
+    members: Vec<Repository>,
+) -> AppResult<Vec<Repository>> {
+    for member in &members {
+        match withheld(served, member) {
+            None => {}
+            Some(Withheld::Unserved) => {
+                return Err(AppError::Domain(DomainError::Invariant(format!(
+                    "virtual repository `{virtual_key}` has member `{member_key}` of format \
+                     `{member_format}`, which the `{protocol}` protocol serving it does not \
+                     speak; the virtual is refused rather than served from its other members. \
+                     Apply refuses a member whose format differs from its virtual's, so this \
+                     membership was not written by apply",
+                    virtual_key = virtual_repo.key,
+                    member_key = member.key,
+                    member_format = member.format,
+                    protocol = served.protocol(),
+                ))));
+            }
+        }
+    }
+    Ok(members)
 }
 
 /// Resolves a virtual repository's members for serving. See the module docs.
@@ -85,9 +169,16 @@ impl VirtualResolutionUseCase {
     /// those `caller` may Read. Members the caller cannot see — and any member
     /// that is itself `Virtual` — are skipped (not errored). Infrastructure
     /// errors propagate.
-    #[tracing::instrument(skip(self, caller), fields(virtual_repo = %virtual_repo.key))]
+    ///
+    /// `served` is the set of the protocol `virtual_repo` is served through.
+    /// A visible member that protocol does not speak refuses the whole
+    /// resolution (`Withheld::Unserved`); visibility is decided first, so a
+    /// member the caller cannot see is absent to them whatever its format,
+    /// exactly as before.
+    #[tracing::instrument(skip(self, served, caller), fields(virtual_repo = %virtual_repo.key))]
     pub async fn resolve_members(
         &self,
+        served: &ServedFormats,
         virtual_repo: &Repository,
         caller: Option<&CallerPrincipal>,
     ) -> AppResult<Vec<Repository>> {
@@ -111,7 +202,7 @@ impl VirtualResolutionUseCase {
             // infrastructure error propagates.
             match self
                 .access
-                .resolve_by_id(member.id, caller, AccessLevel::Read)
+                .resolve_by_id_any_format(member.id, caller, AccessLevel::Read)
                 .await
             {
                 Ok(resolved) => visible.push(resolved),
@@ -125,7 +216,7 @@ impl VirtualResolutionUseCase {
             skipped_count = skipped,
             "resolved virtual members"
         );
-        Ok(visible)
+        admit_members(served, virtual_repo, visible)
     }
 
     /// Every member of `virtual_repo` in priority order, **without** the
@@ -144,9 +235,15 @@ impl VirtualResolutionUseCase {
     /// may prefetch into the virtual's public proxy member, so a
     /// caller-filtered check reports the name unowned and clears the
     /// warm.
-    #[tracing::instrument(skip(self), fields(virtual_repo = %virtual_repo.key))]
+    ///
+    /// Scoped as [`resolve_members`](Self::resolve_members) is: a member the
+    /// protocol in `served` does not speak refuses the resolution — here
+    /// whether or not any caller could see it, since this list is not a
+    /// caller's.
+    #[tracing::instrument(skip(self, served), fields(virtual_repo = %virtual_repo.key))]
     pub async fn unfiltered_members(
         &self,
+        served: &ServedFormats,
         virtual_repo: &Repository,
     ) -> AppResult<Vec<Repository>> {
         let members = self
@@ -154,10 +251,14 @@ impl VirtualResolutionUseCase {
             .get_virtual_members(virtual_repo.id)
             .await
             .map_err(AppError::Domain)?;
-        Ok(members
-            .into_iter()
-            .filter(|m| !matches!(m.repo_type, RepositoryType::Virtual))
-            .collect())
+        admit_members(
+            served,
+            virtual_repo,
+            members
+                .into_iter()
+                .filter(|m| !matches!(m.repo_type, RepositoryType::Virtual))
+                .collect(),
+        )
     }
 
     /// First-authoritative download resolution for a virtual repo
@@ -186,12 +287,17 @@ impl VirtualResolutionUseCase {
     /// format's 404 — never a proxy fall-through for an owned name). `T` is
     /// the format crate's resolved-download payload — opaque here, so the
     /// quarantine-gate / HTTP rendering stays in the format crate.
+    ///
+    /// `served` is the calling route's served set; a member it does not
+    /// speak refuses the download before either closure runs
+    /// ([`resolve_members`](Self::resolve_members)).
     #[tracing::instrument(
-        skip(self, caller, name_present, fetch_coord),
+        skip(self, served, caller, name_present, fetch_coord),
         fields(virtual_repo = %virtual_repo.key)
     )]
     pub async fn resolve_download<T, NP, NPF, FC, FCF>(
         &self,
+        served: &ServedFormats,
         virtual_repo: &Repository,
         caller: Option<&CallerPrincipal>,
         mut name_present: NP,
@@ -203,7 +309,7 @@ impl VirtualResolutionUseCase {
         FC: FnMut(Repository) -> FCF,
         FCF: Future<Output = AppResult<Option<T>>>,
     {
-        let members = self.resolve_members(virtual_repo, caller).await?;
+        let members = self.resolve_members(served, virtual_repo, caller).await?;
 
         // Phase 1 — name ownership (fail-closed) over non-proxy members.
         // One owner is enough to pin, so short-circuit on the first.
@@ -260,9 +366,17 @@ impl VirtualResolutionUseCase {
     /// (status hydrated, pre-filter — the merge must see `Quarantined` status
     /// to apply the authoritative-member rule). The caller runs the standard
     /// `NonServableStatusFilter` + `IndexModeFilter` pipeline on the result.
-    #[tracing::instrument(skip(self, caller, fetch_member), fields(virtual_repo = %virtual_repo.key))]
+    ///
+    /// `served` is the calling route's served set; a member it does not
+    /// speak refuses the aggregation before `fetch_member` runs for any
+    /// member ([`resolve_members`](Self::resolve_members)).
+    #[tracing::instrument(
+        skip(self, served, caller, fetch_member),
+        fields(virtual_repo = %virtual_repo.key)
+    )]
     pub async fn aggregate_virtual_index<FC, Fut>(
         &self,
+        served: &ServedFormats,
         virtual_repo: &Repository,
         caller: Option<&CallerPrincipal>,
         mut fetch_member: FC,
@@ -272,7 +386,7 @@ impl VirtualResolutionUseCase {
         Fut: Future<Output = Result<Vec<VersionEntry>, AppError>>,
     {
         let aggregated = self
-            .aggregate_virtual_index_tagged(virtual_repo, caller, |member| {
+            .aggregate_virtual_index_tagged(served, virtual_repo, caller, |member| {
                 let fut = fetch_member(member);
                 async move {
                     fut.await.map(|entries| TaggedIndex {
@@ -297,9 +411,13 @@ impl VirtualResolutionUseCase {
     /// The returned tags are pre-intersection: the caller runs its filter
     /// pipeline on `entries`, then the format's own intersection of `tags`
     /// against the resulting served set.
-    #[tracing::instrument(skip(self, caller, fetch_member), fields(virtual_repo = %virtual_repo.key))]
+    #[tracing::instrument(
+        skip(self, served, caller, fetch_member),
+        fields(virtual_repo = %virtual_repo.key)
+    )]
     pub async fn aggregate_virtual_index_tagged<FC, Fut>(
         &self,
+        served: &ServedFormats,
         virtual_repo: &Repository,
         caller: Option<&CallerPrincipal>,
         mut fetch_member: FC,
@@ -308,7 +426,7 @@ impl VirtualResolutionUseCase {
         FC: FnMut(Repository) -> Fut,
         Fut: Future<Output = Result<TaggedIndex, AppError>>,
     {
-        let members = self.resolve_members(virtual_repo, caller).await?;
+        let members = self.resolve_members(served, virtual_repo, caller).await?;
 
         // Phase 1 — fetch only the NON-PROXY members and compute name
         // ownership. **Ownership-first**, mirroring [`resolve_download`]: a
@@ -371,6 +489,12 @@ impl VirtualResolutionUseCase {
 /// only for non-proxy members, so a proxy's held copy of a public
 /// package never reads as ownership.
 ///
+/// `members` comes from a scoped resolution
+/// ([`VirtualResolutionUseCase::unfiltered_members`] in production), which
+/// has already refused a virtual holding a member its protocol does not
+/// speak — so every member asked here is one the protocol can read, and a
+/// member's `Absent` is never a refusal in disguise.
+///
 /// The result is a bare `bool`, which is what makes it safe to answer
 /// over [`VirtualResolutionUseCase::unfiltered_members`]: no member key,
 /// id, type or count crosses the boundary, so a refusal built on it
@@ -405,7 +529,12 @@ where
 /// - `Ok(entries)` → `Present(entries)` (the member responded; empty = absent
 ///   there, does not own the name).
 /// - a definitive `NotFound` → `Present(empty)` (definitively absent — does
-///   not own the name).
+///   not own the name). `Present(empty)` is how the index path spells
+///   absent ([`MemberFetch`]), and it carries no tags. A member the serving
+///   protocol does not speak never reaches this: the virtual is refused
+///   before any member is fetched ([`Withheld::Unserved`]), so the
+///   `NotFound` here is a member that is invisible to the caller or that
+///   vanished between resolution and fetch.
 /// - **any other error → `Unavailable`** (an infrastructure failure: a
 ///   non-proxy member that errors is a fail-closed *potential owner*, so the
 ///   aggregation keeps proxies suppressed).
@@ -437,6 +566,14 @@ mod tests {
     use crate::rbac::RbacEvaluator;
     use crate::use_cases::repository_access::RbacAccess;
     use crate::use_cases::test_support::{sample_repository, MockRepositoryRepository};
+    use hort_domain::entities::repository::RepositoryFormat;
+
+    /// The served set of the protocol the fixtures' virtuals are served
+    /// through: `sample_repository`'s format, which every fixture member
+    /// declares unless a test re-declares it.
+    fn served() -> ServedFormats {
+        ServedFormats::declared(RepositoryFormat::Generic, [RepositoryFormat::Generic])
+    }
 
     fn repo(key: &str, repo_type: RepositoryType, is_public: bool) -> Repository {
         Repository {
@@ -476,7 +613,7 @@ mod tests {
         repos.seed_virtual_member(vroot.id, b.id);
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let resolved = uc.resolve_members(&vroot, None).await.unwrap();
+        let resolved = uc.resolve_members(&served(), &vroot, None).await.unwrap();
 
         let keys: Vec<&str> = resolved.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, vec!["a", "b"], "members preserved in priority order");
@@ -497,7 +634,7 @@ mod tests {
         // Anonymous caller (None) + auth enabled → the private member is
         // invisible and must be skipped, not leaked or errored.
         let uc = use_case(repos, enabled_empty());
-        let resolved = uc.resolve_members(&vroot, None).await.unwrap();
+        let resolved = uc.resolve_members(&served(), &vroot, None).await.unwrap();
 
         let keys: Vec<&str> = resolved.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(
@@ -520,7 +657,7 @@ mod tests {
         repos.seed_virtual_member(vroot.id, nested.id);
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let resolved = uc.resolve_members(&vroot, None).await.unwrap();
+        let resolved = uc.resolve_members(&served(), &vroot, None).await.unwrap();
 
         let keys: Vec<&str> = resolved.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, vec!["a"], "nested virtual member skipped");
@@ -533,7 +670,7 @@ mod tests {
         repos.insert(vroot.clone());
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let resolved = uc.resolve_members(&vroot, None).await.unwrap();
+        let resolved = uc.resolve_members(&served(), &vroot, None).await.unwrap();
         assert!(resolved.is_empty());
     }
 
@@ -554,9 +691,13 @@ mod tests {
 
         let uc = use_case(repos, enabled_empty());
         // The Read-filtered list is empty for an anonymous caller …
-        assert!(uc.resolve_members(&vroot, None).await.unwrap().is_empty());
+        assert!(uc
+            .resolve_members(&served(), &vroot, None)
+            .await
+            .unwrap()
+            .is_empty());
         // … and the unfiltered one still has the owner.
-        let all = uc.unfiltered_members(&vroot).await.unwrap();
+        let all = uc.unfiltered_members(&served(), &vroot).await.unwrap();
         let keys: Vec<&str> = all.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, vec!["priv"]);
     }
@@ -577,7 +718,7 @@ mod tests {
         repos.seed_virtual_member(vroot.id, nested.id);
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let all = uc.unfiltered_members(&vroot).await.unwrap();
+        let all = uc.unfiltered_members(&served(), &vroot).await.unwrap();
         let keys: Vec<&str> = all.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, vec!["a"]);
     }
@@ -592,7 +733,7 @@ mod tests {
         repos.fail_next_get_virtual_members(DomainError::Invariant("db down".into()));
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let err = uc.unfiltered_members(&vroot).await.unwrap_err();
+        let err = uc.unfiltered_members(&served(), &vroot).await.unwrap_err();
         assert!(err.to_string().contains("db down"));
     }
 
@@ -666,7 +807,10 @@ mod tests {
         repos.fail_next_get_virtual_members(DomainError::Invariant("db down".into()));
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let err = uc.resolve_members(&vroot, None).await.unwrap_err();
+        let err = uc
+            .resolve_members(&served(), &vroot, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("db down"));
     }
 
@@ -684,7 +828,10 @@ mod tests {
         repos.fail_next_find_by_id(DomainError::Invariant("pool exhausted".into()));
 
         let uc = use_case(repos, RbacAccess::Disabled);
-        let err = uc.resolve_members(&vroot, None).await.unwrap_err();
+        let err = uc
+            .resolve_members(&served(), &vroot, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("pool exhausted"));
     }
 
@@ -725,6 +872,7 @@ mod tests {
         let p = probed.clone();
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Absent },
@@ -757,6 +905,7 @@ mod tests {
         let cp = coord_probed.clone();
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |m| async move {
@@ -806,6 +955,7 @@ mod tests {
         let p = probed.clone();
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Present },
@@ -838,6 +988,7 @@ mod tests {
         let p = probed.clone();
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |m| async move {
@@ -873,6 +1024,7 @@ mod tests {
             vroot_with_members(&[("h", RepositoryType::Hosted), ("p", RepositoryType::Proxy)]);
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Absent },
@@ -901,6 +1053,7 @@ mod tests {
         let np = np_probed.clone();
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 move |m| {
@@ -937,6 +1090,7 @@ mod tests {
         let (uc, vroot) = vroot_with_members(&[("h", RepositoryType::Hosted)]);
         let out: Option<String> = uc
             .resolve_download(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Absent },
@@ -954,6 +1108,7 @@ mod tests {
         let (uc, vroot) = vroot_with_members(&[("h", RepositoryType::Hosted)]);
         let err = uc
             .resolve_download::<String, _, _, _, _>(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Absent },
@@ -973,6 +1128,7 @@ mod tests {
         let uc = use_case(repos, RbacAccess::Disabled);
         let err = uc
             .resolve_download::<String, _, _, _, _>(
+                &served(),
                 &vroot,
                 None,
                 |_m| async { MemberNamePresence::Absent },
@@ -1011,7 +1167,7 @@ mod tests {
         let (uc, vroot) =
             vroot_with_members(&[("a", RepositoryType::Hosted), ("b", RepositoryType::Hosted)]);
         let merged = uc
-            .aggregate_virtual_index(&vroot, None, |m| async move {
+            .aggregate_virtual_index(&served(), &vroot, None, |m| async move {
                 if m.key == "a" {
                     Ok(vec![ve("1.0.0")])
                 } else {
@@ -1031,7 +1187,7 @@ mod tests {
         let (uc, vroot) =
             vroot_with_members(&[("a", RepositoryType::Hosted), ("b", RepositoryType::Hosted)]);
         let merged = uc
-            .aggregate_virtual_index(&vroot, None, |m| async move {
+            .aggregate_virtual_index(&served(), &vroot, None, |m| async move {
                 if m.key == "a" {
                     Ok(vec![ve("1.0.0")])
                 } else {
@@ -1059,7 +1215,7 @@ mod tests {
         let (uc, vroot) =
             vroot_with_members(&[("h", RepositoryType::Hosted), ("p", RepositoryType::Proxy)]);
         let merged = uc
-            .aggregate_virtual_index(&vroot, None, |m| async move {
+            .aggregate_virtual_index(&served(), &vroot, None, |m| async move {
                 if matches!(m.repo_type, RepositoryType::Proxy) {
                     Ok(vec![ve("9.9.9")])
                 } else {
@@ -1083,7 +1239,9 @@ mod tests {
         repos.fail_next_get_virtual_members(DomainError::Invariant("db down".into()));
         let uc = use_case(repos, RbacAccess::Disabled);
         let err = uc
-            .aggregate_virtual_index(&vroot, None, |_m| async { Ok(vec![ve("1.0.0")]) })
+            .aggregate_virtual_index(&served(), &vroot, None, |_m| async {
+                Ok(vec![ve("1.0.0")])
+            })
             .await
             .unwrap_err();
         assert!(err.to_string().contains("db down"));
@@ -1100,7 +1258,7 @@ mod tests {
         let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
         let f = fetched.clone();
         let merged = uc
-            .aggregate_virtual_index(&vroot, None, move |m| {
+            .aggregate_virtual_index(&served(), &vroot, None, move |m| {
                 let f = f.clone();
                 async move {
                     f.lock().unwrap().push(m.key.clone());
@@ -1148,7 +1306,7 @@ mod tests {
         let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
         let f = fetched.clone();
         let out = uc
-            .aggregate_virtual_index_tagged(&vroot, None, move |m| {
+            .aggregate_virtual_index_tagged(&served(), &vroot, None, move |m| {
                 let f = f.clone();
                 async move {
                     f.lock().unwrap().push(m.key.clone());
@@ -1189,7 +1347,7 @@ mod tests {
         let (uc, vroot) =
             vroot_with_members(&[("h", RepositoryType::Hosted), ("p", RepositoryType::Proxy)]);
         let out = uc
-            .aggregate_virtual_index_tagged(&vroot, None, |m| async move {
+            .aggregate_virtual_index_tagged(&served(), &vroot, None, |m| async move {
                 if matches!(m.repo_type, RepositoryType::Proxy) {
                     Ok(tagged(&["1.0.0"], &[("latest", "1.0.0")]))
                 } else {
@@ -1212,7 +1370,7 @@ mod tests {
             ("h2", RepositoryType::Hosted),
         ]);
         let out = uc
-            .aggregate_virtual_index_tagged(&vroot, None, |m| async move {
+            .aggregate_virtual_index_tagged(&served(), &vroot, None, |m| async move {
                 if m.key == "h1" {
                     Err(AppError::Domain(DomainError::NotFound {
                         entity: "Artifact",
@@ -1237,7 +1395,7 @@ mod tests {
         let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
         let f = fetched.clone();
         let merged = uc
-            .aggregate_virtual_index(&vroot, None, move |m| {
+            .aggregate_virtual_index(&served(), &vroot, None, move |m| {
                 let f = f.clone();
                 async move {
                     f.lock().unwrap().push(m.key.clone());
@@ -1257,5 +1415,194 @@ mod tests {
             probed.contains(&"h".to_string()) && probed.contains(&"p".to_string()),
             "both members fetched when the name is unowned: {probed:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Scoped to the serving protocol: a member the protocol does not speak
+    // refuses the virtual, in the core, before any member closure runs —
+    // never the `NotFound` a format closure reads as "absent here".
+    // ---------------------------------------------------------------------
+
+    /// `vroot` over `members` in priority order, each `(key, type, format)`,
+    /// every member visible.
+    fn vroot_over(
+        members: &[(&str, RepositoryType, RepositoryFormat)],
+    ) -> (VirtualResolutionUseCase, Repository) {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let vroot = repo("vroot", RepositoryType::Virtual, true);
+        repos.insert(vroot.clone());
+        for (key, ty, format) in members {
+            let mut m = repo(key, *ty, true);
+            m.format = format.clone();
+            repos.insert(m.clone());
+            repos.seed_virtual_member(vroot.id, m.id);
+        }
+        (use_case(repos, RbacAccess::Disabled), vroot)
+    }
+
+    /// The refusal is an invariant breach naming the virtual, the member,
+    /// its format and the protocol — for the log the HTTP boundary writes —
+    /// and is not the `NotFound` every format closure reads as absent.
+    fn assert_unserved_refusal(err: &AppError, member: &str) {
+        let AppError::Domain(DomainError::Invariant(msg)) = err else {
+            panic!("expected an invariant refusal, got {err:?}");
+        };
+        for named in ["`vroot`", &format!("`{member}`"), "`npm`", "`generic`"] {
+            assert!(msg.contains(named), "{named} missing from: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_members_refuses_a_member_its_protocol_does_not_speak() {
+        let (uc, vroot) = vroot_over(&[
+            ("ok", RepositoryType::Hosted, RepositoryFormat::Generic),
+            ("foreign", RepositoryType::Hosted, RepositoryFormat::Npm),
+        ]);
+        let err = uc
+            .resolve_members(&served(), &vroot, None)
+            .await
+            .unwrap_err();
+        assert_unserved_refusal(&err, "foreign");
+    }
+
+    /// The protocol's served set is the whole relation: an alias it
+    /// speaks resolves exactly as its own key does.
+    #[tokio::test]
+    async fn resolve_members_admits_every_format_the_protocol_speaks() {
+        let (uc, vroot) = vroot_over(&[
+            ("own", RepositoryType::Hosted, RepositoryFormat::Npm),
+            ("alias", RepositoryType::Proxy, RepositoryFormat::Yarn),
+        ]);
+        let npm = ServedFormats::declared(
+            RepositoryFormat::Npm,
+            [RepositoryFormat::Npm, RepositoryFormat::Yarn],
+        );
+        let keys: Vec<String> = uc
+            .resolve_members(&npm, &vroot, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(keys, ["own", "alias"]);
+    }
+
+    /// Visibility is decided before the protocol question, so a member
+    /// the caller cannot see stays absent to them whatever its format —
+    /// the existing skip, unchanged, and no signal that it exists.
+    #[tokio::test]
+    async fn resolve_members_skips_an_invisible_member_whatever_its_format() {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let vroot = repo("vroot", RepositoryType::Virtual, true);
+        let public = repo("pub", RepositoryType::Hosted, true);
+        let mut hidden = repo("hidden", RepositoryType::Hosted, false);
+        hidden.format = RepositoryFormat::Npm;
+        for r in [&vroot, &public, &hidden] {
+            repos.insert(r.clone());
+        }
+        repos.seed_virtual_member(vroot.id, public.id);
+        repos.seed_virtual_member(vroot.id, hidden.id);
+
+        let uc = use_case(repos, enabled_empty());
+        let keys: Vec<String> = uc
+            .resolve_members(&served(), &vroot, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(keys, ["pub"]);
+    }
+
+    /// The ownership list is not a caller's, so an unserved member refuses
+    /// it whether or not any caller could see that member.
+    #[tokio::test]
+    async fn unfiltered_members_refuses_a_member_its_protocol_does_not_speak() {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let vroot = repo("vroot", RepositoryType::Virtual, true);
+        let mut hidden = repo("hidden", RepositoryType::Hosted, false);
+        hidden.format = RepositoryFormat::Npm;
+        repos.insert(vroot.clone());
+        repos.insert(hidden.clone());
+        repos.seed_virtual_member(vroot.id, hidden.id);
+
+        let uc = use_case(repos, enabled_empty());
+        let err = uc.unfiltered_members(&served(), &vroot).await.unwrap_err();
+        assert_unserved_refusal(&err, "hidden");
+    }
+
+    /// The download walk, with an unserved non-proxy owner ahead of a proxy
+    /// that has the coordinate. Read as absent, the owner would leave the
+    /// name unowned and the proxy would serve it; refused, neither closure
+    /// runs for any member, so the proxy is never asked.
+    #[tokio::test]
+    async fn resolve_download_refuses_an_unserved_owner_before_reading_any_member() {
+        let (uc, vroot) = vroot_over(&[
+            ("owner", RepositoryType::Hosted, RepositoryFormat::Npm),
+            ("proxy", RepositoryType::Proxy, RepositoryFormat::Generic),
+        ]);
+        let probed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let err = uc
+            .resolve_download(
+                &served(),
+                &vroot,
+                None,
+                {
+                    let probed = probed.clone();
+                    move |m: Repository| {
+                        probed.lock().unwrap().push(format!("presence:{}", m.key));
+                        async { MemberNamePresence::Absent }
+                    }
+                },
+                {
+                    let probed = probed.clone();
+                    move |m: Repository| {
+                        probed.lock().unwrap().push(format!("fetch:{}", m.key));
+                        async move { Ok(Some(m.key)) }
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_unserved_refusal(&err, "owner");
+        assert!(probed.lock().unwrap().is_empty(), "{probed:?}");
+    }
+
+    /// An unserved proxy member refuses the walk as a non-proxy one does:
+    /// the verdict is about the membership, not about who owns a name.
+    #[tokio::test]
+    async fn resolve_download_refuses_an_unserved_proxy_member_too() {
+        let (uc, vroot) = vroot_over(&[
+            ("hosted", RepositoryType::Hosted, RepositoryFormat::Generic),
+            ("proxy", RepositoryType::Proxy, RepositoryFormat::Npm),
+        ]);
+        let err = uc
+            .resolve_download::<String, _, _, _, _>(
+                &served(),
+                &vroot,
+                None,
+                |_m| async { panic!("no member is read") },
+                |_m| async { panic!("no member is read") },
+            )
+            .await
+            .unwrap_err();
+        assert_unserved_refusal(&err, "proxy");
+    }
+
+    /// The index twin: nothing is fetched from any member, and the
+    /// refusal is not folded into the merge as an absent member.
+    #[tokio::test]
+    async fn aggregate_virtual_index_refuses_an_unserved_owner_before_fetching_any_member() {
+        let (uc, vroot) = vroot_over(&[
+            ("owner", RepositoryType::Hosted, RepositoryFormat::Npm),
+            ("proxy", RepositoryType::Proxy, RepositoryFormat::Generic),
+        ]);
+        let err = uc
+            .aggregate_virtual_index(&served(), &vroot, None, |_m| async {
+                panic!("no member is fetched")
+            })
+            .await
+            .unwrap_err();
+        assert_unserved_refusal(&err, "owner");
     }
 }

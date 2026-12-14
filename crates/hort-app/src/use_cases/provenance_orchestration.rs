@@ -1280,6 +1280,12 @@ impl ProvenanceOrchestrationUseCase {
     /// the already-held ports. NO scan / provenance enqueue. Returns the
     /// created `Artifact`.
     ///
+    /// It runs no format check and needs none: the row's repository is
+    /// `image`'s, so this adds no artifact to a repository that did not
+    /// already hold one. A create that chooses its own repository has no such
+    /// premise and belongs behind
+    /// `IngestUseCase::verify_repository_and_format` instead of here.
+    ///
     /// The edge set is the manifest's own `primary_content` plus whatever the
     /// caller claims. Both are claims on bytes against the storage GC, which
     /// deletes a CAS blob exactly when no `content_references` row targets

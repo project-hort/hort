@@ -83,7 +83,12 @@ pub async fn get_repo_catalog(
         .map(AuthenticatedPrincipal::into_caller);
     let Ok(repo) = ctx
         .repository_access_use_case
-        .resolve(&repo_key, actor.as_ref(), AccessLevel::Read)
+        .resolve(
+            crate::served(&ctx),
+            &repo_key,
+            actor.as_ref(),
+            AccessLevel::Read,
+        )
         .await
     else {
         // Repo-level read denial: 401 + mode-aware challenge for an
@@ -145,7 +150,7 @@ pub async fn get_global_catalog(
     let page = PageRequest::new(0, 1000);
     let visible_repos = match ctx
         .repository_access_use_case
-        .list_visible(principal.as_ref(), page)
+        .list_visible(crate::served(&ctx), principal.as_ref(), page)
         .await
     {
         Ok(p) => p,

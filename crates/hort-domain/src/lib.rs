@@ -19,4 +19,5 @@ pub mod policy;
 pub mod ports;
 pub mod provenance_bundle;
 pub mod retention;
+pub mod serving;
 pub mod types;

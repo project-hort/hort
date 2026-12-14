@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A `type: virtual` repository can now be declared `yarn`, `pnpm` or `poetry`,
+  over members of that same format; apply previously refused it (#469).
+
+### Fixed
+
+- Publishing to `poetry`, `yarn` and `pnpm` repositories, and pulling through
+  `gradle`, `poetry`, `yarn` and `pnpm` proxy repositories, now work (#469).
+
 ## [0.20.0] - 2026-12-13
 
 ### Added

@@ -71,6 +71,7 @@ use uuid::Uuid;
 
 use hort_app::error::{AppError, AppResult};
 use hort_app::use_cases::ingest_use_case::{IngestOutcome, VerifiedIngestRequest};
+use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::ApiActor;
 use hort_domain::types::ContentHash;
@@ -1050,7 +1051,7 @@ async fn cas_bytes_received(
 ///   mismatches indicate a flaky client pipeline).
 /// - `IngestUseCase::ingest` emits its own `hort_ingest_total{format="oci"}`
 ///   terminal counter. We do NOT double-emit.
-#[tracing::instrument(skip(ctx, trailing_body), fields(repository_id = %repo_id))]
+#[tracing::instrument(skip(ctx, trailing_body, repo), fields(repository_id = %repo.id))]
 #[allow(clippy::too_many_arguments)]
 pub async fn finalize(
     ctx: &AppContext,
@@ -1058,7 +1059,7 @@ pub async fn finalize(
     declared_digest: ContentHash,
     trailing_body: Option<TrailingBody>,
     actor: ApiActor,
-    repo_id: Uuid,
+    repo: &Repository,
     name: &str,
     max_bytes: u64,
     session_max_age: Duration,
@@ -1070,7 +1071,7 @@ pub async fn finalize(
         declared_digest,
         trailing_body,
         actor,
-        repo_id,
+        repo,
         name,
         max_bytes,
         session_max_age,
@@ -1084,7 +1085,7 @@ pub async fn finalize(
     // is the authoritative signal for those. The duration histogram
     // covers every exit path so operators can dashboard both success
     // and failure latencies.
-    let repo_label = resolve_repo_label(ctx, repo_id).await;
+    let repo_label = resolve_repo_label(ctx, repo.id).await;
     let elapsed = started.elapsed().as_secs_f64();
     match &result {
         Ok(outcome) => {
@@ -1136,11 +1137,12 @@ async fn finalize_core(
     declared_digest: ContentHash,
     trailing_body: Option<TrailingBody>,
     actor: ApiActor,
-    repo_id: Uuid,
+    repo: &Repository,
     name: &str,
     max_bytes: u64,
     session_max_age: Duration,
 ) -> AppResult<IngestOutcome> {
+    let repo_id = repo.id;
     let key = session_key("oci", session_id);
 
     // --- Session binding (early). Same envelope shape as PATCH: load
@@ -1257,7 +1259,7 @@ async fn finalize_core(
     // DIGEST_INVALID by the PUT handler.
     let req = VerifiedIngestRequest::ProtocolNative {
         repository_id: repo_id,
-        coords: oci_blob_coords(name, &declared_digest),
+        coords: oci_blob_coords(name, &declared_digest, &repo.format),
         content_type: "application/octet-stream".into(),
         actor,
         payload_metadata: serde_json::Value::Null,
@@ -2134,6 +2136,15 @@ mod tests {
     // `EphemeralStore::try_increment_counter` so concurrent open-session
     // requests cannot race past the configured maximum.
 
+    /// The resolved OCI repository `finalize` is handed, for a test that
+    /// seeded a repository under `id` (or deliberately names one it did not).
+    fn oci_repo(id: Uuid) -> Repository {
+        let mut repo = sample_repository();
+        repo.id = id;
+        repo.format = hort_domain::entities::repository::RepositoryFormat::Oci;
+        repo
+    }
+
     fn principal_actor(user_id: Uuid) -> ApiActor {
         ApiActor { user_id }
     }
@@ -2378,7 +2389,7 @@ mod tests {
                 hash,
                 None,
                 actor.clone(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -2472,7 +2483,7 @@ mod tests {
                 wrong,
                 None,
                 actor.clone(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -2975,7 +2986,7 @@ mod tests {
                 hash,
                 None,
                 actor.clone(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -4111,7 +4122,7 @@ mod tests {
                 hash.clone(),
                 None,
                 api_actor(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -4135,6 +4146,57 @@ mod tests {
                 .stateful_upload_staging
                 .bytes_for(session_id)
                 .is_none());
+        });
+    }
+
+    /// A finalized blob is submitted under the format of the repository the
+    /// session was resolved to — handed in, never the protocol's key.
+    ///
+    /// Observed through ingest's two refusals, which run in order. The
+    /// first refuses coordinates that do not describe the repository — the
+    /// OCI key on them would be refused there, as `coords declare oci`.
+    /// Only coordinates carrying the repository's own format reach the
+    /// second, which refuses a repository the handler does not declare; the
+    /// OCI handler declares no `future-oci-alias`, so that is where this
+    /// finalize stops. When the OCI handler comes to declare an alias, a
+    /// finalize into a repository of it succeeds with no edit here.
+    #[test]
+    fn finalize_submits_under_the_resolved_repositorys_format() {
+        run(async {
+            let handle = PrometheusBuilder::new().build_recorder().handle();
+            let (ctx, mocks) = build_mock_ctx(handle);
+            let mut repo = sample_repository();
+            repo.key = "alias-repo".into();
+            repo.format = hort_domain::entities::repository::RepositoryFormat::Other(
+                "future-oci-alias".into(),
+            );
+            mocks.repositories.insert(repo.clone());
+
+            let content = b"finalize under an alias".to_vec();
+            let hash: ContentHash = sha256_hex(&content).parse().unwrap();
+            let (session_id, _rec) = seed_session_with_bytes(&ctx, repo.id, &content).await;
+
+            let refused = finalize(
+                &ctx,
+                session_id,
+                hash,
+                None,
+                api_actor(),
+                &repo,
+                "library/nginx",
+                10 * 1024 * 1024,
+                TEST_MAX_AGE,
+            )
+            .await
+            .expect_err("the OCI handler does not declare `future-oci-alias`");
+
+            assert!(
+                matches!(&refused, AppError::Domain(DomainError::Validation(m))
+                    if m.contains("repository alias-repo is future-oci-alias, which the oci \
+                                   handler does not serve")),
+                "{refused:?}"
+            );
+            assert!(mocks.lifecycle.committed_transitions().is_empty());
         });
     }
 
@@ -4195,7 +4257,7 @@ mod tests {
             digest.clone(),
             None,
             intruder.clone(),
-            repo_id,
+            &oci_repo(repo_id),
             wrong_name,
             1_000,
             TEST_MAX_AGE,
@@ -4251,7 +4313,7 @@ mod tests {
             digest,
             None,
             refreshed_actor.clone(),
-            repo_id,
+            &oci_repo(repo_id),
             "library/nginx",
             1_000,
             TEST_MAX_AGE,
@@ -4323,7 +4385,7 @@ mod tests {
                 hash.clone(),
                 None,
                 api_actor(),
-                other_repo,
+                &oci_repo(other_repo),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -4385,7 +4447,7 @@ mod tests {
                     wrong,
                     None,
                     api_actor(),
-                    repo_id,
+                    &oci_repo(repo_id),
                     "library/nginx",
                     10 * 1024 * 1024,
                     TEST_MAX_AGE,
@@ -4461,7 +4523,7 @@ mod tests {
                     hash,
                     None,
                     api_actor(),
-                    repo_id,
+                    &oci_repo(repo_id),
                     "library/nginx",
                     10 * 1024 * 1024,
                     TEST_MAX_AGE,
@@ -4549,7 +4611,7 @@ mod tests {
                     Some(trailing.len() as u64),
                 )),
                 api_actor(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -4577,7 +4639,7 @@ mod tests {
                 hash,
                 None,
                 api_actor(),
-                Uuid::new_v4(),
+                &oci_repo(Uuid::new_v4()),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,
@@ -4626,7 +4688,7 @@ mod tests {
                 hash,
                 None,
                 api_actor(),
-                repo_id,
+                &oci_repo(repo_id),
                 "library/nginx",
                 10 * 1024 * 1024,
                 TEST_MAX_AGE,

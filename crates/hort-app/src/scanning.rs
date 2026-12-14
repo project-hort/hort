@@ -319,6 +319,7 @@ pub(crate) mod doubles {
     };
 
     use super::ScanCoverage;
+    use crate::use_cases::test_support::{shipped_keys_speaking, SHIPPED_PROTOCOLS};
 
     /// A payload backend's claim, as Trivy's leaf crate states it.
     pub(crate) const PAYLOAD: ScanBackendClaim = ScanBackendClaim {
@@ -426,26 +427,24 @@ pub(crate) mod doubles {
         }
     }
 
-    /// The registry the stand-in build links: the five protocols — every
-    /// one but the composing format laid out and BOM-exposing — and each
-    /// alias under the handler of the protocol it speaks, as the real
-    /// registry holds it.
+    /// The registry the stand-in build links: the shipped protocols —
+    /// every one but the composing format laid out and BOM-exposing — and
+    /// each alias under the handler of the protocol it speaks, as the real
+    /// registry holds it ([`SHIPPED_PROTOCOLS`]).
     pub(crate) fn handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
         let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-        handlers.insert("oci".to_owned(), Arc::new(Composes));
-        for (protocol, aliases) in [
-            ("maven", &["gradle"][..]),
-            ("npm", &["yarn", "pnpm"][..]),
-            ("pypi", &["poetry"][..]),
-            ("cargo", &[][..]),
-        ] {
-            let handler: Arc<dyn FormatHandler> = Arc::new(Stores {
-                key: protocol,
-                laid_out: true,
-                bom: true,
-            });
-            for key in std::iter::once(protocol).chain(aliases.iter().copied()) {
-                handlers.insert(key.to_owned(), Arc::clone(&handler));
+        for protocol in SHIPPED_PROTOCOLS {
+            let handler: Arc<dyn FormatHandler> = if protocol.key == "oci" {
+                Arc::new(Composes)
+            } else {
+                Arc::new(Stores {
+                    key: protocol.key,
+                    laid_out: true,
+                    bom: true,
+                })
+            };
+            for key in shipped_keys_speaking(protocol.key) {
+                handlers.insert(key, Arc::clone(&handler));
             }
         }
         handlers

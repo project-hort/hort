@@ -139,7 +139,7 @@ pub(crate) async fn serve_index_unified(
     // on without an extra check round.
     let repo: Repository = ctx
         .repository_access_use_case
-        .resolve(repo_key, caller, AccessLevel::Read)
+        .resolve(crate::served(ctx), repo_key, caller, AccessLevel::Read)
         .await
         .map_err(ApiError::from)?;
 
@@ -248,7 +248,7 @@ pub(crate) async fn serve_index_unified(
             .any(|e| e.status.is_some_and(HeldVisibility::exemption_covers))
         && ctx
             .repository_access_use_case
-            .resolve_granted_write(repo_key, caller)
+            .resolve_granted_write(crate::served(ctx), repo_key, caller)
             .await
             .is_ok()
     {

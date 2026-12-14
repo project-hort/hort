@@ -455,12 +455,11 @@ async fn apply_inner(
         // the first worker registers, while this apply is already running.
         Arc::new(crate::format_capabilities::scan_coverage()),
         // Row 19 — the formats a `type: virtual` repository can be served
-        // for: the union of what each mounted inbound crate declares it
-        // serves virtually, so a virtual whose `virtualMembers` nothing
-        // would serve is refused before it is persisted. Required for the
-        // capability set's reason above; read from the serving crates
-        // rather than the handler registry, because serving a virtual is
-        // the inbound crate's capability, not the handler's.
+        // for, so a virtual whose `virtualMembers` nothing would serve is
+        // refused before it is persisted. Required for the capability set's
+        // reason above. Whether a protocol serves virtuals is read from its
+        // serving crate — the inbound crate's capability, not the
+        // handler's — and which formats it serves from the handler registry.
         Arc::new(crate::format_capabilities::virtual_serve_capable_formats()),
         // Rows 20 and 21 — the formats a per-format field is read for:
         // `proxy.indexUpstreamUrl` by the cargo serving crate's

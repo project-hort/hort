@@ -31,6 +31,7 @@ pub mod handlers;
 pub mod limits;
 pub mod middleware;
 pub mod router;
+pub mod serving;
 /// Generic per-`(repo, principal)` live upload-session cap primitive
 /// shared by every `StatefulUpload` format (OCI, Git LFS, …). See the
 /// module docs.

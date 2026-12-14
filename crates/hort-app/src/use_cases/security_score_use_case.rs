@@ -17,7 +17,7 @@
 //!    every repository the principal can read. Cursor is opaque
 //!    (base64 of the last repository's `Uuid` bytes); limit defaults to
 //!    100, max 500. The page is built by enumerating
-//!    [`RepositoryAccessUseCase::list_visible`], filtering / sorting
+//!    [`RepositoryAccessUseCase::list_visible_any_format`], filtering / sorting
 //!    by repository id (stable cursor), and reading scores in batch.
 //!
 //! Per the architect skill's "no business logic in handlers" rule, the
@@ -51,7 +51,7 @@ pub const MAX_LIST_LIMIT: u32 = 500;
 /// Internal page used to enumerate all visible repositories before
 /// per-page slicing. Bounded by the relational store's MAX_LIMIT
 /// (`hort_domain::types::MAX_LIMIT` = 1 000); the use case applies a single
-/// `list_visible` call per request and slices in-process, which is
+/// `list_visible_any_format` call per request and slices in-process, which is
 /// adequate for v1 (a deployment with > 1 000 repositories paying the
 /// single-page enumeration cost is not in scope yet).
 const VISIBLE_REPOS_PAGE_LIMIT: u64 = 1_000;
@@ -115,7 +115,7 @@ impl SecurityScoreUseCase {
     ) -> AppResult<RepoSecurityScore> {
         let repo = self
             .repository_access
-            .resolve(name, principal, AccessLevel::Read)
+            .resolve_any_format(name, principal, AccessLevel::Read)
             .await?;
         match self.score_repo.find(repo.id).await? {
             Some(score) => Ok(score),
@@ -148,13 +148,13 @@ impl SecurityScoreUseCase {
 
         // Enumerate the full visible-repos set, sort by id (stable
         // cursor), slice.
-        // `list_visible` already pages through the underlying
+        // `list_visible_any_format` already pages through the underlying
         // port + filters in memory; we accept the same O(N) shape
         // here on the assumption that "visible repositories per
         // principal" is bounded in practice.
         let page = self
             .repository_access
-            .list_visible(principal, PageRequest::new(0, VISIBLE_REPOS_PAGE_LIMIT))
+            .list_visible_any_format(principal, PageRequest::new(0, VISIBLE_REPOS_PAGE_LIMIT))
             .await?;
 
         let mut visible_ids: Vec<Uuid> = page.items.iter().map(|r| r.id).collect();

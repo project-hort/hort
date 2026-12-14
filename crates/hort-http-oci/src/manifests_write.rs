@@ -134,6 +134,7 @@ use hort_app::use_cases::ingest_use_case::{IngestOutcome, VerifiedIngestRequest}
 use hort_app::use_cases::manifest_deliverability::ManifestDeliverability;
 use hort_domain::entities::artifact::{Artifact, QuarantineStatus};
 use hort_domain::entities::mutable_ref::RefTarget;
+use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::{Actor, ApiActor, RejectionReason};
 use hort_domain::oci::{AdmissionRefusal, ImageBudget};
@@ -146,7 +147,7 @@ use hort_http_core::authz::{DeleteRepoAccess, WriteRepoAccess};
 use hort_http_core::context::AppContext;
 use hort_http_core::limits::BoundedPath;
 
-use super::coords::{oci_blob_coords, oci_group_coords, oci_manifest_coords};
+use super::coords::{oci_blob_path, oci_group_coords, oci_manifest_coords, oci_manifest_path};
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::error::OciError;
 use super::name::validate_oci_name;
@@ -939,7 +940,7 @@ async fn refuse_misdeclared_signature_layers(
 #[allow(clippy::too_many_arguments)]
 async fn run_manifest_ingest(
     ctx: &AppContext,
-    repo_id: Uuid,
+    repo: &Repository,
     name: &str,
     actor: &ApiActor,
     media_type: &str,
@@ -953,7 +954,7 @@ async fn run_manifest_ingest(
     // Build the ingest request + stream. The body is an in-memory `Vec<u8>`
     // by the time we're here (the 1 MiB cap keeps this cheap); wrap in a
     // `Cursor` to get an `AsyncRead`.
-    let manifest_coords = oci_manifest_coords(name, &hashes.computed_hash);
+    let manifest_coords = oci_manifest_coords(name, &hashes.computed_hash, &repo.format);
     let payload_metadata = serde_json::json!({
         // The DOCUMENT's media type, derived from the bytes being ingested —
         // not `media_type`, which is this request's `Content-Type` header.
@@ -979,7 +980,7 @@ async fn run_manifest_ingest(
     let ingest_result = if is_pure_signature {
         ctx.ingest_use_case
             .ingest_signature_manifest(
-                repo_id,
+                repo.id,
                 manifest_coords,
                 media_type.to_string(),
                 actor.clone(),
@@ -1003,7 +1004,7 @@ async fn run_manifest_ingest(
             .await
     } else {
         let ingest_req = VerifiedIngestRequest::ProtocolNative {
-            repository_id: repo_id,
+            repository_id: repo.id,
             coords: manifest_coords,
             content_type: media_type.to_string(),
             actor: actor.clone(),
@@ -1922,7 +1923,7 @@ fn manifest_ingest_claims(
 /// [`put_manifest_dispatch_inner`]'s call order is the load-bearing
 /// contract.
 pub(crate) async fn put_manifest_dispatch(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
     request: Request<Body>,
@@ -1937,7 +1938,7 @@ pub(crate) async fn put_manifest_dispatch(
 // > 128 bytes) — mirrors `extract_media_type` / `resolve_digest_reference`'s
 // established boxing convention in this crate.
 async fn put_manifest_dispatch_inner(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     ctx: &AppContext,
     repo_key: String,
     tail: String,
@@ -2027,7 +2028,7 @@ async fn put_manifest_dispatch_inner(
 
     let ingest_outcome = run_manifest_ingest(
         ctx,
-        repo_id,
+        &access.repository,
         &name,
         &actor,
         &media_type,
@@ -2083,7 +2084,7 @@ async fn put_manifest_dispatch_inner(
         manifest_event_id,
         correlation_id,
         actor_any: Actor::Api(actor.clone()),
-        group_coords: oci_group_coords(&name, &manifest_digest),
+        group_coords: oci_group_coords(&name, &manifest_digest, &access.repository.format),
     };
     attach_group_members(ctx, &post_ingest, &config_artifact, &layer_artifacts).await?;
 
@@ -2124,7 +2125,7 @@ async fn put_manifest_dispatch_inner(
 /// `hort_app::rbac::RbacEvaluator::authorize` (rbac.rs:104) and is
 /// therefore unaffected.
 pub(crate) async fn delete_manifest_dispatch(
-    access: DeleteRepoAccess,
+    access: DeleteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
 ) -> Response {
@@ -2230,7 +2231,7 @@ async fn delete_by_digest(
             .into_response();
         }
     };
-    let coords = oci_manifest_coords(name, &hash);
+    let path = oci_manifest_path(name, &hash);
     // Visibility-aware path lookup (ADR 0008). `WriteRepoAccess`
     // already authorised the caller for Write on this repo (Write
     // implies Read in `RepositoryAccessUseCase::resolve` semantics),
@@ -2239,7 +2240,7 @@ async fn delete_by_digest(
     // crate and matches the enforcement guarantee.
     let artifact = match ctx
         .artifact_use_case
-        .find_visible_by_path(repo_key, &coords.path, Some(principal))
+        .find_visible_by_path(crate::served(ctx), repo_key, &path, Some(principal))
         .await
     {
         Ok((_repo, a)) => a,
@@ -2831,8 +2832,8 @@ async fn resolve_referenced_blobs(
         // refusal names the digest to send, and the push-then-retry path
         // reconciles once the child is pushed as a manifest.
         let constituent_path = match r.role {
-            BlobRole::ChildManifest { .. } => oci_manifest_coords(name, &r.hash).path,
-            BlobRole::Config | BlobRole::Layer => oci_blob_coords(name, &r.hash).path,
+            BlobRole::ChildManifest { .. } => oci_manifest_path(name, &r.hash),
+            BlobRole::Config | BlobRole::Layer => oci_blob_path(name, &r.hash),
         };
         let lookup = ctx
             .artifact_use_case
@@ -3667,7 +3668,7 @@ mod tests {
         let hash: ContentHash = hex::encode(Sha256::digest(content)).parse().unwrap();
         let mut artifact = sample_artifact(QuarantineStatus::None);
         artifact.repository_id = repo_id;
-        artifact.path = oci_blob_coords(name, &hash).path;
+        artifact.path = oci_blob_path(name, &hash);
         artifact.sha256_checksum = hash.clone();
         artifact.size_bytes = content.len() as i64;
         artifacts.insert(artifact);
@@ -3824,7 +3825,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(status);
         a.repository_id = repo_id;
-        a.path = oci_manifest_coords(name, &hash).path;
+        a.path = oci_manifest_path(name, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = body.len() as i64;
         artifacts.insert(a);
@@ -3865,7 +3866,7 @@ mod tests {
         let hash: ContentHash = hex::encode(Sha256::digest(content)).parse().unwrap();
         let mut a = sample_artifact(status);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(PUSHED_NAME, &hash).path;
+        a.path = oci_blob_path(PUSHED_NAME, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         artifacts.insert(a);
@@ -3894,7 +3895,7 @@ mod tests {
         let hash: ContentHash = hex::encode(Sha256::digest(content)).parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::Quarantined);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(PUSHED_NAME, &hash).path;
+        a.path = oci_blob_path(PUSHED_NAME, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_window_start = Some(Utc::now() - chrono::Duration::seconds(3600));
@@ -5256,6 +5257,83 @@ mod tests {
         serde_json::to_vec(&body).unwrap()
     }
 
+    /// A cosign signature manifest pushed to a repository whose format the
+    /// OCI handler does not declare commits nothing, leaves no manifest
+    /// bytes in CAS, and answers exactly as a push to a key naming nothing.
+    /// The OCI protocol serves only `oci`, so the write extractor resolves
+    /// the `podman` repository as missing, before the manifest body is read
+    /// and long before the signature path's own ingest could refuse it.
+    #[test]
+    fn a_signature_manifest_into_a_podman_repository_answers_as_a_missing_key() {
+        use hort_http_core::test_support::protocol_gate::sorted_headers;
+
+        let push = |with_repo: bool| {
+            run(async {
+                let h = harness();
+                let mut repo = oci_repo("myrepo");
+                repo.format = RepositoryFormat::Podman;
+                let repo_id = repo.id;
+                if with_repo {
+                    h.repositories.insert(repo);
+                }
+                let config_hash = seed_blob(&h.artifacts, &h.storage, repo_id, b"sig-config-bytes");
+                let bundle_hash = seed_blob(
+                    &h.artifacts,
+                    &h.storage,
+                    repo_id,
+                    &well_formed_bundle_bytes("the-signing-key"),
+                );
+                let subject_hash =
+                    seed_blob(&h.artifacts, &h.storage, repo_id, b"the-signed-image");
+                let body = build_referrer_manifest(
+                    &config_hash,
+                    &[(SIGSTORE_BUNDLE_MEDIA_TYPE, &bundle_hash)],
+                    &subject_hash,
+                    SIGSTORE_BUNDLE_MEDIA_TYPE,
+                );
+                let manifest_hash: ContentHash =
+                    hex::encode(Sha256::digest(&body)).parse().unwrap();
+
+                let router = router().with_state(h.ctx.clone());
+                let uri = "/v2/myrepo/library/nginx/manifests/sha256.sig";
+                let resp = router.oneshot(put_request(uri, body)).await.unwrap();
+                let status = resp.status();
+                let headers = sorted_headers(resp.headers());
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let manifest_row = h
+                    .artifacts
+                    .find_by_path(
+                        repo_id,
+                        &format!("manifests/library/nginx/sha256:{}", manifest_hash.as_ref()),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some();
+                let in_cas = h.storage.stored_hashes().contains(&manifest_hash);
+                (
+                    (
+                        status,
+                        headers,
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ),
+                    (h.lifecycle.committed_transitions().len(), in_cas),
+                    manifest_row,
+                )
+            })
+        };
+        let (wrong, stored, manifest_row) = push(true);
+        let (missing, ..) = push(false);
+        assert_eq!(
+            wrong, missing,
+            "a `podman` repository answered differently from no repository"
+        );
+        assert_eq!(wrong.0, StatusCode::NOT_FOUND, "{wrong:?}");
+        assert!(!wrong.2.contains("podman"), "{wrong:?}");
+        assert_eq!((stored, manifest_row), ((0, false), false));
+    }
+
     /// (a) A PUT of a PURE Sigstore-bundle referrer (subject.digest set,
     /// single bundle layer) routes to `ingest_signature_manifest`:
     /// the artifact is status `None`, NO scan job is enqueued, and the
@@ -6389,7 +6467,7 @@ mod tests {
             // the manifest push to repo_a.
             let mut foreign = sample_artifact(QuarantineStatus::None);
             foreign.repository_id = repo_b_id;
-            foreign.path = oci_blob_coords(PUSHED_NAME, &layer_hash).path;
+            foreign.path = oci_blob_path(PUSHED_NAME, &layer_hash);
             foreign.sha256_checksum = layer_hash.clone();
             foreign.size_bytes = b"layer-bytes".len() as i64;
             h.artifacts.insert(foreign);
@@ -8881,7 +8959,7 @@ mod tests {
             h.artifact_groups.insert(ArtifactGroup {
                 id: Uuid::new_v4(),
                 repository_id: repo_id,
-                coords: oci_group_coords("library/nginx", &manifest_digest),
+                coords: oci_group_coords("library/nginx", &manifest_digest, &RepositoryFormat::Oci),
                 primary_role: "manifest".into(),
                 members: Vec::new(),
                 created_at: Utc::now(),
@@ -10669,10 +10747,7 @@ mod tests {
                     seed_blob_only_child(&h.artifacts, &h.storage, repo_id, b"arbitrary-bytes");
                 assert!(
                     h.artifacts
-                        .find_by_path(
-                            repo_id,
-                            &oci_manifest_coords(PUSHED_NAME, &blob_only.hash).path,
-                        )
+                        .find_by_path(repo_id, &oci_manifest_path(PUSHED_NAME, &blob_only.hash))
                         .await
                         .unwrap()
                         .is_none(),
@@ -10713,7 +10788,7 @@ mod tests {
                 // which of the two a checksum lookup happened to return.
                 let mut blob_twin = sample_artifact(QuarantineStatus::None);
                 blob_twin.repository_id = repo_id;
-                blob_twin.path = oci_blob_coords(PUSHED_NAME, &child.hash).path;
+                blob_twin.path = oci_blob_path(PUSHED_NAME, &child.hash);
                 blob_twin.sha256_checksum = child.hash.clone();
                 blob_twin.size_bytes = child.size;
                 h.artifacts.insert(blob_twin);
@@ -11253,7 +11328,7 @@ mod tests {
                         let config = seed_blob(&h.artifacts, &h.storage, repo_id, b"config");
                         let layer = seed_blob(&h.artifacts, &h.storage, repo_id, b"layer");
                         h.artifacts.fail_find_by_path_at(
-                            oci_blob_coords("library/nginx", &layer).path,
+                            oci_blob_path("library/nginx", &layer),
                             DomainError::Invariant("catalog down".into()),
                         );
                         build_manifest_json(&config, std::slice::from_ref(&layer))
@@ -11576,7 +11651,7 @@ mod tests {
             let body = b"scoped-delete-manifest";
             let hex = hex::encode(Sha256::digest(body));
             let hash: ContentHash = hex.parse().unwrap();
-            let path = oci_manifest_coords("library/nginx", &hash).path;
+            let path = oci_manifest_path("library/nginx", &hash);
             let mut artifact = sample_artifact(QuarantineStatus::None);
             artifact.repository_id = repo_id;
             artifact.path = path.clone();

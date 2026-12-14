@@ -23,6 +23,7 @@ use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::storage::StoragePort;
+use hort_domain::serving::ServedFormats;
 use hort_domain::types::{
     ByteRange, ContentHash, LimitedList, Page, PageRequest, LIMIT_LIST_MAX_ITEMS,
 };
@@ -900,21 +901,23 @@ impl ArtifactUseCase {
         })
     }
 
-    /// Resolve an artifact by `(repo_key, path)` after confirming Read
-    /// visibility on the repo. Returns `NotFound` indistinguishably for
-    /// missing repo, invisible repo, or missing path. Carries
-    /// `Repository` alongside so callers don't re-look-up for quarantine
-    /// config / format checks.
+    /// Resolve an artifact by `(repo_key, path)` after confirming the repo
+    /// is one a route serving `served` answers for and Read is visible on
+    /// it. Returns `NotFound` indistinguishably for missing repo, unserved
+    /// repo, invisible repo, or missing path. Carries `Repository`
+    /// alongside so callers don't re-look-up for quarantine config /
+    /// format checks.
     #[tracing::instrument(skip(self))]
     pub async fn find_visible_by_path(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         path: &str,
         actor: Option<&CallerPrincipal>,
     ) -> AppResult<(Repository, Artifact)> {
         let repo = self
             .access()?
-            .resolve(repo_key, actor, AccessLevel::Read)
+            .resolve(served, repo_key, actor, AccessLevel::Read)
             .await?;
         match self.artifacts.find_by_path(repo.id, path).await? {
             Some(a) => Ok((repo, self.hydrate_quarantine_deadline(a).await?)),
@@ -1232,13 +1235,16 @@ impl ArtifactUseCase {
     }
 
     /// Same shape, by artifact id. Loads the artifact, then re-checks
-    /// Read on the row's repo. Carries `Repository` so the handler can
-    /// render quarantine / format metadata without re-fetch.
+    /// that its repo is served by `served` and Read on it. Carries
+    /// `Repository` so the handler can render quarantine / format metadata
+    /// without re-fetch.
     ///
-    /// Returns `NotFound` for: artifact missing, repo invisible to actor.
+    /// Returns `NotFound` for: artifact missing, repo unserved or
+    /// invisible to actor.
     #[tracing::instrument(skip(self))]
     pub async fn find_visible_by_id(
         &self,
+        served: &ServedFormats,
         artifact_id: Uuid,
         actor: Option<&CallerPrincipal>,
     ) -> AppResult<(Repository, Artifact)> {
@@ -1254,11 +1260,11 @@ impl ArtifactUseCase {
         };
         let repo = match self
             .access()?
-            .resolve_by_id(artifact.repository_id, actor, AccessLevel::Read)
+            .resolve_by_id(served, artifact.repository_id, actor, AccessLevel::Read)
             .await
         {
             Ok(r) => r,
-            // Anti-enumeration: if the repo is invisible (or missing —
+            // Anti-enumeration: if the repo is invisible, unserved (or missing —
             // can happen on a stale projection), surface as "artifact
             // not found", NOT "repo not found". The actor probed an
             // artifact id; the wire envelope must talk about the
@@ -1528,6 +1534,7 @@ impl ArtifactUseCase {
     #[tracing::instrument(skip(self, handler))]
     pub async fn list_by_raw_name_visible(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         handler: &dyn FormatHandler,
         raw_name: &str,
@@ -1535,7 +1542,7 @@ impl ArtifactUseCase {
     ) -> AppResult<(Repository, LimitedList<Artifact>)> {
         let repo = self
             .access()?
-            .resolve(repo_key, actor, AccessLevel::Read)
+            .resolve(served, repo_key, actor, AccessLevel::Read)
             .await?;
         let rows = self
             .list_by_raw_name_limited(repo.id, handler, raw_name)
@@ -1554,12 +1561,13 @@ impl ArtifactUseCase {
     #[tracing::instrument(skip(self))]
     pub async fn list_distinct_names_visible(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         actor: Option<&CallerPrincipal>,
     ) -> AppResult<(Repository, LimitedList<String>)> {
         let repo = self
             .access()?
-            .resolve(repo_key, actor, AccessLevel::Read)
+            .resolve(served, repo_key, actor, AccessLevel::Read)
             .await?;
         let repo_id = repo.id;
         let names = iterate_pages_capped(LIMIT_LIST_MAX_ITEMS as usize, |page| async move {
@@ -3790,6 +3798,13 @@ mod visibility_extension_tests {
     };
     use crate::use_cases::STREAM_EVENT_CAP;
 
+    /// The served set admitting this module's `Generic` test repositories.
+    fn generic() -> ServedFormats {
+        crate::use_cases::test_support::serving(
+            hort_domain::entities::repository::RepositoryFormat::Generic,
+        )
+    }
+
     // -- helpers -----------------------------------------------------------
 
     fn principal(roles: &[&str]) -> CallerPrincipal {
@@ -3910,7 +3925,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
         let (got_repo, got_artifact) = uc
-            .find_visible_by_path("alpha", "pkg/1.0.0/pkg.tar.gz", None)
+            .find_visible_by_path(&generic(), "alpha", "pkg/1.0.0/pkg.tar.gz", None)
             .await
             .unwrap();
         assert_eq!(got_repo.key, "alpha");
@@ -3944,14 +3959,15 @@ mod visibility_extension_tests {
         );
 
         assert!(matches!(
-            uc.find_visible_by_path("alpha", &scoped_path, None).await,
+            uc.find_visible_by_path(&generic(), "alpha", &scoped_path, None)
+                .await,
             Err(AppError::Domain(DomainError::NotFound {
                 entity: "Artifact",
                 ..
             }))
         ));
         let (_, got) = uc
-            .find_visible_by_path("alpha", &name_free_path, None)
+            .find_visible_by_path(&generic(), "alpha", &name_free_path, None)
             .await
             .unwrap();
         assert_eq!(got.id, name_free.id);
@@ -3961,7 +3977,7 @@ mod visibility_extension_tests {
         let scoped = artifact_in_repo(repo_id, &scoped_path, VALID_SHA256);
         artifacts.insert(scoped.clone());
         let (_, got) = uc
-            .find_visible_by_path("alpha", &scoped_path, None)
+            .find_visible_by_path(&generic(), "alpha", &scoped_path, None)
             .await
             .unwrap();
         assert_eq!(got.id, scoped.id);
@@ -4022,7 +4038,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert_eq!(
             got.quarantine_deadline,
@@ -4054,7 +4070,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert_eq!(
             got.quarantine_deadline,
@@ -4088,7 +4104,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert_eq!(got.quarantine_deadline, None);
         assert_eq!(
@@ -4121,7 +4137,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert_eq!(got.quarantine_deadline, None);
         assert_eq!(policies.list_active_call_count(), 0);
@@ -4150,7 +4166,7 @@ mod visibility_extension_tests {
 
         // No .with_policy_projections(..) — deliberately unwired.
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert_eq!(
             got.quarantine_deadline,
@@ -4206,7 +4222,10 @@ mod visibility_extension_tests {
             .with_policy_projections(policies.clone());
 
         let catalog = uc.package_hold_deadlines(repo_id, "pkg").await.unwrap();
-        let (_, hydrated) = uc.find_visible_by_id(held.id, None).await.unwrap();
+        let (_, hydrated) = uc
+            .find_visible_by_id(&generic(), held.id, None)
+            .await
+            .unwrap();
 
         assert_eq!(
             catalog.get("1.1.0").copied(),
@@ -4462,7 +4481,10 @@ mod visibility_extension_tests {
         verified: bool,
     ) -> Artifact {
         let (uc, a) = required_hold_use_case(window_secs, anchor_age_secs, verified);
-        uc.find_visible_by_id(a.id, None).await.unwrap().1
+        uc.find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap()
+            .1
     }
 
     /// The never-signed `Required` artifact past its window: the hold
@@ -4510,7 +4532,11 @@ mod visibility_extension_tests {
         let (uc, a) = required_hold_use_case(1, 60, false);
 
         let authz_free = uc.get_by_id(a.id).await.unwrap();
-        let visibility_checked = uc.find_visible_by_id(a.id, None).await.unwrap().1;
+        let visibility_checked = uc
+            .find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap()
+            .1;
 
         assert_eq!(
             authz_free.quarantine_deadline,
@@ -4567,7 +4593,7 @@ mod visibility_extension_tests {
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies)
             .with_artifact_stream_events(events.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert!(!got.provenance_hold_indefinite);
         assert_eq!(
@@ -4601,7 +4627,7 @@ mod visibility_extension_tests {
         // No .with_artifact_stream_events(..) — deliberately unwired.
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies);
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert!(!got.provenance_hold_indefinite);
     }
@@ -4630,7 +4656,7 @@ mod visibility_extension_tests {
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
             .with_policy_projections(policies)
             .with_artifact_stream_events(events.clone());
-        let (_, got) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (_, got) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
         assert!(!got.provenance_hold_indefinite);
         assert_eq!(events.read_stream_call_count(), 0);
@@ -4735,7 +4761,7 @@ mod visibility_extension_tests {
         );
 
         let (_, got) = uc
-            .find_visible_by_path("alpha", &a.path, None)
+            .find_visible_by_path(&generic(), "alpha", &a.path, None)
             .await
             .unwrap();
 
@@ -4769,11 +4795,15 @@ mod visibility_extension_tests {
         );
 
         let by_path = uc
-            .find_visible_by_path("alpha", &a.path, None)
+            .find_visible_by_path(&generic(), "alpha", &a.path, None)
             .await
             .unwrap()
             .1;
-        let by_id = uc.find_visible_by_id(a.id, None).await.unwrap().1;
+        let by_id = uc
+            .find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap()
+            .1;
         let by_hash = uc
             .find_in_repo_by_hash(a.repository_id, &a.sha256_checksum)
             .await
@@ -4849,7 +4879,7 @@ mod visibility_extension_tests {
                 // A stream with history but no rejection on it.
                 events.set_stream(&stream_id, vec![dummy_persisted_event(&stream_id, a.id, 0)]);
                 let by_path = uc
-                    .find_visible_by_path("alpha", &a.path, None)
+                    .find_visible_by_path(&generic(), "alpha", &a.path, None)
                     .await
                     .unwrap()
                     .1;
@@ -4897,7 +4927,7 @@ mod visibility_extension_tests {
                     &StreamId::artifact(a.id),
                     rejected_stream(a.id, curator_rejection()),
                 );
-                uc.find_visible_by_path("alpha", &a.path, None)
+                uc.find_visible_by_path(&generic(), "alpha", &a.path, None)
                     .await
                     .unwrap()
                     .1
@@ -4932,7 +4962,7 @@ mod visibility_extension_tests {
                     rejected_stream(a.id, curator_rejection()),
                 );
                 events.fail_next_read_stream(DomainError::Invariant("event store down".into()));
-                uc.find_visible_by_path("alpha", &a.path, None)
+                uc.find_visible_by_path(&generic(), "alpha", &a.path, None)
                     .await
                     .expect("a stream-read failure must not fail the read path")
                     .1
@@ -4982,7 +5012,7 @@ mod visibility_extension_tests {
                     STREAM_EVENT_CAP + 1,
                 ));
                 events.set_stream(&stream_id, stream);
-                uc.find_visible_by_path("alpha", &a.path, None)
+                uc.find_visible_by_path(&generic(), "alpha", &a.path, None)
                     .await
                     .expect("an over-cap stream must not fail the read path")
                     .1
@@ -5013,7 +5043,7 @@ mod visibility_extension_tests {
                 .unwrap();
             rt.block_on(async {
                 let (uc, a, _events) = rejected_axis_fixture(false);
-                uc.find_visible_by_path("alpha", &a.path, None)
+                uc.find_visible_by_path(&generic(), "alpha", &a.path, None)
                     .await
                     .unwrap()
                     .1
@@ -5069,7 +5099,7 @@ mod visibility_extension_tests {
             let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata)
                 .with_policy_projections(policies.clone())
                 .with_artifact_stream_events(events.clone());
-            uc.find_visible_by_id(a.id, None).await.unwrap();
+            uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
 
             let expected = usize::from(status == QuarantineStatus::Rejected);
             assert_eq!(
@@ -5107,7 +5137,7 @@ mod visibility_extension_tests {
             metadata,
         );
         let err = uc
-            .find_visible_by_path("vault", "pkg/path", None)
+            .find_visible_by_path(&generic(), "vault", "pkg/path", None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -5130,7 +5160,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
         let err = uc
-            .find_visible_by_path("alpha", "missing/path", None)
+            .find_visible_by_path(&generic(), "alpha", "missing/path", None)
             .await
             .unwrap_err();
         match err {
@@ -5151,7 +5181,7 @@ mod visibility_extension_tests {
         // NOTE: not using `wired_use_case` — exercising the unwired path.
         let uc = ArtifactUseCase::new(artifacts, storage, repos, true);
         let err = uc
-            .find_visible_by_path("any", "any", None)
+            .find_visible_by_path(&generic(), "any", "any", None)
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Repository(_)));
@@ -5173,7 +5203,7 @@ mod visibility_extension_tests {
         artifacts.insert(a.clone());
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
-        let (got_repo, got_artifact) = uc.find_visible_by_id(a.id, None).await.unwrap();
+        let (got_repo, got_artifact) = uc.find_visible_by_id(&generic(), a.id, None).await.unwrap();
         assert_eq!(got_repo.key, "alpha");
         assert_eq!(got_artifact.id, a.id);
     }
@@ -5198,7 +5228,10 @@ mod visibility_extension_tests {
             enabled(RbacEvaluator::new(Vec::new())),
             metadata,
         );
-        let err = uc.find_visible_by_id(a.id, None).await.unwrap_err();
+        let err = uc
+            .find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap_err();
         // Anti-enum: surface as Artifact NotFound, NOT Repository NotFound.
         match err {
             AppError::Domain(DomainError::NotFound { entity, .. }) => {
@@ -5217,7 +5250,7 @@ mod visibility_extension_tests {
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
         let err = uc
-            .find_visible_by_id(Uuid::new_v4(), None)
+            .find_visible_by_id(&generic(), Uuid::new_v4(), None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -5241,7 +5274,10 @@ mod visibility_extension_tests {
         artifacts.insert(a.clone());
 
         let uc = ArtifactUseCase::new(artifacts, storage, repos, true);
-        let err = uc.find_visible_by_id(a.id, None).await.unwrap_err();
+        let err = uc
+            .find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, AppError::Repository(_)));
     }
 
@@ -5449,7 +5485,7 @@ mod visibility_extension_tests {
         .with_artifact_metadata(metadata);
 
         let err = uc
-            .find_visible_by_id(Uuid::new_v4(), None)
+            .find_visible_by_id(&generic(), Uuid::new_v4(), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("artifact lookup failed"));
@@ -5588,7 +5624,10 @@ mod visibility_extension_tests {
             .with_repository_access(access_uc)
             .with_artifact_metadata(metadata);
 
-        let err = uc.find_visible_by_id(a.id, None).await.unwrap_err();
+        let err = uc
+            .find_visible_by_id(&generic(), a.id, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("db down"));
     }
 
@@ -5710,7 +5749,7 @@ mod visibility_extension_tests {
             .unwrap()
             .expect("the seeded row must resolve");
         let (_, by_path) = uc
-            .find_visible_by_path(&repo_key, &a.path, None)
+            .find_visible_by_path(&generic(), &repo_key, &a.path, None)
             .await
             .unwrap();
 
@@ -6156,7 +6195,7 @@ mod visibility_extension_tests {
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
         let handler = StubFormatHandler::new("test").with_mapping("Foo_Bar", "foo-bar");
         let (got_repo, rows) = uc
-            .list_by_raw_name_visible("alpha", &handler, "Foo_Bar", None)
+            .list_by_raw_name_visible(&generic(), "alpha", &handler, "Foo_Bar", None)
             .await
             .unwrap();
         assert_eq!(got_repo.key, "alpha");
@@ -6183,7 +6222,7 @@ mod visibility_extension_tests {
         );
         let handler = StubFormatHandler::new("test");
         let err = uc
-            .list_by_raw_name_visible("vault", &handler, "anything", None)
+            .list_by_raw_name_visible(&generic(), "vault", &handler, "anything", None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -6214,7 +6253,10 @@ mod visibility_extension_tests {
         artifacts.insert(b);
 
         let uc = wired_use_case(artifacts, storage, repos, RbacAccess::Disabled, metadata);
-        let (got_repo, names) = uc.list_distinct_names_visible("alpha", None).await.unwrap();
+        let (got_repo, names) = uc
+            .list_distinct_names_visible(&generic(), "alpha", None)
+            .await
+            .unwrap();
         assert_eq!(got_repo.key, "alpha");
         assert_eq!(names.len(), 2);
         assert!(!names.truncated);
@@ -6239,7 +6281,7 @@ mod visibility_extension_tests {
             metadata,
         );
         let err = uc
-            .list_distinct_names_visible("vault", None)
+            .list_distinct_names_visible(&generic(), "vault", None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -6594,7 +6636,7 @@ mod visibility_extension_tests {
         );
         let reader = principal(&["reader"]); // Read only
         let _ = uc
-            .find_visible_by_path("vault", "p", Some(&reader))
+            .find_visible_by_path(&generic(), "vault", "p", Some(&reader))
             .await
             .expect("Read-only actor must pass find_visible_by_path");
 
@@ -6730,5 +6772,101 @@ mod visibility_extension_tests {
             .unwrap();
         assert_eq!(result.items.len(), LIMIT_LIST_MAX_ITEMS as usize);
         assert!(result.truncated);
+    }
+
+    /// Every visible read answers a repository outside the served set as it
+    /// answers a repository that does not exist — under an access model
+    /// that admits every caller, so the refusal can only be the served
+    /// set's — and the by-id read keeps its `Artifact` envelope.
+    #[tokio::test]
+    async fn the_visible_reads_answer_an_unserved_repository_as_a_missing_one() {
+        let npm = crate::use_cases::test_support::serving(
+            hort_domain::entities::repository::RepositoryFormat::Npm,
+        );
+        let world = |with_repo: bool| {
+            let artifacts = Arc::new(MockArtifactRepository::new());
+            let repos = Arc::new(MockRepositoryRepository::new());
+            let repo = public_repo("alpha");
+            let mut a = artifact_in_repo(repo.id, "pkg/1.0.0/pkg.tar.gz", VALID_SHA256);
+            a.name = "pkg".into();
+            a.name_as_published = "pkg".into();
+            if with_repo {
+                repos.insert(repo);
+                artifacts.insert(a.clone());
+            }
+            let uc = wired_use_case(
+                artifacts,
+                Arc::new(MockStoragePort::new()),
+                repos,
+                RbacAccess::Disabled,
+                Arc::new(MockArtifactMetadataRepository::new()),
+            );
+            (uc, a.id)
+        };
+        let (uc, id) = world(true);
+        let (missing, _) = world(false);
+        let handler = StubFormatHandler::new("test");
+
+        let path = "pkg/1.0.0/pkg.tar.gz";
+        let by_path = uc
+            .find_visible_by_path(&npm, "alpha", path, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        let by_path_absent = missing
+            .find_visible_by_path(&generic(), "alpha", path, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(by_path.to_string(), by_path_absent.to_string());
+
+        let unserved = uc.find_visible_by_id(&npm, id, None).await.unwrap_err();
+        let absent = missing
+            .find_visible_by_id(&generic(), id, None)
+            .await
+            .unwrap_err();
+        assert_eq!(unserved.to_string(), absent.to_string());
+        assert!(
+            matches!(
+                &unserved,
+                AppError::Domain(DomainError::NotFound {
+                    entity: "Artifact",
+                    ..
+                })
+            ),
+            "{unserved:?}"
+        );
+
+        let raw = uc
+            .list_by_raw_name_visible(&npm, "alpha", &handler, "pkg", None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        let raw_absent = missing
+            .list_by_raw_name_visible(&generic(), "alpha", &handler, "pkg", None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(raw.to_string(), raw_absent.to_string());
+
+        let names = uc
+            .list_distinct_names_visible(&npm, "alpha", None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        let names_absent = missing
+            .list_distinct_names_visible(&generic(), "alpha", None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(names.to_string(), names_absent.to_string());
+
+        // The control: served, every read finds what the unserved ones
+        // refused.
+        assert!(uc.find_visible_by_id(&generic(), id, None).await.is_ok());
+        assert!(uc
+            .find_visible_by_path(&generic(), "alpha", "pkg/1.0.0/pkg.tar.gz", None)
+            .await
+            .is_ok());
     }
 }

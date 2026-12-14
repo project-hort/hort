@@ -93,7 +93,7 @@ pub(crate) async fn serve_sidecar(
     // file GET). A missing target file → 404 (a sidecar of nothing).
     let (_repo, artifact) = ctx
         .artifact_use_case
-        .find_visible_by_path(&repo.key, target_path, actor)
+        .find_visible_by_path(crate::served(ctx), &repo.key, target_path, actor)
         .await?;
 
     // Quarantine inheritance (§11): if the target is non-servable, return

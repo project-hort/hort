@@ -47,7 +47,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use hort_domain::ports::format_handler::FormatHandler;
+use hort_domain::entities::repository::RepositoryFormat;
+use hort_domain::ports::format_handler::{protocol_format, FormatHandler};
 
 pub mod archive_bounds;
 pub mod cargo;
@@ -141,14 +142,33 @@ pub fn compiled_in_format_handlers() -> HashMap<String, Arc<dyn FormatHandler>> 
 /// silently replace the first, and every format that key serves would
 /// then be parsed, scanned and released by a handler its operator never
 /// chose. Refusing to build is the only answer that cannot be wrong.
+///
+/// When a handler's `format_key()` or one of its `alias_formats()` is not
+/// canonical: the key it files under does not parse back to the format it
+/// declares. A repository's format reaches the registry rendered, and
+/// ingest admits a write when the handler declares that rendering, so a
+/// declaration and its key have to name one format. `Other("conda")`
+/// renders as `conda`, which parses as `Conda`: registered, it would serve
+/// every `conda` repository while every typed comparison against `Conda`
+/// said it does not. `conda_native` parses as `Conda`, which renders as
+/// `conda`: registered, it would be a key no repository's format renders
+/// to. Either is a defect in the handler, refused where it is composed.
 #[must_use]
 pub fn registry_of(
     handlers: impl IntoIterator<Item = Arc<dyn FormatHandler>>,
 ) -> HashMap<String, Arc<dyn FormatHandler>> {
     let mut registry: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
     for handler in handlers {
-        let aliases = handler.alias_formats().iter().map(ToString::to_string);
-        for key in std::iter::once(handler.format_key().to_string()).chain(aliases) {
+        let own = (
+            handler.format_key().to_string(),
+            protocol_format(handler.as_ref()),
+        );
+        let aliases = handler
+            .alias_formats()
+            .iter()
+            .map(|alias| (alias.to_string(), alias.clone()));
+        for (key, declared) in std::iter::once(own).chain(aliases) {
+            refuse_non_canonical(handler.as_ref(), &key, &declared);
             if let Some(earlier) = registry.insert(key.clone(), Arc::clone(&handler)) {
                 panic!(
                     "format handler registry: `{key}` is claimed by both the `{}` and the `{}` \
@@ -160,6 +180,23 @@ pub fn registry_of(
         }
     }
     registry
+}
+
+/// [`registry_of`]'s canonical-declaration refusal: `key` is what the
+/// registry files `handler` under and `declared` the format that key was
+/// derived from or derived to. Canonical means each names the other —
+/// `key` parses as `declared`, and `declared` renders as `key`.
+fn refuse_non_canonical(handler: &dyn FormatHandler, key: &str, declared: &RepositoryFormat) {
+    let Ok(parsed) = key.parse::<RepositoryFormat>();
+    let rendered = declared.to_string();
+    if parsed != *declared || rendered != key {
+        panic!(
+            "format handler registry: the `{}` handler declares {declared:?} under the key \
+             `{key}`, which is not canonical: `{key}` parses as {parsed:?} and {declared:?} \
+             renders as `{rendered}`",
+            handler.format_key(),
+        );
+    }
 }
 
 // Cross-crate test fixtures for archive construction. Gated by the
@@ -312,6 +349,99 @@ mod registry_tests {
             Arc::new(MavenFormatHandler) as Arc<dyn FormatHandler>,
             Arc::new(MavenFormatHandler),
         ]);
+    }
+
+    /// A handler declaring `key` as its own format and `aliases` as its
+    /// aliases, and nothing else.
+    struct Declaring {
+        key: &'static str,
+        aliases: Vec<RepositoryFormat>,
+    }
+
+    impl FormatHandler for Declaring {
+        fn format_key(&self) -> &str {
+            self.key
+        }
+        fn alias_formats(&self) -> &[RepositoryFormat] {
+            &self.aliases
+        }
+        fn parse_download_path(
+            &self,
+            _path: &str,
+        ) -> hort_domain::error::DomainResult<hort_domain::types::ArtifactCoords> {
+            unreachable!("the registry parses no path")
+        }
+        fn normalize_name(&self, name: &str) -> String {
+            name.to_owned()
+        }
+    }
+
+    fn registry_declaring(
+        key: &'static str,
+        aliases: Vec<RepositoryFormat>,
+    ) -> std::collections::HashMap<String, Arc<dyn FormatHandler>> {
+        registry_of([Arc::new(Declaring { key, aliases }) as Arc<dyn FormatHandler>])
+    }
+
+    /// `Other("conda")` renders as `conda`, the key every `conda`
+    /// repository resolves by, yet compares unequal to the `Conda` such a
+    /// repository's format parses as. Registering it would make the
+    /// registry and a typed comparison of the same declaration disagree.
+    #[test]
+    #[should_panic(
+        expected = "the `future` handler declares Other(\"conda\") under the key \
+                               `conda`, which is not canonical"
+    )]
+    fn an_alias_spelled_as_other_of_a_named_format_refuses_to_build() {
+        let _ = registry_declaring("future", vec![RepositoryFormat::Other("conda".into())]);
+    }
+
+    /// `conda_native` parses as `Conda`, which renders as `conda`: no
+    /// repository's format renders to the key this handler would be filed
+    /// under.
+    #[test]
+    #[should_panic(expected = "the `conda_native` handler declares Conda under the key \
+                               `conda_native`, which is not canonical")]
+    fn a_format_key_in_a_deprecated_spelling_refuses_to_build() {
+        let _ = registry_declaring("conda_native", Vec::new());
+    }
+
+    /// A key keeps its case through `Display` but not through `FromStr`,
+    /// which lowercases: `Other("Future")` would be filed under a key no
+    /// parsed format renders to.
+    #[test]
+    #[should_panic(
+        expected = "the `future` handler declares Other(\"Future\") under the key \
+                               `Future`, which is not canonical"
+    )]
+    fn an_alias_spelled_out_of_case_refuses_to_build() {
+        let _ = registry_declaring("future", vec![RepositoryFormat::Other("Future".into())]);
+    }
+
+    /// The refusal is of non-canonical declarations, not of unnamed ones:
+    /// a format the enum has no variant for is declared canonically as
+    /// `Other` of its lowercase name, and builds — as do the shipped
+    /// handlers.
+    #[test]
+    fn canonical_declarations_build_named_or_not() {
+        let keys: BTreeSet<String> = registry_declaring(
+            "future",
+            vec![
+                RepositoryFormat::Other("future-alias".into()),
+                RepositoryFormat::Bower,
+            ],
+        )
+        .into_keys()
+        .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "bower".to_owned(),
+                "future".to_owned(),
+                "future-alias".to_owned()
+            ])
+        );
+        assert_eq!(compiled_in_format_handlers().len(), 9);
     }
 }
 

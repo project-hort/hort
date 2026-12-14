@@ -212,10 +212,16 @@ pub(crate) async fn try_upstream_crate_pull(
 
     // 3. Fetch the sparse-index NDJSON (NOT cached — a separate cache
     //    key is reserved for per-crate index entries).
+    // The handler stamps its own key because a path names no repository;
+    // ingest requires the proxy's own format, so restamp from the resolved
+    // repository here, before the coordinates reach ingest.
     let coords = match CargoFormatHandler
         .parse_download_path(&format!("api/v1/crates/{name}/{version}/download"))
     {
-        Ok(c) => c,
+        Ok(c) => ArtifactCoords {
+            format: repo.format.clone(),
+            ..c
+        },
         Err(e) => {
             tracing::warn!(error = %e, "Cargo upstream coords construction failed");
             return Err(UpstreamPullError::ParseError(e.to_string()));
@@ -1372,6 +1378,58 @@ mod tests {
         // recovered from the NDJSON — this is the load-bearing
         // assertion that ingest_verified actually verified the bytes.
         assert_eq!(artifact.sha256_checksum.as_ref(), cksum);
+    }
+
+    /// A pull is submitted under the format of the repository it was
+    /// resolved for, never the cargo key. The coordinates come from
+    /// `CargoFormatHandler::parse_download_path`, which names the cargo key
+    /// because a path names no repository, so they are restamped from the
+    /// resolved repository before ingest.
+    ///
+    /// Observed through ingest's two refusals, which run in order. The
+    /// first refuses coordinates that do not describe the repository — the
+    /// cargo key on them would be refused there, as `coords declare cargo`.
+    /// Only coordinates carrying the repository's own format reach the
+    /// second, which refuses a repository the handler does not declare; the
+    /// cargo handler declares no `future-cargo-alias`, so that is where
+    /// this pull stops. When the cargo handler comes to declare an alias, a
+    /// pull into a repository of it succeeds through this same restamp.
+    #[tokio::test]
+    async fn pull_is_submitted_under_the_resolved_repositorys_format() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let mut repo = cargo_repo("crates-alias-mirror");
+        repo.format = RepositoryFormat::Other("future-cargo-alias".into());
+        mocks.repositories.insert(repo.clone());
+        seed_mapping(&mocks, repo.id, "");
+
+        let body = b"the actual crate body".to_vec();
+        let cksum = sha256_hex(&body);
+        mocks
+            .upstream_proxy
+            .insert_metadata("", "/config.json", CRATES_IO_CONFIG.to_vec());
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            "/se/rd/serde",
+            ndjson_entry("serde", "1.0.214", &cksum),
+        );
+        mocks
+            .upstream_proxy
+            .insert_artifact("", &artifact_path("serde", "1.0.214"), body.clone());
+
+        let refused = try_upstream_crate_pull(&ctx, &repo, "serde", "1.0.214").await;
+
+        let message = match refused {
+            Err(UpstreamPullError::Internal(message)) => message,
+            other => panic!("expected an ingest refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains(
+                "repository crates-alias-mirror is future-cargo-alias, which the cargo handler \
+                 does not serve"
+            ),
+            "{message}"
+        );
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 
     // ---- .crate tarball Last-Modified ----------------------------------------

@@ -456,12 +456,15 @@ Rules to respect:
   (or `AdminPrincipal` for repo-creation endpoints).
 - **Read-side authz + repo resolution go through
   `RepositoryAccessUseCase`, not raw ports.** The handler calls
-  `ctx.repository_access_use_case.resolve(repo_key, actor,
+  `ctx.repository_access_use_case.resolve(served, repo_key, actor,
   AccessLevel::Read)` (or `resolve_by_id`, `list_visible`) for the
   bare repo lookup, and
-  `ctx.artifact_use_case.find_visible_by_path(repo_key, path, actor)`
+  `ctx.artifact_use_case.find_visible_by_path(served, repo_key, path, actor)`
   / `find_visible_by_id` for the combined repo-visibility +
-  artifact-row hop. Both collapse a Read denial to `NotFound`
+  artifact-row hop. `served` is the crate's own served-format set,
+  `ctx.served_by::<YourProtocol>()`, and it is a required argument: a
+  resolution that omits it does not compile, and one that answers for a
+  repository outside the set would serve another protocol's bytes. Both collapse a Read denial to `NotFound`
   indistinguishably from a missing repo (anti-enumeration — see
   [security.md §Visibility model](../explanation/security.md#visibility-model-and-anti-enumeration)).
 - **Configure a body size limit** on upload routes with

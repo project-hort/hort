@@ -142,7 +142,7 @@ impl MavenIndexSource for HostedMavenSource {
         // raw-name fallback recovers rows under normalisation drift.
         let (resolved_repo, artifact_list) = ctx
             .artifact_use_case
-            .list_by_raw_name_visible(&repo.key, &handler, name, caller)
+            .list_by_raw_name_visible(crate::served(ctx), &repo.key, &handler, name, caller)
             .await?;
         debug_assert_eq!(resolved_repo.id, repo.id);
         let artifacts = artifact_list.items;
@@ -208,7 +208,7 @@ impl MavenIndexSource for VirtualMavenSource {
                 let max_fallback = Arc::new(Mutex::new(String::new()));
                 let entries = ctx
                     .virtual_resolution_use_case
-                    .aggregate_virtual_index(repo, caller, {
+                    .aggregate_virtual_index(crate::served(ctx), repo, caller, {
                         let max_fallback = max_fallback.clone();
                         move |member| {
                             let max_fallback = max_fallback.clone();
@@ -248,6 +248,7 @@ impl MavenIndexSource for VirtualMavenSource {
                 let resolved: Option<MavenSourceOutput> = ctx
                     .virtual_resolution_use_case
                     .resolve_download(
+                        crate::served(ctx),
                         repo,
                         caller,
                         move |member| async move {
@@ -287,7 +288,10 @@ impl MavenIndexSource for VirtualMavenSource {
 /// `group:artifact` `name` (a non-empty A-level version list)? Mirrors the
 /// pypi/npm member-presence closures. A definitive miss → `Absent`; an
 /// infrastructure error → `Unavailable` (fail-closed: a non-proxy member that
-/// errors stays a potential owner so proxies are suppressed — ADR 0031).
+/// errors stays a potential owner so proxies are suppressed — ADR 0031). A
+/// member this protocol does not speak never reaches it — member resolution
+/// refuses the virtual before reading any member — so a `NotFound` here is
+/// the member's own absence, never the served-set gate's.
 /// `pub(crate)` so the file-download virtual path (`crate::serve_virtual_maven_file`)
 /// shares the one ownership signal.
 pub(crate) async fn maven_member_name_presence(

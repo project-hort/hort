@@ -21,8 +21,10 @@ use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
+use hort_domain::serving::ServedFormatsByProtocol;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::pypi::PyPiFormatHandler;
+use hort_http_core::serving::ServingProtocol;
 
 // Module is `pub` so the `hort-formats-upstream` composition crate
 // can call `simple_index::fetch_raw_with_cache`. Every other path
@@ -56,6 +58,11 @@ pub(crate) mod serve;
 // uses this buffered-regex projector (PyPI bodies are ~110 KB — no
 // streaming HTML parser).
 pub(crate) mod html_projection;
+// A route of this protocol answers for another protocol's repository as
+// it answers for a missing one.
+#[cfg(test)]
+#[path = "protocol_gate_tests.rs"]
+mod protocol_gate_tests;
 
 use hort_http_core::artifact_gate::non_servable_response;
 use hort_http_core::authz::write::{reject_write_to_virtual, resolve_actor_user_id};
@@ -82,18 +89,29 @@ use hort_http_core::middleware::auth::AuthenticatedPrincipal;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Pypi;
 
-/// The repository formats this crate declares it serves as a
-/// `type: virtual` repository — the fact gitops apply checks a virtual's
-/// `format` against, through the union the composition root assembles
-/// from every mounted serving crate.
+/// This crate's serving protocol: every repository its routes resolve is
+/// scoped by the formats it serves ([`AppContext::served_by`]), so a key
+/// naming a repository of another protocol answers as a missing key.
 ///
-/// `pypi`, the format whose upstream-proxy instance this crate reads
-/// (`UPSTREAM_PROXY_FORMAT`): its file download, PEP 658 metadata and
-/// simple-index handlers branch on `RepositoryType::Virtual` into member
-/// resolution (`serve_virtual_pypi_file`, and `VirtualPypiSource` for the
-/// simple index; ADR 0031). This crate states no other format as its own,
-/// so it declares no other.
-pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
+/// Public for the composition root, which reads the protocol and
+/// [`ServingProtocol::SERVES_VIRTUAL`] from it to derive the formats gitops
+/// apply admits a `type: virtual` repository for — the same constant
+/// expressions the routes read, so the two cannot be stated apart.
+pub struct PypiProtocol;
+
+impl ServingProtocol for PypiProtocol {
+    const FORMAT: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+    /// Its file download, PEP 658 metadata and simple-index handlers
+    /// branch on `RepositoryType::Virtual` into member resolution
+    /// (`serve_virtual_pypi_file`, and `VirtualPypiSource` for the simple
+    /// index; ADR 0031).
+    const SERVES_VIRTUAL: bool = true;
+}
+
+/// The served-format set this crate's routes resolve repositories through.
+pub(crate) fn served(ctx: &AppContext) -> &hort_domain::serving::ServedFormats {
+    ctx.served_by::<PypiProtocol>()
+}
 
 /// Build the PyPI route tree with the default publish body limit.
 /// Mount under `/pypi` in the top-level router.
@@ -106,8 +124,11 @@ pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
 ///
 /// Delegates to [`pypi_routes_with_publish_limit`], so the router it
 /// returns has passed the same upstream-proxy assertion.
-pub fn pypi_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
-    pypi_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
+pub fn pypi_routes(
+    upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
+) -> Router<Arc<AppContext>> {
+    pypi_routes_with_publish_limit(upstream_proxy, served_formats, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the PyPI route tree with a custom publish body limit (in bytes).
@@ -139,12 +160,21 @@ pub fn pypi_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppCont
 ///
 /// # Panics
 ///
-/// When `upstream_proxy` has no instance for PyPI.
+/// When `upstream_proxy` has no instance for PyPI, or
+/// `served_formats` has no set for it.
+///
+/// `served_formats` is the map the mounted routes resolve every
+/// repository through (`AppContext.served_formats`, via
+/// [`AppContext::served_by`] with this crate's protocol) — the composition root
+/// passes the context's own, and the builder asserts it holds PyPI's
+/// set for the same reason it asserts the proxy.
 pub fn pypi_routes_with_publish_limit(
     upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
     limit: usize,
 ) -> Router<Arc<AppContext>> {
     upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
+    served_formats.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new()
         .route(
             "/{repo_key}/",
@@ -181,7 +211,7 @@ async fn upload(
     let actor = principal.as_deref().map(AuthenticatedPrincipal::as_caller);
     let repo = ctx
         .repository_access_use_case
-        .resolve(&repo_key, actor, AccessLevel::Read)
+        .resolve(served(&ctx), &repo_key, actor, AccessLevel::Read)
         .await?;
 
     // Gate write on authorization. Under `AuthContext::Disabled` the auth
@@ -426,7 +456,9 @@ async fn upload(
         name_as_published: pkg_name.clone(),
         version: Some(pkg_version),
         path,
-        format: RepositoryFormat::Pypi,
+        // The resolved repository's format, not the protocol's key: this
+        // route also serves the PyPI handler's alias keys.
+        format: repo.format.clone(),
         // ArtifactCoords.metadata is the opaque output of
         // `FormatHandler::parse_download_path` — upload-payload metadata
         // now flows via `IngestRequest.payload_metadata`.
@@ -528,7 +560,7 @@ async fn simple_root(
         .map(AuthenticatedPrincipal::as_caller);
     let (_repo, names_list) = ctx
         .artifact_use_case
-        .list_distinct_names_visible(&repo_key, actor)
+        .list_distinct_names_visible(served(&ctx), &repo_key, actor)
         .await?;
     // When the underlying paginated read hit `LIMIT_LIST_MAX_ITEMS`, emit a
     // `Warning: 299` header so SIEM tooling can pick up the truncation.
@@ -699,7 +731,7 @@ async fn download(
     // pull path, the same code path will return 503 + Retry-After.
     let (_repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path(&repo_key, &artifact_path, actor)
+        .find_visible_by_path(served(&ctx), &repo_key, &artifact_path, actor)
         .await
     {
         Ok(pair) => pair,
@@ -714,7 +746,7 @@ async fn download(
             // legitimate miss — anti-enumeration preserved).
             let repo = ctx
                 .repository_access_use_case
-                .resolve(&repo_key, actor, AccessLevel::Read)
+                .resolve(served(&ctx), &repo_key, actor, AccessLevel::Read)
                 .await?;
             match repo.repo_type {
                 RepositoryType::Proxy => {
@@ -842,6 +874,7 @@ pub(crate) async fn resolve_virtual_member_artifact(
 ) -> Result<Option<VirtualMemberDownload>, ApiError> {
     ctx.virtual_resolution_use_case
         .resolve_download(
+            served(ctx),
             virtual_repo,
             actor,
             // Phase 1 — non-proxy name presence (reuses the member's own
@@ -903,7 +936,10 @@ async fn serve_virtual_pypi_file(
 /// (ADR 0031 rule 2b). Reuses the member's own [`IndexSource`] — the same
 /// path the index aggregation uses — so the ownership signal is identical
 /// across the index and download paths. Only invoked for non-proxy members
-/// (proxies never own).
+/// (proxies never own); a
+/// member this protocol does not speak never reaches it — member resolution
+/// refuses the virtual before reading any member — so a `NotFound` here is
+/// the member's own absence, never the served-set gate's.
 async fn pypi_member_name_presence(
     ctx: &Arc<AppContext>,
     member: &hort_domain::entities::repository::Repository,
@@ -947,7 +983,7 @@ async fn pypi_member_coord_fetch(
     // Local CAS hit on the member (any type) → authoritative.
     match ctx
         .artifact_use_case
-        .find_visible_by_path(&member.key, artifact_path, actor)
+        .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
         .await
     {
         Ok((_repo, artifact)) => return Ok(Some(VirtualMemberDownload::Found(Box::new(artifact)))),
@@ -959,6 +995,8 @@ async fn pypi_member_coord_fetch(
         })) => {}
         // Member vanished between resolve and fetch (Repository NotFound) →
         // treat as absent (continue the walk); other infra errors propagate.
+        // Never a member this protocol does not speak: member resolution
+        // refuses that virtual before any member is read.
         Err(hort_app::error::AppError::Domain(hort_domain::error::DomainError::NotFound {
             ..
         })) => return Ok(None),
@@ -975,7 +1013,7 @@ async fn pypi_member_coord_fetch(
         Ok(_artifact) => {
             let (_repo, artifact) = ctx
                 .artifact_use_case
-                .find_visible_by_path(&member.key, artifact_path, actor)
+                .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
                 .await?;
             Ok(Some(VirtualMemberDownload::Found(Box::new(artifact))))
         }
@@ -1087,7 +1125,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "read path for format pypi built with no upstream proxy wired")]
     fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
-        let _ = pypi_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
+        let _ = pypi_routes(
+            &UpstreamProxyByFormat::new(std::iter::empty()),
+            &ServedFormatsByProtocol::derive(&hort_formats::compiled_in_format_handlers()),
+        );
+    }
+
+    /// The route tree refuses to be built over a served-format map that has
+    /// no set for pypi, and says which protocol is missing: every
+    /// repository its routes resolve is scoped by that set, so a mount
+    /// without it fails at boot rather than on its first request.
+    #[tokio::test]
+    #[should_panic(expected = "routes for protocol pypi built with no served-format set")]
+    async fn routes_refuse_to_mount_without_this_crates_served_formats() {
+        let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle();
+        let (ctx, _mocks) = hort_http_core::test_support::build_mock_ctx(handle);
+        let _ = pypi_routes(
+            &ctx.upstream_proxy,
+            &ServedFormatsByProtocol::declared(std::iter::empty()),
+        );
     }
 
     use std::sync::Arc;
@@ -1182,7 +1240,10 @@ mod tests {
 
     fn router(ctx: Arc<AppContext>) -> Router {
         Router::new()
-            .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+            .nest(
+                "/pypi",
+                pypi_routes(&ctx.upstream_proxy, &ctx.served_formats),
+            )
             .with_state(ctx)
     }
 
@@ -1193,7 +1254,7 @@ mod tests {
         Router::new()
             .nest(
                 "/pypi",
-                pypi_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+                pypi_routes_with_publish_limit(&ctx.upstream_proxy, &ctx.served_formats, limit),
             )
             .with_state(ctx)
     }
@@ -1211,13 +1272,29 @@ mod tests {
     }
 
     fn insert_repo(h: &TestHarness, key: &str) -> Repository {
+        insert_repo_with_format(h, key, RepositoryFormat::Pypi)
+    }
+
+    /// A hosted repository declared under `format` — the PyPI key itself or
+    /// one of the keys the PyPI handler registers as an alias.
+    fn insert_repo_with_format(h: &TestHarness, key: &str, format: RepositoryFormat) -> Repository {
         let mut repo = sample_repository();
         repo.key = key.to_string();
-        // Ingest requires coords.format == repo.format.
-        // Align with what the PyPI handler sets in coords.
-        repo.format = RepositoryFormat::Pypi;
+        repo.format = format;
         h.repositories.insert(repo.clone());
         repo
+    }
+
+    /// Each committed artifact's path and the format on its metadata row,
+    /// in commit order.
+    fn stored_paths_and_formats(
+        lifecycle: &hort_app::use_cases::test_support::MockArtifactLifecycle,
+    ) -> Vec<(String, Option<RepositoryFormat>)> {
+        lifecycle
+            .committed_transitions()
+            .into_iter()
+            .map(|(artifact, _, metadata)| (artifact.path, metadata.map(|m| m.format)))
+            .collect()
     }
 
     fn insert_artifact(
@@ -1826,9 +1903,15 @@ mod tests {
         }
 
         fn proxy_pypi_repo(key: &str) -> Repository {
+            proxy_repo_with_format(key, RepositoryFormat::Pypi)
+        }
+
+        /// A proxy repository declared under `format` — the PyPI key itself
+        /// or one of the keys the PyPI handler registers as an alias.
+        fn proxy_repo_with_format(key: &str, format: RepositoryFormat) -> Repository {
             let mut r = sample_repository();
             r.key = key.into();
-            r.format = RepositoryFormat::Pypi;
+            r.format = format;
             r.repo_type = RepositoryType::Proxy;
             r.upstream_url = Some("https://pypi.org".into());
             // These proxy pull-through tests seed no `package_version_status`
@@ -1891,7 +1974,10 @@ mod tests {
 
         fn router_for(ctx: Arc<AppContext>) -> Router {
             Router::new()
-                .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+                .nest(
+                    "/pypi",
+                    pypi_routes(&ctx.upstream_proxy, &ctx.served_formats),
+                )
                 .with_state(ctx)
         }
 
@@ -1936,6 +2022,114 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
             assert_eq!(&bytes[..], body_bytes.as_slice());
+        }
+
+        /// A pull-through into a proxy declared under one of the PyPI
+        /// handler's alias keys verifies, ingests and serves exactly as a
+        /// `pypi` proxy does, and the row is stored under the proxy's own
+        /// format. Ingest refuses coordinates whose format is not the target
+        /// repository's, so stamping the protocol's own key answered 500.
+        #[tokio::test]
+        async fn download_alias_proxy_cache_miss_pulls_through_under_the_repositorys_format() {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = proxy_repo_with_format("poetry-mirror", RepositoryFormat::Poetry);
+            mocks.repositories.insert(repo.clone());
+            seed_mapping(&mocks, repo.id);
+
+            let body_bytes = b"the actual sdist body".to_vec();
+            let sha = hex::encode(Sha256::digest(&body_bytes));
+            let sdist_url = "https://files.pythonhosted.org/packages/abc/requests-2.31.0.tar.gz";
+            let json = pypi_json("requests-2.31.0.tar.gz", &sha, sdist_url);
+            mocks
+                .upstream_proxy
+                .insert_metadata("", "/pypi/requests/2.31.0/json", json);
+            mocks
+                .upstream_proxy
+                .insert_artifact("", sdist_url, body_bytes.clone());
+
+            let router = router_for(ctx);
+            let res = router
+                .oneshot(
+                    Request::get("/pypi/poetry-mirror/simple/requests/requests-2.31.0.tar.gz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "pull-through into a poetry proxy answered {status} {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(&bytes[..], body_bytes.as_slice());
+
+            let stored = mocks.lifecycle.committed_transitions();
+            assert_eq!(stored.len(), 1, "exactly one artifact was committed");
+            let metadata = stored[0]
+                .2
+                .as_ref()
+                .expect("ingest commits the metadata row");
+            assert_eq!(metadata.format, RepositoryFormat::Poetry);
+        }
+
+        /// A pull-through into a proxy whose format the PyPI handler does not
+        /// declare commits nothing, even anonymously and with an upstream
+        /// that answers PyPI's metadata path, and answers exactly as a pull
+        /// from a key naming nothing. The PyPI protocol serves only `pypi`
+        /// and `poetry`, so the route resolves the `npm` proxy as missing:
+        /// no upstream is asked, no byte is stored, and the upstream's
+        /// bytes are not served.
+        #[tokio::test]
+        async fn a_pull_through_into_an_npm_proxy_answers_as_a_missing_key() {
+            use hort_http_core::test_support::protocol_gate::sorted_headers;
+
+            async fn pull(ctx: Arc<AppContext>) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+                let res = router_for(ctx)
+                    .oneshot(
+                        Request::get("/pypi/npm-mirror/simple/requests/requests-2.31.0.tar.gz")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let headers = sorted_headers(res.headers());
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                (status, headers, body.to_vec())
+            }
+
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = proxy_repo_with_format("npm-mirror", RepositoryFormat::Npm);
+            mocks.repositories.insert(repo.clone());
+            seed_mapping(&mocks, repo.id);
+
+            let body_bytes = b"the actual sdist body".to_vec();
+            let sha = hex::encode(Sha256::digest(&body_bytes));
+            let sdist_url = "https://files.pythonhosted.org/packages/abc/requests-2.31.0.tar.gz";
+            let json = pypi_json("requests-2.31.0.tar.gz", &sha, sdist_url);
+            mocks
+                .upstream_proxy
+                .insert_metadata("", "/pypi/requests/2.31.0/json", json);
+            mocks
+                .upstream_proxy
+                .insert_artifact("", sdist_url, body_bytes.clone());
+
+            let wrong = pull(ctx).await;
+            let (missing_ctx, _) = build_mock_ctx(handle());
+            let missing = pull(missing_ctx).await;
+
+            assert_eq!(
+                wrong, missing,
+                "an `npm` proxy answered differently from no repository"
+            );
+            assert_eq!(wrong.0, StatusCode::NOT_FOUND);
+            assert_ne!(&wrong.2[..], body_bytes.as_slice());
+            assert_eq!(stored_paths_and_formats(&mocks.lifecycle), Vec::new());
+            assert_eq!(mocks.upstream_proxy.metadata_calls(), 0);
+            assert_eq!(mocks.upstream_proxy.artifact_calls(), 0);
         }
 
         /// Cache miss + Proxy + upstream serves bytes that disagree with
@@ -2701,14 +2895,136 @@ mod tests {
             assert_eq!(&body[..], b"from-a");
         }
 
-        /// Every format this crate declares it serves virtually is served
-        /// through a virtual: the declaration is what gitops apply admits a
-        /// `type: virtual` repository against, so a format in it that this
-        /// crate did not serve would be accepted and never served.
+        /// The formats apply admits a PyPI virtual for: every key the
+        /// compiled-in registry files under this protocol. Guarded against
+        /// an empty or protocol-only loop without restating which aliases
+        /// the handler declares — that is the handler's to say.
+        fn derived_virtual_formats() -> Vec<RepositoryFormat> {
+            let formats =
+                hort_formats::test_support::compiled_in_formats_speaking(&UPSTREAM_PROXY_FORMAT);
+            assert!(formats.len() > 1, "no alias reaches the loop: {formats:?}");
+            assert!(formats.contains(&UPSTREAM_PROXY_FORMAT), "{formats:?}");
+            formats
+        }
+
+        /// A virtual of every derived format reads from a hosted **and** a
+        /// pull-through proxy member of its own format, on both paths: the
+        /// file download, and the PEP 691 project page the virtual
+        /// aggregates. The proxy pull lands in the member under the member's
+        /// format.
         #[tokio::test]
-        async fn every_declared_virtual_format_is_served_through_a_virtual() {
-            assert_eq!(VIRTUAL_SERVE_FORMATS, [RepositoryFormat::Pypi]);
-            for format in VIRTUAL_SERVE_FORMATS {
+        async fn every_derived_virtual_format_reads_hosted_and_proxy_members_on_both_paths() {
+            for format in &derived_virtual_formats() {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let mut hosted = hosted_member_with_file(
+                    &mocks,
+                    "hosted",
+                    "req",
+                    "1.0.0",
+                    "req-1.0.0.tar.gz",
+                    b"from-hosted",
+                    QuarantineStatus::Released,
+                );
+                hosted.format = format.clone();
+                mocks.repositories.insert(hosted.clone());
+                let proxy = proxy_repo_with_format("proxy", format.clone());
+                mocks.repositories.insert(proxy.clone());
+                seed_mapping(&mocks, proxy.id);
+                seed_upstream_file(
+                    &mocks,
+                    "leftpad",
+                    "2.0.0",
+                    "leftpad-2.0.0.tar.gz",
+                    b"LEFTPAD-BYTES",
+                );
+                let sha = hex::encode(Sha256::digest(b"LEFTPAD-BYTES"));
+                mocks.upstream_proxy.insert_metadata(
+                    "",
+                    "/simple/leftpad/",
+                    format!(
+                        r#"{{"meta":{{"api-version":"1.1"}},"name":"leftpad","versions":["2.0.0"],"files":[{{"filename":"leftpad-2.0.0.tar.gz","url":"https://files.pythonhosted.org/packages/x/leftpad-2.0.0.tar.gz","hashes":{{"sha256":"{sha}"}}}}]}}"#
+                    )
+                    .into_bytes(),
+                );
+                let mut virt = virtual_member_repo(&mocks, "virt", &[&hosted, &proxy]);
+                virt.format = format.clone();
+                mocks.repositories.insert(virt);
+
+                let res = get_download(ctx.clone(), "/pypi/virt/simple/req/req-1.0.0.tar.gz").await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}: hosted download");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(&body[..], b"from-hosted", "{format}");
+
+                let res = get_download(
+                    ctx.clone(),
+                    "/pypi/virt/simple/leftpad/leftpad-2.0.0.tar.gz",
+                )
+                .await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}: proxy download");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(
+                    &body[..],
+                    b"LEFTPAD-BYTES",
+                    "{format}: the upstream's bytes"
+                );
+                let stored = mocks.lifecycle.committed_transitions();
+                assert_eq!(stored.len(), 1, "{format}: one pulled row");
+                assert_eq!(
+                    stored[0].0.repository_id, proxy.id,
+                    "{format}: into the member"
+                );
+                let metadata = stored[0]
+                    .2
+                    .as_ref()
+                    .expect("ingest commits the metadata row");
+                assert_eq!(
+                    &metadata.format, format,
+                    "{format}: under the member's format"
+                );
+
+                let ctx = hort_http_core::test_support::with_trust_config(
+                    &ctx,
+                    hort_http_core::test_support::trust_config_untrusted_peer_fallback(),
+                );
+                for (project, filename, from) in [
+                    ("req", "req-1.0.0.tar.gz", "hosted"),
+                    ("leftpad", "leftpad-2.0.0.tar.gz", "proxy"),
+                ] {
+                    let res = match serve::serve_simple_index_unified(
+                        &ctx,
+                        "virt",
+                        project,
+                        simple_index::SimpleIndexFormat::Json,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => err.into_response(),
+                    };
+                    let status = res.status();
+                    let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                    let body = String::from_utf8_lossy(&body);
+                    assert_eq!(status, StatusCode::OK, "{format}: {from} index {body}");
+                    assert!(
+                        body.contains(filename),
+                        "{format}: the {from} member's {filename} is listed: {body}"
+                    );
+                }
+            }
+        }
+
+        /// Every format a `type: virtual` repository of this protocol may be
+        /// declared with is served through one. Apply admits a virtual for
+        /// each key the handler registry files under a protocol whose crate
+        /// states `SERVES_VIRTUAL`, so the loop runs over that derived set
+        /// and not a list of its own: an alias the handler gains becomes a
+        /// case here, and is either served or fails here.
+        #[tokio::test]
+        async fn every_derived_virtual_format_is_served_through_a_virtual() {
+            const { assert!(<PypiProtocol as ServingProtocol>::SERVES_VIRTUAL) };
+            let formats = derived_virtual_formats();
+            for format in &formats {
                 let (ctx, mocks) = build_mock_ctx(handle());
                 let mut a = hosted_member_with_file(
                     &mocks,
@@ -2832,6 +3148,102 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "owned name: the attacker's proxy-only version is NOT served"
             );
+        }
+
+        /// The new-version pinning fixture above with one change: the
+        /// non-proxy owner declares a format the PyPI protocol does not
+        /// speak. A member the protocol cannot read is not a member that
+        /// lacks the name — reading it as absent would hand the owner's name
+        /// to the proxy's upstream, which is the substitution the pinning
+        /// rule exists to close. The virtual refuses the request instead,
+        /// before any member is read, so the proxy's upstream is never asked.
+        fn unserved_owner_fixture() -> (Arc<AppContext>, MockPorts) {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let mut owner = hosted_member_with_file(
+                &mocks,
+                "pypi-private",
+                "internalpkg",
+                "1.0.0",
+                "internalpkg-1.0.0.tar.gz",
+                b"legit",
+                QuarantineStatus::Released,
+            );
+            owner.format = RepositoryFormat::Npm;
+            mocks.repositories.insert(owner.clone());
+            let proxy = proxy_member(&mocks, "pypi-proxy");
+            seed_upstream_file(
+                &mocks,
+                "internalpkg",
+                "9.9.9",
+                "internalpkg-9.9.9.tar.gz",
+                b"ATTACKER-PAYLOAD",
+            );
+            // The proxy's upstream simple page for the name, so an index
+            // that reached the proxy would list the attacker's version.
+            let sha = hex::encode(Sha256::digest(b"ATTACKER-PAYLOAD"));
+            mocks.upstream_proxy.insert_metadata(
+                "",
+                "/simple/internalpkg/",
+                format!(
+                    r#"{{"meta":{{"api-version":"1.1"}},"name":"internalpkg","versions":["9.9.9"],"files":[{{"filename":"internalpkg-9.9.9.tar.gz","url":"https://files.pythonhosted.org/packages/x/internalpkg-9.9.9.tar.gz","hashes":{{"sha256":"{sha}"}}}}]}}"#
+                )
+                .into_bytes(),
+            );
+            let mut virt = virtual_member_repo(&mocks, "pypi-virt", &[&owner, &proxy]);
+            // So an upstream version the index aggregated would be listed
+            // rather than filtered as never ingested.
+            virt.index_mode = hort_domain::entities::repository::IndexMode::IncludePending;
+            mocks.repositories.insert(virt);
+            (ctx, mocks)
+        }
+
+        /// What the virtual answers when a member is withheld: the opaque
+        /// server error, naming neither the member nor its format, with no
+        /// member read and the proxy's upstream never contacted.
+        async fn assert_refused_unread(res: Response, mocks: &MockPorts) {
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(!body.contains("ATTACKER-PAYLOAD"), "{body}");
+            assert!(!body.contains("9.9.9"), "{body}");
+            assert!(!body.contains("npm"), "the member's format leaks: {body}");
+            assert!(!body.contains("pypi-private"), "the member leaks: {body}");
+            assert_eq!(mocks.upstream_proxy.metadata_calls(), 0);
+            assert_eq!(mocks.upstream_proxy.artifact_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn virtual_download_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            let res = get_download(
+                ctx,
+                "/pypi/pypi-virt/simple/internalpkg/internalpkg-9.9.9.tar.gz",
+            )
+            .await;
+            assert_refused_unread(res, &mocks).await;
+        }
+
+        #[tokio::test]
+        async fn virtual_index_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            let ctx = hort_http_core::test_support::with_trust_config(
+                &ctx,
+                hort_http_core::test_support::trust_config_untrusted_peer_fallback(),
+            );
+            let res = match serve::serve_simple_index_unified(
+                &ctx,
+                "pypi-virt",
+                "internalpkg",
+                simple_index::SimpleIndexFormat::Json,
+                None,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => err.into_response(),
+            };
+            assert_refused_unread(res, &mocks).await;
         }
 
         #[tokio::test]
@@ -4051,6 +4463,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// A publish through the PyPI protocol into a repository declared under
+    /// one of the PyPI handler's alias keys is stored under that
+    /// repository's own format. Ingest refuses coordinates whose format is
+    /// not the target repository's, so a publish that stamped the protocol's
+    /// own key instead was refused with a format mismatch.
+    #[tokio::test]
+    async fn publish_into_an_alias_repository_is_stored_under_the_repositorys_format() {
+        let h = harness();
+        insert_repo_with_format(&h, "poetry-hosted", RepositoryFormat::Poetry);
+        let router = router(h.ctx.clone());
+
+        let boundary = "----hortm-alias";
+        let body = build_publish_multipart_full(
+            boundary,
+            "valid_pkg",
+            "1.0.0",
+            "valid_pkg-1.0.0.tar.gz",
+            b"payload",
+        );
+        let res = router
+            .oneshot(
+                Request::post("/pypi/poetry-hosted/")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = to_bytes(res.into_body(), 4 * 1024).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "publish into a poetry repository answered {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let stored = h.lifecycle.committed_transitions();
+        assert_eq!(stored.len(), 1, "exactly one artifact was committed");
+        let metadata = stored[0]
+            .2
+            .as_ref()
+            .expect("ingest commits the metadata row");
+        assert_eq!(metadata.format, RepositoryFormat::Poetry);
+    }
+
+    /// A publish through the PyPI protocol into a repository whose format
+    /// the PyPI handler does not declare commits nothing, and answers
+    /// exactly as a publish to a key naming nothing. The PyPI protocol
+    /// serves only `pypi` and `poetry`, so the route resolves the `npm`
+    /// repository as missing, before the multipart body is read and long
+    /// before ingest's admission check could refuse it.
+    #[tokio::test]
+    async fn a_publish_into_an_npm_repository_answers_as_a_missing_key() {
+        use hort_http_core::test_support::protocol_gate::sorted_headers;
+
+        async fn publish(h: &TestHarness) -> (StatusCode, Vec<(String, String)>, String) {
+            let boundary = "----hortm-cross-protocol";
+            let body = build_publish_multipart_full(
+                boundary,
+                "valid_pkg",
+                "1.0.0",
+                "valid_pkg-1.0.0.tar.gz",
+                b"payload",
+            );
+            let res = router(h.ctx.clone())
+                .oneshot(
+                    Request::post("/pypi/js-hosted/")
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let headers = sorted_headers(res.headers());
+            let body = to_bytes(res.into_body(), 4 * 1024).await.unwrap();
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        let h = harness();
+        insert_repo_with_format(&h, "js-hosted", RepositoryFormat::Npm);
+        let wrong = publish(&h).await;
+        let missing = publish(&harness()).await;
+
+        assert_eq!(
+            wrong, missing,
+            "an `npm` repository answered differently from no repository"
+        );
+        assert_eq!(wrong.0, StatusCode::NOT_FOUND, "{wrong:?}");
+        assert!(!wrong.2.contains("npm"), "{wrong:?}");
+        assert_eq!(stored_paths_and_formats(&h.lifecycle), Vec::new());
+        assert_eq!(h.storage.put_call_count(), 0);
     }
 
     /// Twine `POST /:repo/` upload hits a curation `Block` rule.
@@ -5913,6 +6426,7 @@ mod tests {
                         "/pypi",
                         pypi_routes_with_publish_limit(
                             &ctx.upstream_proxy,
+                            &ctx.served_formats,
                             DEFAULT_PUBLISH_BODY_LIMIT,
                         ),
                     );
@@ -6442,7 +6956,10 @@ mod tests {
         ));
         let ctx = with_repository_access(&h.ctx, access);
         let router = Router::new()
-            .nest("/pypi", pypi_routes(&ctx.upstream_proxy))
+            .nest(
+                "/pypi",
+                pypi_routes(&ctx.upstream_proxy, &ctx.served_formats),
+            )
             .with_state(ctx);
         let res = router
             .oneshot(

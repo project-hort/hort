@@ -162,12 +162,13 @@ use hort_domain::entities::rbac::Permission;
 use hort_domain::entities::repository::{Repository, RepositoryType};
 use hort_domain::error::DomainError;
 use hort_domain::ports::artifact_repository::ArtifactRepository;
-use hort_domain::ports::format_handler::{FormatHandler, VersionOrdering};
+use hort_domain::ports::format_handler::{protocol_format, FormatHandler, VersionOrdering};
 use hort_domain::ports::jobs_repository::{JobsRepository, TriggerSource};
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::repository_upstream_mapping_repository::{
     RepositoryUpstreamMapping, RepositoryUpstreamMappingRepository,
 };
+use hort_domain::serving::ServedFormats;
 use hort_domain::types::task_tier::queue_priority;
 use uuid::Uuid;
 
@@ -396,7 +397,7 @@ impl SelfServicePrefetchUseCase {
         // `.await` points, which requires the resulting future to be
         // `Send` (and for that, every borrow held across an await must
         // be `Sync`).
-        let Some((_, discovery)) = version_discovery_of(&self.format_handlers, &format_label)
+        let Some((handler, discovery)) = version_discovery_of(&self.format_handlers, &format_label)
         else {
             tracing::info!(
                 caller_user_id = %caller.user_id,
@@ -429,6 +430,16 @@ impl SelfServicePrefetchUseCase {
         // walks its members instead.
         let is_virtual = matches!(repository.repo_type, RepositoryType::Virtual);
         //
+        // Both member lists are scoped to the protocol the virtual is
+        // served through — the one its own handler speaks, derived from the
+        // registry this use case already resolved that handler from, so it
+        // is the set the virtual's protocol route resolves members with. A
+        // member that protocol does not speak refuses the whole call
+        // (`VirtualResolutionUseCase`): it is neither an owner to ignore
+        // nor an enqueue target to warm.
+        let served =
+            ServedFormats::derive(&self.format_handlers, &protocol_format(handler.as_ref()));
+        //
         // The ownership set comes first: it is the gate every item passes
         // through, so a virtual whose members cannot be listed at all
         // fails before anything else is resolved. It is deliberately NOT
@@ -438,14 +449,14 @@ impl SelfServicePrefetchUseCase {
         // Resolved ONCE per call rather than per item.
         let ownership_members: Vec<Repository> = if is_virtual {
             self.virtual_resolution
-                .unfiltered_members(&repository)
+                .unfiltered_members(&served, &repository)
                 .await?
         } else {
             Vec::new()
         };
         let members: Vec<Repository> = if is_virtual {
             self.virtual_resolution
-                .resolve_members(&repository, Some(caller))
+                .resolve_members(&served, &repository, Some(caller))
                 .await?
         } else {
             Vec::new()
@@ -4043,6 +4054,82 @@ mod tests {
                     h.jobs.enqueue_calls().is_empty(),
                     "nothing is enqueued against an unanswered ownership question",
                 );
+            })
+        });
+        assert!(counter_value(&snap, "hort_prefetch_self_service_total", "success").is_none());
+    }
+
+    /// A virtual over one proxy member that declares a format the virtual's
+    /// protocol does not speak, holding the catch-all mapping the enqueue
+    /// target is chosen by. The member is a configuration the protocol
+    /// cannot serve, so the call is refused before any item is classified —
+    /// nothing is warmed into it.
+    #[test]
+    fn virtual_refuses_a_member_its_protocol_does_not_serve_as_the_enqueue_target() {
+        let snap = capture(|| {
+            Box::pin(async {
+                let vroot = virtual_repo();
+                let vroot_id = vroot.id;
+                let vkey = vroot.key.clone();
+                let mut member = proxy_member_repo();
+                member.format = RepositoryFormat::Pypi;
+                let member_id = member.id;
+                let h = wire_with_repos(
+                    vec![vroot, member],
+                    evaluator_with_read_and_prefetch("dev", vroot_id),
+                );
+                h.repositories.seed_virtual_member(vroot_id, member_id);
+                h.mappings.upsert(mapping(member_id)).await.unwrap();
+                let actor = caller_cli_session(&["dev"]);
+                let err =
+                    h.uc.enqueue_self_service(&vkey, vec![item("p", Some("1.0.0"))], &actor)
+                        .await
+                        .expect_err("a virtual holding an unserved member is refused");
+                assert!(
+                    matches!(err, AppError::Domain(DomainError::Invariant(_))),
+                    "{err:?}"
+                );
+                assert!(h.jobs.enqueue_calls().is_empty(), "nothing is enqueued");
+            })
+        });
+        assert!(counter_value(&snap, "hort_prefetch_self_service_total", "success").is_none());
+    }
+
+    /// The ownership half of the same rule: a non-proxy member owning the
+    /// name, in a format the virtual's protocol does not speak, is not read
+    /// as a member that lacks the name — the call is refused outright,
+    /// before any ownership probe, and nothing is warmed into the proxy.
+    #[test]
+    fn virtual_refuses_an_owner_its_protocol_does_not_serve() {
+        let snap = capture(|| {
+            Box::pin(async {
+                let vroot = virtual_repo();
+                let vroot_id = vroot.id;
+                let vkey = vroot.key.clone();
+                let mut owner = hosted_member_repo();
+                owner.format = RepositoryFormat::Pypi;
+                let owner_id = owner.id;
+                let proxy = proxy_member_repo();
+                let proxy_id = proxy.id;
+                let h = wire_with_repos(
+                    vec![vroot, owner, proxy],
+                    evaluator_with_read_and_prefetch("dev", vroot_id),
+                );
+                h.repositories.seed_virtual_member(vroot_id, owner_id);
+                h.repositories.seed_virtual_member(vroot_id, proxy_id);
+                h.mappings.upsert(mapping(proxy_id)).await.unwrap();
+                seed_owned_name(&h, owner_id);
+                let actor = caller_cli_session(&["dev"]);
+                let err = h
+                    .uc
+                    .enqueue_self_service(&vkey, vec![item("internal-lib", Some("2.0.0"))], &actor)
+                    .await
+                    .expect_err("a virtual holding an unserved owner is refused");
+                assert!(
+                    matches!(err, AppError::Domain(DomainError::Invariant(_))),
+                    "{err:?}"
+                );
+                assert!(h.jobs.enqueue_calls().is_empty(), "nothing is enqueued");
             })
         });
         assert!(counter_value(&snap, "hort_prefetch_self_service_total", "success").is_none());

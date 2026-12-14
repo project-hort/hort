@@ -86,7 +86,7 @@ use hort_domain::types::ContentHash;
 use hort_formats::oci::OciFormatHandler;
 
 use super::content_verdict;
-use super::coords::oci_manifest_coords;
+use super::coords::{oci_manifest_coords, oci_manifest_path};
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::download_refusal::{self, FailedDownload};
 use super::error::OciError;
@@ -224,6 +224,7 @@ async fn resolve_readable_repository(
     match ctx
         .repository_access_use_case
         .resolve(
+            crate::served(ctx),
             repo_key,
             actor,
             hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -294,10 +295,10 @@ async fn resolve_manifest_artifact(
     // been confirmed by `resolve_readable_repository`; we re-use the same
     // enforcement here to keep the call shape uniform across the crate
     // (direct port access is a compile error per ADR 0008).
-    let coords = oci_manifest_coords(name, &hash);
+    let path = oci_manifest_path(name, &hash);
     let artifact = match ctx
         .artifact_use_case
-        .find_visible_by_path(repo_key, &coords.path, actor)
+        .find_visible_by_path(crate::served(ctx), repo_key, &path, actor)
         .await
     {
         Ok((_repo, artifact)) => artifact,
@@ -557,7 +558,7 @@ async fn hold_read_authorized(
     HeldVisibility::exemption_covers(artifact.quarantine_status)
         && ctx
             .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
+            .resolve_granted_write(crate::served(ctx), repo_key, actor)
             .await
             .is_ok()
 }
@@ -594,7 +595,7 @@ async fn existence_probe_authorized(
         || bytes_verdict_reached)
         && ctx
             .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
+            .resolve_granted_write(crate::served(ctx), repo_key, actor)
             .await
             .is_ok()
 }
@@ -1643,6 +1644,7 @@ async fn try_upstream_manifest_pull_by_digest(
     let blob_reference = reference.to_string();
     let blob_accept = accept;
     let blob_repo_id = repo.id;
+    let blob_repo_format = repo.format.clone();
     let blob_upstream_url = mapping.upstream_url.clone();
     let blob_upstream_digest = upstream_digest.clone();
     // Capture the serving mapping's per-upstream opt-in
@@ -1773,7 +1775,7 @@ async fn try_upstream_manifest_pull_by_digest(
                 Box::new(std::io::Cursor::new(manifest_bytes.clone()));
             let request = VerifiedIngestRequest::ProtocolNative {
                 repository_id: blob_repo_id,
-                coords: oci_manifest_coords(name, &blob_upstream_digest),
+                coords: oci_manifest_coords(name, &blob_upstream_digest, &blob_repo_format),
                 content_type: media_type.clone(),
                 actor: ApiActor {
                     user_id: Uuid::nil(),
@@ -2093,7 +2095,7 @@ async fn try_upstream_manifest_pull_by_tag(
                 Box::new(std::io::Cursor::new(manifest_bytes.clone()));
             let request = VerifiedIngestRequest::ProtocolNative {
                 repository_id: meta_repo_id,
-                coords: oci_manifest_coords(&meta_name, &upstream_digest),
+                coords: oci_manifest_coords(&meta_name, &upstream_digest, &meta_repo.format),
                 content_type: media_type.clone(),
                 actor: ApiActor {
                     user_id: Uuid::nil(),
@@ -2419,7 +2421,7 @@ async fn finalise_manifest_pull(
     content_hash: ContentHash,
     _write_tag: bool,
 ) -> UpstreamManifestPullOutcome {
-    let scoped_path = oci_manifest_coords(name, &content_hash).path;
+    let scoped_path = oci_manifest_path(name, &content_hash);
     let row = ctx
         .artifact_use_case
         .find_in_repo_by_path(repo.id, &scoped_path)
@@ -2475,7 +2477,7 @@ async fn finalise_manifest_pull(
                 .register_existing_cas_blob(
                     RegisterExistingCasBlobRequest {
                         repository_id: repo.id,
-                        coords: oci_manifest_coords(name, &content_hash),
+                        coords: oci_manifest_coords(name, &content_hash, &repo.format),
                         content_type: media_type.clone(),
                         actor: ApiActor {
                             user_id: Uuid::nil(),
@@ -2761,7 +2763,7 @@ mod tests {
     use hort_http_core::context::AppContext;
     use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs};
 
-    use crate::coords::oci_blob_coords;
+    use crate::coords::oci_blob_path;
     use crate::test_tracing::{capture_tracing, CapturedEvent};
 
     /// The OCI name these tests serve under. Named because a manifest's
@@ -2970,7 +2972,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = oci_manifest_coords(SERVED_NAME, &hash).path;
+        a.path = oci_manifest_path(SERVED_NAME, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -3053,7 +3055,7 @@ mod tests {
                 other.status(),
                 tag.status(),
                 h.artifacts
-                    .find_by_path(repo_id, &oci_manifest_coords(SERVED_NAME, &hash).path)
+                    .find_by_path(repo_id, &oci_manifest_path(SERVED_NAME, &hash))
                     .await
                     .unwrap()
                     .unwrap()
@@ -4966,7 +4968,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
+        a.path = oci_blob_path(SERVED_NAME, &hash);
         a.sha256_checksum = hash;
         a.quarantine_status = status;
         if matches!(status, QuarantineStatus::Quarantined) {
@@ -5869,7 +5871,7 @@ mod tests {
             let layer_hash: ContentHash = layer_hex.parse().unwrap();
             let mut layer = sample_artifact(QuarantineStatus::None);
             layer.repository_id = repo_id;
-            layer.path = oci_blob_coords(SERVED_NAME, &layer_hash).path;
+            layer.path = oci_blob_path(SERVED_NAME, &layer_hash);
             layer.sha256_checksum = layer_hash.clone();
             layer.size_bytes = layer_body.len() as i64;
             layer.quarantine_status = QuarantineStatus::ScanIndeterminate;
@@ -6400,7 +6402,7 @@ mod tests {
 
             let mut rewritten = sample_artifact(QuarantineStatus::None);
             rewritten.repository_id = repo.id;
-            rewritten.path = oci_manifest_coords(name, &hash).path;
+            rewritten.path = oci_manifest_path(name, &hash);
             rewritten.sha256_checksum = hash.clone();
             let rewritten_id = rewritten.id;
             mocks.artifacts.insert(rewritten);

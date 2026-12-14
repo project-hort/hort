@@ -528,13 +528,23 @@ fn resolve_media_type(declared: Option<&str>) -> String {
 ///
 /// The domain path builder gives eager ingest and client GET the same
 /// `manifests/<name>/sha256:<hex>` identity without depending on the HTTP layer.
-fn child_manifest_coords(name: &str, digest: &ContentHash) -> ArtifactCoords {
+///
+/// `format` is the format of the repository the child is ingested into, not
+/// the OCI key: ingest refuses coordinates that do not describe the
+/// repository they are submitted for, so a stamp of the protocol's own key
+/// would be refused there for any repository the OCI handler comes to serve
+/// under another name.
+fn child_manifest_coords(
+    format: &RepositoryFormat,
+    name: &str,
+    digest: &ContentHash,
+) -> ArtifactCoords {
     ArtifactCoords {
         name: name.to_string(),
         name_as_published: name.to_string(),
         version: None,
         path: oci_artifact_path(OciArtifactRole::Manifest, name, digest),
-        format: RepositoryFormat::Oci,
+        format: format.clone(),
         metadata: serde_json::Value::Null,
     }
 }
@@ -554,13 +564,20 @@ fn child_manifest_coords(name: &str, digest: &ContentHash) -> ArtifactCoords {
 /// `OciFormatHandler::is_provenance_constituent` parses the same grammar to
 /// decide that a row can never carry its own attestation, so a warmed blob
 /// that did not match it would be asked for a signature it cannot have.
-fn child_blob_coords(name: &str, digest: &ContentHash) -> ArtifactCoords {
+///
+/// `format` is the repository's format, for the reason on
+/// [`child_manifest_coords`].
+fn child_blob_coords(
+    format: &RepositoryFormat,
+    name: &str,
+    digest: &ContentHash,
+) -> ArtifactCoords {
     ArtifactCoords {
         name: name.to_string(),
         name_as_published: name.to_string(),
         version: None,
         path: oci_artifact_path(OciArtifactRole::Blob, name, digest),
-        format: RepositoryFormat::Oci,
+        format: format.clone(),
         metadata: serde_json::Value::Null,
     }
 }
@@ -1090,7 +1107,7 @@ impl OciIndexChildIngestHandler {
             repository_id: repo.id,
             // The client-facing name, exactly as the lazy pull path's
             // `oci_manifest_coords(name, …)` builds it.
-            coords: child_manifest_coords(&parsed.requested_name, child_hash),
+            coords: child_manifest_coords(&repo.format, &parsed.requested_name, child_hash),
             content_type: media_type.clone(),
             actor: ApiActor {
                 user_id: Uuid::nil(),
@@ -1388,7 +1405,7 @@ impl OciIndexChildIngestHandler {
         // The coords the ingest is about to build, from the same digest: the
         // request is keyed on `child_digest` and mint-after-verify, so the
         // minted row's `sha256_checksum` cannot be anything else.
-        let coords = child_manifest_coords(&parsed.requested_name, child_hash);
+        let coords = child_manifest_coords(&repo.format, &parsed.requested_name, child_hash);
         let refs = self
             .oci_handler
             .extract_oci_manifest_blob_refs(&coords, &mut &body[..])
@@ -1462,7 +1479,7 @@ impl OciIndexChildIngestHandler {
     ) {
         for blob_hash in blob_targets(edges) {
             summary.blobs_attempted += 1;
-            let coords = child_blob_coords(&parsed.requested_name, &blob_hash);
+            let coords = child_blob_coords(&repo.format, &parsed.requested_name, &blob_hash);
             let blob_digest = oci_digest_ref(&blob_hash);
 
             // The read path resolves a blob by exactly this path, so this is
@@ -2230,9 +2247,10 @@ mod tests {
     }
 
     #[test]
-    fn child_manifest_coords_use_the_manifests_prefix_and_oci_format() {
+    fn child_manifest_coords_use_the_manifests_prefix_and_the_given_format() {
         let hash = deterministic_sha(7);
-        let c = child_manifest_coords("library/nginx", &hash);
+        let alias = RepositoryFormat::Other("future-oci-alias".into());
+        let c = child_manifest_coords(&alias, "library/nginx", &hash);
         assert_eq!(
             c.path,
             format!("manifests/library/nginx/sha256:{}", hash.as_ref())
@@ -2241,7 +2259,7 @@ mod tests {
         assert_eq!(c.name_as_published, "library/nginx");
         assert_eq!(c.version, None);
         assert!(c.metadata.is_null());
-        assert!(matches!(c.format, RepositoryFormat::Oci));
+        assert_eq!(c.format, alias);
     }
 
     #[test]
@@ -2897,7 +2915,7 @@ mod tests {
         let child_hash: ContentHash = sha256_hex(&body).parse().expect("child hash");
         let request = VerifiedIngestRequest::ProtocolNative {
             repository_id: f.repo.id,
-            coords: child_manifest_coords("library/nginx", &child_hash),
+            coords: child_manifest_coords(&RepositoryFormat::Oci, "library/nginx", &child_hash),
             content_type: IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
             actor: ApiActor {
                 user_id: Uuid::nil(),
@@ -3020,7 +3038,11 @@ mod tests {
             .ingest_verified(
                 VerifiedIngestRequest::ProtocolNative {
                     repository_id: f.repo.id,
-                    coords: child_manifest_coords("library/nginx", &child_hash),
+                    coords: child_manifest_coords(
+                        &RepositoryFormat::Oci,
+                        "library/nginx",
+                        &child_hash,
+                    ),
                     content_type: IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
                     actor: ApiActor {
                         user_id: Uuid::nil(),
@@ -3064,7 +3086,7 @@ mod tests {
         let child_hash: ContentHash = sha256_hex(&body).parse().expect("child hash");
         let request = || VerifiedIngestRequest::ProtocolNative {
             repository_id: f.repo.id,
-            coords: child_manifest_coords("library/nginx", &child_hash),
+            coords: child_manifest_coords(&RepositoryFormat::Oci, "library/nginx", &child_hash),
             content_type: IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
             actor: ApiActor {
                 user_id: Uuid::nil(),
@@ -3141,7 +3163,7 @@ mod tests {
             .expect("valid upstream checksum");
         let post_put_request = VerifiedIngestRequest::UpstreamPublished {
             repository_id: f.repo.id,
-            coords: child_manifest_coords("library/nginx", &child_hash),
+            coords: child_manifest_coords(&RepositoryFormat::Oci, "library/nginx", &child_hash),
             content_type: IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
             actor: ApiActor {
                 user_id: Uuid::nil(),
@@ -4404,9 +4426,10 @@ mod tests {
     /// prefix has to come from the domain constant both layers read rather
     /// than from a second literal in this file.
     #[test]
-    fn child_blob_coords_use_the_domain_blob_prefix_and_oci_format() {
+    fn child_blob_coords_use_the_domain_blob_prefix_and_the_given_format() {
         let hash = deterministic_sha(0xB10B);
-        let c = child_blob_coords("library/nginx", &hash);
+        let alias = RepositoryFormat::Other("future-oci-alias".into());
+        let c = child_blob_coords(&alias, "library/nginx", &hash);
         assert_eq!(
             c.path,
             format!("blobs/library/nginx/sha256:{}", hash.as_ref())
@@ -4420,10 +4443,10 @@ mod tests {
         assert_eq!(c.name_as_published, "library/nginx");
         assert_eq!(c.version, None);
         assert!(c.metadata.is_null());
-        assert!(matches!(c.format, RepositoryFormat::Oci));
+        assert_eq!(c.format, alias);
         assert_ne!(
             c.path,
-            child_manifest_coords("library/nginx", &hash).path,
+            child_manifest_coords(&alias, "library/nginx", &hash).path,
             "a blob and a manifest of the same bytes must not collide on \
              (repository_id, path)",
         );
@@ -5005,5 +5028,133 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    // ---------- the coordinate stamp, observed ----------------------------
+    //
+    // A child job reaches ingest without passing a serving route, so nothing
+    // before ingest asks whether the OCI handler serves the repository. What
+    // ingest then answers for a repository the handler does not declare
+    // depends on the coordinates' format: stamped from the repository, they
+    // describe it, and admission refuses the handler (`which the oci handler
+    // does not serve`); stamped with the OCI key, consistency refuses them
+    // first (`coords declare oci`). The refusal is logged, not returned, so
+    // the log line is the observation.
+
+    /// A format no handler registers. OCI declares no alias today, so this
+    /// stands in for the alias it may come to declare: the repository a
+    /// child is ingested into is of a format other than the OCI key.
+    const UNDECLARED_FORMAT: &str = "future-oci-alias";
+
+    /// The admission refusal for the fixture's repository under
+    /// [`UNDECLARED_FORMAT`].
+    const ADMISSION_REFUSAL: &str =
+        "repository mirror is future-oci-alias, which the oci handler does not serve";
+
+    /// Re-seed the fixture's repository under [`UNDECLARED_FORMAT`].
+    fn set_undeclared_format(f: &Fixture) {
+        let mut repo = f.repo.clone();
+        repo.format = RepositoryFormat::Other(UNDECLARED_FORMAT.into());
+        f.repos.insert(repo);
+    }
+
+    /// Drive `body` on a current-thread runtime under a capturing
+    /// subscriber; return its value and the `error` field of every event
+    /// logged with `message`.
+    fn errors_logged_as<R>(
+        message: &str,
+        body: impl std::future::Future<Output = R>,
+    ) -> (R, Vec<String>) {
+        use crate::use_cases::test_support::tracing_capture::capture_audit_events;
+
+        let (value, events) = capture_audit_events(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(body)
+        });
+        let errors = events
+            .iter()
+            .filter(|event| event.message() == message)
+            .map(|event| event.field("error").unwrap_or_default().to_owned())
+            .collect();
+        (value, errors)
+    }
+
+    /// A child manifest is submitted under the format of the repository the
+    /// job names, never the OCI key.
+    #[test]
+    fn a_child_manifest_is_submitted_under_the_repositorys_format() {
+        let ((summary, commits), errors) = errors_logged_as(
+            "oci-index-child-ingest: ingest_verified failed; nothing minted, no membership edge",
+            async {
+                let f = fixture(OciMembershipEdgesStubBehaviour::Edges(Vec::new())).await;
+                set_undeclared_format(&f);
+                let body = image_manifest_body();
+                let digest = seed_child(&f.proxy, &body, IMAGE_MANIFEST_MEDIA_TYPE, None);
+                let summary = completed(
+                    f.handler
+                        .run(&params(f.repo.id, &digest), make_context())
+                        .await
+                        .expect("Ok"),
+                );
+                (summary, f.lifecycle.committed_transitions().len())
+            },
+        );
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(ADMISSION_REFUSAL), "{errors:?}");
+        assert_eq!(
+            (summary["outcome"].as_str(), commits),
+            (Some("hard_failure"), 0)
+        );
+    }
+
+    /// A warmed blob is submitted under the format of the repository the job
+    /// names, never the OCI key. Observed on the already-present path, the
+    /// one that reaches the blob warm without first committing the child
+    /// manifest — which ingest would refuse for this repository the same
+    /// way, before any blob was warmed.
+    #[test]
+    fn a_warmed_blob_is_submitted_under_the_repositorys_format() {
+        let ((summary, commits), errors) = errors_logged_as(
+            "oci-index-child-ingest: blob ingest failed; leaving this blob to the lazy pull path",
+            async {
+                let f = fixture(OciMembershipEdgesStubBehaviour::Edges(warm_refs(&[(
+                    ManifestBlobRole::Config,
+                    CONFIG_BLOB,
+                )])))
+                .await;
+                set_undeclared_format(&f);
+                let body = image_manifest_body();
+                let child_hash = body_hash(&body);
+                f.artifacts.insert(held_manifest(f.repo.id, &child_hash));
+                f.storage.insert_content(child_hash.clone(), body);
+                seed_blobs(&f.proxy, &[CONFIG_BLOB]);
+                let summary = completed(
+                    f.handler
+                        .run(
+                            &params(f.repo.id, &oci_digest_ref(&child_hash)),
+                            make_context(),
+                        )
+                        .await
+                        .expect("Ok"),
+                );
+                (summary, f.lifecycle.committed_transitions().len())
+            },
+        );
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(ADMISSION_REFUSAL), "{errors:?}");
+        assert_eq!(
+            (
+                summary["outcome"].as_str(),
+                summary["blobs_attempted"].as_u64(),
+                summary["blobs_failed"].as_u64(),
+                commits,
+            ),
+            (Some("already_present"), Some(1), Some(1), 0),
+        );
     }
 }

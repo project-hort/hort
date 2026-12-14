@@ -300,3 +300,46 @@ mod tests {
         assert_eq!(archive.len(), 1);
     }
 }
+
+/// Every format the compiled-in handler registry files under `protocol` —
+/// the protocol's own key and each alias its handler declares — sorted by
+/// rendered key.
+///
+/// The set a serving crate's tests loop over to show each format the
+/// registry gives its protocol is served, so an alias a handler gains is a
+/// new case without the test being edited.
+pub fn compiled_in_formats_speaking(
+    protocol: &hort_domain::entities::repository::RepositoryFormat,
+) -> Vec<hort_domain::entities::repository::RepositoryFormat> {
+    let mut keys: Vec<String> = hort_domain::ports::format_handler::registry_keys_speaking(
+        &crate::compiled_in_format_handlers(),
+        protocol,
+    )
+    .into_iter()
+    .collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|key| {
+            let Ok(format) = key.parse();
+            format
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod formats_speaking_tests {
+    use hort_domain::entities::repository::RepositoryFormat;
+
+    use super::compiled_in_formats_speaking;
+
+    #[test]
+    fn each_protocol_speaks_its_own_key_and_its_aliases_sorted() {
+        use RepositoryFormat::{Cargo, Gradle, Maven, Npm, Oci, Pnpm, Poetry, Pypi, Yarn};
+        assert_eq!(compiled_in_formats_speaking(&Cargo), [Cargo]);
+        assert_eq!(compiled_in_formats_speaking(&Maven), [Gradle, Maven]);
+        assert_eq!(compiled_in_formats_speaking(&Npm), [Npm, Pnpm, Yarn]);
+        assert_eq!(compiled_in_formats_speaking(&Pypi), [Poetry, Pypi]);
+        assert_eq!(compiled_in_formats_speaking(&Oci), [Oci]);
+        assert!(compiled_in_formats_speaking(&Gradle).is_empty());
+    }
+}

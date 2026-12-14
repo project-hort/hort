@@ -338,6 +338,17 @@ pub struct ArtifactCoords {
     pub name_as_published: String,
     pub version: Option<String>,
     pub path: String,
+    /// The format of the repository these coordinates belong to.
+    ///
+    /// Coordinates submitted to ingest carry the **resolved target
+    /// repository's** format, and ingest refuses any other. The serving
+    /// protocol's own key is not a substitute: a protocol answers for every
+    /// repository key its format handler is registered under — the handler's
+    /// own key and each of its alias keys — so whoever submits coordinates
+    /// stamps the repository it resolved. A format handler's
+    /// `parse_download_path` stamps its own key because a path names no
+    /// repository; a caller submitting those coordinates to ingest restamps
+    /// them from the resolved repository first.
     pub format: RepositoryFormat,
     pub metadata: serde_json::Value,
 }

@@ -2411,7 +2411,9 @@ mod tests {
             .expect("upsert");
         let mut handlers = handlers_for_maven();
         let maven = Arc::clone(&handlers["maven"]);
-        handlers.insert("gradle".to_string(), maven);
+        for key in crate::use_cases::test_support::shipped_keys_speaking("maven") {
+            handlers.insert(key, Arc::clone(&maven));
+        }
         let jobs = Arc::new(MockJobsRepository::default());
         let handler = make_handler_with_jobs(repos, arts, proxy, mappings, handlers, jobs.clone());
 

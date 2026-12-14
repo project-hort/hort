@@ -14,6 +14,8 @@
 //! duplicated across every test module in the inbound-HTTP crates
 //! (ADR 0008).
 
+pub mod protocol_gate;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -129,6 +131,7 @@ use hort_domain::ports::subscription_repository::{
 use hort_domain::ports::upstream_proxy::{UpstreamProxy, UpstreamProxyByFormat};
 use hort_domain::ports::webhook_target_guard::WebhookTargetGuard;
 use hort_domain::ports::BoxFuture;
+use hort_domain::serving::{ServedFormats, ServedFormatsByProtocol};
 use hort_domain::types::{Page, PageRequest};
 use uuid::Uuid;
 
@@ -1436,6 +1439,26 @@ const MOCK_UPSTREAM_PROXY_FORMATS: [RepositoryFormat; 5] = [
     RepositoryFormat::Cargo,
 ];
 
+/// The served sets the harness's context carries: each serving protocol's
+/// own format and every alias its handler declares.
+///
+/// The production composition root derives these from the handler
+/// registry ([`ServedFormatsByProtocol::derive`]); this crate cannot reach
+/// that registry, so it states them, and each serving crate's
+/// `protocol_gate_tests` pins its own protocol's entry equal to the
+/// derived one — a handler gaining an alias fails that pin until this
+/// list follows it.
+fn mock_served_formats() -> ServedFormatsByProtocol {
+    use RepositoryFormat::{Cargo, Gradle, Maven, Npm, Oci, Pnpm, Poetry, Pypi, Yarn};
+    ServedFormatsByProtocol::declared([
+        ServedFormats::declared(Oci, [Oci]),
+        ServedFormats::declared(Npm, [Npm, Yarn, Pnpm]),
+        ServedFormats::declared(Pypi, [Pypi, Poetry]),
+        ServedFormats::declared(Maven, [Maven, Gradle]),
+        ServedFormats::declared(Cargo, [Cargo]),
+    ])
+}
+
 /// Variant of [`build_mock_ctx`] that threads `include_repository_label`
 /// through every use-case constructor so pypi/cargo/npm emission tests
 /// can exercise both the real-label and `_all`-sentinel branches.
@@ -2097,6 +2120,7 @@ pub fn build_mock_ctx_with_label_flag(
             MOCK_UPSTREAM_PROXY_FORMATS,
             &upstream_proxy_port,
         ),
+        served_formats: mock_served_formats(),
         policy_projections: policy_projections.clone(),
         curation_rules: curation_rules.clone(),
         metrics_handle: handle,
@@ -2430,6 +2454,7 @@ fn rebuild(base: &Arc<AppContext>, mutate: impl FnOnce(&mut AppContext)) -> Arc<
         repository_upstream_mappings: base.repository_upstream_mappings.clone(),
         upstream_resolver: base.upstream_resolver.clone(),
         upstream_proxy: base.upstream_proxy.clone(),
+        served_formats: base.served_formats.clone(),
         policy_projections: base.policy_projections.clone(),
         curation_rules: base.curation_rules.clone(),
         metrics_handle: base.metrics_handle.clone(),
@@ -2509,6 +2534,18 @@ pub fn with_upstream_proxy(
     registry: UpstreamProxyByFormat,
 ) -> Arc<AppContext> {
     rebuild(base, |ctx| ctx.upstream_proxy = registry)
+}
+
+/// Replace the served-format map on an existing context.
+///
+/// Used by the tests that prove a route tree refuses to be built over a
+/// map lacking its own protocol, and by a serving crate that swaps in the
+/// set it derives from the real handler registry.
+pub fn with_served_formats(
+    base: &Arc<AppContext>,
+    served_formats: ServedFormatsByProtocol,
+) -> Arc<AppContext> {
+    rebuild(base, |ctx| ctx.served_formats = served_formats)
 }
 
 /// Replace the wired [`ApiTokenUseCase`] on an
@@ -3312,7 +3349,12 @@ mod artifact_use_case_composition_tests {
 
         let (_repo, artifact) = ctx
             .artifact_use_case
-            .find_visible_by_path(&repo_key, &path, None)
+            .find_visible_by_path(
+                &hort_app::use_cases::test_support::serving(RepositoryFormat::Generic),
+                &repo_key,
+                &path,
+                None,
+            )
             .await
             .expect("seeded artifact resolves");
         assert_eq!(
@@ -3336,7 +3378,12 @@ mod artifact_use_case_composition_tests {
 
         let (_repo, artifact) = ctx
             .artifact_use_case
-            .find_visible_by_path(&repo_key, &path, None)
+            .find_visible_by_path(
+                &hort_app::use_cases::test_support::serving(RepositoryFormat::Generic),
+                &repo_key,
+                &path,
+                None,
+            )
             .await
             .expect("seeded artifact resolves");
         assert_eq!(
@@ -3360,7 +3407,12 @@ mod artifact_use_case_composition_tests {
 
         let (_repo, artifact) = ctx
             .artifact_use_case
-            .find_visible_by_path(&repo_key, &path, None)
+            .find_visible_by_path(
+                &hort_app::use_cases::test_support::serving(RepositoryFormat::Generic),
+                &repo_key,
+                &path,
+                None,
+            )
             .await
             .expect("seeded artifact resolves");
         assert_eq!(

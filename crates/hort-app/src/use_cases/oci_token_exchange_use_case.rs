@@ -45,6 +45,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::rbac::Permission;
 use hort_domain::error::DomainError;
 use hort_domain::ports::user_repository::UserRepository;
+use hort_domain::serving::ServedFormats;
 
 use crate::metrics::labels;
 use crate::oci_token_signing::{
@@ -206,6 +207,11 @@ pub struct OciTokenExchangeUseCase {
     users: Arc<dyn UserRepository>,
     rbac: Arc<arc_swap::ArcSwap<RbacEvaluator>>,
     repo_access: Arc<RepositoryAccessUseCase>,
+    /// The repository formats the OCI routes serve. Both grant paths
+    /// resolve a scope's repository through it, so a scope names only a
+    /// repository the routes that would consume the token answer for: a
+    /// grant on any other could never be exercised.
+    served: ServedFormats,
     signing_key: Arc<OciTokenSigningKey>,
     config: OciTokenExchangeConfig,
 }
@@ -216,6 +222,7 @@ impl OciTokenExchangeUseCase {
         users: Arc<dyn UserRepository>,
         rbac: Arc<arc_swap::ArcSwap<RbacEvaluator>>,
         repo_access: Arc<RepositoryAccessUseCase>,
+        served: ServedFormats,
         signing_key: Arc<OciTokenSigningKey>,
         config: OciTokenExchangeConfig,
     ) -> Self {
@@ -224,6 +231,7 @@ impl OciTokenExchangeUseCase {
             users,
             rbac,
             repo_access,
+            served,
             signing_key,
             config,
         }
@@ -353,9 +361,10 @@ impl OciTokenExchangeUseCase {
                     }
                     // is_public gate — the IDENTICAL predicate the consume
                     // side applies: an anonymous (`None`) Read `resolve`
-                    // succeeds iff the repo EXISTS and is PUBLIC. A private
-                    // or missing repo resolves to `Err` (anti-enumeration
-                    // `NotFound`) → no grant, no leak. Resolve by the
+                    // over the OCI served set succeeds iff the repo EXISTS,
+                    // is served by the OCI routes and is PUBLIC. A private,
+                    // unserved or missing repo resolves to `Err`
+                    // (anti-enumeration `NotFound`) → no grant, no leak. Resolve by the
                     // owning first-segment key (mirrors `evaluate_scope`
                     // and the `/v2/*` consume route param). The resolved
                     // row carries the repository id the grant binds to —
@@ -364,7 +373,7 @@ impl OciTokenExchangeUseCase {
                     let repo_key = scope_name_to_repo_key(&scope.resource_name);
                     if let Ok(repo) = self
                         .repo_access
-                        .resolve(repo_key, None, AccessLevel::Read)
+                        .resolve(&self.served, repo_key, None, AccessLevel::Read)
                         .await
                     {
                         emit_action_metric(ScopeAction::Pull.wire_str());
@@ -604,8 +613,9 @@ impl OciTokenExchangeUseCase {
                 // empty `access[]` — and silently deny gated pull-through
                 // and hosted push.
                 //
-                // A miss still means the user requested a scope on a repo
-                // they cannot see; per anti-enumeration discipline we
+                // A miss — no repository, or one the OCI routes do not
+                // serve — still means the user requested a scope on a repo
+                // they cannot use; per anti-enumeration discipline we
                 // surface "no grant" for that scope (NOT a 404), so the
                 // OCI client falls through to the storage layer's existing
                 // NAME_UNKNOWN handling. The echoed `AccessEntry.name`
@@ -615,7 +625,7 @@ impl OciTokenExchangeUseCase {
                 let repo_key = scope_name_to_repo_key(&scope.resource_name);
                 let repo_id = match self
                     .repo_access
-                    .find_repo_id_by_key_unchecked(repo_key)
+                    .find_repo_id_by_key_unchecked(&self.served, repo_key)
                     .await
                 {
                     Ok(Some(id)) => id,
@@ -1724,6 +1734,7 @@ mod tests {
             users.clone() as Arc<dyn UserRepository>,
             rbac,
             repo_access,
+            oci_served(),
             signing_key,
             cfg,
         );
@@ -1795,6 +1806,12 @@ mod tests {
         };
         tokens.insert("aaaaaaaa", token);
         (plaintext, user_id)
+    }
+
+    /// The served set the exchange under test is built with: the OCI
+    /// routes', admitting this module's `Oci` repositories.
+    fn oci_served() -> ServedFormats {
+        crate::use_cases::test_support::serving(RepositoryFormat::Oci)
     }
 
     /// Build a plain in-memory repository with the supplied key.
@@ -2762,6 +2779,7 @@ mod tests {
             users: base.users,
             rbac: base.rbac,
             repo_access: base.repo_access,
+            served: base.served,
             signing_key: signing,
             config: OciTokenExchangeConfig::new(
                 "https://hort.test/v2/auth".into(),
@@ -3676,5 +3694,108 @@ mod tests {
         assert_eq!(scope_f, scope_r);
         assert_eq!(scope_f[0].repo, REPO_A);
         assert_eq!(scope_f[1].repo, REPO_B);
+    }
+
+    // =================================================================
+    // A repository the OCI routes do not serve takes no scope on either
+    // grant path, and the mint says nothing a missing key would not.
+    // =================================================================
+
+    /// What a mint confers, without its per-mint fields (`jti`, the
+    /// timestamps) and its subject: the granted subset, the token's
+    /// `access` and its per-repository scope claim.
+    fn conferred(uc: &OciTokenExchangeUseCase, jwt: &str, granted: &[AccessEntry]) -> String {
+        let claims = decode_minted(uc, jwt);
+        format!(
+            "{granted:?} {:?} {:?}",
+            claims.access, claims.hort_repo_scope
+        )
+    }
+
+    /// A public repository of another protocol under the requested key.
+    fn npm_repo_named(key: &str) -> Repository {
+        let mut repo = build_public_repo(key);
+        repo.format = RepositoryFormat::Npm;
+        repo
+    }
+
+    /// The anonymous path: a public repository of another protocol grants
+    /// no pull, and the mint is the one a missing key gets.
+    #[test]
+    fn anonymous_repo_of_another_protocol_grants_what_a_missing_key_grants() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let request = || OciAnonymousTokenRequest {
+                service: "hort.test".into(),
+                scopes: vec!["repository:frontend:pull".into()],
+            };
+            let (wrong_uc, _t, _u, repos) = make_use_case(vec![], true);
+            repos.insert(npm_repo_named("frontend"));
+            let wrong = wrong_uc.exchange_anonymous(request()).await.expect("mint");
+            let (missing_uc, _t, _u, _repos) = make_use_case(vec![], true);
+            let missing = missing_uc
+                .exchange_anonymous(request())
+                .await
+                .expect("mint");
+
+            assert!(
+                wrong.granted_subset.is_empty(),
+                "{:?}",
+                wrong.granted_subset
+            );
+            assert_eq!(
+                conferred(&wrong_uc, &wrong.jwt, &wrong.granted_subset),
+                conferred(&missing_uc, &missing.jwt, &missing.granted_subset),
+            );
+        });
+    }
+
+    /// The credentialed path: a caller granted every permission on a
+    /// repository of another protocol is minted no scope on it, and the
+    /// mint is the one a missing key gets. The control mints the same
+    /// request against an OCI repository and is granted the scope.
+    #[test]
+    fn credentialed_repo_of_another_protocol_grants_what_a_missing_key_grants() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            async fn mint(
+                repo: Option<Repository>,
+            ) -> (OciTokenExchangeUseCase, OciTokenExchangeResponse) {
+                let every = [Permission::Read, Permission::Write, Permission::Delete];
+                let (uc, tokens, users, repos) =
+                    make_use_case(every.iter().map(|p| (*p, None)).collect(), true);
+                let (plaintext, _u) = seed_pat_row(&tokens, &users, false, every.to_vec());
+                if let Some(repo) = repo {
+                    repos.insert(repo);
+                }
+                let response = uc
+                    .exchange(OciTokenExchangeRequest {
+                        plaintext_pat: plaintext,
+                        service: "hort.test".into(),
+                        scopes: vec!["repository:frontend:pull,push,delete".into()],
+                        client_ip: Some(ip()),
+                    })
+                    .await
+                    .expect("mint");
+                (uc, response)
+            }
+            let (_, served) = mint(Some(build_public_repo("frontend"))).await;
+            assert_eq!(
+                served.granted_subset.len(),
+                1,
+                "{:?}",
+                served.granted_subset
+            );
+            let (wrong_uc, wrong) = mint(Some(npm_repo_named("frontend"))).await;
+            let (missing_uc, missing) = mint(None).await;
+
+            assert!(
+                wrong.granted_subset.is_empty(),
+                "{:?}",
+                wrong.granted_subset
+            );
+            assert_eq!(
+                conferred(&wrong_uc, &wrong.jwt, &wrong.granted_subset),
+                conferred(&missing_uc, &missing.jwt, &missing.granted_subset),
+            );
+        });
     }
 }

@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::entities::artifact::Artifact;
@@ -1166,6 +1169,32 @@ pub fn payload_layout_of(
 pub fn protocol_format(handler: &dyn FormatHandler) -> RepositoryFormat {
     let Ok(format) = handler.format_key().parse();
     format
+}
+
+/// Every key of `registry` whose handler speaks `protocol`
+/// ([`protocol_format`]): the protocol's own key and every alias its
+/// handler lists.
+///
+/// Keyed by the registry key because a repository's declared `format:` is
+/// that key — an alias names a format whose clients speak the protocol, so
+/// whatever a protocol does for its own key it does for the alias. Every
+/// set of formats a protocol answers for is this join and nothing else: a
+/// set written out beside the registry is a second statement of each
+/// handler's `alias_formats()`, free to disagree with the one every
+/// lookup resolves through.
+///
+/// Pure over its two inputs, so the registry it joins can be any caller's
+/// — the composition root's compiled-in one, or a test's own.
+#[must_use]
+pub fn registry_keys_speaking(
+    registry: &HashMap<String, Arc<dyn FormatHandler>>,
+    protocol: &RepositoryFormat,
+) -> HashSet<String> {
+    registry
+        .iter()
+        .filter(|(_, handler)| protocol_format(handler.as_ref()) == *protocol)
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 /// Outbound port for format-specific artifact parsing.

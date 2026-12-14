@@ -1,8 +1,11 @@
 # 0031 — Virtual (aggregated) repository resolution
 
-- **Status:** Accepted — shipped for **npm, PyPI, and Cargo** (serve-time index
-  aggregation, first-authoritative download, write-rejection, and the apply-time
-  lift are all in tree). OCI/Maven and other formats remain apply-rejected.
+- **Status:** Accepted — shipped for **npm, PyPI, Cargo and Maven**, and for
+  the formats those protocols' handlers list as aliases (`yarn`, `pnpm`,
+  `poetry`, `gradle`) — serve-time index aggregation, first-authoritative
+  download, write-rejection, and the apply-time lift are all in tree. OCI, and
+  every format no virtual-serving protocol's handler is registered under,
+  remain apply-rejected.
 - **Enforced by:** the gitops apply-time linter (rejects a `type: virtual` repo whose
   `format` is not yet serve-supported, and rejects a member that is itself `Virtual`);
   two per-format dependency-confusion regression tests — *same-version* (a coordinate held
@@ -113,9 +116,11 @@ rules (the operator-facing mechanics are in
 
 ## Consequences
 
-- Virtual repos for npm/PyPI/Cargo become functional aggregators; the ADR 0015 violation
-  is closed. OCI/Maven and other formats remain rejected at apply until separately
-  specced (OCI already has its own `path_prefix` multi-upstream model).
+- Virtual repos for npm/PyPI/Cargo/Maven and their protocols' aliases become
+  functional aggregators; the ADR 0015 violation is closed. OCI, and every format no
+  virtual-serving protocol's handler is registered under, remain rejected at apply
+  until separately specced (OCI already has its own `path_prefix` multi-upstream
+  model).
 - The merge primitive is format-agnostic (operates on the shared `VersionEntry` spine),
   so per-format code is thin.
 - **The substitution defences live once, in `hort-app`.** Both serve-path index
@@ -129,9 +134,28 @@ rules (the operator-facing mechanics are in
   classification *is* the dependency-confusion security boundary (rule 2b), and
   copy-pasting it per format would let a single transcription slip silently re-open
   the confusion window for one format with nothing structural to catch it. A new
-  format joins by adding a shim and naming the format in its serving crate's
-  `VIRTUAL_SERVE_FORMATS` declaration — it must NOT re-implement the
-  classification.
+  protocol joins by adding a shim and stating `SERVES_VIRTUAL = true` on its
+  serving crate's `ServingProtocol` marker — it must NOT re-implement the
+  classification. The crate states *whether* it serves virtuals, never *which*
+  formats: those are every handler-registry key whose handler speaks the
+  protocol, aliases included, so apply admits a virtual for exactly the formats
+  the routes resolve (`yarn`, `pnpm`, `poetry` and `gradle` with their
+  protocols), and a handler gaining an alias makes that alias's virtuals
+  admissible with no other edit.
+- **A member the serving protocol does not speak refuses the virtual.** Every
+  member resolution (`resolve_members`, `unfiltered_members` and the two paths
+  above) takes the protocol's served set and classifies each visible member
+  against it before reading any; a member outside it fails the whole request
+  as a configuration error (opaque 500) rather than being skipped. Skipping is
+  what the classification above must never see: an unserved non-proxy member
+  reads as absent (`NotFound`), so it would drop out of name ownership and hand
+  its names to a lower-priority proxy. A proxy member outside the set is refused
+  the same way — serving the virtual from its other members would answer with a
+  member set the operator did not compose. Read visibility is decided first, so
+  an invisible member stays absent to that caller whatever its format. Apply
+  refuses a member whose format differs from the virtual's (linter row 12);
+  serve time checks only protocol membership, not equality, so row 12 remains
+  the only equality check.
 - **Ownership-first on both paths — no owned-name leak to upstreams.** Index
   aggregation (`aggregate_virtual_index`) probes the non-proxy members first and
   **skips proxy fetches entirely when the name is owned** — mirroring the
