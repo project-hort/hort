@@ -191,7 +191,7 @@ the result instead.
 | block-padding | 0.4.2 | MIT | https://github.com/RustCrypto/utils |
 | hex-literal | 1.1.0 | MIT | https://github.com/RustCrypto/utils |
 | getrandom | 0.3.4 | MIT | https://github.com/rust-random/getrandom |
-| ecdsa | 0.17.0 | MIT | https://github.com/RustCrypto/signatures |
+| ecdsa | 0.17.1 | MIT | https://github.com/RustCrypto/signatures |
 | ed25519 | 3.0.0 | MIT | https://github.com/RustCrypto/signatures |
 | rfc6979 | 0.6.0 | MIT | https://github.com/RustCrypto/signatures |
 | signature | 3.0.0 | MIT | https://github.com/RustCrypto/traits |
@@ -246,7 +246,7 @@ the result instead.
 | cpufeatures | 0.2.17 | MIT | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.0 | MIT | https://github.com/RustCrypto/utils |
 | der_derive | 0.8.0 | MIT | https://github.com/RustCrypto/formats |
-| elliptic-curve | 0.14.1 | MIT | https://github.com/RustCrypto/traits |
+| elliptic-curve | 0.14.3 | MIT | https://github.com/RustCrypto/traits |
 | p256 | 0.14.0 | MIT | https://github.com/RustCrypto/elliptic-curves |
 | password-hash | 0.6.1 | MIT | https://github.com/RustCrypto/traits |
 | const-oid | 0.10.3 | MIT | https://github.com/RustCrypto/formats |
@@ -8785,7 +8785,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### ecdsa 0.17.0 — MIT
+### ecdsa 0.17.1 — MIT
 
 Repository: https://github.com/RustCrypto/signatures
 
@@ -10592,7 +10592,7 @@ DEALINGS IN THE SOFTWARE.
 
 ```
 
-### elliptic-curve 0.14.1 — MIT
+### elliptic-curve 0.14.3 — MIT
 
 Repository: https://github.com/RustCrypto/traits
 
