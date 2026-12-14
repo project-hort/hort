@@ -2,12 +2,16 @@ use base64::Engine as _;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
-    require_https_metadata_url, DependencySpec, FormatHandler, MetadataStrategy,
-    MetadataUrlSubject, VersionDiscovery,
+    read_fetched_document, require_https_metadata_url, ChecksumSource, DependencySpec, DownloadLeg,
+    DownloadMetadataRequest, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
+    MetadataHost, MetadataStrategy, MetadataUrlSubject, PayloadMaterialisation, UrlSchemeRule,
+    VersionDiscovery, VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
+    LayoutRule, PathSegment, PayloadAccess, PlacementRule, RelativePath, Sbom, SbomComponent,
+    ShapeRule,
 };
 
 use hort_domain::ports::upstream_proxy::MetadataProjector;
@@ -24,12 +28,29 @@ use crate::sbom_helpers::{build_subject_component, strip_version_constraint};
 pub mod index;
 // npm packument streaming projector (see ADR 0026).
 pub mod projection;
+// npm's version ordering (semver §11), reused by Cargo.
+mod version_ordering;
+
+pub use version_ordering::NpmSemverOrdering;
 
 /// npm format handler.
 ///
 /// Compiled-in Rust struct behind the `FormatHandler` trait boundary.
 /// See explanation/format-handlers.md + ADR 0005.
 pub struct NpmFormatHandler;
+
+/// What npm calls a packument `versions[<version>].dist.tarball` it refuses
+/// under [`require_https_metadata_url`] — npm's one definition of that
+/// wording. Every npm call site of the rule names this constant (this
+/// module's packument parsers, `hort-http-npm`'s pull-through), and the
+/// prefetch path forwards it from the download leg, so all of them refuse
+/// in the same words.
+///
+/// The text is what operators search the logs for, so it is pinned
+/// verbatim by this module's tests; changing it is an operator-visible
+/// change, not a tidy-up.
+pub const NPM_TARBALL_URL_SUBJECT: MetadataUrlSubject =
+    MetadataUrlSubject::new("npm returned non-https tarball URL");
 
 /// Per-version-object cap used when the `FormatHandler`
 /// trait methods drive the [`NpmPackumentProjector`]. The HTTP-adapter
@@ -496,6 +517,13 @@ impl FormatHandler for NpmFormatHandler {
         "npm"
     }
 
+    /// Yarn and pnpm are npm-registry clients: they read the same
+    /// packument and fetch the same tarball. Bower is not — its registry
+    /// resolves a name to a Git endpoint — so it is not listed.
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Yarn, RepositoryFormat::Pnpm]
+    }
+
     /// npm publishes exactly one payload shape: the gzip-tar package
     /// tarball, stored at a `.tgz` path. Anything else under an npm
     /// repository is a packument (metadata, never an artifact row with
@@ -521,6 +549,12 @@ impl FormatHandler for NpmFormatHandler {
     /// registry at install time. None of that code is in the artifact.
     fn payload_contains_components(&self) -> bool {
         false
+    }
+
+    /// `Some(self)` — the package tarball has a layout a content scanner
+    /// reads; see the [`PayloadMaterialisation`] impl below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
     }
 
     /// Parse a tarball download path into coordinates.
@@ -678,6 +712,23 @@ impl FormatHandler for NpmFormatHandler {
         Some(format!("/{}", url_encode_npm_name(&coords.name)))
     }
 
+    /// `npm_packument_proj:{mapping_id}:{name}` with `/` encoded `%2f`, so
+    /// a scoped name is `@scope%2fpkg`; `hort-http-npm` writes the row.
+    ///
+    /// Yarn and pnpm resolve to this handler through `alias_formats`, so
+    /// their repositories share the key. Bower has no handler and so no
+    /// key.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "npm_packument_proj:{mapping_id}:{}",
+            url_encode_npm_name(package_raw_name)
+        ))
+    }
+
     /// Parse an npm packument body, locate `versions[coords.version]`,
     /// and decode `dist.integrity` (an SRI string of the form
     /// `sha512-<base64>`) into an [`UpstreamPublishedChecksum`].
@@ -773,13 +824,7 @@ impl FormatHandler for NpmFormatHandler {
     }
 
     /// `Some(self)` — npm implements [`VersionDiscovery`]. See that impl
-    /// block below for `extract_upstream_versions` /
-    /// `upstream_metadata_path` / `extract_dependency_specs` /
-    /// `resolve_range_max` / `resolve_download_url_from_metadata` (npm
-    /// does not implement `upstream_metadata_accept` /
-    /// `download_config_path` / `compose_download_url_from_config` — its
-    /// own `VersionDiscovery` impl returns the same inert values those
-    /// methods used to inherit as `FormatHandler` defaults).
+    /// block below for which members it participates in.
     fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
         Some(self)
     }
@@ -875,17 +920,89 @@ impl FormatHandler for NpmFormatHandler {
     }
 }
 
-/// npm's [`VersionDiscovery`] participation — 5 of 8 members
-/// (`extract_upstream_versions`, `upstream_metadata_path`,
-/// `extract_dependency_specs`, `resolve_range_max`,
-/// `resolve_download_url_from_metadata`). `upstream_metadata_accept` /
-/// `download_config_path` / `compose_download_url_from_config` are not
-/// implemented — npm has no content-negotiation, no separate download-
-/// config document, so these return the same inert values the
-/// `FormatHandler` trait-level defaults used to supply before the
-/// VersionDiscovery extraction (issue #58). Preserved exactly, not
-/// filled in — closing that gap is out of scope (design §5).
+/// The directory npm installs every package beneath, and the only one a
+/// content scanner's Node analyzer reads a `package.json` under
+/// (<https://trivy.dev/docs/latest/coverage/language/nodejs/>).
+const NODE_MODULES: PathSegment = PathSegment::literal("node_modules");
+
+/// The package directory used when a row's name yields no contained one.
+/// Keeps the package under [`NODE_MODULES`] — which is what decides whether
+/// an analyzer reads it at all — without inventing a name that could name a
+/// path.
+const FALLBACK_PACKAGE_DIR: PathSegment = PathSegment::literal("package");
+
+/// How an npm row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for NpmFormatHandler {
+    /// **The package tarball** is a gzip tar whose single `package/` root
+    /// npm strips on install, planting the contents at
+    /// `node_modules/<name>/` ([`installed_package_dir`]). Placed there,
+    /// it reads as the installed package it becomes — a `package.json`
+    /// anywhere else is not one a Node analyzer claims — so its evidence
+    /// is [`EvidenceClass::Installed`]. Anything else an npm repository
+    /// stores is a packument, which has no layout.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        match kind {
+            ArtifactKind::NpmTarball => Some(LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: PlacementRule::Under(installed_dir_of),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
+
+/// Where a package tarball row is installed: [`installed_package_dir`] of
+/// the row's registry name.
+fn installed_dir_of(artifact: &hort_domain::entities::artifact::Artifact) -> RelativePath {
+    installed_package_dir(&artifact.name)
+}
+
+/// `node_modules/<name>` for a registry name — `node_modules/@scope/pkg`
+/// for a scoped one, the scope directory kept because npm keeps it — and
+/// `node_modules/package` for a name that is neither a contained name nor
+/// an `@scope/name` pair of them. The fallback keeps the package under
+/// `node_modules`, so an unusable name costs the package its own directory
+/// name and not its analysis.
+fn installed_package_dir(name: &str) -> RelativePath {
+    let package: Option<Vec<PathSegment>> = match name.split('/').collect::<Vec<_>>().as_slice() {
+        [name] => PathSegment::new(name).map(|name| vec![name]),
+        [scope, name] if scope.starts_with('@') => PathSegment::new(scope)
+            .zip(PathSegment::new(name))
+            .map(|(s, n)| vec![s, n]),
+        _ => None,
+    };
+    let mut segments = vec![NODE_MODULES];
+    segments.extend(package.unwrap_or_else(|| vec![FALLBACK_PACKAGE_DIR]));
+    RelativePath::new(segments).expect("node_modules is always the first segment")
+}
+
+/// npm's [`VersionDiscovery`] participation. `upstream_metadata_accept` is
+/// the one inert member — npm has no content negotiation, so it returns the
+/// empty list the `FormatHandler` trait-level default used to supply before
+/// the VersionDiscovery extraction. The download leg reads both its
+/// checksum and its tarball URL from the one packument.
 impl VersionDiscovery for NpmFormatHandler {
+    /// [`NpmSemverOrdering`] — semver §11 precedence.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &NpmSemverOrdering
+    }
+
     /// Extract the upstream-published version-string set from an npm
     /// packument body.
     ///
@@ -1090,6 +1207,85 @@ impl VersionDiscovery for NpmFormatHandler {
         Ok(resolve_semver_range_max(range, available))
     }
 
+    /// The packument, from the repository's own upstream: it carries both
+    /// the version's `dist.integrity` and its `dist.tarball`.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        self.upstream_checksum_metadata_path(coords)
+            .into_iter()
+            .map(|path| DownloadMetadataRequest {
+                path,
+                host: MetadataHost::Base,
+            })
+            .collect()
+    }
+
+    /// One leg: the publisher-asserted `versions[version].dist.tarball`,
+    /// verified against the same version's `dist.integrity`.
+    ///
+    /// The packument is read twice — once per memory-bounded walk, each
+    /// capturing one field of one version — rather than buffered once: it
+    /// can run to tens of megabytes (ADR 0026). A version the packument
+    /// does not list, a missing `dist.integrity` or `dist.tarball`, and a
+    /// tarball that is not `https://` are upstream conditions, so each is
+    /// [`DownloadResolution::NoLegs`]. The leg still declares
+    /// [`UrlSchemeRule::Https`], so the caller applies the rule whatever
+    /// this resolver did.
+    fn download_legs(
+        &self,
+        coords: &ArtifactCoords,
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
+        let version = coords.version.as_deref().ok_or_else(|| {
+            DomainError::Validation("an npm download leg needs a version".to_string())
+        })?;
+        let logical_path = self.build_artifact_logical_path(&coords.name, version, None)?;
+        let checksum = match read_fetched_document(documents, 0, |body| {
+            self.parse_upstream_checksum(body, coords)
+        })? {
+            Ok(checksum) => checksum,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        let url = match read_fetched_document(documents, 0, |body| {
+            self.resolve_download_url_from_metadata(body, coords)
+        })? {
+            Ok(url) => url,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        Ok(DownloadResolution::Legs(vec![Ok(DownloadLeg {
+            logical_path,
+            filename: None,
+            reference: DownloadRef::AbsoluteUrl {
+                url,
+                scheme: UrlSchemeRule::Https(NPM_TARBALL_URL_SUBJECT),
+            },
+            checksum: ChecksumSource::Published(checksum),
+            gates_the_remaining_legs: false,
+        })]))
+    }
+
+    /// npm never probes: its checksum is the packument's
+    /// `dist.integrity`, handed over as [`ChecksumSource::Published`].
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        let _ = (algorithm, body);
+        Err(DomainError::Validation(
+            "npm publishes its checksum in the packument and probes no sidecar".to_string(),
+        ))
+    }
+}
+
+impl NpmFormatHandler {
     /// Resolve the authoritative tarball URL for `coords.version` from the
     /// already-fetched packument — `versions[version].dist.tarball`, the
     /// publisher-asserted origin (NOT a conventional `{base}/{pkg}/-/...`
@@ -1097,10 +1293,9 @@ impl VersionDiscovery for NpmFormatHandler {
     /// the client-driven pull-through resolves, so prefetch and serve-site
     /// cannot diverge.
     ///
-    /// **Streaming.** `body` is a reader over the same packument the
-    /// orchestrator fetched for
-    /// [`FormatHandler::parse_upstream_checksum`], so one
-    /// fetch yields both the checksum and the URL. The walk captures only
+    /// **Streaming.** `body` is a reader over the same packument
+    /// [`download_legs`](VersionDiscovery::download_legs) reads the
+    /// checksum from, so one fetch yields both the checksum and the URL. The walk captures only
     /// the target version's `dist.tarball` (memory bounded the same way the
     /// checksum walk is — the 50 MiB packument never lands in a
     /// `serde_json::Value` tree), under the streaming plausibility cap.
@@ -1161,34 +1356,9 @@ impl VersionDiscovery for NpmFormatHandler {
             }
         };
 
-        require_https_metadata_url(&tarball, MetadataUrlSubject::NpmTarballUrl)?;
+        require_https_metadata_url(&tarball, NPM_TARBALL_URL_SUBJECT)?;
 
         Ok(tarball)
-    }
-
-    /// npm has no separate download-config document — the download URL
-    /// comes from `resolve_download_url_from_metadata` instead. Same
-    /// fail-safe value the `FormatHandler` trait-level default used to
-    /// supply; a format that returns `None` from `download_config_path`
-    /// must never reach `compose_download_url_from_config`.
-    fn download_config_path(&self) -> Option<String> {
-        None
-    }
-
-    /// Unreachable for npm — see [`download_config_path`](Self::download_config_path).
-    /// Same fail-safe `Validation` error the `FormatHandler` trait-level
-    /// default used to supply.
-    fn compose_download_url_from_config(
-        &self,
-        body: &mut dyn std::io::Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
-        let _ = (body, package, version, cksum_hex);
-        Err(DomainError::Validation(
-            "compose_download_url_from_config not supported for npm".into(),
-        ))
     }
 }
 
@@ -1331,7 +1501,7 @@ pub fn extract_upstream_tarball_url(
             ))
         })?;
 
-    require_https_metadata_url(tarball, MetadataUrlSubject::NpmTarballUrl)?;
+    require_https_metadata_url(tarball, NPM_TARBALL_URL_SUBJECT)?;
 
     Ok(tarball.to_string())
 }
@@ -1751,9 +1921,28 @@ fn invalid_path(path: &str) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::legs_of;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape, Placement};
 
     fn handler() -> NpmFormatHandler {
         NpmFormatHandler
+    }
+
+    /// The ordering the handler answers is semver's: numeric, and the
+    /// only shipped comparator that reports a prerelease.
+    #[test]
+    fn version_discovery_orders_versions_by_semver() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("npm participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert!(ordering.is_prerelease("1.0.0-rc.1"));
     }
 
     // -- the identity the tarball declares ---------------------------------
@@ -2684,6 +2873,25 @@ mod tests {
         }
     }
 
+    /// The packument projection key, byte for byte. A scoped name's `/`
+    /// is `%2f`; `@` stays literal. Yarn and pnpm share it through the
+    /// alias; the keyspace prefix is the one the evictable-store registry
+    /// classifies.
+    #[test]
+    fn upstream_index_projection_key_encodes_the_scope_separator() {
+        let id = uuid::Uuid::parse_str("0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69").unwrap();
+        let h = NpmFormatHandler;
+        assert_eq!(
+            h.upstream_index_projection_key(id, "express").as_deref(),
+            Some("npm_packument_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:express")
+        );
+        assert_eq!(
+            h.upstream_index_projection_key(id, "@types/node")
+                .as_deref(),
+            Some("npm_packument_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:@types%2fnode")
+        );
+    }
+
     #[test]
     fn upstream_checksum_metadata_path_unscoped() {
         // Plain unscoped name — the path is just `/{name}`.
@@ -3088,16 +3296,23 @@ mod tests {
         );
     }
 
+    /// Downgrade-attack guard: any scheme other than https is refused even
+    /// when the rest of the packument is well-formed — and refused in npm's
+    /// own words. The full message is pinned rather than a fragment of it:
+    /// [`NPM_TARBALL_URL_SUBJECT`] is what operators search the logs for,
+    /// and it reads exactly as it did when each call site spelled it.
     #[test]
     fn extract_upstream_tarball_url_non_https_returns_validation_error() {
-        // Downgrade-attack guard: any scheme other than https must be rejected
-        // even if the rest of the packument shape is well-formed.
         let body = br#"{"versions":{"1.0.0":{"dist":{"tarball":"http://evil.example/foo.tgz"}}}}"#;
         let err = extract_upstream_tarball_url(body, "1.0.0", NPM_TEST_MAX).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("https"),
-            "message must mention https: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream npm returned non-https tarball URL: http://evil.example/foo.tgz"
+                    .to_string()
+            )
+            .to_string()
         );
     }
 
@@ -4034,6 +4249,115 @@ mod tests {
         assert_eq!(handler().resolve_range_max("^1.0", &[]).expect("Ok"), None);
     }
 
+    // -- download legs -------------------------------------------------------
+
+    const ZERO_SHA512_INTEGRITY: &str = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+    fn npm_legs(
+        name: &str,
+        version: Option<&str>,
+        documents: Vec<Vec<u8>>,
+    ) -> DomainResult<DownloadResolution> {
+        let coords = crate::test_support::download_leg_coords(name, version, RepositoryFormat::Npm);
+        handler().download_legs(&coords, &crate::test_support::InMemoryDocuments(documents))
+    }
+
+    fn one_version_packument(dist: &str) -> Vec<u8> {
+        format!(r#"{{"versions":{{"1.0.0":{{"dist":{dist}}}}}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn download_metadata_requests_ask_the_repository_upstream_for_the_packument() {
+        let coords = crate::test_support::download_leg_coords(
+            "@scope/pkg",
+            Some("1.0.0"),
+            RepositoryFormat::Npm,
+        );
+        assert_eq!(
+            handler().download_metadata_requests(&coords),
+            vec![DownloadMetadataRequest {
+                path: "/@scope%2fpkg".to_string(),
+                host: MetadataHost::Base,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_take_the_tarball_and_integrity_the_packument_publishes() {
+        let body = include_bytes!("../tests/fixtures/npm/express_4.18.2.packument.json").to_vec();
+        let coords = coords_for("express", Some("4.18.2"), "");
+        let published = handler()
+            .parse_upstream_checksum(&mut &body[..], &coords)
+            .unwrap();
+        let legs = legs_of(npm_legs("express", Some("4.18.2"), vec![body]));
+        assert_eq!(
+            legs.into_iter().collect::<DomainResult<Vec<_>>>().unwrap(),
+            vec![DownloadLeg {
+                logical_path: handler()
+                    .build_artifact_logical_path("express", "4.18.2", None)
+                    .unwrap(),
+                filename: None,
+                reference: DownloadRef::AbsoluteUrl {
+                    url: "https://registry.npmjs.org/express/-/express-4.18.2.tgz".to_string(),
+                    scheme: UrlSchemeRule::Https(NPM_TARBALL_URL_SUBJECT),
+                },
+                checksum: ChecksumSource::Published(published),
+                gates_the_remaining_legs: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_are_none_when_the_packument_cannot_supply_both_halves() {
+        let cases = [
+            (
+                "version not listed",
+                r#"{"versions":{"2.0.0":{"dist":{}}}}"#.as_bytes().to_vec(),
+            ),
+            (
+                "no integrity",
+                one_version_packument(r#"{"tarball":"https://r.example/p.tgz"}"#),
+            ),
+            (
+                "no tarball",
+                one_version_packument(&format!(r#"{{"integrity":"{ZERO_SHA512_INTEGRITY}"}}"#)),
+            ),
+            (
+                "plaintext tarball",
+                one_version_packument(&format!(
+                    r#"{{"integrity":"{ZERO_SHA512_INTEGRITY}","tarball":"http://r.example/p.tgz"}}"#
+                )),
+            ),
+        ];
+        for (case, body) in cases {
+            let resolution = npm_legs("pkg", Some("1.0.0"), vec![body]).unwrap();
+            assert!(
+                matches!(resolution, DownloadResolution::NoLegs { .. }),
+                "{case}: got {resolution:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_legs_refuse_coords_without_a_version() {
+        let err = npm_legs("pkg", None, vec![]).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn download_legs_pass_a_delivery_failure_through() {
+        let err = npm_legs("pkg", Some("1.0.0"), vec![]).unwrap_err();
+        assert!(err.to_string().contains("not delivered"), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_probed_checksum_is_refused_because_npm_never_probes() {
+        let err = handler()
+            .parse_probed_checksum(HashAlgorithm::Sha512, &mut &b"00"[..])
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
     // -- resolve_download_url_from_metadata -------------------------------
 
     #[test]
@@ -4103,9 +4427,13 @@ mod tests {
             .resolve_download_url_from_metadata(&mut std::io::Cursor::new(&body[..]), &coords)
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("non-https"),
-            "unexpected message: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream npm returned non-https tarball URL: http://insecure.example/p.tgz"
+                    .to_string()
+            )
+            .to_string()
         );
     }
 
@@ -4189,6 +4517,73 @@ mod tests {
                 h.scan_kind(&crate::test_support::artifact_row_at(path)),
                 ArtifactKind::Other,
                 "{path}"
+            );
+        }
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    fn package_dir(name: &str) -> String {
+        installed_package_dir(name)
+            .segments()
+            .iter()
+            .map(PathSegment::as_str)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[test]
+    fn a_package_is_planted_where_npm_installs_it_and_nowhere_else() {
+        assert_eq!(package_dir("lodash"), "node_modules/lodash");
+        assert_eq!(package_dir("@types/node"), "node_modules/@types/node");
+        // A name that is not a registry name: the package still has to
+        // land under node_modules or no analyzer will look at it, so the
+        // prefix survives and only the package directory is replaced.
+        for unusable in [
+            "../../evil",
+            "scope/pkg",
+            "@scope/a/b",
+            "",
+            "..",
+            "@scope/..",
+        ] {
+            assert_eq!(
+                package_dir(unusable),
+                "node_modules/package",
+                "{unusable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tarball_is_a_gzip_tree_under_its_installed_directory_read_as_installed() {
+        let mut row = crate::test_support::artifact_row_at("lodash/-/lodash-4.17.21.tgz");
+        row.name = "lodash".to_string();
+        assert_eq!(
+            payload_layout_of(&NpmFormatHandler, ArtifactKind::NpmTarball, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: Placement::Under(installed_package_dir("lodash")),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(NpmFormatHandler.payload_materialisation().is_some());
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(
+                payload_layout_of(&NpmFormatHandler, kind, &row),
+                None,
+                "{kind}"
             );
         }
     }

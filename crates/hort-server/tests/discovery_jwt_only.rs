@@ -144,6 +144,7 @@ fn build_router_with_rbac(
         mocks.upstream_metadata.clone(),
         rbac_arc.clone(),
         mocks.policy_projections.clone(),
+        hort_formats::compiled_in_format_handlers(),
     ));
     let self_service = Arc::new(SelfServicePrefetchUseCase::new(
         mocks.repositories.clone(),
@@ -153,6 +154,7 @@ fn build_router_with_rbac(
         mocks.jobs.clone(),
         rbac_arc.clone(),
         base.virtual_resolution_use_case.clone(),
+        hort_formats::compiled_in_format_handlers(),
     ));
     let ctx: Arc<AppContext> = with_discovery_use_cases(&base, discovery, self_service);
     let router = axum::Router::new()

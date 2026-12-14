@@ -15,25 +15,38 @@
 //! extract-to-disk API, and adding one would put path-traversal and
 //! link-escape handling in a crate whose callers do not need it, while
 //! this adapter (which depends only on `hort-domain`, per the port
-//! contract) cannot reach it anyway. The caps below are deliberately the
-//! same *shape* as that helper's — output bytes, entry count,
-//! compression ratio — so the two read as one policy.
+//! contract) cannot reach it anyway. The caps below bound the same three
+//! things that helper's do — output bytes, entry count, compression
+//! ratio — with one difference: here the ratio is consulted only above a
+//! floor. This extractor unpacks whole root filesystems, whose
+//! zero-filled files compress at deflate's own limit, and a ratio refusal
+//! here is a held artifact rather than a refused metadata read.
 //!
 //! # The guards
 //!
-//! Every one of them is a refusal, not a repair. A legitimate wheel,
-//! tarball or image layer trips none of them; tripping one means the
+//! Every one of them is a refusal, not a repair. Tripping one means the
 //! payload is hostile or pathological, and the caller turns that into
 //! `NotAnalysable::UnusableArchive` → a fail-closed hold. Continuing with
 //! a partially-extracted tree would be worse than refusing, because the
-//! scanner would adjudicate the fragment as if it were the artifact.
+//! scanner would adjudicate the fragment as if it were the artifact. A
+//! legitimate wheel, tarball or image layer trips none of them, with one
+//! stated exception: above its floor, the ratio cap cannot tell a large
+//! zero-filled file of ordinary origin from a bomb, and
+//! [`RATIO_FLOOR_BYTES`] says why that residue is the accepted price.
 //!
 //! 1. **Extracted-bytes cap** — an absolute ceiling on bytes written,
-//!    independent of how well the input compressed.
-//! 2. **Decompression-ratio cap** — bytes written relative to the
-//!    compressed input size. This is what catches the classic bomb: a
-//!    few KiB expanding to gigabytes trips the ratio long before it
-//!    trips the absolute cap.
+//!    independent of how well the input compressed. **This is the bomb
+//!    defence.** What makes a decompression bomb dangerous is how many
+//!    bytes it writes, and this bounds that completely, whatever the
+//!    ratio.
+//! 2. **Decompression-ratio cap, above a floor** — bytes written relative
+//!    to the compressed input size, consulted only once more than
+//!    [`RATIO_FLOOR_BYTES`] have been written. This is **early
+//!    detection**, not a safety bound: it refuses a bomb at the floor (or
+//!    at the ratio, if that is later) instead of at the absolute cap,
+//!    which saves disk and time and protects nothing the absolute cap
+//!    does not. Below the floor the absolute cap alone decides, because
+//!    there a ratio carries no information about the archive.
 //! 3. **Entry-count cap** — bounds the per-entry syscall and inode cost
 //!    of an archive made of a million one-byte files.
 //! 4. **Path containment** — an entry's own **name** must not contain a
@@ -74,17 +87,24 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 /// Caps for one extraction. Compile-time policy, **not** an operator
-/// surface: these are safety bounds on untrusted input, and an operator
-/// who could raise them could re-open the bomb surface the adapter exists
-/// to close. Tests construct tightened values directly.
+/// surface. The absolute and entry caps are safety bounds on untrusted
+/// input, and an operator who could raise them could re-open the bomb
+/// surface the adapter exists to close. The ratio and its floor are a
+/// detection budget whose right value does not depend on the installation
+/// — what it trades is stated at [`RATIO_FLOOR_BYTES`] — and a knob would
+/// only let one installation weaken detection for every archive it holds
+/// to admit one. Tests construct tightened values directly.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExtractBounds {
     /// Absolute ceiling on bytes written across the whole archive.
     pub(crate) max_extracted_bytes: u64,
-    /// Ceiling on `extracted / compressed`. Real-world archives sit in
-    /// the single digits; a rootfs of many small text files can reach the
-    /// low tens.
+    /// Ceiling on `extracted / compressed`, consulted only once more than
+    /// `ratio_floor_bytes` have been written. Early detection, not a
+    /// bound: see [`MAX_COMPRESSION_RATIO`].
     pub(crate) max_compression_ratio: u64,
+    /// Bytes written before `max_compression_ratio` is consulted at all.
+    /// See [`RATIO_FLOOR_BYTES`].
+    pub(crate) ratio_floor_bytes: u64,
     /// Ceiling on entries iterated from one archive.
     pub(crate) max_entries: usize,
 }
@@ -96,11 +116,68 @@ pub(crate) struct ExtractBounds {
 /// worker's scratch disk.
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Decompression-ratio ceiling. 100× is generous — gzipped source trees
-/// land around 3–5×, and a rootfs layer of many small text files in the
-/// low tens — while a decompression bomb's whole point is achieving
-/// 1000× or more.
+/// Decompression-ratio ceiling, consulted only above [`RATIO_FLOOR_BYTES`].
+///
+/// **Early detection, not a safety bound.** [`MAX_EXTRACTED_BYTES`] bounds
+/// what a bomb can write whatever its ratio; this lets the extractor give
+/// up on one sooner. A bomb is built for ratio — deflate alone reaches
+/// about 1000:1 on a run of zeros, and a ZIP whose entries share one
+/// compressed body goes far past that — so a ceiling of 100× refuses one
+/// well before the absolute cap would.
+///
+/// What a ratio does **not** measure is intent. It measures how redundant
+/// the content is, and a zero-filled file is entirely redundant whatever
+/// it is for: the accounting files `useradd` writes (`lastlog`,
+/// `faillog`, `tallylog`, each sized by the highest UID), a preallocated
+/// database or swap file, a sparse file a layer stores densely. Such a
+/// file compresses at deflate's limit at any size, so a layer made mostly
+/// of them sits far above 100× while being entirely ordinary. Text and
+/// source archives do land in the single digits, but that is a property
+/// of archives large enough for their text to dominate: over a few
+/// kilobytes a ratio counts zero-filled files rather than measuring
+/// anything, and three of them put a layer well past 100×. Hence the floor.
 const MAX_COMPRESSION_RATIO: u64 = 100;
+
+/// Bytes an archive may write before [`MAX_COMPRESSION_RATIO`] is consulted
+/// at all: 256 MiB, one sixteenth of [`MAX_EXTRACTED_BYTES`].
+///
+/// **A budget, not an observation.** This is how much disk and time an
+/// archive may cost before the ratio is allowed to refuse it. It is not
+/// "the largest legitimate expansion", because there is none: a `lastlog`
+/// is sized by the highest UID on the system, so an image built with a
+/// high UID carries a zero-filled file of hundreds of megabytes that
+/// compresses to kilobytes. A floor fitted to the expansions seen so far
+/// only moves the false refusal to the next image, and raising this to
+/// admit one such layer repeats the mistake the floor exists to undo.
+///
+/// The budget, from what it trades:
+///
+/// - **Disk does not bind it.** [`MAX_EXTRACTED_BYTES`] admits a
+///   legitimate 4 GiB archive, so every extraction already needs that much
+///   scratch space, and the tree is removed when the workspace drops. Any
+///   floor below the absolute cap adds no provisioning.
+/// - **How early detection stays does.** The ratio's whole value is
+///   refusing a bomb before the absolute cap would. A detected bomb costs
+///   `max(floor, ratio × compressed)` bytes written, so an input whose
+///   ratio allowance is above the floor — anything over 2.56 MiB
+///   compressed — is held to its ratio exactly as before, and the floor is
+///   what detecting a *small* bomb costs: one whose few kilobytes could
+///   otherwise write up to the absolute cap (a ZIP whose entries share
+///   one compressed body can). The rule is that this must stay at least
+///   an order of magnitude below the absolute cap it front-runs. One
+///   sixteenth is the largest power-of-two fraction that keeps it so, and
+///   every byte of floor is a byte of ordinary content the ratio can no
+///   longer refuse, so the floor is set as high as that rule allows.
+///   Defined from the absolute cap so the relation survives a change to
+///   either.
+///
+/// The price of keeping detection is named rather than hidden: an archive
+/// that writes more than this at more than [`MAX_COMPRESSION_RATIO`] is
+/// still refused, and a large zero-filled file of ordinary origin — a
+/// `lastlog` for a UID near a million, say — is such an archive. Removing
+/// that residue means removing the ratio cap, at the price of a small bomb
+/// writing the full [`MAX_EXTRACTED_BYTES`] before it is refused.
+const RATIO_FLOOR_BYTES: u64 = MAX_EXTRACTED_BYTES / 16;
 
 /// Entry-count ceiling. 200 000: a Debian-based rootfs layer carries tens
 /// of thousands of files and a large wheel a few thousand, so this leaves
@@ -114,6 +191,7 @@ impl ExtractBounds {
         Self {
             max_extracted_bytes: MAX_EXTRACTED_BYTES,
             max_compression_ratio: MAX_COMPRESSION_RATIO,
+            ratio_floor_bytes: RATIO_FLOOR_BYTES,
             max_entries: MAX_ENTRIES,
         }
     }
@@ -182,8 +260,19 @@ impl UncontainedComponent {
 pub(crate) enum ExtractError {
     #[error("extracted-bytes cap exceeded ({cap} bytes)")]
     ExtractedBytesCap { cap: u64 },
-    #[error("decompression-ratio cap exceeded ({limit}x of {compressed} compressed bytes)")]
-    CompressionRatioCap { limit: u64, compressed: u64 },
+    /// More than `floor` bytes were written, at more than `limit` times
+    /// the `compressed` input. Both are on the line: no ratio refuses
+    /// below the floor, so an operator reading only `limit × compressed`
+    /// would place the refusal where it cannot have happened.
+    #[error(
+        "decompression-ratio cap exceeded ({limit}x of {compressed} compressed bytes, \
+         past the {floor}-byte floor)"
+    )]
+    CompressionRatioCap {
+        limit: u64,
+        compressed: u64,
+        floor: u64,
+    },
     #[error("archive entry cap exceeded ({cap} entries)")]
     EntryCap { cap: usize },
     /// An entry's own name broke one of the lexical containment rules,
@@ -263,15 +352,22 @@ impl ByteBudget {
                 cap: self.bounds.max_extracted_bytes,
             });
         }
-        // `saturating_mul` so a huge compressed size cannot wrap the
-        // product into a small (and therefore over-tight) allowance.
+        // The ratio is early detection, not a bound, so it may refuse only
+        // past the floor: below it the absolute cap alone decides. The
+        // floor raises the allowance and never adds to it — an archive
+        // whose ratio allowance is already above the floor is held to its
+        // ratio exactly as before. `saturating_mul` so a huge compressed
+        // size cannot wrap the product into a small (and therefore
+        // over-tight) allowance.
         let ratio_allowance = self
             .compressed
-            .saturating_mul(self.bounds.max_compression_ratio);
+            .saturating_mul(self.bounds.max_compression_ratio)
+            .max(self.bounds.ratio_floor_bytes);
         if self.written > ratio_allowance {
             return Err(ExtractError::CompressionRatioCap {
                 limit: self.bounds.max_compression_ratio,
                 compressed: self.compressed,
+                floor: self.bounds.ratio_floor_bytes,
             });
         }
         Ok(())
@@ -356,6 +452,10 @@ fn create_dir(root: &Path, rel: &Path) -> Result<(), ExtractError> {
     set_mode(&full, 0o755)
 }
 
+/// Bytes copied per read in [`write_file`]: the granularity at which the
+/// byte budget is charged.
+const COPY_CHUNK_BYTES: u64 = 64 * 1024;
+
 /// Write one entry's bytes to `root`-relative `rel`, charging the byte
 /// budget as the copy proceeds so a lying header size cannot buy an
 /// unbounded write.
@@ -375,7 +475,7 @@ fn write_file<R: Read>(
         fs::create_dir_all(parent).map_err(|e| ExtractError::Malformed(e.to_string()))?;
     }
     let mut file = fs::File::create(&full).map_err(|e| ExtractError::Malformed(e.to_string()))?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES as usize];
     let mut total: u64 = 0;
     loop {
         let n = reader
@@ -609,6 +709,106 @@ pub(crate) fn extract_zip<R: Read + io::Seek>(
     Ok(stats)
 }
 
+/// Archive fixtures shared with the workspace tests, which drive the same
+/// shapes through the adapter boundary.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::io::{self, Read as _};
+
+    /// Bytes per account in the three accounting files an image build's
+    /// `useradd` leaves behind. Each is indexed by UID, so it is sized
+    /// `(UID + 1) × record` and is zero-filled wherever no login was
+    /// recorded — which, in an image that has never been logged into, is
+    /// every byte.
+    const ACCOUNTING_FILES: [(&str, u64); 3] = [
+        ("var/log/lastlog", 292),
+        ("var/log/faillog", 32),
+        ("var/log/tallylog", 64),
+    ];
+
+    /// The gzip-tar layer a `useradd` step produces for one account at
+    /// `uid`: the account databases it edits, a home directory, and the
+    /// three accounting files. Ordinary content in every byte, and a
+    /// compression ratio far above any text archive's, because nearly every
+    /// byte is a zero.
+    pub(crate) fn useradd_layer_gzip_tar(uid: u64) -> Vec<u8> {
+        let passwd =
+            format!("root:x:0:0:root:/root:/bin/sh\napp:x:{uid}:{uid}::/home/app:/bin/sh\n");
+        let group = format!("root:x:0:\napp:x:{uid}:\n");
+        let shadow = "root:*:20000:0:99999:7:::\napp:!:20000:0:99999:7:::\n";
+        let gshadow = "root:*::\napp:!::\n";
+        let mut builder = gzip_tar_builder();
+        for dir in ["etc/", "home/app/"] {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_path(dir).expect("directory path");
+            header.set_cksum();
+            builder
+                .append(&header, io::empty())
+                .expect("append directory");
+        }
+        let text: [(&str, &[u8]); 4] = [
+            ("etc/passwd", passwd.as_bytes()),
+            ("etc/group", group.as_bytes()),
+            ("etc/shadow", shadow.as_bytes()),
+            ("etc/gshadow", gshadow.as_bytes()),
+        ];
+        for (path, body) in text {
+            append_file(&mut builder, path, body.len() as u64, body);
+        }
+        for (path, record) in ACCOUNTING_FILES {
+            let size = (uid + 1) * record;
+            append_file(&mut builder, path, size, io::repeat(0).take(size));
+        }
+        finish(builder)
+    }
+
+    /// A gzip-tar holding one zero-filled file of `size` bytes: the
+    /// classic bomb, and — byte for byte — what a zero-filled file of
+    /// ordinary origin looks like too.
+    pub(crate) fn zero_file_gzip_tar(name: &str, size: u64) -> Vec<u8> {
+        let mut builder = gzip_tar_builder();
+        append_file(&mut builder, name, size, io::repeat(0).take(size));
+        finish(builder)
+    }
+
+    type GzipTar = tar::Builder<flate2::write::GzEncoder<Vec<u8>>>;
+
+    /// A tar builder streaming into gzip, so a body is compressed as it is
+    /// appended and a large zero-filled file never exists in memory.
+    fn gzip_tar_builder() -> GzipTar {
+        tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ))
+    }
+
+    fn finish(builder: GzipTar) -> Vec<u8> {
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
+    }
+
+    fn append_file<W: io::Write, R: io::Read>(
+        builder: &mut tar::Builder<W>,
+        path: &str,
+        size: u64,
+        body: R,
+    ) {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(size);
+        header.set_path(path).expect("file path");
+        header.set_cksum();
+        builder.append(&header, body).expect("append file");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +822,7 @@ mod tests {
         ExtractBounds {
             max_extracted_bytes: 4096,
             max_compression_ratio: 4,
+            ratio_floor_bytes: 0,
             max_entries: 8,
         }
     }
@@ -828,6 +1029,7 @@ mod tests {
         let bounds = ExtractBounds {
             max_extracted_bytes: 4096,
             max_compression_ratio: 1_000_000,
+            ratio_floor_bytes: 0,
             max_entries: 8,
         };
         let len = bytes.len() as u64;
@@ -838,23 +1040,21 @@ mod tests {
 
     // -- bound: compression ratio --------------------------------------
 
-    /// The bomb shape: a tiny gzip stream expanding far beyond its
-    /// compressed size. The ratio cap must fire before the absolute cap,
-    /// which is what makes it the useful guard — the absolute cap alone
-    /// would happily admit a 1 KiB input expanding to 4 GiB.
+    /// **The direction that still refuses.** A bomb against the shipped
+    /// bounds: one zero-filled file expanding past the floor from an input
+    /// whose ratio allowance is a small fraction of it. The ratio cap
+    /// still refuses it, and refuses it at the floor — the file on disk is
+    /// cut within one copy chunk *below* the floor, because the chunk that
+    /// would cross it is charged before it is written — so a detected bomb
+    /// costs the floor rather than the absolute cap's 4 GiB.
     #[test]
-    fn extract_tar_refuses_over_compression_ratio() {
-        let body = vec![0u8; 512 * 1024];
-        let tar = file_tar(&[("bomb", &body)]);
-        let gz = {
-            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(&tar).expect("gz write");
-            enc.finish().expect("gz finish")
-        };
+    fn a_bomb_past_the_floor_is_still_refused_at_the_floor() {
+        let gz = fixtures::zero_file_gzip_tar("bomb", RATIO_FLOOR_BYTES + 4 * 1024 * 1024);
         let compressed_len = gz.len() as u64;
         assert!(
-            compressed_len * 100 < 512 * 1024,
-            "fixture must actually be a >100x expansion; got {compressed_len} compressed"
+            compressed_len * MAX_COMPRESSION_RATIO < RATIO_FLOOR_BYTES / 2,
+            "the fixture's ratio allowance must sit well below the floor, or the floor \
+             is not what this pins; got {compressed_len} compressed"
         );
         let dir = root();
         let err = extract_tar(
@@ -863,11 +1063,71 @@ mod tests {
             dir.path(),
             ExtractBounds::default_for_scan_materialisation(),
         )
-        .expect_err("ratio cap must trip");
-        match err {
-            ExtractError::CompressionRatioCap { limit, .. } => assert_eq!(limit, 100),
-            other => panic!("expected the ratio cap to fire, got {other:?}"),
-        }
+        .expect_err("a bomb past the floor must still be refused");
+        assert_eq!(
+            err,
+            ExtractError::CompressionRatioCap {
+                limit: MAX_COMPRESSION_RATIO,
+                compressed: compressed_len,
+                floor: RATIO_FLOOR_BYTES,
+            }
+        );
+        let written = fs::metadata(dir.path().join("bomb"))
+            .expect("stat the cut file")
+            .len();
+        assert!(
+            written <= RATIO_FLOOR_BYTES && written > RATIO_FLOOR_BYTES - COPY_CHUNK_BYTES,
+            "refused at the floor: {written} bytes on disk against a {RATIO_FLOOR_BYTES}-byte floor"
+        );
+    }
+
+    /// Below the floor no ratio refuses: an expansion far past its ratio
+    /// allowance and short of the floor is decided by the absolute cap
+    /// alone — here tightened below the floor, and above one copy chunk,
+    /// so that it is visibly the guard that fires. The same archive under
+    /// the same bounds with no floor is refused by the ratio instead, which
+    /// is what shows the floor, and nothing else, moved the outcome.
+    #[test]
+    fn below_the_floor_the_absolute_cap_alone_decides() {
+        let gz = fixtures::zero_file_gzip_tar("zeros", 512 * 1024);
+        let compressed_len = gz.len() as u64;
+        let floored = ExtractBounds {
+            max_extracted_bytes: 4 * COPY_CHUNK_BYTES,
+            max_compression_ratio: 2,
+            ratio_floor_bytes: 16 * COPY_CHUNK_BYTES,
+            max_entries: 8,
+        };
+        assert!(
+            compressed_len * 2 < COPY_CHUNK_BYTES,
+            "the ratio must be past its cap within the first chunk; got {compressed_len}"
+        );
+        let refusal = |bounds: ExtractBounds| {
+            let dir = root();
+            extract_tar(
+                flate2::read::GzDecoder::new(Cursor::new(gz.clone())),
+                compressed_len,
+                dir.path(),
+                bounds,
+            )
+            .expect_err("a cap must trip")
+        };
+
+        assert_eq!(
+            refusal(floored),
+            ExtractError::ExtractedBytesCap {
+                cap: 4 * COPY_CHUNK_BYTES
+            }
+        );
+        assert!(
+            matches!(
+                refusal(ExtractBounds {
+                    ratio_floor_bytes: 0,
+                    ..floored
+                }),
+                ExtractError::CompressionRatioCap { floor: 0, .. }
+            ),
+            "without the floor the ratio refuses first"
+        );
     }
 
     /// A gzip-tar whose expansion is ordinary must extract cleanly —
@@ -904,6 +1164,43 @@ mod tests {
         .expect("an ordinary gzip-tar must extract");
         assert!(dir.path().join("package/package.json").exists());
         assert_eq!(stats.entries, 2);
+    }
+
+    /// The layer a `useradd` step leaves behind: a few hundred kilobytes
+    /// of ordinary content, nearly all of it the zero-filled accounting
+    /// files, compressing to under two kilobytes. Its ratio is far above
+    /// the ratio cap and says nothing about it — over so few bytes a ratio
+    /// is a property of how many zero-filled files there are, not of
+    /// whether the archive is hostile — so it must extract whole.
+    #[test]
+    fn a_small_layer_of_zero_filled_files_extracts_whatever_its_ratio() {
+        let gz = fixtures::useradd_layer_gzip_tar(1000);
+        let compressed_len = gz.len() as u64;
+        let dir = root();
+        let stats = extract_tar(
+            flate2::read::GzDecoder::new(Cursor::new(gz)),
+            compressed_len,
+            dir.path(),
+            ExtractBounds::default_for_scan_materialisation(),
+        )
+        .expect("a small archive must not be refused for its ratio");
+
+        assert!(
+            stats.bytes > compressed_len * MAX_COMPRESSION_RATIO,
+            "the fixture must be past the ratio cap, or it proves nothing: \
+             {} bytes from {compressed_len} compressed",
+            stats.bytes
+        );
+        assert_eq!(stats.entries, 9);
+        assert_eq!(
+            fs::metadata(dir.path().join("var/log/lastlog"))
+                .expect("stat lastlog")
+                .len(),
+            1001 * 292,
+            "the largest zero-filled file lands whole, not cut at a cap"
+        );
+        assert!(dir.path().join("etc/passwd").is_file());
+        assert!(dir.path().join("home/app").is_dir());
     }
 
     // -- bound: path containment ---------------------------------------
@@ -1489,6 +1786,7 @@ mod tests {
         let bounds = ExtractBounds {
             max_extracted_bytes: 100,
             max_compression_ratio: 2,
+            ratio_floor_bytes: 0,
             max_entries: 8,
         };
         // Ratio allowance is 2 x 10 = 20, below the absolute 100, so the
@@ -1509,6 +1807,44 @@ mod tests {
         ));
     }
 
+    /// The floor's arithmetic, on the shipped bounds. It raises the ratio
+    /// allowance to the floor and never adds to it: an input whose ratio
+    /// allowance is below the floor may write exactly the floor and not a
+    /// byte more, and an input whose allowance is above the floor is held
+    /// to its ratio exactly as it was before there was a floor.
+    #[test]
+    fn the_floor_raises_the_ratio_allowance_and_never_adds_to_it() {
+        let shipped = ExtractBounds::default_for_scan_materialisation();
+
+        let mut budget = ByteBudget::new(shipped, 1024);
+        assert!(
+            budget.charge(RATIO_FLOOR_BYTES).is_ok(),
+            "up to the floor, the ratio does not refuse"
+        );
+        assert_eq!(
+            budget.charge(1),
+            Err(ExtractError::CompressionRatioCap {
+                limit: MAX_COMPRESSION_RATIO,
+                compressed: 1024,
+                floor: RATIO_FLOOR_BYTES,
+            }),
+            "past the floor, it does"
+        );
+
+        let compressed = RATIO_FLOOR_BYTES / MAX_COMPRESSION_RATIO * 2;
+        let ratio_allowance = compressed * MAX_COMPRESSION_RATIO;
+        assert!(ratio_allowance > RATIO_FLOOR_BYTES && ratio_allowance < MAX_EXTRACTED_BYTES);
+        let mut budget = ByteBudget::new(shipped, compressed);
+        assert!(budget.charge(ratio_allowance).is_ok());
+        assert!(
+            matches!(
+                budget.charge(1),
+                Err(ExtractError::CompressionRatioCap { .. })
+            ),
+            "an allowance above the floor is the ratio's own, not the floor's plus the ratio's"
+        );
+    }
+
     /// A compressed size large enough to wrap the ratio multiplication
     /// must not produce a *tighter* allowance than intended.
     #[test]
@@ -1516,6 +1852,7 @@ mod tests {
         let bounds = ExtractBounds {
             max_extracted_bytes: u64::MAX,
             max_compression_ratio: 100,
+            ratio_floor_bytes: 0,
             max_entries: 8,
         };
         let mut budget = ByteBudget::new(bounds, u64::MAX);
@@ -1527,6 +1864,7 @@ mod tests {
         let b = ExtractBounds::default_for_scan_materialisation();
         assert_eq!(b.max_extracted_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(b.max_compression_ratio, 100);
+        assert_eq!(b.ratio_floor_bytes, 256 * 1024 * 1024);
         assert_eq!(b.max_entries, 200_000);
     }
 
@@ -1535,12 +1873,17 @@ mod tests {
         assert!(ExtractError::ExtractedBytesCap { cap: 7 }
             .to_string()
             .contains("extracted-bytes cap"));
-        assert!(ExtractError::CompressionRatioCap {
+        let ratio = ExtractError::CompressionRatioCap {
             limit: 100,
-            compressed: 5
+            compressed: 5,
+            floor: 4096,
         }
-        .to_string()
-        .contains("decompression-ratio cap"));
+        .to_string();
+        assert!(ratio.contains("decompression-ratio cap"), "{ratio}");
+        assert!(
+            ratio.contains("4096-byte floor"),
+            "the floor is part of the refusal: {ratio}"
+        );
         assert!(ExtractError::EntryCap { cap: 3 }
             .to_string()
             .contains("entry cap"));

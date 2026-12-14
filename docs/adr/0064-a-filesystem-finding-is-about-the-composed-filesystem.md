@@ -512,6 +512,75 @@ promotion"; and in the amended record itself,
 [ADR 0007](0007-fail-closed-quarantine-release-predicate.md)'s code-level
 definition of a non-gating abstention.
 
+## Amendment (2026-12-05, issue #469) — the row's role follows from a composite capability
+
+D1–D5 name the OCI image as the unit of filesystem assessment and read the row's
+part in it off `ArtifactKind`: `OciBlob` is a constituent, `OciManifest` is the
+composition, every other kind is neither. That reading is correct and it is
+**not** what this amendment touches.
+
+What it touches is **who says which of the three a row is.** Today one enum
+carries three unrelated facts at once — how the bytes lay out on disk, which of
+the three roles the row has, and (through
+`ArtifactKind::is_composition_constituent`) what that role means for release.
+The first is a statement about a format's own bytes and belongs to the format
+([0069](0069-a-statement-about-an-artifact-belongs-to-whoever-can-observe-it.md)
+D2). The third is this decision's and stays here. The second sat between them
+with no owner, which is why a format that is not OCI had no way to say what its
+rows are.
+
+**The role is not a value a format declares. It follows from whether the format
+composes at all** — an accessor returning `Option<&dyn CompositeFormat>` on
+`FormatHandler`, defaulting to `None`, in the shape
+[ADR 0005](0005-wasm-format-modules-capability-taxonomy.md) established for
+`VersionDiscovery` and for the reason recorded there: *the accessor makes the
+declaration and the implementation the same fact; `None` is not a default that
+lies, it is the honest answer.* A format without the capability has **no
+composition roles** — not "it declared *neither*", but nothing to declare. A
+format that has it supplies the whole of it: which of its shapes are
+constituents, which row is the composition, the constituent ordering, D1's
+completeness precondition, and D4's verdict-carrying row.
+
+**That is what closes the hole an earlier draft of this amendment opened, and the
+hole is worth recording because it was invisible in prose.** The first draft let
+a format declare *constituent* while reserving *composition* to OCI. But
+`Finding::may_condemn_artifact` reads `FindingStatement::Filesystem` as deciding
+a row only when that row is **not** a composition constituent — correctly, because
+for an OCI blob the obligation moves up to the manifest where the composite
+verdict lives (D4). A constituent whose format cannot have a composition moves
+that obligation to something that cannot exist, and it **disappears**: filesystem
+findings would never condemn those rows and no abstention would ever hold them. A
+format could have declared its way out of condemnation with one value. Under a
+capability the case is unreachable — a row is a constituent only because the
+implementation that makes it one also supplies the composition the obligation
+moves to.
+
+**D4 is unchanged in substance and narrower in wording.** It reads "the composite
+verdict stays on the manifest"; the manifest is *the row the format's composite
+capability names as the composition*, and for every format this repository serves
+today that is the same row.
+
+**That OCI is the only format with the capability is a pinned fact, not a rule.**
+The exhaustive match over `ArtifactKind` that admitted no fourth answer is
+relocated to the capability, not dropped, and the participating set is pinned
+against an exhaustive `RepositoryFormat` match exactly as
+`hort-formats/tests/version_discovery_participation.rs` pins its own. So the
+decision names a mechanism rather than a format name, and a second composing
+format arrives by implementing the capability rather than by being added to a
+reservation.
+
+**What this amendment does not open.** It moves where the role comes from; it
+decides nothing about a second composing format. The composition path assembles
+an OCI image layout from manifest bytes (D1), and a second implementor would need
+its own assembly, ordering and completeness precondition — which is why the
+capability's first stage carries only the role question, with the assembly
+machinery reached through OCI's implementation where it already lives. Extracting
+that machinery into the trait is a separate unit, deliberately not done from a
+single implementation: an interface fitted to one example is fitted to that
+example's accidents, which is ADR 0005's own realisation lesson. This decision's
+"Not decided here" already records the non-OCI case as *out of scope deliberately,
+not by omission*, and that stands.
+
 ## Not decided here
 
 - **Whether the same reasoning holds for the other formats.** An installed npm

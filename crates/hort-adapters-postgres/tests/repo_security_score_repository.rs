@@ -275,7 +275,7 @@ async fn apply_delta_in_tx_noop_does_not_create_row() {
 }
 
 /// `last_scan_at` propagates from the delta when set, and is preserved
-/// otherwise (the COALESCE in the upsert).
+/// otherwise.
 #[tokio::test]
 #[serial(hort_pg_db)]
 async fn apply_delta_in_tx_last_scan_at_set_then_preserved() {
@@ -322,6 +322,89 @@ async fn apply_delta_in_tx_last_scan_at_set_then_preserved() {
     assert_eq!(found.critical_count, 1);
     assert_eq!(found.quarantined_count, 1);
 
+    cleanup(&pool, repo_id).await;
+}
+
+#[tokio::test]
+#[serial(hort_pg_db)]
+async fn apply_delta_in_tx_keeps_latest_scan_time_in_either_order_and_with_nulls() {
+    let Some(pool) = admin_pool().await else {
+        return;
+    };
+    let repo = PgRepoSecurityScoreRepository::new(pool.clone());
+    let earlier = Utc::now().trunc_subsecs(6) - chrono::Duration::minutes(2);
+    let later = earlier + chrono::Duration::minutes(1);
+
+    for (first, second) in [(later, earlier), (earlier, later)] {
+        let repo_id = seed_repo(&pool).await;
+        for timestamp in [Some(first), Some(second), None] {
+            let mut tx = pool.begin().await.expect("begin tx");
+            apply_delta_in_tx(
+                &mut tx,
+                repo_id,
+                &ScoreDelta {
+                    quarantined_delta: 1,
+                    last_scan_at: timestamp,
+                    ..ScoreDelta::default()
+                },
+            )
+            .await
+            .expect("apply delta");
+            tx.commit().await.expect("commit");
+        }
+        let row = repo.find(repo_id).await.expect("find").expect("row");
+        assert_eq!(row.last_scan_at, Some(later));
+        assert_eq!(row.quarantined_count, 3);
+        cleanup(&pool, repo_id).await;
+    }
+
+    let repo_id = seed_repo(&pool).await;
+    for timestamp in [None, Some(later)] {
+        let mut tx = pool.begin().await.expect("begin tx");
+        apply_delta_in_tx(
+            &mut tx,
+            repo_id,
+            &ScoreDelta {
+                quarantined_delta: 1,
+                last_scan_at: timestamp,
+                ..ScoreDelta::default()
+            },
+        )
+        .await
+        .expect("apply delta");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            repo.find(repo_id)
+                .await
+                .expect("find")
+                .expect("row")
+                .last_scan_at,
+            timestamp
+        );
+    }
+    cleanup(&pool, repo_id).await;
+
+    let repo_id = seed_repo(&pool).await;
+    let mut tx = pool.begin().await.expect("begin tx");
+    apply_delta_in_tx(
+        &mut tx,
+        repo_id,
+        &ScoreDelta {
+            quarantined_delta: 1,
+            ..ScoreDelta::default()
+        },
+    )
+    .await
+    .expect("apply delta");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        repo.find(repo_id)
+            .await
+            .expect("find")
+            .expect("row")
+            .last_scan_at,
+        None
+    );
     cleanup(&pool, repo_id).await;
 }
 

@@ -143,22 +143,30 @@ use hort_app::ephemeral_keyspace::keyspace_class;
 ///    function definitions. The same prefix is verified through the
 ///    in-module sites in `crates/hort-http-oci/src/upload_session.rs`
 ///    (which DO statically resolve via the same-file `fn session_key`).
-/// 3. `crates/hort-app/src/pull_dedup.rs:944` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `layer_b_election`'s stale-record-overwrite branch),
-/// 4. `crates/hort-app/src/pull_dedup.rs:964` (`self.ephemeral.put_if_absent(&key.serialised, ...)`),
-/// 5. `crates/hort-app/src/pull_dedup.rs:1073` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `run_as_leader`'s leader-deadline-timeout branch — issue #55;
-///    writes the `Failed(Timeout)` negative-cache terminal when the
-///    leader's `fetch_fn` is abandoned at `leader_deadline`),
-/// 6. `crates/hort-app/src/pull_dedup.rs:1132` (`self.ephemeral.put(&key.serialised, ...)`
-///    in `run_as_leader`'s happy-path terminal write).
-///    All four call sites pass `&key.serialised` where `key:
-///    &DedupKey` is a function parameter. `DedupKey::serialised` IS
-///    constructed in this same file via
-///    `let serialised = format!("pulldedup:meta:{...}", ...)` (and
-///    `pulldedup:blob_by_url:`, `pulldedup:blob_by_hash:`) inside the
-///    constructors, but the walker's struct-field resolver does not
-///    follow constructor calls that return a struct. The
+/// 3. `crates/hort-app/src/pull_dedup.rs:1325` `layer_b_election`
+///    (`self.ephemeral.put(&key.serialised, ...)` in the
+///    stale-record-overwrite branch),
+/// 4. `crates/hort-app/src/pull_dedup.rs:1347` `layer_b_election`
+///    (`self.ephemeral.put_if_absent(&key.serialised, ...)`, the
+///    election itself),
+/// 5. `crates/hort-app/src/pull_dedup.rs:1455` `claim_released`
+///    (`self.ephemeral.put(&key.serialised, ...)` — the caller that won
+///    a release marker's re-election baton records itself in flight
+///    over the marker),
+/// 6. `crates/hort-app/src/pull_dedup.rs:1550` `persist`
+///    (`self.ephemeral.put(key, ...)` — every terminal record: the
+///    happy-path and leader-deadline-timeout outcomes, a digest-keyed
+///    miss under its request-scoped miss key, and the release marker
+///    that miss leaves under the election key).
+///    Items 3–5 pass `&key.serialised` where `key: &DedupKey` is a
+///    function parameter; item 6 passes a `&str` parameter its callers
+///    fill from `&key.serialised` or from the key's miss key. Both
+///    `DedupKey::serialised` and the miss key ARE constructed in this
+///    same file via `let serialised = format!("pulldedup:meta:{...}",
+///    ...)` (and `pulldedup:blob_by_url:`, `pulldedup:blob_by_hash:`,
+///    `pulldedup:blob_by_hash_miss:`) inside the constructors, but the
+///    walker's struct-field resolver does not follow constructor calls
+///    that return a struct. The
 ///    `pulldedup:` prefix is therefore registered as forward-blind
 ///    in [`FORWARD_REGISTERED_PREFIXES`]. Refactoring the call sites
 ///    to format the key inline (`let key = format!("pulldedup:meta:
@@ -168,18 +176,37 @@ use hort_app::ephemeral_keyspace::keyspace_class;
 ///    for the pull-dedup implementation but is intentionally not
 ///    bundled here.
 ///
+/// 7. `crates/hort-http-cargo/src/index_cache.rs`,
+/// 8. `crates/hort-http-npm/src/packument.rs` and
+/// 9. `crates/hort-http-pypi/src/simple_index.rs`
+///    (`cache.put(&key, ...)` for the index projection row). Each key is
+///    built by `FormatHandler::upstream_index_projection_key`, a trait
+///    member whose body lives in `hort-formats` — a cross-file call the
+///    walker cannot follow. The prefix is not left unchecked: the test
+///    asserts separately that every `fn upstream_index_projection_key`
+///    body's `format!` prefix is registered, and that exactly the three
+///    shipped implementations are found, so the shape each writer
+///    produces is held at its one definition rather than at three call
+///    sites.
+///
 /// See the printed warnings on `--nocapture` for the exact file:line
 /// list. The runtime count is asserted against this constant.
 // Bumped from 4 → 5 when issue #55 (coalesce leader liveness) added
 // the leader-deadline-timeout terminal write — same `&key.serialised`
 // shape and same `pulldedup:` forward-registered prefix as the three
 // pre-existing pull_dedup.rs sites; not a new class of dynamic write.
-const EXPECTED_DYNAMIC_COUNT: usize = 5;
+// Bumped from 5 → 8 when the three index-projection writers began taking
+// their key from `FormatHandler::upstream_index_projection_key` (items 7–9
+// above); the prefixes those sites write are checked at the member bodies.
+const EXPECTED_DYNAMIC_COUNT: usize = 8;
 
-/// Prefixes that are registered in `KEYSPACE_REGISTRY` but not yet
-/// reachable from any write-side call site. Today only `pulldedup:`
-/// is here — pull-through deduplication registers it forward; the
-/// first writes against it land with the pull-dedup implementation.
+/// Prefixes that are registered in `KEYSPACE_REGISTRY` but whose
+/// reachability this walker cannot establish from a statically
+/// resolved call site. Today only `pulldedup:` is here: its election
+/// and terminal writes go through `&key.serialised` and are counted as
+/// dynamic (items 3–6 above). One write against it does resolve — the
+/// re-election baton, `pulldedup:reelect:` — but the prefix's
+/// reachability does not rest on that one, so it stays listed.
 const FORWARD_REGISTERED_PREFIXES: &[&str] = &["pulldedup:"];
 
 /// Writable methods on `EphemeralStore` that this walker scans for.
@@ -1310,6 +1337,55 @@ fn every_write_side_call_uses_a_registered_keyspace() {
             }
         }
     }
+
+    // Keys built by `FormatHandler::upstream_index_projection_key` reach
+    // their `.put` through a cross-file trait call, so they land in the
+    // dynamic list above. The prefix each implementation builds is
+    // checked here at its one definition instead, and the count pins that
+    // the scan still finds the three shipped implementations (a rename
+    // of the member would otherwise leave this loop vacuously green).
+    let mut member_prefixes: Vec<String> = Vec::new();
+    // Format handlers live in `hort-formats` (ADR 0008), which is what
+    // scopes this away from the always-compiled test double in `hort-app`.
+    let format_crate_src = crates_root.join("hort-formats").join("src");
+    for path in files.iter().filter(|p| p.starts_with(&format_crate_src)) {
+        let source = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        if !source.contains("fn upstream_index_projection_key(") {
+            continue;
+        }
+        let location = path.strip_prefix(&crates_root).unwrap_or(path).display();
+        // The trait default has no `format!`; a handler with a cache does.
+        let Some(prefix) = resolve_fn_call(&source, "upstream_index_projection_key(") else {
+            continue;
+        };
+        member_prefixes.push(prefix.clone());
+        match keyspace_class(&prefix) {
+            Some(_) => {
+                let matched = hort_app::ephemeral_keyspace::KEYSPACE_REGISTRY
+                    .iter()
+                    .find(|(p, _)| prefix.starts_with(p))
+                    .map(|(p, _)| (*p).to_string())
+                    .unwrap_or_default();
+                seen_prefixes.insert(matched);
+            }
+            None => failures.push(format!(
+                "{location}: `upstream_index_projection_key` builds key '{prefix}...' which is \
+                 not in KEYSPACE_REGISTRY. Add the prefix to \
+                 crates/hort-app/src/ephemeral_keyspace.rs."
+            )),
+        }
+    }
+    member_prefixes.sort();
+    assert_eq!(
+        member_prefixes,
+        [
+            "cargo_index_proj:",
+            "npm_packument_proj:",
+            "pypi_simple_proj:"
+        ],
+        "the scan must find exactly the three shipped `upstream_index_projection_key` \
+         implementations; a new format with an index cache joins this list"
+    );
 
     // Emit progress to stderr so `cargo test -- --nocapture` users
     // can see the discovered call-site landscape.

@@ -163,9 +163,15 @@ pub struct RepositoryUpstreamMapping {
     /// Operator-explicit opt-in to a
     /// plaintext (`http://`) upstream. Default `false`: the constructor
     /// rejects non-`https://` upstreams. When set to `true` the
-    /// constructor accepts an `http://` upstream and the proxy adapter
-    /// emits a `WARN` log line plus
-    /// `hort_upstream_insecure_total{format,reason}` on every fetch.
+    /// constructor accepts an `http://` upstream.
+    ///
+    /// It is also the only consent for a plaintext request **anywhere** a
+    /// fetch through this mapping goes — an absolute download URL the
+    /// upstream's metadata names, and every redirect hop — judged per
+    /// request by [`Self::transport_consent`]. Without it such a request
+    /// is refused before it is sent; with it, the proxy adapter emits a
+    /// `WARN` line plus `hort_upstream_insecure_total{format,reason}` once
+    /// per fetch that let one through.
     /// Per-mapping rather than process-wide so an operator with one
     /// legitimate internal plaintext mirror among many `https`
     /// upstreams cannot silently widen the posture for the rest.
@@ -275,14 +281,16 @@ pub struct RepositoryUpstreamMapping {
     ///
     /// # Consumer
     ///
-    /// `PullDedup`'s negative-cache TTL resolution, reached by the
-    /// pull-through caller that already holds this mapping
-    /// (`coalesce_metadata_with_not_found_ttl` /
-    /// `coalesce_blob_with_not_found_ttl`). Both the cluster-wide
-    /// negative-cache entry and the in-process broadcast to Layer-A
-    /// followers are computed from the same override, so an in-process
-    /// follower and a second replica cannot disagree about how long one
-    /// coordinate stays absent.
+    /// `PullDedup`'s negative-cache TTL resolution, reached through
+    /// [`Self::not_found_ttl`] by every format's pull-through legs, each
+    /// of which already holds this mapping. The override is a mandatory
+    /// parameter of every `PullDedup` coalesce entry point
+    /// (`coalesce_metadata` / `coalesce_blob` / `coalesce_to_hash`), so
+    /// no leg can omit it by calling a shorter form. Both the
+    /// cluster-wide negative-cache entry and the in-process broadcast to
+    /// Layer-A followers are computed from the same override, so an
+    /// in-process follower and a second replica cannot disagree about
+    /// how long one coordinate stays absent.
     pub not_found_cache_seconds: Option<u32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -504,6 +512,29 @@ impl RepositoryUpstreamMapping {
                 "RepositoryUpstreamMapping.upstream_url is not a valid URL: {e}"
             ))
         })?;
+        // Invariant 2 below ("any TLS field set ⇒ scheme is https") is
+        // judged before the scheme's own opt-in rule, because it is the
+        // one no opt-in lifts. A plaintext URL on a mapping carrying TLS
+        // material is refused for that reason whether or not the mapping
+        // opted in, so the first error names a remedy that works:
+        // reporting the opt-in first would send the operator to set a
+        // flag and meet this refusal next. `with_upstream_url` re-points
+        // an existing mapping through here, so its caller's reason is
+        // this error verbatim.
+        let any_tls_field = args.mtls_cert_ref.is_some()
+            || args.mtls_key_ref.is_some()
+            || args.ca_bundle_ref.is_some()
+            || args.pinned_cert_sha256.is_some();
+        if any_tls_field && parsed.scheme() != "https" {
+            return Err(DomainError::Validation(format!(
+                "RepositoryUpstreamMapping carries mTLS / CA-bundle / \
+                 cert-pinning material but upstream_url scheme is `{}`; \
+                 these fields require https, and insecure_upstream_url does \
+                 not lift that.",
+                parsed.scheme()
+            )));
+        }
+
         match parsed.scheme() {
             "https" => {}
             "http" => {
@@ -550,19 +581,6 @@ impl RepositoryUpstreamMapping {
                         .into(),
                 ));
             }
-        }
-
-        let any_tls_field = args.mtls_cert_ref.is_some()
-            || args.mtls_key_ref.is_some()
-            || args.ca_bundle_ref.is_some()
-            || args.pinned_cert_sha256.is_some();
-        if any_tls_field && parsed.scheme() != "https" {
-            return Err(DomainError::Validation(format!(
-                "RepositoryUpstreamMapping carries mTLS / CA-bundle / \
-                 cert-pinning material but upstream_url scheme is `{}`; \
-                 these fields require https.",
-                parsed.scheme()
-            )));
         }
 
         if let Some(pin) = args.pinned_cert_sha256.as_deref() {
@@ -646,6 +664,147 @@ impl RepositoryUpstreamMapping {
             created_at: args.created_at,
             updated_at: args.updated_at,
         })
+    }
+
+    /// The negative-cache TTL this upstream declares for a `404`, in the
+    /// `Option<Duration>` shape `PullDedup`'s coalesce entry points take
+    /// as their mandatory not-found override. `None` — the mapping
+    /// omitting [`Self::not_found_cache_seconds`] — is the
+    /// deployment-wide `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`.
+    ///
+    /// One conversion, read by every format's pull-through legs: a `404`
+    /// means the same thing in every protocol, so no leg has a reason to
+    /// read the field differently from another, and a second spelling
+    /// of the seconds-to-`Duration` step per crate is a place for one
+    /// leg to quietly drift from the rest.
+    pub fn not_found_ttl(&self) -> Option<std::time::Duration> {
+        self.not_found_cache_seconds
+            .map(|secs| std::time::Duration::from_secs(u64::from(secs)))
+    }
+
+    /// This mapping with its `upstream_url` replaced, **re-checked by
+    /// [`Self::new`]** — the only production way to point a mapping at a
+    /// different upstream.
+    ///
+    /// A consumer that needs the mapping's credential, TLS posture and
+    /// opt-ins aimed at another host (the cargo index override is the one
+    /// today) derives it here. Assigning the field on a clone instead
+    /// skips every invariant the constructor guards, and the one that
+    /// matters most is the transport rule: an `http://` URL needs
+    /// [`Self::insecure_upstream_url`]. A clone pointed at a plaintext
+    /// host by assignment carried the operator's credential into the clear
+    /// with no opt-in, because the adapter attaches the credential to the
+    /// mapping's own origin and the clone's origin *was* the plaintext
+    /// host. Here that derivation is refused with the constructor's own
+    /// error, which names the remedy.
+    ///
+    /// Every other field is carried over unchanged and re-validated with
+    /// it, so a mapping whose TLS material requires `https` refuses an
+    /// `http://` replacement for that reason too — opt-in or not, and
+    /// with an error naming that conflict rather than the opt-in. A
+    /// caller reporting a refusal surfaces this error as its reason
+    /// instead of guessing a remedy: the error is the only place that
+    /// knows which invariant failed.
+    ///
+    /// The field stays `pub` rather than being made unreachable because
+    /// Rust has no write-only visibility: a private field would also end
+    /// the struct-literal construction the test scaffolding across the
+    /// workspace relies on (see [`Self::new`]). The structural guard
+    /// `crates/hort-app/tests/mapping_upstream_url_is_never_assigned.rs`
+    /// holds the write side instead.
+    pub fn with_upstream_url(&self, upstream_url: impl Into<String>) -> DomainResult<Self> {
+        Self::new(RepositoryUpstreamMappingArgs {
+            id: self.id,
+            repository_id: self.repository_id,
+            path_prefix: self.path_prefix.clone(),
+            upstream_url: upstream_url.into(),
+            upstream_name_prefix: self.upstream_name_prefix.clone(),
+            upstream_auth: self.upstream_auth.clone(),
+            secret_ref: self.secret_ref.clone(),
+            managed_by: self.managed_by,
+            managed_by_digest: self.managed_by_digest,
+            insecure_upstream_url: self.insecure_upstream_url,
+            trust_upstream_publish_time: self.trust_upstream_publish_time,
+            mtls_cert_ref: self.mtls_cert_ref.clone(),
+            mtls_key_ref: self.mtls_key_ref.clone(),
+            ca_bundle_ref: self.ca_bundle_ref.clone(),
+            pinned_cert_sha256: self.pinned_cert_sha256.clone(),
+            allowed_realm_hosts: self.allowed_realm_hosts.clone(),
+            not_found_cache_seconds: self.not_found_cache_seconds,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+
+    /// The operator's transport consent this mapping carries, for
+    /// [`TransportConsent::admit`] to judge each outbound request by.
+    ///
+    /// Judged per request, not from [`Self::upstream_url`]: the URL a
+    /// fetch goes to is often not the mapping's own. An absolute download
+    /// URL lifted out of upstream metadata (a Cargo `dl`, an npm tarball,
+    /// a PyPI file URL) and every redirect hop name their own scheme, and
+    /// the constructor's `http`-needs-the-opt-in rule only ever saw the
+    /// configured one.
+    pub fn transport_consent(&self) -> TransportConsent {
+        TransportConsent {
+            plaintext: self.insecure_upstream_url,
+        }
+    }
+}
+
+/// What an operator must change to permit a plaintext request a mapping
+/// refused — the remedy every refusal of [`TransportAdmission::Refused`]
+/// names, stated once so the adapter's error and the consumers' log
+/// lines say the same thing.
+pub const PLAINTEXT_CONSENT_REMEDY: &str = "set insecureUpstreamUrl: true on that UpstreamMapping \
+     to permit a plaintext upstream, or have the upstream serve https://";
+
+/// A mapping's consent to plaintext transport, detached from the mapping
+/// so it can travel where the mapping does not: a redirect policy sees
+/// only the hop's URL.
+///
+/// The single rule for every outbound upstream request: **a request that
+/// is not `https` is sent only if the mapping carries
+/// `insecure_upstream_url`.** A format's own scheme declaration
+/// (`UrlSchemeRule`) says what its protocol tolerates; it never grants
+/// the consent this decides.
+///
+/// The default consents to nothing: a request that reaches a judge with
+/// no mapping's consent in hand is judged as one no operator opted in for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportConsent {
+    plaintext: bool,
+}
+
+/// [`TransportConsent::admit`]'s verdict on one request URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportAdmission {
+    /// The request is `https`; it needs no consent.
+    Encrypted,
+    /// The request is not `https` and the mapping consents. It may be
+    /// sent, and the sender signals that it let a plaintext request through.
+    ConsentedPlaintext,
+    /// The request is not `https` and the mapping does not consent. It
+    /// must not be sent; the refusal names [`PLAINTEXT_CONSENT_REMEDY`].
+    Refused,
+}
+
+impl TransportConsent {
+    /// Judge one request URL.
+    ///
+    /// Only `https` is encrypted. Every other scheme — `http`, and
+    /// anything else, including a URL that does not parse — needs the
+    /// consent: the one transport that needs none is the one that is
+    /// encrypted, and a scheme no client here can send fails at the
+    /// client rather than being waved through as if it were `https`.
+    /// The scheme is read off the parsed URL, so case does not matter.
+    pub fn admit(self, url: &str) -> TransportAdmission {
+        let encrypted = url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https");
+        match (encrypted, self.plaintext) {
+            (true, _) => TransportAdmission::Encrypted,
+            (false, true) => TransportAdmission::ConsentedPlaintext,
+            (false, false) => TransportAdmission::Refused,
+        }
     }
 }
 
@@ -738,12 +897,13 @@ mod tests {
     //   - `upstream_url.scheme() == "https"` is a value-object invariant.
     //   - Operators may opt in to plaintext per-mapping via
     //     `insecure_upstream_url: true`; constructor accepts http://
-    //     only when that flag is set, and the proxy adapter then emits
-    //     WARN + `hort_upstream_insecure_total{format,reason}` on every
-    //     fetch through the mapping.
+    //     only when that flag is set.
+    //   - The same flag is the consent every outbound request is judged
+    //     by (`transport_consent`), whatever URL it goes to.
     //
-    // These tests pin the constructor-time enforcement; the proxy-side
-    // emission is covered by the `hort-adapters-upstream-http` test suite.
+    // These tests pin the constructor-time enforcement and the per-request
+    // predicate; the adapter's refusal and its WARN + counter are covered
+    // by the `hort-adapters-upstream-http` test suite.
 
     fn make_args(upstream_url: &str, insecure: bool) -> RepositoryUpstreamMappingArgs {
         RepositoryUpstreamMappingArgs {
@@ -823,6 +983,220 @@ mod tests {
         let err = RepositoryUpstreamMapping::new(args)
             .expect_err("ftp:// must be rejected even with insecure opt-in");
         assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    // -- `with_upstream_url`: the checked way to re-point a mapping ---------
+
+    /// A mapping carrying every field a re-pointing must not lose, so the
+    /// carry-over assertions below compare something other than defaults.
+    fn fully_populated_https_mapping() -> RepositoryUpstreamMapping {
+        let mut args = make_args("https://registry.example.com", false);
+        args.path_prefix = "crates/".into();
+        args.upstream_auth = UpstreamAuth::Basic {
+            username: "mirror".into(),
+        };
+        args.secret_ref = Some(secret("HORT_TEST_UPSTREAM_PASSWORD"));
+        args.trust_upstream_publish_time = true;
+        args.not_found_cache_seconds = Some(120);
+        RepositoryUpstreamMapping::new(args).expect("fixture constructs")
+    }
+
+    #[test]
+    fn with_upstream_url_refuses_plaintext_without_the_opt_in() {
+        let base = fully_populated_https_mapping();
+        let err = base
+            .with_upstream_url("http://index.example.com")
+            .expect_err("a plaintext re-point needs insecure_upstream_url");
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+        assert!(
+            format!("{err}").contains("insecure_upstream_url=true"),
+            "the refusal names the remedy: {err}"
+        );
+    }
+
+    #[test]
+    fn with_upstream_url_accepts_plaintext_under_the_opt_in() {
+        let mut args = make_args("http://mirror.internal", true);
+        args.upstream_auth = UpstreamAuth::Basic {
+            username: "mirror".into(),
+        };
+        args.secret_ref = Some(secret("HORT_TEST_UPSTREAM_PASSWORD"));
+        let base = RepositoryUpstreamMapping::new(args).expect("opted-in plaintext constructs");
+        let derived = base
+            .with_upstream_url("http://index.internal")
+            .expect("the opt-in covers the re-pointed host too");
+        assert_eq!(derived.upstream_url, "http://index.internal");
+        assert!(derived.insecure_upstream_url);
+    }
+
+    #[test]
+    fn with_upstream_url_carries_every_other_field_over() {
+        let base = fully_populated_https_mapping();
+        let derived = base
+            .with_upstream_url("https://index.example.com")
+            .expect("an https re-point constructs");
+        assert_eq!(derived.upstream_url, "https://index.example.com");
+        assert_eq!(derived.id, base.id);
+        assert_eq!(derived.repository_id, base.repository_id);
+        assert_eq!(derived.path_prefix, base.path_prefix);
+        assert_eq!(derived.upstream_auth, base.upstream_auth);
+        assert_eq!(derived.secret_ref, base.secret_ref);
+        assert_eq!(derived.managed_by, base.managed_by);
+        assert_eq!(derived.managed_by_digest, base.managed_by_digest);
+        assert_eq!(derived.insecure_upstream_url, base.insecure_upstream_url);
+        assert_eq!(
+            derived.trust_upstream_publish_time,
+            base.trust_upstream_publish_time
+        );
+        assert_eq!(
+            derived.not_found_cache_seconds,
+            base.not_found_cache_seconds
+        );
+        assert_eq!(derived.created_at, base.created_at);
+        assert_eq!(derived.updated_at, base.updated_at);
+    }
+
+    /// The other invariants re-run too: TLS material describes an `https`
+    /// origin, so a plaintext re-point is refused for that reason even
+    /// under the transport opt-in.
+    #[test]
+    fn with_upstream_url_refuses_plaintext_for_a_mapping_carrying_tls_material() {
+        let mut args = make_args("https://registry.example.com", true);
+        args.ca_bundle_ref = Some(secret("HORT_TEST_CA"));
+        let base = RepositoryUpstreamMapping::new(args).expect("https + CA bundle constructs");
+        let err = base
+            .with_upstream_url("http://index.example.com")
+            .expect_err("TLS material requires https");
+        assert!(format!("{err}").contains("require https"), "{err}");
+    }
+
+    /// The refusal a re-pointed mapping carrying TLS material meets names
+    /// the conflict, whether or not the mapping opted in to plaintext:
+    /// the opt-in cannot lift it, so an error naming the opt-in would
+    /// send the operator to set a flag and meet this refusal next. Its
+    /// callers surface this error as their reason, so its remedy has to
+    /// be the one that works.
+    #[test]
+    fn a_plaintext_url_on_a_mapping_carrying_tls_material_names_the_conflict_not_the_opt_in() {
+        for insecure in [false, true] {
+            let mut args = make_args("https://registry.example.com", insecure);
+            args.pinned_cert_sha256 = Some(valid_pin());
+            let base = RepositoryUpstreamMapping::new(args).expect("https + pin constructs");
+            let err = format!(
+                "{}",
+                base.with_upstream_url("http://index.example.com")
+                    .expect_err("TLS material requires https")
+            );
+            assert!(err.contains("require https"), "insecure={insecure}: {err}");
+            assert!(
+                err.contains("insecure_upstream_url does not lift that"),
+                "insecure={insecure}: {err}"
+            );
+            assert!(
+                !err.contains("Set insecure_upstream_url=true"),
+                "insecure={insecure}: the opt-in is not this refusal's remedy: {err}"
+            );
+        }
+    }
+
+    // -- Per-request transport consent -------------------------------------
+
+    fn consent(insecure: bool) -> TransportConsent {
+        let url = if insecure {
+            "http://mirror.internal"
+        } else {
+            "https://registry.example.com"
+        };
+        RepositoryUpstreamMapping::new(make_args(url, insecure))
+            .expect("fixture mapping constructs")
+            .transport_consent()
+    }
+
+    /// The consent is judged on the request's URL, not on the mapping's
+    /// own: an https mapping does not vouch for a plaintext URL its
+    /// upstream's metadata names.
+    #[test]
+    fn a_plaintext_request_under_a_non_consenting_mapping_is_refused() {
+        assert_eq!(
+            consent(false).admit("http://static.crates.io/crates/a/a-1.0.0.crate"),
+            TransportAdmission::Refused
+        );
+    }
+
+    #[test]
+    fn a_plaintext_request_under_the_opt_in_is_admitted_as_plaintext() {
+        assert_eq!(
+            consent(true).admit("http://mirror.internal/a.crate"),
+            TransportAdmission::ConsentedPlaintext
+        );
+    }
+
+    /// The opt-in widens what may be sent; it does not relabel an
+    /// encrypted request as plaintext, so a consenting mapping's https
+    /// request signals nothing.
+    #[test]
+    fn an_https_request_is_encrypted_with_or_without_the_opt_in() {
+        for insecure in [false, true] {
+            assert_eq!(
+                consent(insecure).admit("https://static.crates.io/a.crate"),
+                TransportAdmission::Encrypted,
+                "insecure={insecure}"
+            );
+        }
+    }
+
+    /// The scheme is read off the parsed URL, so an upper-case spelling
+    /// cannot pass as `https` or slip past as something other than
+    /// plaintext.
+    #[test]
+    fn the_scheme_is_judged_case_insensitively() {
+        assert_eq!(
+            consent(false).admit("HTTPS://static.crates.io/a.crate"),
+            TransportAdmission::Encrypted
+        );
+        assert_eq!(
+            consent(false).admit("HTTP://static.crates.io/a.crate"),
+            TransportAdmission::Refused
+        );
+    }
+
+    /// Only `https` needs no consent: anything else, an unparseable URL
+    /// included, is judged as plaintext rather than waved through.
+    #[test]
+    fn anything_that_is_not_https_needs_the_consent() {
+        for url in ["ftp://mirror.internal/a.crate", "not a url", ""] {
+            assert_eq!(
+                consent(false).admit(url),
+                TransportAdmission::Refused,
+                "{url:?}"
+            );
+            assert_eq!(
+                consent(true).admit(url),
+                TransportAdmission::ConsentedPlaintext,
+                "{url:?}"
+            );
+        }
+    }
+
+    /// A judge holding no mapping's consent refuses everything that is
+    /// not https: the fail-closed answer for a request sent outside any
+    /// mapping's fetch.
+    #[test]
+    fn the_default_consent_admits_only_https() {
+        let none = TransportConsent::default();
+        assert_eq!(
+            none.admit("http://a.example/x"),
+            TransportAdmission::Refused
+        );
+        assert_eq!(
+            none.admit("https://a.example/x"),
+            TransportAdmission::Encrypted
+        );
+    }
+
+    #[test]
+    fn the_remedy_names_the_operator_field() {
+        assert!(PLAINTEXT_CONSENT_REMEDY.contains("insecureUpstreamUrl: true"));
     }
 
     // -- `trust_upstream_publish_time` opt-in ------------------------------
@@ -1544,6 +1918,25 @@ mod tests {
             msg.contains("not_found_cache_seconds") && msg.contains("integer"),
             "the message must name the field and why the bound exists, got `{msg}`"
         );
+    }
+
+    /// The override the pull-through legs hand to `PullDedup` is the
+    /// declared value in seconds, and an undeclared one stays `None` —
+    /// the deployment default — rather than any concrete duration.
+    #[test]
+    fn not_found_ttl_is_the_declared_seconds_and_none_when_undeclared() {
+        let undeclared = RepositoryUpstreamMapping::new(args_with_not_found_ttl(None)).unwrap();
+        assert_eq!(undeclared.not_found_ttl(), None);
+
+        for seconds in [1u32, 3600, i32::MAX as u32] {
+            let declared =
+                RepositoryUpstreamMapping::new(args_with_not_found_ttl(Some(seconds))).unwrap();
+            assert_eq!(
+                declared.not_found_ttl(),
+                Some(std::time::Duration::from_secs(u64::from(seconds))),
+                "{seconds}s must reach PullDedup unchanged"
+            );
+        }
     }
 
     /// The shared rule, asserted on its own so the gitops validator's

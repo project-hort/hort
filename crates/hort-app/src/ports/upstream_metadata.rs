@@ -1,25 +1,35 @@
-//! `UpstreamMetadataPort` trait.
+//! `UpstreamMetadataPort` trait, and the derivation of which formats it
+//! answers for.
 //!
 //! Fetch + parse the upstream-advertised version list for a `(format,
 //! package)` pair, scoped by a repository's [`RepositoryUpstreamMapping`].
 //! Consumed by the discovery use case and the self-service prefetch
 //! use case (see `docs/architecture/explanation/prefetch-pipeline.md`).
 //!
+//! # Which formats take part
+//!
+//! [`version_discovery_of`] is the one answer, for both consumers and for
+//! the port's implementation: a format takes part exactly when the handler
+//! the registry resolves for it declares
+//! [`VersionDiscovery`]. The consumers refuse any other format
+//! before reading anything, with the one wording
+//! [`no_version_discovery_message`] gives, and the implementation answers
+//! it [`UpstreamFetchError::UnsupportedFormat`].
+//!
 //! # Why this port lives in `hort-app` (not `hort-domain`)
 //!
 //! The port composes two halves:
 //!
-//! * **Parsing side** — already in
-//!   [`hort_domain::ports::format_handler::FormatHandler`]:
-//!   `extract_upstream_versions` parses an npm packument /
-//!   PyPI simple-index / Cargo sparse-index NDJSON body into a
-//!   `Vec<String>`, and `upstream_metadata_path` returns the
-//!   format-specific URL path for the package metadata fetch.
+//! * **Parsing side** — the [`VersionDiscovery`] capability group a
+//!   format's [`FormatHandler`] declares: `upstream_metadata_path` names
+//!   the document a version list is read from, `extract_upstream_versions`
+//!   parses it.
 //! * **Fetch side** — the existing async helpers in the
-//!   `hort-http-<format>` crates: `hort_http_npm::packument::
+//!   `hort-http-<format>` crates (`hort_http_npm::packument::
 //!   fetch_raw_with_cache`, `hort_http_pypi::simple_index::
 //!   fetch_raw_with_cache`, `hort_http_cargo::index_cache::
-//!   fetch_raw_with_cache`.
+//!   fetch_raw_with_cache`) where the serve path already caches that
+//!   document, and the upstream proxy's metadata fetch everywhere else.
 //!
 //! Async + `reqwest` are anti-pattern hard blocks in `hort-domain` per
 //! `CLAUDE.md` → architectural direction. So the composing port lives
@@ -31,8 +41,9 @@
 //!
 //! The concrete implementation lives in the dedicated
 //! `hort-formats-upstream` crate, composing the per-format inbound-HTTP
-//! crates' fetch helpers in one place. This module is **only** the trait
-//! + the typed error import — no impl, no `AppContext` wiring.
+//! crates' fetch helpers in one place. This module holds the trait, the
+//! typed error import, and the two pure functions above — no impl, no
+//! `AppContext` wiring.
 //!
 //! # Mock
 //!
@@ -40,6 +51,10 @@
 //! `MockUpstreamMetadataPort`, gated by the `test-support` Cargo feature
 //! (the same pattern every other `hort-app` mock uses).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use hort_domain::ports::format_handler::{FormatHandler, VersionDiscovery};
 use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstreamMapping;
 use hort_domain::ports::BoxFuture;
 
@@ -66,32 +81,82 @@ use crate::metrics::UpstreamFetchError;
 ///
 /// # Dispatch by `format`
 ///
-/// `format` is the protocol key (`"npm"`, `"pypi"`, `"cargo"`).
-/// Dispatch is inside the implementation (a `format → fetch-helper`
-/// table). For `"oci"` and any unrecognised format string, the impl
-/// returns [`UpstreamFetchError::UnsupportedFormat`] — OCI discovery
-/// is deliberately out of scope here: OCI uses its
-/// registry-protocol-native `/v2/_catalog` and `/v2/{name}/tags/list`
-/// for discovery, and `crane pull` / `docker pull` for warm-up. The
-/// use case maps this variant to metric `result = "oci_unsupported"`
-/// and the inbound layer maps to `400 Bad Request`.
+/// `format` is the repository's declared format, as its `Display` spells
+/// it — the key the handler registry is keyed by, so an alias resolves
+/// its protocol's handler. The implementation answers through
+/// [`version_discovery_of`]: a format whose handler declares no
+/// [`VersionDiscovery`], or that has no handler, gets
+/// [`UpstreamFetchError::UnsupportedFormat`]. Both consumers refuse such
+/// a format before they call, so they meet that variant only if the port
+/// was built over a different registry than theirs.
 ///
 /// # Caches
 ///
 /// The impl reuses the existing per-format packument / simple-index /
-/// sparse-index caches; this port is the composition surface, not a
-/// duplicate cache layer.
+/// sparse-index caches where the serve path keeps one; this port is the
+/// composition surface, not a duplicate cache layer.
 pub trait UpstreamMetadataPort: Send + Sync {
     /// Fetch + parse the upstream-advertised version list.
     ///
     /// See the trait-level docs for parameter semantics and the
-    /// `UnsupportedFormat` short-circuit on OCI / unknown formats.
+    /// `UnsupportedFormat` answer for a format that lists no versions.
     fn list_versions<'a>(
         &'a self,
         format: &'a str,
         mapping: &'a RepositoryUpstreamMapping,
         package: &'a str,
     ) -> BoxFuture<'a, Result<Vec<String>, UpstreamFetchError>>;
+}
+
+/// The handler `handlers` registers for `format`, with the
+/// [`VersionDiscovery`] it declares — `None` when no handler is
+/// registered for the format, or its handler declares none.
+///
+/// **The one derivation of which formats [`UpstreamMetadataPort`] answers
+/// for.** The capability group is what names the document a version list
+/// is read from ([`VersionDiscovery::upstream_metadata_path`]) and the
+/// order a "latest" is picked in ([`VersionDiscovery::version_ordering`]),
+/// so a format without it has nothing either consumer could ask for. The
+/// discovery and self-service prefetch use cases refuse through it before
+/// reading anything, and the port's implementation dispatches through it,
+/// so the consumers never admit a format the port then turns away — the
+/// failure a gate and a port deciding separately would have.
+///
+/// `format` is a registry key, so an alias resolves its protocol's
+/// handler and takes part with it.
+pub fn version_discovery_of<'a>(
+    handlers: &'a HashMap<String, Arc<dyn FormatHandler>>,
+    format: &str,
+) -> Option<(&'a Arc<dyn FormatHandler>, &'a dyn VersionDiscovery)> {
+    let handler = handlers.get(format)?;
+    Some((handler, handler.version_discovery()?))
+}
+
+/// What the discovery and self-service prefetch endpoints answer for a
+/// format [`version_discovery_of`] gives no version discovery: the
+/// repository and its format, and — when the format's handler names one
+/// ([`FormatHandler::native_version_listing`]) — the request its own
+/// protocol answers with the versions instead.
+///
+/// One wording for both endpoints. `package` is `None` when the refusal
+/// answers a batch rather than one package, and the request then carries
+/// a `<name>` placeholder.
+pub fn no_version_discovery_message(
+    handlers: &HashMap<String, Arc<dyn FormatHandler>>,
+    repository_key: &str,
+    format: &str,
+    package: Option<&str>,
+) -> String {
+    let refusal = format!(
+        "repository {repository_key} is format {format}, which does not list versions through \
+         discovery or self-service prefetch"
+    );
+    match handlers.get(format).and_then(|handler| {
+        handler.native_version_listing(repository_key, package.unwrap_or("<name>"))
+    }) {
+        Some(request) => format!("{refusal}; ask its own protocol instead: {request}"),
+        None => refusal,
+    }
 }
 
 #[cfg(test)]
@@ -169,8 +234,8 @@ mod tests {
 
     #[tokio::test]
     async fn dyn_dispatch_propagates_unsupported_format_for_oci() {
-        // OCI dispatch returns `UnsupportedFormat` straight from the
-        // port; the use case maps to `result = "oci_unsupported"`.
+        // A format that lists no versions gets `UnsupportedFormat`
+        // straight from the port.
         let mock = MockUpstreamMetadataPort::new();
         // No insert for "oci" — the default policy in the mock returns
         // `UnsupportedFormat` for any unseeded format string.
@@ -191,5 +256,95 @@ mod tests {
             .list_versions("not-a-real-format", &sample_mapping(), "x")
             .await;
         assert_eq!(got, Err(UpstreamFetchError::UnsupportedFormat));
+    }
+
+    // -----------------------------------------------------------------
+    // The participation derivation and the refusal wording
+    // -----------------------------------------------------------------
+
+    use std::collections::HashMap;
+
+    use hort_domain::ports::format_handler::FormatHandler;
+
+    use crate::use_cases::test_support::{participating_stub_registry, StubFormatHandler};
+
+    use super::{no_version_discovery_message, version_discovery_of};
+
+    fn registry() -> HashMap<String, Arc<dyn FormatHandler>> {
+        let mut handlers = participating_stub_registry();
+        handlers.insert(
+            "silent".into(),
+            Arc::new(StubFormatHandler::new("silent").without_version_discovery()),
+        );
+        handlers.insert(
+            "elsewhere".into(),
+            Arc::new(
+                StubFormatHandler::new("elsewhere")
+                    .without_version_discovery()
+                    .with_native_version_listing("/list"),
+            ),
+        );
+        handlers
+    }
+
+    /// A format whose handler declares the group resolves that handler and
+    /// its group: the handler's own key, not some other entry's.
+    #[test]
+    fn a_participating_handler_resolves_with_its_discovery() {
+        let handlers = registry();
+        let (handler, discovery) =
+            version_discovery_of(&handlers, "npm").expect("npm's handler declares the group");
+        assert_eq!(handler.format_key(), "npm");
+        assert_eq!(
+            discovery.upstream_metadata_path("p"),
+            handlers["npm"]
+                .version_discovery()
+                .and_then(|group| group.upstream_metadata_path("p"))
+        );
+    }
+
+    /// Registered but declaring no group, and not registered at all, are
+    /// the same answer: there is no document to read versions from either
+    /// way.
+    #[test]
+    fn a_format_without_the_group_or_without_a_handler_resolves_none() {
+        let handlers = registry();
+        assert!(version_discovery_of(&handlers, "silent").is_none());
+        assert!(version_discovery_of(&handlers, "elsewhere").is_none());
+        assert!(version_discovery_of(&handlers, "unregistered").is_none());
+    }
+
+    /// The refusal names the repository and its format, and stops there
+    /// when the format names no request of its own — whether because its
+    /// handler names none or because it has no handler.
+    #[test]
+    fn the_refusal_names_the_repository_and_format() {
+        let handlers = registry();
+        for format in ["silent", "unregistered"] {
+            assert_eq!(
+                no_version_discovery_message(&handlers, "r", format, Some("p")),
+                format!(
+                    "repository r is format {format}, which does not list versions through \
+                     discovery or self-service prefetch"
+                )
+            );
+        }
+    }
+
+    /// Where the format's handler names the request its own protocol
+    /// answers, the refusal points at it: for the one package asked about,
+    /// or under a placeholder for a batch.
+    #[test]
+    fn the_refusal_points_at_the_formats_own_listing() {
+        let handlers = registry();
+        assert_eq!(
+            no_version_discovery_message(&handlers, "r", "elsewhere", Some("p")),
+            "repository r is format elsewhere, which does not list versions through discovery or \
+             self-service prefetch; ask its own protocol instead: GET /list/r/p"
+        );
+        assert!(
+            no_version_discovery_message(&handlers, "r", "elsewhere", None)
+                .ends_with("ask its own protocol instead: GET /list/r/<name>")
+        );
     }
 }

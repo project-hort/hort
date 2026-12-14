@@ -161,10 +161,15 @@ spec:
 
 **Serve-supported formats: `npm`, `pypi`, `cargo`, `maven`, `gradle`.** A
 `type: virtual` repo on any other format (`oci`, …) is **rejected at
-apply** — its `virtualMembers` would be accepted but never served (the
-ADR 0015 inert-field guard). The supported set is the single source of
-truth in `crates/hort-config/src/repository.rs`
-(`VIRTUAL_SERVE_SUPPORTED_FORMATS`).
+apply** (`virtual_repository_requires_virtual_serve`) — its
+`virtualMembers` would be accepted but never served (the ADR 0015
+inert-field guard). The supported set is whatever the inbound crates the
+binary mounts declare they serve virtually — each serving crate's
+`VIRTUAL_SERVE_FORMATS`, unioned in
+`crates/hort-server/src/format_capabilities.rs` — and the rejection
+message lists it, so the message, not this paragraph, is authoritative
+for the binary you run. `hort-server validate-config` catches the
+declaration offline.
 
 Members must reference other ArtifactRepository objects in the same
 `$HORT_CONFIG_DIR`. Mixing a managed virtual with `Local` (API-created)
@@ -770,8 +775,10 @@ only so this message replaces an `unknown field` parse error.
 A backend's coverage is a compiled-in fact of the build, not an operator
 choice: `trivy` reads the payload and covers every format whose artifacts
 it can materialise; `osv` reads only the payload SBOM, so it covers every
-format whose handler exposes one — `oci` exposes none. The full table
-with per-cell evidence is
+format whose handler exposes one — `oci` exposes none. A repository's
+`format:` is covered wherever the protocol whose handler it resolves is,
+so `gradle` is covered like `maven`, `poetry` like `pypi`, and `yarn` and
+`pnpm` like `npm`. The full table with per-cell evidence is
 [*The scanner capability map*](../explanation/scanning-pipeline.md#the-scanner-capability-map).
 
 Apply-time validation (`scan_backend_capability`) rejects a pairing that
@@ -792,10 +799,10 @@ docs/architecture/explanation/scanning-pipeline.md.
 ```
 
 ```text
-ScanPolicy `p-gradle`: repository `gradle-hosted` (format `gradle`) has no
-compiled-in scanner coverage — every gradle artifact would record a
+ScanPolicy `p-conda`: repository `conda-hosted` (format `conda`) has no
+compiled-in scanner coverage — every conda artifact would record a
 not-applicable assessment, never a scan. Waive scanning explicitly for it
-(`scanBackends: []` in a policy scoped to `gradle-hosted`) or exclude it from
+(`scanBackends: []` in a policy scoped to `conda-hosted`) or exclude it from
 this policy's scope.
 ```
 
@@ -1168,12 +1175,17 @@ With this mapping, an outbound pull for `library/alpine:3.19` hits
 `/v2/library/alpine/manifests/3.19`. Inbound (downstream-client)
 shape is unchanged; this knob is outbound-only.
 
-**Format-effective for OCI only.** The cross-spec validator
-(`push_upstream_mapping_format_compatibility_errors`) rejects this
-field on non-OCI repositories at apply-config parse time. Other
-format adapters (npm, PyPI, Cargo, Maven, …) compose outbound URLs
-with no fixed root segment, so an operator who needs the same shape
-on those formats can include the prefix in `upstreamUrl` directly.
+**Format-effective for OCI only.** The upstream proxy adapter splices
+the prefix only into the registry-API URLs it composes for OCI fetches,
+so the apply-time linter (row 21,
+`upstream_name_prefix_requires_consumer`, in
+[the linter rows reference](../reference/apply-time-linter-rows.md))
+rejects this field on a mapping whose repository's format no fetch
+splices it into — before anything is written, and in `validate-config`
+too — naming the formats that do carry it. Other format adapters (npm,
+PyPI, Cargo, Maven, …) compose outbound URLs with no fixed root
+segment, so an operator who needs the same shape on those formats can
+include the prefix in `upstreamUrl` directly.
 
 **Validation.** The constructor regex
 `^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$` plus two extra guards (no
@@ -1464,16 +1476,37 @@ refuted checksum are statements about upstream health rather than about
 absence, and keep the deployment-wide
 `HORT_PULL_DEDUP_TTL_*` knobs.
 
-**The field is Maven-effective today, and declaring it elsewhere is
-rejected.** The value is read by the pull-through caller that already
-resolved the mapping, and only the Maven legs pass it to the coalescing
-window; the other formats' legs pass the deployment default. So a
-mapping declaring `notFoundCacheSeconds` against a repository of any
-other format is refused at validate time, exactly as
-`spec.upstreamNamePrefix` is refused outside OCI — storing it would mean
-an operator declaring an hour and getting 30 s. Wiring another format is
-a call-site change, and the rejection for that format goes away in the
-same change.
+**The field takes effect on every format.** A `404` means the same
+thing in every protocol, so every pull-through leg — Maven's metadata
+sidecars and artifacts, npm packuments and tarballs, the PyPI simple
+index, per-version JSON and files, the cargo `config.json`, sparse index
+and `.crate` downloads, and OCI manifests (by tag and by digest) and
+blobs — negative-caches a miss from this upstream for the declared
+window. Unlike `spec.upstreamNamePrefix`, which only OCI consumes, there
+is no format the field is refused on.
+
+**A miss answers only the request that produced it; a success answers
+everyone.** A leg that knows the artifact's digest before fetching it (an
+OCI blob or digest-pinned manifest, an npm tarball with a declared
+`integrity`, a PyPI file, a `.crate`, a Maven artifact verified by
+SHA-256 or SHA-512) coalesces on that digest across every repository
+that asks for it: concurrent requests share one upstream fetch, and
+fetched bytes serve them all. A `404` on such a leg is cached, for the
+window this mapping declares, for the request that received it — the
+same URL or path, in the same repository, checked against the same
+digest. Any other request for the digest inside that window still asks
+its upstream, whether it comes from another repository, through another
+`pathPrefix`, or under another OCI image name behind the same prefix, so
+a long window cannot hide bytes an upstream serves to a different
+request.
+
+A Maven or OCI request is identified by its repository-relative path, so if you
+re-point a mapping's `upstreamUrl` **in place** rather than declaring the new
+upstream under its own `pathPrefix`, a `404` recorded against the old upstream
+keeps answering that path until the window you declared passes. Shorten
+`notFoundCacheSeconds` before such a migration, or give the new upstream its
+own prefix. npm, PyPI and cargo are unaffected: their request is the absolute
+URL their upstream metadata supplied, so re-pointing changes it.
 
 ---
 

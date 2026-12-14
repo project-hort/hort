@@ -10,14 +10,18 @@ use crate::error::DomainError;
 pub mod alias_group;
 pub mod artifact_kind;
 pub mod checksum;
+pub mod composition_role;
 pub mod finding;
 pub mod idempotency_key;
+pub mod payload_layout;
+pub mod row_shape;
 pub mod sbom;
 pub mod task_tier;
 
 pub use alias_group::collapse_alias_groups;
 pub use artifact_kind::ArtifactKind;
 pub use checksum::{HashAlgorithm, UpstreamPublishedChecksum};
+pub use composition_role::CompositionRole;
 pub use finding::{
     cap_finding_title, component_relation_label, highest_severity, is_informational_class,
     largest_fitting_prefix, most_severe_first, ordered_most_severe_first,
@@ -25,6 +29,11 @@ pub use finding::{
     Finding, FindingStatement, SeverityBasis,
 };
 pub use idempotency_key::IdempotencyKey;
+pub use payload_layout::{
+    ArchiveContainer, EvidenceClass, EvidenceClasses, LayoutRule, PathSegment, PayloadLayout,
+    PayloadShape, Placement, PlacementRule, RelativePath, RowName, ShapeRule,
+};
+pub use row_shape::{LayoutKey, PlacementKey, RowShape, ShapeKey};
 pub use sbom::{Ecosystem, PayloadAccess, Sbom, SbomComponent, SeekableRead};
 pub use task_tier::{queue_priority, scan_queue_priority, TaskTier};
 
@@ -60,6 +69,43 @@ impl Default for PageRequest {
         Self {
             offset: 0,
             limit: DEFAULT_LIMIT,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IdKeysetRequest
+// ---------------------------------------------------------------------------
+
+/// A request for the next page of a walk ordered by row id: the rows whose
+/// id is strictly greater than `after_id`, at most `limit` of them,
+/// ascending.
+///
+/// The shape a **population walk** needs, as opposed to the browsing shape
+/// [`PageRequest`] serves. An offset counts rows, so a row another writer
+/// removes below it shifts every later row one rank down and the next page
+/// steps over one the walk never saw; ids are random (`Uuid::new_v4`), so
+/// such a removal can land anywhere. A keyset position names a row rather
+/// than a rank, so a row leaving the set — whoever removed it — moves
+/// nothing the walk has still to reach.
+///
+/// `after_id: None` starts from the smallest id; there is no page number.
+/// The answer carries no total: a walker detects the end by a page that
+/// under-fetches (`len < limit`). `limit` is capped to the same
+/// [`MAX_LIMIT`] (1 000) as [`PageRequest`], so a walker compares against
+/// the capped value, never the one it asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdKeysetRequest {
+    pub after_id: Option<uuid::Uuid>,
+    pub limit: u64,
+}
+
+impl IdKeysetRequest {
+    /// Create a keyset request, capping `limit` to [`MAX_LIMIT`].
+    pub fn new(after_id: Option<uuid::Uuid>, limit: u64) -> Self {
+        Self {
+            after_id,
+            limit: limit.min(MAX_LIMIT),
         }
     }
 }
@@ -534,6 +580,24 @@ mod tests {
     fn page_request_new_limit_at_max() {
         let pr = PageRequest::new(0, MAX_LIMIT);
         assert_eq!(pr.limit, MAX_LIMIT);
+    }
+
+    // -- IdKeysetRequest ----------------------------------------------------
+
+    /// A walker compares a page's length against the request's `limit` to
+    /// detect the end, so the cap has to land on the request it reads back
+    /// rather than inside the adapter: a request for more than the cap
+    /// that the adapter quietly served at the cap would read as a full
+    /// page forever.
+    #[test]
+    fn id_keyset_request_new_caps_limit_and_keeps_the_cursor() {
+        let after = uuid::Uuid::new_v4();
+        let req = IdKeysetRequest::new(Some(after), 5_000);
+        assert_eq!(req.after_id, Some(after));
+        assert_eq!(req.limit, MAX_LIMIT);
+        let start = IdKeysetRequest::new(None, 7);
+        assert_eq!(start.after_id, None);
+        assert_eq!(start.limit, 7);
     }
 
     // -- Page<T> ------------------------------------------------------------

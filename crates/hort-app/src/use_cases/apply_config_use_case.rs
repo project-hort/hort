@@ -319,7 +319,7 @@ use crate::use_cases::{
     AddExclusionCommand, CreatePolicyCommand, FieldChange, PolicyUseCase, RemoveExclusionCommand,
     UpdatePolicyCommand,
 };
-use crate::use_cases::{ArtifactAtVersion, OverCapStream};
+use crate::use_cases::{ArtifactAtVersion, OverCapStream, RowExpectation};
 
 /// One per-object outcome counter rolled up after an apply.
 ///
@@ -539,34 +539,34 @@ pub struct ApplyConfigUseCase {
     /// exactly like `with_effective_storage_backend` /
     /// `with_lint_config` so the 16-arg constructor is unchanged.
     upstream_index_cache_invalidator: Option<Arc<dyn UpstreamIndexCacheInvalidator>>,
-    /// The set of repository-format strings (ADR 0027)
-    /// some registered `ProvenancePort` `applies_to` (the **static**
-    /// backend→format capability map; Tier-1 = `{"oci"}` for cosign).
-    /// Drives the apply-time fail-closed reject of a
-    /// `provenance_mode: Required` policy whose resolved scope maps to a
-    /// format **absent** from this set — there is no verifier to satisfy
-    /// the `Required` gate, so the artifact would stay `Pending` forever
-    /// (fail-closed). The check is necessarily static: apply runs on
-    /// hort-server while a verifier's *live* enablement is a hort-worker
-    /// deploy concern.
+    /// Row 7 — the repository formats (ADR 0027) some verifier compiled
+    /// into the build `applies_to`, joined from the verifiers' leaf claims
+    /// over the format registry
+    /// ([`crate::provenance::provenance_capable_formats`]). Drives the
+    /// apply-time fail-closed reject of a `provenance_mode: Required`
+    /// policy whose resolved scope maps to a format **absent** from this
+    /// set — there is no verifier to satisfy the `Required` gate, so the
+    /// artifact would stay `Pending` forever. The check is necessarily
+    /// static: apply runs on hort-server while a verifier's *live*
+    /// enablement is a hort-worker deploy concern.
     ///
-    /// **Default empty** (set by [`Self::new`]) so the composition root
-    /// compiles unchanged until the root wires the real capability set via
-    /// [`Self::with_provenance_capable_formats`]. Default-empty is
-    /// fail-closed: a `Required` policy on *any* format is rejected until
-    /// the operator's deployment proves a verifier applies to that
-    /// format. Mirrors `IngestUseCase::with_provenance_capable_formats`
-    /// exactly. The `mode != Off` / empty-backends /
-    /// empty-identities / warn rules do NOT consult this set — they come
-    /// from the format-/registry-agnostic domain hook
+    /// A **required** [`Self::new`] parameter, beside
+    /// [`Self::version_discovery_capable_formats`], though for a narrower
+    /// reason: an empty set is fail-closed here — it rejects `Required` on
+    /// every format — so leaving it out is never unsafe. It is wrong, and
+    /// quietly so: a composition root that forgot it would boot, refuse
+    /// every `Required` policy with a message blaming the format, and
+    /// leave the omission for someone who already knows the set exists to
+    /// find. Required, the omission does not build. The `mode != Off` /
+    /// empty-backends / empty-identities / warn rules do NOT consult this
+    /// set — they come from the format-/registry-agnostic domain hook
     /// [`hort_domain::entities::scan_policy::ScanPolicyProjection::validate_provenance_config`].
     provenance_capable_formats: Arc<HashSet<String>>,
     /// Row 6b — the set of repository-format strings whose compiled-in
     /// `FormatHandler` declares the `VersionDiscovery` capability group
     /// (ADR 0005). A **required** [`Self::new`] parameter, not an
-    /// optional builder: unlike [`Self::provenance_capable_formats`],
-    /// there is no runtime default that answers row 6b's rejection
-    /// question correctly in both directions (empty would reject
+    /// optional builder: there is no runtime default that answers row 6b's
+    /// rejection question correctly in both directions (empty would reject
     /// `transitive_deps`/`scheduled` on every capable format; skip-when-
     /// absent is exactly the fail-open hole ADR 0015's structural close
     /// exists to prevent). So a composition point that forgets to supply
@@ -575,6 +575,48 @@ pub struct ApplyConfigUseCase {
     /// compiled-in handler registry; [`Self::with_version_discovery_capable_formats`]
     /// lets a caller override the initial value after construction.
     version_discovery_capable_formats: Arc<HashSet<String>>,
+    /// Row 18 — the set of repository-format strings whose compiled-in
+    /// `FormatHandler` carries the composite capability, handed to the
+    /// pre-write [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::version_discovery_capable_formats`]' reason: no default
+    /// answers row 18 correctly, and a set a composition root could
+    /// forget to supply would silently stop rejecting a scan waiver on a
+    /// composing format. The composition root passes the set derived from
+    /// the compiled-in handler registry's own capability.
+    composite_capable_formats: Arc<HashSet<String>>,
+    /// Row 7c — the scanner capability map, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for the same
+    /// reason: no default map answers row 7c correctly. The composition
+    /// root passes the map joined from the build's compiled-in backend
+    /// claims and handler registry
+    /// ([`ScanCoverage::join`](crate::scanning::ScanCoverage::join)).
+    scan_coverage: Arc<crate::scanning::ScanCoverage>,
+    /// Row 19 — the formats some mounted inbound HTTP crate declares it
+    /// serves as a `type: virtual` repository, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::version_discovery_capable_formats`]' reason: no default
+    /// answers row 19 correctly, and a set a composition root could forget
+    /// to supply would either refuse every virtual repository or accept
+    /// `virtualMembers` nothing serves. The composition root passes the
+    /// union of the mounted serving crates' own declarations.
+    virtual_serve_capable_formats: Arc<HashSet<String>>,
+    /// Row 20 — the format registry keys whose fetches read
+    /// `proxy.indexUpstreamUrl`, handed to the pre-write
+    /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
+    /// unchanged. A **required** [`Self::new`] parameter for
+    /// [`Self::virtual_serve_capable_formats`]' reason. The composition root
+    /// derives it from the protocol the cargo serving crate declares it
+    /// reads the override for.
+    index_upstream_url_formats: Arc<HashSet<String>>,
+    /// Row 21 — the format registry keys whose fetches carry an
+    /// `UpstreamMapping`'s `upstreamNamePrefix`, handed to the pre-write
+    /// validator unchanged. A **required** [`Self::new`] parameter for the
+    /// same reason. The composition root derives it from the protocol the
+    /// proxy adapter declares it splices the prefix for.
+    upstream_name_prefix_formats: Arc<HashSet<String>>,
 }
 
 /// The retention-policy apply dependencies, installed as
@@ -790,6 +832,26 @@ const PRE_WRITE_REJECT_ROWS: &[(LinterRule, &str, RowAbort)] = &[
         "gitops apply: scanBackends linter rejected ScanPolicy envelope(s) (an empty scanBackends waives the composed-image assessment that is an OCI artifact's only verdict, and the waiver is itself the release authority)",
         RowAbort::EveryFinding,
     ),
+    (
+        LinterRule::VirtualRepositoryRequiresVirtualServe,
+        "gitops apply: type=virtual linter rejected ArtifactRepository envelope(s) (no inbound crate this build mounts serves the format virtually, so virtualMembers would be persisted and served by nothing)",
+        RowAbort::EveryFinding,
+    ),
+    (
+        LinterRule::IndexUpstreamUrlRequiresConsumer,
+        "gitops apply: indexUpstreamUrl linter rejected ArtifactRepository envelope(s) (no fetch reads the override for the repository's format, so it would be persisted and never used)",
+        RowAbort::EveryFinding,
+    ),
+    (
+        LinterRule::UpstreamNamePrefixRequiresConsumer,
+        "gitops apply: upstreamNamePrefix linter rejected UpstreamMapping envelope(s) (no fetch splices the prefix for the repository's format, so it would be persisted and never sent)",
+        RowAbort::EveryFinding,
+    ),
+    (
+        LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+        "gitops apply: indexUpstreamUrl linter rejected ArtifactRepository envelope(s) (a plaintext index override would carry the catch-all UpstreamMapping's credential in the clear without its insecureUpstreamUrl opt-in)",
+        RowAbort::EveryFinding,
+    ),
 ];
 
 impl ApplyConfigUseCase {
@@ -811,7 +873,13 @@ impl ApplyConfigUseCase {
         oidc_issuers: Arc<dyn OidcIssuerRepository>,
         service_accounts: Arc<dyn ServiceAccountRepository>,
         users: Arc<dyn UserRepository>,
+        provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
+        composite_capable_formats: Arc<HashSet<String>>,
+        scan_coverage: Arc<crate::scanning::ScanCoverage>,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
+        index_upstream_url_formats: Arc<HashSet<String>>,
+        upstream_name_prefix_formats: Arc<HashSet<String>>,
         retention: Option<RetentionApply>,
     ) -> Self {
         Self {
@@ -856,13 +924,13 @@ impl ApplyConfigUseCase {
             // test harness; production wires it from `hort-server`. The
             // retroactive-block post-commit hook is a no-op when None.
             upstream_index_cache_invalidator: None,
-            // Default empty; the composition root wires the real set
-            // via `with_provenance_capable_formats`. Default-empty is
-            // fail-closed: a `Required` provenance policy on any format
-            // is apply-rejected until the operator's deployment proves a
-            // verifier applies (mirrors the IngestUseCase default).
-            provenance_capable_formats: Arc::new(HashSet::new()),
+            provenance_capable_formats,
             version_discovery_capable_formats,
+            composite_capable_formats,
+            scan_coverage,
+            virtual_serve_capable_formats,
+            index_upstream_url_formats,
+            upstream_name_prefix_formats,
         }
     }
 
@@ -886,29 +954,6 @@ impl ApplyConfigUseCase {
         formats: impl IntoIterator<Item = String>,
     ) -> Self {
         self.version_discovery_capable_formats = Arc::new(formats.into_iter().collect());
-        self
-    }
-
-    /// Install the set of repository-format
-    /// strings some registered `ProvenancePort` `applies_to` (the static
-    /// backend→format capability map; Tier-1 = `{"oci"}` for cosign;
-    /// ADR 0027).
-    /// Builder-style so the composition root wires it without
-    /// changing the [`Self::new`] arg list — every existing call site
-    /// keeps compiling with the default empty set. Mirrors
-    /// `IngestUseCase::with_provenance_capable_formats` exactly.
-    ///
-    /// The apply-time linter consults this set together with each
-    /// `provenance_mode: Required` policy's resolved format(s): a
-    /// `Required` scope mapping to a format **absent** from the set is
-    /// rejected (no verifier exists to satisfy the gate ⇒ artifacts would
-    /// stay `Pending` forever — fail-closed).
-    #[must_use]
-    pub fn with_provenance_capable_formats(
-        mut self,
-        formats: impl IntoIterator<Item = String>,
-    ) -> Self {
-        self.provenance_capable_formats = Arc::new(formats.into_iter().collect());
         self
     }
 
@@ -1200,6 +1245,11 @@ impl ApplyConfigUseCase {
         let validator = StaticConfigValidator::new(
             self.provenance_capable_formats.clone(),
             self.version_discovery_capable_formats.clone(),
+            self.composite_capable_formats.clone(),
+            self.scan_coverage.clone(),
+            self.virtual_serve_capable_formats.clone(),
+            self.index_upstream_url_formats.clone(),
+            self.upstream_name_prefix_formats.clone(),
             self.effective_storage_backend,
         )
         .with_grant_lint_base(self.lint_config.clone());
@@ -1454,6 +1504,16 @@ impl ApplyConfigUseCase {
         // the same snapshot, so the two plans agree.
         let plan = diff(snapshot, desired);
         self.check_upstream_allowlist_for_plan(&plan.upstream_mappings)?;
+
+        // ----- populated-repository deletes (pre-write refusal) -----
+        // A planned repository delete whose repository still holds artifact
+        // rows is refused HERE, before the first write: the apply has no
+        // rollback, so refusing at the stage-2 delete itself would leave
+        // stage-1 rows already written. The stage-2 delete repeats the
+        // refusal atomically; this pass is what makes it predictable. See
+        // `refuse_populated_repository_deletes`.
+        self.refuse_populated_repository_deletes(&plan.repositories, snapshot)
+            .await?;
 
         Ok(())
     }
@@ -3246,6 +3306,44 @@ mod tests {
     pub(in crate::use_cases::apply_config_use_case) fn build_harness_with_lint_config(
         lint: crate::lint::LintConfig,
     ) -> Harness {
+        build_harness_with(
+            lint,
+            crate::use_cases::test_support::provenance_capable_formats(),
+            crate::lint::static_validate::doubles::served_virtually(),
+        )
+    }
+
+    /// Harness whose row-19 set is `formats` rather than the build-shaped
+    /// one — for a test that shows what a different set of serving-crate
+    /// declarations would have decided. Permissive linter, like
+    /// [`build_harness`].
+    pub(in crate::use_cases::apply_config_use_case) fn build_harness_with_virtual_serve(
+        formats: HashSet<String>,
+    ) -> Harness {
+        build_harness_with(
+            crate::lint::LintConfig::permissive_for_tests(),
+            crate::use_cases::test_support::provenance_capable_formats(),
+            Arc::new(formats),
+        )
+    }
+
+    /// Harness whose row-7 provenance capability set is `formats` rather
+    /// than the build-shaped one — for a test that shows what a different
+    /// set of verifier claims would have decided. Permissive linter, like
+    /// [`build_harness`].
+    fn build_harness_with_provenance_capable(formats: HashSet<String>) -> Harness {
+        build_harness_with(
+            crate::lint::LintConfig::permissive_for_tests(),
+            Arc::new(formats),
+            crate::lint::static_validate::doubles::served_virtually(),
+        )
+    }
+
+    fn build_harness_with(
+        lint: crate::lint::LintConfig,
+        provenance_capable_formats: Arc<HashSet<String>>,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
+    ) -> Harness {
         let repos = Arc::new(MockRepositoryRepository::new());
         let claim_mappings = Arc::new(MockClaimMappingRepo::new());
         let grant_repo = Arc::new(MockPermissionGrantRepo::new());
@@ -3311,11 +3409,27 @@ mod tests {
             oidc_issuers.clone(),
             service_accounts.clone(),
             users.clone(),
+            // The caller's row-7 set — the build-shaped one unless a test
+            // is showing what another set of verifier claims decides.
+            provenance_capable_formats,
             // Default test posture: "npm" is VersionDiscovery-capable so
             // the pre-existing (pre-row-6b) prefetch-trigger tests that
             // don't care about this rule keep passing unmodified. Tests
             // that DO care override via `with_version_discovery_capable_formats`.
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
+            // The caller's row-19 set — the build-shaped one unless a test
+            // is showing what another set decides.
+            virtual_serve_capable_formats,
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -3413,8 +3527,24 @@ mod tests {
             oidc_issuers.clone(),
             service_accounts.clone(),
             users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive, so row 7 judges a harness config as a deployment's.
+            crate::use_cases::test_support::provenance_capable_formats(),
             // See `build_harness_with_lint_config` — same default posture.
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -5427,8 +5557,8 @@ mod tests {
         env
     }
 
-    /// `upstreamNamePrefix` is OCI-effective only; the cross-spec
-    /// validator (`push_upstream_mapping_format_compatibility_errors`)
+    /// `upstreamNamePrefix` is OCI-effective only; the apply-time
+    /// linter (`validate_upstream_name_prefix_requires_consumer`)
     /// rejects the field on non-OCI repositories. The default
     /// `repo_env` builds an `npm` repository, so the name-prefix tests
     /// need an OCI variant.
@@ -5437,18 +5567,6 @@ mod tests {
     ) -> Envelope<RepositorySpec> {
         let mut env = repo_env(name, "proxy");
         env.spec.format = "oci".into();
-        env
-    }
-
-    /// `notFoundCacheSeconds` is Maven-effective today, and the same
-    /// cross-spec validator rejects it elsewhere, so the TTL tests need
-    /// a Maven variant for the same reason the name-prefix tests need
-    /// an OCI one.
-    pub(in crate::use_cases::apply_config_use_case) fn maven_repo_env(
-        name: &str,
-    ) -> Envelope<RepositorySpec> {
-        let mut env = repo_env(name, "proxy");
-        env.spec.format = "maven".into();
         env
     }
 
@@ -6576,7 +6694,23 @@ mod tests {
             h.oidc_issuers.clone(),
             h.service_accounts.clone(),
             h.users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive, so row 7 judges a harness config as a deployment's.
+            crate::use_cases::test_support::provenance_capable_formats(),
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives, so row 18
+            // judges a harness config as it judges a deployment's.
+            Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's, so row 7c does too.
+            crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the
@@ -8160,6 +8294,117 @@ mod tests {
                 expect_rule: LinterRule::OciRepositoryRequiresScanBackends,
                 effective_backend: None,
             },
+            // Row 19 — a `type: virtual` repository on a format no mounted
+            // crate serves virtually. Its member is declared and shares its
+            // format, so row 0's dangling-member rule and row 12 stay quiet
+            // and row 19 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![repo_env_with_format("oci-member", "hosted", "oci"), {
+                        let mut v = repo_env_with_format("oci-virtual", "virtual", "oci");
+                        v.spec.virtual_members = Some(vec!["oci-member".into()]);
+                        v
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::VirtualRepositoryRequiresVirtualServe,
+                effective_backend: None,
+            },
+            // Row 20 — an index override on an npm proxy. Row 0 no longer
+            // judges the format, so row 20 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env("npm-indexed", "proxy");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("https://index.example.com".into()),
+                        });
+                        r
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlRequiresConsumer,
+                effective_backend: None,
+            },
+            // Row 21 — a name prefix on a mapping for an npm proxy. The
+            // mapping's repository is declared, so row 0's dangling rule
+            // stays quiet and row 21 is the first (and only) error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![repo_env("npm-prefixed", "proxy")],
+                    upstream_mappings: vec![upstream_mapping_env_with_prefix(
+                        "npm-prefixed-um",
+                        "npm-prefixed",
+                        "",
+                        "https://registry.npmjs.org",
+                        Some("docker.io"),
+                    )],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::UpstreamNamePrefixRequiresConsumer,
+                effective_backend: None,
+            },
+            // Row 22 — a plaintext index override on a cargo proxy whose
+            // catch-all mapping has not opted in. Cargo reads the override,
+            // so row 20 stays quiet, and the mapping carries no prefix, so
+            // row 21 does too.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env_with_format("crates-plaintext", "proxy", "cargo");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("http://index.internal".into()),
+                        });
+                        r
+                    }],
+                    upstream_mappings: vec![upstream_mapping_env_with_prefix(
+                        "crates-plaintext-um",
+                        "crates-plaintext",
+                        "",
+                        "https://crates.io",
+                        None,
+                    )],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+                effective_backend: None,
+            },
+            // Row 22, its TLS half — the catch-all opted in to plaintext but
+            // carries a CA bundle, which requires https and which the
+            // opt-in does not lift. Row 0 accepts the mapping (its own
+            // upstream is https), so row 22 is the first error.
+            Case {
+                desired: DesiredState {
+                    repositories: vec![{
+                        let mut r = repo_env_with_format("crates-tls", "proxy", "cargo");
+                        r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                            upstream_url: "https://example.com".into(),
+                            index_upstream_url: Some("http://index.internal".into()),
+                        });
+                        r
+                    }],
+                    upstream_mappings: vec![{
+                        let mut m = upstream_mapping_env_with_prefix(
+                            "crates-tls-um",
+                            "crates-tls",
+                            "",
+                            "https://crates.io",
+                            None,
+                        );
+                        m.spec.insecure_upstream_url = true;
+                        m.spec.ca_bundle_ref = Some(SecretRef {
+                            source: SecretSource::EnvVar,
+                            location: "HORT_TEST_CA_PEM".into(),
+                        });
+                        m
+                    }],
+                    ..Default::default()
+                },
+                expect_rule: LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+                effective_backend: None,
+            },
         ];
 
         for case in cases {
@@ -8168,6 +8413,11 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
+                Arc::new(["oci".to_string()].into_iter().collect()),
+                crate::scanning::doubles::coverage(),
+                crate::lint::static_validate::doubles::served_virtually(),
+                crate::lint::static_validate::doubles::index_upstream_url_readers(),
+                crate::lint::static_validate::doubles::name_prefix_carriers(),
                 case.effective_backend,
             );
             let report = validator.validate(&case.desired);
@@ -8186,8 +8436,7 @@ mod tests {
             let uc = match case.effective_backend {
                 Some(b) => h.uc.with_effective_storage_backend(b),
                 None => h.uc,
-            }
-            .with_provenance_capable_formats(["oci".to_string()]);
+            };
             let err = uc
                 .preflight_validate(&case.desired, &env_oidc())
                 .await
@@ -8205,6 +8454,40 @@ mod tests {
                 other => panic!("expected Validation error, got {other:?}"),
             }
         }
+    }
+
+    /// Row 22 refuses only what the runtime cannot construct: a plaintext
+    /// index override through a catch-all mapping that opted in and carries
+    /// no TLS material passes the apply pre-write pass, exactly as the
+    /// runtime's re-pointed mapping (`with_upstream_url`) constructs.
+    #[tokio::test]
+    async fn a_plaintext_index_override_under_the_opt_in_without_tls_material_passes_preflight() {
+        let desired = DesiredState {
+            repositories: vec![{
+                let mut r = repo_env_with_format("crates-opted-in", "proxy", "cargo");
+                r.spec.proxy = Some(hort_config::repository::ProxySpec {
+                    upstream_url: "https://example.com".into(),
+                    index_upstream_url: Some("http://index.internal".into()),
+                });
+                r
+            }],
+            upstream_mappings: vec![{
+                let mut m = upstream_mapping_env_with_prefix(
+                    "crates-opted-in-um",
+                    "crates-opted-in",
+                    "",
+                    "https://crates.io",
+                    None,
+                );
+                m.spec.insecure_upstream_url = true;
+                m
+            }],
+            ..Default::default()
+        };
+        let h = build_harness();
+        h.uc.preflight_validate(&desired, &env_oidc())
+            .await
+            .expect("an opted-in catch-all without TLS material carries a plaintext override");
     }
 
     /// The offline `StaticConfigValidator` row 8
@@ -8320,6 +8603,11 @@ mod tests {
                 Arc::new(["oci".to_string()].into_iter().collect()),
                 // No case in this corpus exercises row 6b.
                 Arc::new(HashSet::new()),
+                Arc::new(["oci".to_string()].into_iter().collect()),
+                crate::scanning::doubles::coverage(),
+                crate::lint::static_validate::doubles::served_virtually(),
+                crate::lint::static_validate::doubles::index_upstream_url_readers(),
+                crate::lint::static_validate::doubles::name_prefix_carriers(),
                 None,
             )
             .with_grant_lint_base(crate::lint::LintConfig::default());
@@ -8445,7 +8733,11 @@ mod tests {
                 | LinterRule::SaRotationTargetConflict
                 | LinterRule::ScanPolicyCompositeVerdictModeRetired
                 | LinterRule::RepositoryQuotaBytesRetired
-                | LinterRule::OciRepositoryRequiresScanBackends => Consumption::Table,
+                | LinterRule::OciRepositoryRequiresScanBackends
+                | LinterRule::VirtualRepositoryRequiresVirtualServe
+                | LinterRule::IndexUpstreamUrlRequiresConsumer
+                | LinterRule::UpstreamNamePrefixRequiresConsumer
+                | LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn => Consumption::Table,
                 // Row 2 — its own abort immediately before row 4, so the
                 // cross-kind FK keeps its distinct log line and its
                 // `"; "`-joined envelope.
@@ -8483,6 +8775,10 @@ mod tests {
             LinterRule::RepositoryStoragePathDeprecated,
             LinterRule::RepositoryQuotaBytesRetired,
             LinterRule::OciRepositoryRequiresScanBackends,
+            LinterRule::VirtualRepositoryRequiresVirtualServe,
+            LinterRule::IndexUpstreamUrlRequiresConsumer,
+            LinterRule::UpstreamNamePrefixRequiresConsumer,
+            LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
         ];
 
         let in_table: HashSet<LinterRule> =
@@ -8526,7 +8822,7 @@ mod tests {
             .count();
         assert_eq!(
             (table, dedicated, advisory),
-            (16, 1, 2),
+            (20, 1, 2),
             "the LinterRule bucket counts changed — a silent reclassification \
              (or a variant missing from ALL_RULES) is exactly what this guard \
              exists to catch"
@@ -9937,8 +10233,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            // Tier-1 capability set: cosign applies to OCI only.
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            // The harness's build-shaped capability set: cosign applies to
+            // OCI only.
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("npm-proxy", "proxy", "npm")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -9987,7 +10284,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             // One OCI repo (covered) and one cargo repo (not covered) —
             // the Global Required policy applies to both, so cargo is the
             // offender.
@@ -10030,7 +10327,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10075,7 +10372,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10121,7 +10418,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10206,7 +10503,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10235,7 +10532,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let h = build_harness();
-            let uc = h.uc.with_provenance_capable_formats(["oci".to_string()]);
+            let uc = h.uc;
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(
@@ -10254,8 +10551,9 @@ mod tests {
     }
 
     /// ACCEPT: an empty `provenance_capable_formats` set fail-closes a
-    /// `Required` policy on *every* format, including OCI. Proves the
-    /// default-empty posture.
+    /// `Required` policy on *every* format, including OCI — an empty set
+    /// is never the unsafe direction, which is why the parameter being
+    /// required is about wiring the right set rather than a safe one.
     #[test]
     fn apply_rejects_required_provenance_when_capable_set_empty() {
         let mut captured_err: Option<AppError> = None;
@@ -10264,9 +10562,9 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // No `with_provenance_capable_formats` call — the default
-            // empty set means no format has a verifier yet.
-            let h = build_harness();
+            // A composition whose claims cover nothing: no format has a
+            // verifier.
+            let h = build_harness_with_provenance_capable(HashSet::new());
             let desired = DesiredState {
                 repositories: vec![repo_env_with_format("oci-proxy", "proxy", "oci")],
                 scan_policies: vec![provenance_scan_policy_repo_scope(

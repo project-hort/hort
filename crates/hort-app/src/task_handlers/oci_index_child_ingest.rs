@@ -2051,6 +2051,7 @@ mod tests {
             refs.clone(),
             policies,
             jobs.clone(),
+            crate::use_cases::test_support::provenance_capable_formats(),
         ));
 
         let oci_handler: Arc<dyn FormatHandler> =

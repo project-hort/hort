@@ -71,6 +71,12 @@
 //! relational schema behind `hort-adapters-*`, so in practice every hit
 //! lands in `hort-adapters-postgres` — [`the_scanned_corpus_is_real`] pins
 //! that as an observed census rather than this file assuming it.
+//! "A `src` tree" means `crates/<crate>/src` **relative to the workspace
+//! root** ([`rust_scan::in_crate_src_tree`]), never a `src` component
+//! anywhere in the absolute path: the corpus must not change with the
+//! directory the checkout sits in, and
+//! [`the_corpus_does_not_depend_on_where_the_checkout_sits`] runs the scan
+//! from under a `src` directory to hold that.
 //! `#[cfg(test)]` items are out by how they are compiled, not by an entry;
 //! `migrations/` is out because it creates the table rather than reading
 //! it (and is where [`the_column_still_exists`] looks instead).
@@ -116,7 +122,9 @@ use std::path::Path;
 mod rust_scan;
 mod sql_scan;
 
-use rust_scan::{line_of, mark_literals, walk_rust, workspace_root, LITERAL_MARK};
+use rust_scan::{
+    in_crate_src_tree, line_of, mark_literals, walk_rust, workspace_root, LITERAL_MARK,
+};
 use sql_scan::{
     before_table_name, parse_table_name, preceding_keyword, strip_comments_and_strings, tokenize,
 };
@@ -253,13 +261,25 @@ fn classify(raw: &str) -> Verdict {
 /// Every production SQL literal under `crates/*/src` that reads [`TABLE`],
 /// with its verdict. Sorted so a failure message is stable.
 fn collect_reads() -> Vec<Read> {
-    let root = workspace_root();
+    collect_reads_in(&workspace_root(), &in_crate_src_tree)
+}
+
+/// Which files a scan reads, given the workspace root and a file's path.
+type Scope<'a> = &'a dyn Fn(&Path, &Path) -> bool;
+
+/// [`collect_reads`] over the checkout at `root`, reading the files `scope`
+/// admits. A parameter only so the counter-assertions can run the scan
+/// from a second location and under the spelling the scope replaced; the
+/// guard itself has one scope, [`in_crate_src_tree`].
+fn collect_reads_in(root: &Path, scope: Scope<'_>) -> Vec<Read> {
     let crates = root.join("crates");
     let mut found: Vec<Read> = Vec::new();
     walk_rust(&crates, &mut |path: &Path| {
         // Only `src` trees: a `tests/` target is test code by
-        // construction, the same way a `#[cfg(test)]` item is.
-        if !path.components().any(|c| c.as_os_str() == "src") {
+        // construction, the same way a `#[cfg(test)]` item is. Asked of
+        // the path relative to `root`, never of the absolute path — see
+        // `in_crate_src_tree`.
+        if !scope(root, path) {
             return;
         }
         let Ok(source) = std::fs::read_to_string(path) else {
@@ -272,7 +292,7 @@ fn collect_reads() -> Vec<Read> {
         let production = rust_scan::blank_cfg_test_items(&marked);
         let production_bytes = production.as_bytes();
         let rel = path
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -348,13 +368,16 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
         1,
         0,
     ),
-    // `get_storage_usage` — a catalog weight, so live rows only.
+    // `get_storage_usage` — a catalog weight, so live rows only. And the
+    // count a repository deletion refuses on, which is declared: a
+    // soft-deleted artifact row cascades with the repository row exactly
+    // like a live one.
     (
         "crates/hort-adapters-postgres/src/repository_repo.rs",
+        2,
+        2,
         1,
         1,
-        1,
-        0,
     ),
     // The curator decision audit log: a `LEFT JOIN` reached only for the
     // `--repository` / `--package` filters, where a liveness predicate
@@ -387,20 +410,26 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
     //
     // Every `ArtifactRepository` statement. The three declared ones are
     // the content first-seen anchor, the name-squatting guard and the
-    // verdict write's existence probe; `list_active_for_policy` and its
-    // count twin used to reach the predicate through an interpolated
-    // `const` and now spell it themselves (see this module's blind spots).
-    // The 24th filtered statement is `package_file_digests`: a proxy index
+    // verdict write's existence probe. The two ADR 0041 population reads
+    // (`list_rejected_for_policy`, `list_active_for_policy`) share their
+    // policy-resolution predicate through an interpolated `const` and so
+    // spell the liveness filter in each statement's own literal (see this
+    // module's blind spots); they are keyset reads with no `COUNT` twin,
+    // and each is two statements — the first page, and the pages after a
+    // cursor — so that the cursor is an index condition under a generic
+    // plan.
+    // The 25th filtered statement is `package_file_digests`: a proxy index
     // serve asks it which files hort holds so it can advertise its own
     // digest for them, and a soft-deleted row is not a file hort serves.
-    // The 25th is `find_live_rows_by_repo_and_checksums`, the digest-set
-    // resolver behind the content-addressed curation decisions: a
-    // soft-deleted row is not a row a curator can release or block.
+    // The 26th is `find_live_rows_by_repo_and_checksums`, the digest-set
+    // resolver behind the content-addressed curation decisions. The 27th
+    // is the version-set resolver. Neither can address a soft-deleted row
+    // for a curator to release or block.
     (
         "crates/hort-adapters-postgres/src/artifact_repo.rs",
-        28,
-        28,
-        25,
+        30,
+        30,
+        27,
         3,
     ),
     // `protected_claimants` is a live read (both legs); the purge worklist,
@@ -440,12 +469,13 @@ const CENSUS: [(&str, usize, usize, usize, usize); 18] = [
     ),
     // The admission/delivery derivation, in two statements: the single
     // strongest constituent for the manifest read, and the per-hash set the
-    // per-reference log is rendered from. Both filter — a soft-deleted
-    // constituent is no longer a reference anything is delivering.
+    // per-reference log is rendered from. Each also reads a sibling verdict.
+    // Both legs filter — a soft-deleted row contributes neither a hold nor
+    // a verdict about the bytes.
     (
         "crates/hort-adapters-postgres/src/constituent_status.rs",
         2,
-        2,
+        4,
         2,
         0,
     ),
@@ -598,6 +628,172 @@ fn the_scanned_corpus_is_real() {
              update the census after reading its stance. A statement whose \
              stance CHANGED, or one that vanished, is the review \
              conversation this list exists to force"
+        );
+    }
+}
+
+/// The scope reaches every crate's `src` tree and no `tests/` tree — asked
+/// of the files on disk, not of synthesised paths.
+///
+/// [`the_scanned_corpus_is_real`] would catch a scope that lost a census
+/// file, but not one that lost a crate with no `artifacts` read today, nor
+/// one that started admitting `tests/` files whose statements happen to
+/// filter. So: every `crates/<crate>/src` directory on disk has at least
+/// one file the scope admits and the scope admits nothing else; the
+/// census files are admitted; and the `tests/` statements that read the
+/// table — which exist, and which a scope keyed on any `src` component
+/// scanned whenever the checkout sat under a `src` directory — are not.
+#[test]
+fn the_scope_reaches_every_crate_src_tree_and_no_tests_tree() {
+    let root = workspace_root();
+    let crates = root.join("crates");
+
+    let mut src_trees: Vec<String> = std::fs::read_dir(&crates)
+        .expect("read crates/")
+        .flatten()
+        .filter(|e| e.path().join("src").is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    src_trees.sort();
+    assert!(
+        src_trees.len() >= 10,
+        "premise: the workspace has its crates' src trees; found {src_trees:?}"
+    );
+
+    let mut admitted: BTreeMap<String, usize> = BTreeMap::new();
+    walk_rust(&crates, &mut |path: &Path| {
+        if in_crate_src_tree(&root, path) {
+            let rel = path.strip_prefix(&crates).expect("walked under crates/");
+            let krate = rel
+                .components()
+                .next()
+                .expect("a crate directory")
+                .as_os_str()
+                .to_string_lossy()
+                .into_owned();
+            *admitted.entry(krate).or_default() += 1;
+        }
+    });
+    assert_eq!(
+        admitted.keys().cloned().collect::<Vec<_>>(),
+        src_trees,
+        "the scope must admit files from every crate's `src` tree on disk \
+         and from nothing else"
+    );
+
+    for (file, ..) in CENSUS {
+        let path = root.join(file);
+        assert!(path.is_file(), "census file {file} is not on disk");
+        assert!(
+            in_crate_src_tree(&root, &path),
+            "census file {file} is outside the scope"
+        );
+    }
+
+    // The `tests/` trees, scanned exactly as the guard scans `src`.
+    let in_tests_tree = |root: &Path, path: &Path| {
+        let rel = path.strip_prefix(root).expect("walked under the root");
+        rel.components().nth(2).map(std::path::Component::as_os_str) == Some("tests".as_ref())
+    };
+    let test_reads = collect_reads_in(&root, &in_tests_tree);
+    assert!(
+        !test_reads.is_empty(),
+        "premise: `tests/` targets carry SQL that reads `{TABLE}` — without \
+         one this cannot show the scope keeps them out"
+    );
+    let scanned = collect_reads();
+    for read in &test_reads {
+        assert!(
+            !in_crate_src_tree(&root, &root.join(&read.file)),
+            "{} is a `tests/` file the scope admits",
+            read.file
+        );
+        assert!(
+            !scanned.iter().any(|r| r.file == read.file),
+            "{}:{} is test SQL in the production corpus",
+            read.file,
+            read.line
+        );
+    }
+}
+
+/// The scope's shape, on paths alone: `crates/<crate>/src/…` relative to
+/// the root, and nothing that merely contains a `src` component.
+///
+/// The two on-disk tests above pin what the scope reaches in today's tree,
+/// where every `src` directory is a crate's own; these pin the rule for
+/// layouts the tree does not have yet — a `src` directory inside a
+/// `tests/` target, or a root that is itself under one — where "some
+/// component is `src`" and "the crate's `src` tree" part ways.
+#[test]
+fn the_scope_is_anchored_at_the_workspace_root() {
+    let root = Path::new("/ws/src/checkout");
+    let at = |rel: &str| in_crate_src_tree(root, &root.join(rel));
+    assert!(at("crates/hort-adapters-postgres/src/artifact_repo.rs"));
+    assert!(at("crates/hort-app/src/use_cases/mod.rs"));
+    assert!(!at("crates/hort-app/tests/live_reads_exclude_deleted.rs"));
+    assert!(!at("crates/hort-app/tests/src/fixture.rs"));
+    assert!(!at("crates/hort-app/benches/src/bench.rs"));
+    assert!(!at("src/crates/hort-app/tests/fixture.rs"));
+    assert!(!at("crates/src.rs"));
+}
+
+/// The corpus does not depend on where the checkout sits.
+///
+/// Reproduces the failure the root-anchored scope exists for, on the real
+/// tree: the checkout is reached through a symlink placed under a
+/// directory named `src`, and the scan from there must find exactly what
+/// it finds from here. The control runs the spelling the scope replaced —
+/// any `src` component of the absolute path — from the same place and
+/// must pull `tests/` statements in, so this test cannot pass by having
+/// failed to reproduce the layout.
+#[cfg(unix)]
+#[test]
+fn the_corpus_does_not_depend_on_where_the_checkout_sits() {
+    fn key(reads: &[Read]) -> Vec<(String, usize, usize, Verdict)> {
+        reads
+            .iter()
+            .map(|r| (r.file.clone(), r.line, r.refs, r.verdict))
+            .collect()
+    }
+
+    let root = workspace_root();
+    let tmp = tempfile::Builder::new()
+        .prefix("live-reads-")
+        .tempdir()
+        .expect("tempdir");
+    let under_src = tmp.path().join("src");
+    std::fs::create_dir(&under_src).expect("create <tmp>/src");
+    let checkout = under_src.join("checkout");
+    std::os::unix::fs::symlink(&root, &checkout).expect("symlink the checkout under src/");
+
+    let here = key(&collect_reads());
+    let relocated = key(&collect_reads_in(&checkout, &in_crate_src_tree));
+    let old_spelling = |_: &Path, path: &Path| path.components().any(|c| c.as_os_str() == "src");
+    let control = collect_reads_in(&checkout, &old_spelling);
+    // Remove the link before the tempdir goes, so nothing ever walks it.
+    std::fs::remove_file(&checkout).expect("remove the symlink");
+
+    assert!(!here.is_empty(), "premise: the corpus is not empty");
+    assert_eq!(
+        relocated, here,
+        "the scan from a checkout under a `src` directory must find exactly \
+         the corpus it finds from the workspace root"
+    );
+    let leaked: Vec<&Read> = control
+        .iter()
+        .filter(|r| r.file.split('/').nth(2) == Some("tests"))
+        .collect();
+    assert!(
+        !leaked.is_empty(),
+        "control: the old spelling, run from under `src/`, must scan `tests/` \
+         statements — otherwise this test did not reproduce the layout"
+    );
+    for read in leaked {
+        assert!(
+            !relocated.iter().any(|(file, ..)| *file == read.file),
+            "{} leaked into the relocated corpus",
+            read.file
         );
     }
 }

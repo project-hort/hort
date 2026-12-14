@@ -27,11 +27,10 @@ middleware stack:
 
 ```rust
 let inner: Router<Arc<AppContext>> = Router::new()
-    .nest("/api/v1/admin", admin::admin_routes())
-    .nest("/cargo", hort_http_cargo::cargo_routes())
-    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(publish_limit))
-    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(publish_limit))
-    .merge(hort_http_oci::oci_routes_with_config(oci_http_config));
+    .nest("/cargo", hort_http_cargo::cargo_routes_with_publish_limit(&ctx.upstream_proxy, cargo_publish_limit))
+    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .merge(hort_http_oci::oci_routes_with_publish_limit(oci_http_config, ctx.clone(), publish_limit));
 
 wrap_with_middleware(ctx, inner, include_metrics)
 ```

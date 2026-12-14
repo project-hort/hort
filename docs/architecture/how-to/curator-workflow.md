@@ -252,11 +252,15 @@ with the state in the message. The queue listing carries the status;
 check it before issuing, because the status is also what tells you
 *which* decision you are making (see §4).
 
-`waive artifact` is the **only** mode that reaches `ScanIndeterminate`
-or overrides a `Rejected` verdict. The two bulk modes below reach
-`Quarantined` and `Released` and nothing else: overriding a recorded
-verdict is a decision taken with that verdict in view, which is a
-one-at-a-time decision by construction.
+All waive modes reach `Quarantined`, `ScanIndeterminate`, and `Released`
+(the last is an idempotent no-op). A `Rejected` artifact is reachable when
+**every** rejection still in force on it is on the scan, curation, or
+provenance axis — every one its stream records and nothing has lifted, not
+only the latest. A corruption or administrative rejection in force cannot
+be waived whatever landed on top of it, and neither can a `Rejected`
+artifact with no recorded rejection in force. The rule binds a held
+artifact too: a `Quarantined` or `ScanIndeterminate` row still carrying a
+corruption or administrative rejection in force is refused.
 
 #### 2.1.1 Waive a batch by version list
 
@@ -569,7 +573,8 @@ deciding*.
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Quarantined`        | A verdict exists — clean, or findings the policy weighed and permitted — and you are shortening the remaining observation window. The common case.                     |
 | `ScanIndeterminate`  | **No** verdict exists: the scanner could not complete. You are releasing on evidence from outside hort, so the window is not the thing you are overriding.             |
-| `None`, `Released`   | Nothing to release — the artifact is already downloadable. Answered `409`.                                                                                            |
+| `None`               | Nothing to release. Answered `409`. |
+| `Released`           | Already released; answered `200` with `already_released` and no new event. |
 | `Rejected`           | A verdict exists and it **blocked**. You are overriding that verdict, not a window — on the axes §4.1 enumerates, and never on the corruption axis. The procedure is §4.1.                   |
 
 **A harder case deserves more deliberation, not a different endpoint.**
@@ -615,13 +620,19 @@ policy decision about the class it belongs to.
 ### 4.1 Overriding a `Rejected` artifact — which axes, and what to record
 
 A `Rejected` artifact was condemned by a verdict, and `rejected` is
-reached on **four** axes. The waive reaches three of them. Which axis
-condemned the artifact is the `REJECT_REASON` column of the queue row
-(`hort-cli curation queue --status rejected`, filterable with
-`--reason <kind>`), and it is the only thing that decides whether the
-override is available:
+reached on **four** axes. The waive reaches three of them. An artifact can
+carry more than one rejection at once — a disproving provenance
+verification lands on top of whatever rejected the artifact first, a
+corruption tombstone included — and the waive decides on **every**
+rejection still in force, not on the latest: it is available only when
+each of them is on an axis it reaches. The queue row's `REJECT_REASON`
+column (`hort-cli curation queue --status rejected`, filterable with
+`--reason <kind>`) shows the **most recent** rejection only, so a
+tombstone under a later provenance rejection lists as `provenance` and is
+still refused. When a waive is refused on this axis, its `409` names every
+rejection in force the waive does not reach — read the axes there:
 
-| `REJECT_REASON` on the queue row     | Axis          | Waive reaches it |
+| Rejection kind in force              | Axis          | Waive reaches it |
 | ------------------------------------ | ------------- | ---------------- |
 | `scanner`, `scan_policy_retroactive` | scan          | yes              |
 | `curator`, `curation_retroactive`    | curation      | yes              |
@@ -653,7 +664,8 @@ row, that is worth a bug report, not a waive.
 **The procedure.**
 
 ```sh
-# 1. Find the artifact and read its axis off the REJECT_REASON column.
+# 1. Find the artifact and read its latest axis off the REJECT_REASON
+#    column; a refusal in step 3 names any older axis still in force.
 hort-cli curation queue --status rejected --repo npm-proxy
 
 # 2. Perform the comparison the axis calls for, out of band. For
@@ -664,8 +676,7 @@ hort-cli curation queue --status rejected --repo npm-proxy
 #    record what made that true.
 
 # 3. Issue the override — the same command as any other single waive.
-#    Only `waive artifact` reaches a Rejected verdict; the bulk modes
-#    deliberately do not (see 2.1).
+#    A batch can also override this axis when every entry passes preflight.
 hort-cli curation waive artifact <artifact_id> \
   --justification "sha256:<hash> matches the signed release listing at
                     https://example.org/releases/v1.2.3 (checked
@@ -833,13 +844,49 @@ returns; the pass runs as a worker task over the whole in-scope
 population, fully paginated (no fixed cap), and is idempotent
 (re-running yields the same verdict). Expect the population to settle
 shortly after the change, not synchronously with the apply. Each
-transition appends its own audit event naming the policy change that
-drove it, and the pass surfaces an outcome breakdown
-(`released` / `re_held` / `unchanged`) plus a completeness signal —
-see `hort_policy_reevaluation_artifacts_total` /
+transition appends its own audit event naming what drove it — the policy
+change where one did, the requesting operator where an operator invoked
+the pass (below) — and the pass surfaces an outcome breakdown
+(`released` / `re_held` / `unchanged` / `not_judged`, which together
+equal the population it **judged** — an artifact the loosening half moved
+is judged there, and the tightening half walks past it rather than
+judging it a second time) — see
+`hort_policy_reevaluation_artifacts_total` /
 `hort_policy_reevaluation_population` in the
-[metrics catalog](../../metrics-catalog.md) — so a partial pass is
-observable, never silent.
+[metrics catalog](../../metrics-catalog.md).
+
+**A partial pass is visible on its `policy-reevaluation` job.** A pass
+that could not walk its whole population, or still owes a verdict to an
+artifact it reached, ends that job `failed` and is retried; the job's
+error names the counts and the first artifact ids it could not judge. An
+artifact whose event stream is at the cap cannot be judged by any pass,
+so its policy's passes keep failing until it is dealt with. A pass that
+completes writes every count — including the artifacts another writer
+judged mid-walk (`superseded`: the pass's commit lost a version race and a
+re-read found the artifact no longer in the population it was walking) and
+those with no scan to re-derive from (`undecidable`) — to the job's
+`result_summary`.
+
+**Running a pass without changing the policy.** A pass can be lost: its
+enqueue can fail after the policy change committed
+(`hort_policy_reevaluation_enqueue_failed_total`; the warning names the
+`policy_id`), or its job can end `failed` once its retries are spent.
+Re-applying the policy does not recover it — an unchanged policy enqueues
+nothing. Invoke the pass directly instead, with `admin_task_invoke`:
+
+```sh
+echo '{"policy_id": "<policy-uuid>"}' > pass.json
+hort-cli admin task invoke policy-reevaluation --params-file pass.json
+```
+
+It runs the same pass over the policy as it stands, in both directions.
+Its audit events carry the `OperatorRequestedPass` trigger and are
+appended under your identity; the request cannot choose another trigger.
+A `policy_id` naming no policy is accepted and its pass records
+`policy_absent: true`. Each invocation enqueues a new pass, which can
+overlap one already running for the same policy; an `Idempotency-Key`
+header folds a retried request into the first, not a deliberate second
+one.
 
 ---
 
@@ -1104,10 +1151,11 @@ mode is a hold, not an exposure.
 
 ### 9.2 What an abort looks like
 
-One entry that is unresolvable, ambiguous, in a state the bulk waive does
-not reach (anything other than `Quarantined` / `Released`), or on an
-artifact whose event stream has no room for its release event refuses the
-call:
+One entry that is unresolvable, ambiguous, out of the waive's reach (a
+`none` row that was never held, a row with a rejection in force the waive
+does not reach, or a `Rejected` row with no recorded rejection in force),
+or on an artifact whose event stream has no room for its release event
+refuses the call:
 
 ```sh
 hort-cli curation waive versions --repo npm-proxy --package left-pad \
@@ -1140,8 +1188,8 @@ Per-entry verdicts you will see:
 | `already_released` | already `Released`; an idempotent no-op | nothing — a re-applied decision file converges instead of failing forever |
 | `unresolvable` | no live row matches the key | check the spelling, or the repository, or whether the artifact was ever ingested |
 | `ambiguous` | the digest names more than one live row | release the row you reviewed with `waive artifact <artifact_id>` — the report lists the candidates |
-| `state_not_releasable` | the row is in a state a bulk waive does not reach | read the `DETAIL` status; a `Rejected` verdict is overridden one artifact at a time (§4.1), and a `scan_indeterminate` hold has an exit that is not a curator override (the rescan sweep re-picks it) |
-| `stream_full` | the artifact's event stream is on the event cap, so the `ArtifactReleased` this entry would append has nowhere to go | drop the entry so the rest of the batch can apply, and raise the artifact: a stream on the cap takes no further lifecycle event, so no surface releases it — `waive artifact` refuses it too |
+| `state_not_releasable` | the waive does not reach this row: it was never held (`none`), a rejection still in force on it is one no waive lifts (`corruption`, `admin`) — whatever the latest rejection is, and from `quarantined` or `scan_indeterminate` as well as `rejected` — or it is `rejected` with no recorded rejection in force | `DETAIL` is the row's **status**, not the reason, so a `quarantined` or `scan_indeterminate` detail on this verdict means a rejection no waive lifts is still in force on a held row. Drop the entry so the rest of the batch can apply. To learn which rejection it is, run `waive artifact <artifact_id>` for that row: it is refused the same way, and its `409` names every rejection in force the waive does not reach |
+| `stream_full` | the artifact's event stream is on the event cap, so the `ArtifactReleased` this entry would append has nowhere to go | drop the entry so the rest of the batch can apply, and raise the artifact: a stream on the cap takes no further lifecycle event, so no surface releases it — `waive artifact` refuses it too, with a `409` naming the cap |
 
 ### 9.3 After a fully applied batch
 

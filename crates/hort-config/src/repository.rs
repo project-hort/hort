@@ -250,10 +250,12 @@ pub struct ProxySpec {
     /// registries. When set, Cargo metadata fetches (config.json +
     /// per-crate NDJSON) target this URL instead of `upstream_url`;
     /// the download leg always follows the resolved `RegistryConfig.dl`.
-    /// The cross-spec validator rejects `Some(_)` on non-cargo formats
-    /// and non-proxy repo types so this stays a narrow-surface escape
-    /// hatch (`indexUpstreamUrl` in YAML, under the existing
-    /// `deny_unknown_fields` schema).
+    /// The per-envelope validator rejects `Some(_)` on a non-proxy repo
+    /// type, and the apply-time linter on every format that does not
+    /// resolve the protocol the cargo serving crate declares it reads the
+    /// field for ([`crate::desired::validate_index_upstream_url_requires_consumer`]),
+    /// so this stays a narrow-surface escape hatch (`indexUpstreamUrl` in
+    /// YAML, under the existing `deny_unknown_fields` schema).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_upstream_url: Option<String>,
 }
@@ -433,38 +435,6 @@ fn is_posix_env_var_name(s: &str) -> bool {
         .iter()
         .all(|&b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit())
 }
-
-/// Formats whose `type: virtual` **serve-time** member resolution has
-/// shipped. A `type: virtual` repo whose `format` is **not** in this set
-/// is rejected at gitops apply (see [`validate_repository`]).
-///
-/// This is the structural close for the ADR 0015 "apply-accepted,
-/// runtime-inert field" anti-pattern that `virtualMembers` was the
-/// canonical instance of: until a format's serve path consults the
-/// members, accepting + persisting the membership edges while serving
-/// nothing is exactly the inert-field violation. Rejecting at apply makes
-/// the operator surface honest until resolution lands.
-///
-/// **Grows per format as serve-time resolution ships** (ADR 0031). Phase 1
-/// added `Npm`, Phase 2 `Pypi`, Phase 3 `Cargo` — the three formats on the
-/// shared Source → Filter → Builder `VersionEntry` pipeline. The steady
-/// state rejects only the not-yet-specced formats (OCI/Maven/etc.), which is
-/// correct — not an inert field. A future format joins this list when its
-/// serve-time member resolution ships.
-///
-/// `pub` so later-phase serve code and tests can assert against the
-/// single source of truth rather than re-listing the supported formats.
-pub const VIRTUAL_SERVE_SUPPORTED_FORMATS: &[RepositoryFormat] = &[
-    RepositoryFormat::Npm,
-    RepositoryFormat::Pypi,
-    RepositoryFormat::Cargo,
-    // Maven + Gradle (one handler, `hort-http-maven`) ship virtual serve-time
-    // member resolution: A-level metadata merge via `aggregate_virtual_index`,
-    // V-level snapshot via the authoritative-member walk, and file download via
-    // `resolve_download` (ADR 0031).
-    RepositoryFormat::Maven,
-    RepositoryFormat::Gradle,
-];
 
 /// Per-spec validation: applies only to one envelope's content.
 ///
@@ -677,39 +647,16 @@ fn validate_virtual_members_entries(members: &[String], name: &str) -> Vec<Valid
     errors
 }
 
-/// `type=virtual` shape: serve-supported format, no `proxy:` block,
-/// non-empty `virtualMembers`, and per-entry validation.
-fn validate_virtual_type_shape(
-    env: &Envelope<RepositorySpec>,
-    format: &RepositoryFormat,
-    name: &str,
-) -> Vec<ValidationError> {
+/// `type=virtual` shape: no `proxy:` block, non-empty `virtualMembers`,
+/// and per-entry validation.
+///
+/// Whether the declared `format` is served virtually at all is not a
+/// per-envelope question: the serving crates declare it and the
+/// composition root supplies the set, so it is the apply-time linter's
+/// row ([`crate::desired::validate_virtual_repository_requires_virtual_serve`]).
+fn validate_virtual_type_shape(env: &Envelope<RepositorySpec>, name: &str) -> Vec<ValidationError> {
     let kind = Kind::ArtifactRepository;
     let mut errors = Vec::new();
-
-    // ADR 0015 / ADR 0031 inert-field stopgap: reject a `type: virtual` repo
-    // whose format has no serve-time member resolution yet.
-    // `VIRTUAL_SERVE_SUPPORTED_FORMATS` is the single source of truth
-    // (npm/pypi/cargo today); the set grows per format as resolution ships
-    // (see the const's doc + ADR 0031). Skip when the format itself is
-    // unknown — the `Other(_)` check already reported that and adding this
-    // on top is noise.
-    if !matches!(format, RepositoryFormat::Other(_))
-        && !VIRTUAL_SERVE_SUPPORTED_FORMATS.contains(format)
-    {
-        errors.push(ValidationError::Invalid {
-            kind,
-            name: name.to_string(),
-            detail: format!(
-                "type=virtual is not yet serve-supported for format \
-                 `{}` — virtualMembers would be accepted but never \
-                 served (ADR 0015 inert-field). Serve-time aggregation \
-                 ships per format (npm/pypi/cargo today); see ADR 0031 \
-                 and docs/architecture/how-to/declare-gitops-config.md",
-                env.spec.format
-            ),
-        });
-    }
 
     if env.spec.proxy.is_some() {
         errors.push(ValidationError::Invalid {
@@ -766,13 +713,12 @@ fn validate_hosted_or_staging_type_shape(
 /// the rules on top would produce noise.
 fn validate_type_shape(
     repo_type: RepositoryType,
-    format: &RepositoryFormat,
     env: &Envelope<RepositorySpec>,
     name: &str,
 ) -> Vec<ValidationError> {
     match repo_type {
         RepositoryType::Proxy => validate_proxy_type_shape(env, name),
-        RepositoryType::Virtual => validate_virtual_type_shape(env, format, name),
+        RepositoryType::Virtual => validate_virtual_type_shape(env, name),
         RepositoryType::Hosted | RepositoryType::Staging => {
             validate_hosted_or_staging_type_shape(env, repo_type, name)
         }
@@ -792,11 +738,16 @@ fn validate_quota_bytes_field(quota_bytes: Option<i64>, name: &str) -> Option<Va
 }
 
 /// `indexUpstreamUrl` override: per-spec rule mirrors `upstream_url` — must
-/// be an http(s) URL with a host — plus the format/repo-type narrowness
-/// below.
+/// be an http(s) URL with a host — plus the repo-type narrowness below.
+///
+/// Whether the declared `format` reads the field at all is not a
+/// per-envelope question: the cargo serving crate declares the protocol
+/// whose pull-through reads it and the composition root supplies the
+/// formats resolving that protocol, so it is the apply-time linter's row
+/// ([`crate::desired::validate_index_upstream_url_requires_consumer`]).
 fn validate_index_upstream_url(
     idx: &str,
-    env: &Envelope<RepositorySpec>,
+    repo_type: Option<RepositoryType>,
     name: &str,
 ) -> Vec<ValidationError> {
     let kind = Kind::ArtifactRepository;
@@ -812,32 +763,30 @@ fn validate_index_upstream_url(
         });
     }
 
-    // Cross-spec narrowing: `indexUpstreamUrl` is only meaningful for cargo
-    // proxy repositories. The `repo_type != proxy` check is structurally
-    // unreachable today because `validate_hosted_or_staging_type_shape`
-    // already rejects the entire `proxy:` block on non-proxy types — we
-    // restate the rule explicitly so a future refactor that loosens that
-    // guard does not silently expose an `index_upstream_url` write path on
-    // hosted repos.
-    if env.spec.format != "cargo" {
+    // Only a proxy repository pulls through, so only a proxy repository
+    // can read the override. Structurally unreachable today, because
+    // `validate_hosted_or_staging_type_shape` and the virtual shape both
+    // reject the entire `proxy:` block on non-proxy types — restated here
+    // so a future refactor that loosens those guards does not silently
+    // expose an `index_upstream_url` write path on a hosted repository. An
+    // unparsable type is refused too, as before: the type field's own error
+    // names it.
+    if repo_type != Some(RepositoryType::Proxy) {
         errors.push(ValidationError::Invalid {
             kind,
             name: name.to_string(),
-            detail: "proxy.indexUpstreamUrl is only valid for cargo proxy repositories".into(),
-        });
-    }
-    if env.spec.repo_type != "proxy" {
-        errors.push(ValidationError::Invalid {
-            kind,
-            name: name.to_string(),
-            detail: "proxy.indexUpstreamUrl is only valid for cargo proxy repositories".into(),
+            detail: "proxy.indexUpstreamUrl is only valid on a type=proxy repository".into(),
         });
     }
 
     errors
 }
 
-fn validate_proxy_block(env: &Envelope<RepositorySpec>, name: &str) -> Vec<ValidationError> {
+fn validate_proxy_block(
+    env: &Envelope<RepositorySpec>,
+    repo_type: Option<RepositoryType>,
+    name: &str,
+) -> Vec<ValidationError> {
     let Some(p) = env.spec.proxy.as_ref() else {
         return Vec::new();
     };
@@ -856,7 +805,7 @@ fn validate_proxy_block(env: &Envelope<RepositorySpec>, name: &str) -> Vec<Valid
     }
 
     if let Some(idx) = p.index_upstream_url.as_deref() {
-        errors.extend(validate_index_upstream_url(idx, env, name));
+        errors.extend(validate_index_upstream_url(idx, repo_type, name));
     }
 
     errors
@@ -884,12 +833,12 @@ pub fn validate_repository(env: &Envelope<RepositorySpec>) -> Vec<ValidationErro
     ));
 
     if let Some(t) = repo_type {
-        errors.extend(validate_type_shape(t, &format, env, name));
+        errors.extend(validate_type_shape(t, env, name));
     }
 
     errors.extend(validate_quota_bytes_field(env.spec.quota_bytes, name));
 
-    errors.extend(validate_proxy_block(env, name));
+    errors.extend(validate_proxy_block(env, repo_type, name));
 
     errors
 }
@@ -1312,42 +1261,15 @@ spec:
             .any(|e| e.to_string().contains("must not declare virtualMembers")));
     }
 
+    /// The per-envelope shape check does not judge the format: whether a
+    /// `type: virtual` repository's format is served virtually is a fact the
+    /// serving crates declare and the composition root supplies, so it is
+    /// the apply-time linter's row, not this validator's. A virtual on a
+    /// format nothing serves virtually (`oci`) and one on an alias (`gradle`)
+    /// draw the same per-envelope verdict here: none, beyond the shape rules.
     #[test]
-    fn type_virtual_unsupported_format_is_validation_error() {
-        // ADR 0015 inert-field stopgap (spec §9 part A): a format absent from
-        // `VIRTUAL_SERVE_SUPPORTED_FORMATS` is rejected at apply rather than
-        // accepted with an inert `virtualMembers`. npm/pypi/cargo/maven/gradle
-        // are lifted; `oci` is a known, still-unsupported format — the correct
-        // steady state. The repo below is otherwise valid (members present, no
-        // dup, no self-reference), so the unsupported-format rejection is the
-        // operative error.
-        let yaml_doc = "apiVersion: project-hort.de/v1
-kind: ArtifactRepository
-metadata:
-  name: vroot
-spec:
-  name: vroot
-  format: oci
-  type: virtual
-  storage: { backend: filesystem, path: /x }
-  virtualMembers: [a, b]
-  isPublic: true
-  replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(errors
-            .iter()
-            .any(|e| e.to_string().contains("not yet serve-supported")));
-    }
-
-    #[test]
-    fn type_virtual_maven_is_serve_supported() {
-        // Maven (and Gradle, same handler) ship virtual serve-time member
-        // resolution (ADR 0031), so a valid `type: virtual` maven repo no
-        // longer trips the inert-field stopgap — `virtualMembers` is genuinely
-        // served (A-level merge + V-level authoritative + file download).
-        for format in ["maven", "gradle"] {
+    fn type_virtual_shape_does_not_judge_the_format() {
+        for format in ["oci", "gradle", "npm"] {
             let yaml_doc = format!(
                 "apiVersion: project-hort.de/v1
 kind: ArtifactRepository
@@ -1357,7 +1279,6 @@ spec:
   name: vroot
   format: {format}
   type: virtual
-  storage: {{ backend: filesystem, path: /x }}
   virtualMembers: [a, b]
   isPublic: true
   replicationPriority: immediate
@@ -1365,49 +1286,13 @@ spec:
             );
             let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
             let errors = validate_repository(&env);
-            assert!(
-                !errors
-                    .iter()
-                    .any(|e| e.to_string().contains("not yet serve-supported")),
-                "{format} virtual is serve-supported and must not trip the stopgap: {errors:?}"
-            );
+            assert!(errors.is_empty(), "{format}: {errors:?}");
         }
     }
 
+    /// An unknown format on a virtual is the format field's error alone.
     #[test]
-    fn type_virtual_npm_is_serve_supported() {
-        // Phase 1 lifted npm into `VIRTUAL_SERVE_SUPPORTED_FORMATS`, so a
-        // valid `type: virtual` npm repo no longer trips the inert-field
-        // stopgap — `virtualMembers` is now genuinely served (ADR 0031).
-        let yaml_doc = "apiVersion: project-hort.de/v1
-kind: ArtifactRepository
-metadata:
-  name: vroot
-spec:
-  name: vroot
-  format: npm
-  type: virtual
-  storage: { backend: filesystem, path: /x }
-  virtualMembers: [a, b]
-  isPublic: true
-  replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(
-            !errors
-                .iter()
-                .any(|e| e.to_string().contains("not yet serve-supported")),
-            "npm virtual is serve-supported and must not trip the stopgap: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn type_virtual_unknown_format_skips_serve_support_error() {
-        // The unsupported-format check is suppressed when the format itself is
-        // unknown (`Other(_)`) — that is reported by the format check, and
-        // stacking "not yet serve-supported" on top would be noise. Exercises
-        // the `!matches!(format, Other(_))` short-circuit (cond-false arm).
+    fn type_virtual_unknown_format_reports_only_the_format_error() {
         let yaml_doc = "apiVersion: project-hort.de/v1
 kind: ArtifactRepository
 metadata:
@@ -1416,18 +1301,22 @@ spec:
   name: vroot
   format: madeupformat
   type: virtual
-  storage: { backend: filesystem, path: /x }
   virtualMembers: [a, b]
   isPublic: true
   replicationPriority: immediate
 ";
         let env = parse_repository(&p(), yaml_doc.as_bytes()).unwrap();
         let errors = validate_repository(&env);
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            !errors
-                .iter()
-                .any(|e| e.to_string().contains("not yet serve-supported")),
-            "unknown format must not also raise the serve-support error"
+            matches!(
+                &errors[0],
+                ValidationError::UnknownEnumValue {
+                    field: "spec.format",
+                    ..
+                }
+            ),
+            "{errors:?}"
         );
     }
 
@@ -1814,8 +1703,13 @@ spec:
     /// `indexUpstreamUrl` is rejected with the standard URL-shape
     /// message. Distinct from the cross-spec narrowing checked below;
     /// this is the URL-form check.
+    ///
+    /// It says nothing about `http://`: the shape check admits plaintext,
+    /// and whether a plaintext override is acceptable depends on the
+    /// catch-all mapping's `insecureUpstreamUrl`, which one envelope cannot
+    /// see — that is `desired::validate_index_upstream_url_plaintext_requires_opt_in`.
     #[test]
-    fn proxy_index_upstream_url_rejected_when_not_https() {
+    fn proxy_index_upstream_url_rejected_when_neither_http_nor_https() {
         let body = "
   name: x
   format: cargo
@@ -1867,30 +1761,31 @@ spec:
         );
     }
 
-    /// Cross-spec narrowing: `indexUpstreamUrl` is meaningful only for
-    /// cargo proxies. A `format != cargo` proxy with the override set
-    /// is rejected with the canonical message.
+    /// The per-envelope validator does not judge the format: whether a
+    /// repository's format reads `indexUpstreamUrl` is a fact the cargo
+    /// serving crate declares and the composition root supplies, so it is
+    /// the apply-time linter's row, not this validator's. A proxy on a
+    /// format nothing reads the field for (`npm`, `oci`) draws the same
+    /// per-envelope verdict as one that does, in either spelling: none.
     #[test]
-    fn proxy_index_upstream_url_rejected_for_non_cargo_format() {
-        let body = "
+    fn proxy_index_upstream_url_shape_does_not_judge_the_format() {
+        for format in ["npm", "oci", "cargo", "Cargo"] {
+            let body = format!(
+                "
   name: x
-  format: npm
+  format: {format}
   type: proxy
-  storage: { backend: filesystem, path: /x }
   proxy:
-    upstreamUrl: https://registry.npmjs.org
+    upstreamUrl: https://upstream.example.com
     indexUpstreamUrl: https://internal-index.example.com
   isPublic: true
   replicationPriority: immediate
-";
-        let env = parse_repository(&p(), yaml(body).as_bytes()).unwrap();
-        let errors = validate_repository(&env);
-        assert!(
-            errors.iter().any(|e| e
-                .to_string()
-                .contains("indexUpstreamUrl is only valid for cargo proxy repositories")),
-            "expected non-cargo cross-spec rejection: {errors:?}"
-        );
+"
+            );
+            let env = parse_repository(&p(), yaml(&body).as_bytes()).unwrap();
+            let errors = validate_repository(&env);
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
     }
 
     /// Cross-spec narrowing: `indexUpstreamUrl` requires `type: proxy`.
@@ -1943,7 +1838,7 @@ spec:
         assert!(
             errors.iter().any(|e| e
                 .to_string()
-                .contains("indexUpstreamUrl is only valid for cargo proxy repositories")),
+                .contains("indexUpstreamUrl is only valid on a type=proxy repository")),
             "expected non-proxy cross-spec rejection: {errors:?}"
         );
     }

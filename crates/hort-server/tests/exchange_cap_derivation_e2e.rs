@@ -352,6 +352,7 @@ async fn drive_chain(
         jobs.clone() as Arc<dyn JobsRepository>,
         rbac.clone(),
         virtual_resolution,
+        hort_formats::compiled_in_format_handlers(),
     );
 
     let outcome = prefetch_uc
@@ -385,6 +386,7 @@ async fn drive_chain(
             as Arc<
                 dyn hort_domain::ports::policy_projection_repository::PolicyProjectionRepository,
             >,
+        hort_formats::compiled_in_format_handlers(),
     );
     let listing = discovery_uc
         .list_versions("npm-proxy", "left-pad", Some(&validated))

@@ -1571,9 +1571,11 @@ pub(super) async fn try_upstream_manifest_pull(
     //   content is identical. This is the correct behaviour: the
     //   tag→digest mapping is what we are protecting.
     // - **Digest-ref** (`sha256:...`): use `coalesce_blob` keyed on
-    //   `blob_by_hash("sha256", &hex)`. The digest is canonical and
+    //   `blob_by_hash("sha256", &hex, …)`. The digest is canonical and
     //   the natural dedup boundary; cross-repo callers asking for the
-    //   same bytes share a single window.
+    //   same bytes share a single window. A miss answers only its own
+    //   request, `/v2/{name}/manifests/{digest}` in this repository —
+    //   the tag leg's path shape.
     if is_digest_ref {
         try_upstream_manifest_pull_by_digest(
             ctx,
@@ -1624,7 +1626,13 @@ async fn try_upstream_manifest_pull_by_digest(
         None => return UpstreamManifestPullOutcome::Internal,
     };
 
-    let blob_dedup_key = DedupKey::blob_by_hash("sha256", upstream_digest.as_ref());
+    let blob_dedup_key = DedupKey::blob_by_hash(
+        "sha256",
+        upstream_digest.as_ref(),
+        "oci",
+        repo.id,
+        &format!("/v2/{name}/manifests/{reference}"),
+    );
     let blob_proxy = ctx
         .upstream_proxy
         .for_format(&crate::UPSTREAM_PROXY_FORMAT)
@@ -1655,9 +1663,10 @@ async fn try_upstream_manifest_pull_by_digest(
     // `repo.prefetch_policy` and `repo.key` (for the per-blob spawn's
     // tracing fields).
     let blob_repo = repo.clone();
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             let fetch = blob_proxy
                 .fetch_manifest(
                     blob_mapping,
@@ -1966,7 +1975,7 @@ async fn try_upstream_manifest_pull_by_tag(
     // they never see the manifest bytes.
     let coalesce_result = ctx
         .pull_dedup
-        .coalesce_to_hash(meta_dedup_key, move || async move {
+        .coalesce_to_hash(meta_dedup_key, mapping.not_found_ttl(), move || async move {
             let fetch = meta_proxy
                 .fetch_manifest(
                     meta_mapping,
@@ -2750,7 +2759,7 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use hort_http_core::context::AppContext;
-    use hort_http_core::test_support::build_mock_ctx;
+    use hort_http_core::test_support::{build_mock_ctx, not_found_window_secs};
 
     use crate::coords::oci_blob_coords;
     use crate::test_tracing::{capture_tracing, CapturedEvent};
@@ -5086,10 +5095,10 @@ mod tests {
         );
     }
 
-    /// The other terminal verdict over the document's own bytes answers
-    /// in the other envelope — `503`, no `Retry-After`.
+    /// An abstention under another name cannot displace a released
+    /// document's own verdict.
     #[test]
-    fn a_manifest_left_indeterminate_under_another_name_is_withheld_without_a_deadline() {
+    fn a_manifest_released_under_one_name_survives_an_indeterminate_sibling() {
         let body = image_manifest_body(CONFIG_HEX, &[LAYER_HEX]);
         let hex = sha256_hex(&body);
         let (get, head) = serve_both_methods(
@@ -5112,8 +5121,8 @@ mod tests {
             &head,
             "a manifest left indeterminate under another name",
         );
-        assert_eq!(get.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(get.retry_after, None, "this verdict advertises no deadline");
+        assert_eq!(get.status, StatusCode::OK);
+        assert_eq!(get.retry_after, None);
     }
 
     /// The positive control: a servable second name leaves the manifest
@@ -6130,6 +6139,14 @@ mod tests {
     const UP_NAME: &str = "library/nginx";
 
     fn seed_upstream_mapping(mocks: &hort_http_core::test_support::MockPorts, repo_id: Uuid) {
+        seed_upstream_mapping_with_not_found_ttl(mocks, repo_id, None);
+    }
+
+    fn seed_upstream_mapping_with_not_found_ttl(
+        mocks: &hort_http_core::test_support::MockPorts,
+        repo_id: Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) {
         use hort_domain::entities::managed_by::ManagedBy;
         use hort_domain::ports::repository_upstream_mapping_repository::{
             RepositoryUpstreamMapping, UpstreamAuth,
@@ -6152,9 +6169,83 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
+        });
+    }
+
+    /// An OCI mapping's `notFoundCacheSeconds` reaches both manifest
+    /// legs' negative-cache windows: the tag pull, which coalesces
+    /// through `coalesce_to_hash` under a per-repository metadata key,
+    /// and the digest pull, which coalesces through `coalesce_blob` under
+    /// the digest and keeps its miss under the same request path the tag
+    /// pull is keyed by. Nothing is seeded upstream, so each leg 404s; the
+    /// window is read back out of the store, so a leg that dropped the
+    /// override reports the 30 s deployment default here instead.
+    #[test]
+    fn per_upstream_not_found_ttl_reaches_both_manifest_legs() {
+        let media = "application/vnd.oci.image.manifest.v1+json";
+        let absent_digest = "a".repeat(64);
+        run(async {
+            for (declared, expected_secs, label) in [
+                (Some(3600u32), 3600u64, "per-upstream hour"),
+                (None, 30u64, "deployment default"),
+            ] {
+                let (ctx, mocks) =
+                    build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
+                let repo = oci_repo("oci-mirror");
+                mocks.repositories.insert(repo.clone());
+                seed_upstream_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+                let full_name = format!("{UP_PREFIX}{UP_NAME}");
+
+                let tag = try_upstream_manifest_pull(
+                    &ctx,
+                    &repo,
+                    &full_name,
+                    "v1",
+                    vec![media.to_string()],
+                )
+                .await;
+                assert!(
+                    matches!(tag, UpstreamManifestPullOutcome::UpstreamNotFound),
+                    "{label}: an absent tag is a miss, got {}",
+                    manifest_outcome_variant_name(&tag)
+                );
+                let tag_key =
+                    DedupKey::metadata("oci", repo.id, &format!("/v2/{full_name}/manifests/v1"));
+                let window = not_found_window_secs(&mocks, &tag_key).await;
+                assert!(
+                    window.abs_diff(expected_secs) <= 5,
+                    "{label}: the tag pull's window must be ~{expected_secs}s, got {window}s"
+                );
+
+                let by_digest = try_upstream_manifest_pull(
+                    &ctx,
+                    &repo,
+                    &full_name,
+                    &format!("sha256:{absent_digest}"),
+                    vec![media.to_string()],
+                )
+                .await;
+                assert!(
+                    matches!(by_digest, UpstreamManifestPullOutcome::UpstreamNotFound),
+                    "{label}: an absent digest is a miss, got {}",
+                    manifest_outcome_variant_name(&by_digest)
+                );
+                let digest_key = DedupKey::blob_by_hash(
+                    "sha256",
+                    &absent_digest,
+                    "oci",
+                    repo.id,
+                    &format!("/v2/{full_name}/manifests/sha256:{absent_digest}"),
+                );
+                let window = not_found_window_secs(&mocks, &digest_key).await;
+                assert!(
+                    window.abs_diff(expected_secs) <= 5,
+                    "{label}: the digest pull's window must be ~{expected_secs}s, got {window}s"
+                );
+            }
         });
     }
 
@@ -9934,7 +10025,7 @@ mod tests {
     //    a metadata key `(format=oci, repo_id, /v2/{name}/manifests/{tag})`
     //    (broadcasts the resolved hash, not the bytes — ADR 0026).
     //  - **Digest-ref** (`sha256:<hex>` in reference): `coalesce_blob`
-    //    keyed on `blob_by_hash("sha256", &hex)`.
+    //    keyed on `blob_by_hash("sha256", &hex, …)`.
     //
     // We test the tag-ref shape end-to-end here (concurrent +
     // negative-cache). The digest-ref shape shares the same

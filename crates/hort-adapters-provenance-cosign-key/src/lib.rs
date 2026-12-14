@@ -213,12 +213,17 @@ impl CosignKeyVerifier {
 }
 
 impl ProvenancePort for CosignKeyVerifier {
+    /// [`hort_provenance_claim_cosign_key::CLAIM`]'s name — the one a
+    /// consumer that holds no adapter reads.
     fn name(&self) -> &str {
-        COSIGN_KEY_BACKEND
+        hort_provenance_claim_cosign_key::CLAIM.name
     }
 
+    /// [`hort_provenance_claim_cosign_key::CLAIM`]'s predicate, so the set
+    /// a composition root joins from the claim and the dispatch the
+    /// orchestrator runs through this port answer from one statement.
     fn applies_to(&self, format: &str) -> bool {
-        format == "oci"
+        (hort_provenance_claim_cosign_key::CLAIM.applies_to)(format)
     }
 
     fn verify<'a>(
@@ -390,6 +395,19 @@ mod tests {
         assert!(v.applies_to("oci"));
         assert!(!v.applies_to("npm"));
         assert_eq!(v.key_count(), 0);
+    }
+
+    /// The port answers with its leaf's claim: the name, and the predicate
+    /// over every format the claim's own tests name.
+    #[test]
+    fn the_port_answers_with_its_leaf_claim() {
+        let v = CosignKeyVerifier::from_pem_keys(&[]).unwrap();
+        let claim = hort_provenance_claim_cosign_key::CLAIM;
+        assert_eq!(v.name(), claim.name);
+        assert_eq!(v.name(), COSIGN_KEY_BACKEND);
+        for format in ["oci", "npm", "pypi", "cargo", "maven", "gradle", ""] {
+            assert_eq!(v.applies_to(format), (claim.applies_to)(format), "{format}");
+        }
     }
 
     #[test]

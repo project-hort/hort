@@ -1,5 +1,5 @@
 //! `hort-worker` — multi-kind job dispatcher (scan, cron-rescan-tick,
-//! advisory-watch-tick, staging-sweep, noop, and more).
+//! advisory-watch-tick, noop, and more).
 //!
 //! The worker is a separate process from `hort-server` (see ADR 0001 topology):
 //!

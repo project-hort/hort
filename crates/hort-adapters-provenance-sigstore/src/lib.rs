@@ -136,12 +136,6 @@ use hort_domain::ports::provenance::{
 };
 use hort_domain::ports::BoxFuture;
 
-/// The format this verifier applies to (`cosign` → OCI).
-const COSIGN_FORMAT: &str = "oci";
-
-/// Stable backend id used in `ScanPolicy.provenance_backends`.
-const BACKEND_NAME: &str = "cosign";
-
 /// Sigstore/cosign offline-bundle provenance verifier.
 ///
 /// Holds the cached, injectable [`CachedTrustRoot`]; constructed once at
@@ -169,12 +163,17 @@ impl SigstoreProvenanceAdapter {
 }
 
 impl ProvenancePort for SigstoreProvenanceAdapter {
+    /// [`hort_provenance_claim_cosign::CLAIM`]'s name — the one a consumer
+    /// that holds no adapter reads.
     fn name(&self) -> &str {
-        BACKEND_NAME
+        hort_provenance_claim_cosign::CLAIM.name
     }
 
+    /// [`hort_provenance_claim_cosign::CLAIM`]'s predicate, so the set a
+    /// composition root joins from the claim and the dispatch the
+    /// orchestrator runs through this port answer from one statement.
     fn applies_to(&self, format: &str) -> bool {
-        format == COSIGN_FORMAT
+        (hort_provenance_claim_cosign::CLAIM.applies_to)(format)
     }
 
     fn verify<'a>(
@@ -313,6 +312,18 @@ mod tests {
         assert!(a.applies_to("oci"));
         assert!(!a.applies_to("npm"));
         assert!(!a.applies_to("maven"));
+    }
+
+    /// The port answers with its leaf's claim: the name, and the predicate
+    /// over every format the claim's own tests name.
+    #[test]
+    fn the_port_answers_with_its_leaf_claim() {
+        let a = adapter();
+        let claim = hort_provenance_claim_cosign::CLAIM;
+        assert_eq!(a.name(), claim.name);
+        for format in ["oci", "npm", "pypi", "cargo", "maven", "gradle", ""] {
+            assert_eq!(a.applies_to(format), (claim.applies_to)(format), "{format}");
+        }
     }
 
     #[tokio::test]

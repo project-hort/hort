@@ -45,9 +45,10 @@ sha2         = { workspace = true }
 hex          = { workspace = true }
 # Stateful upload session records are stored in `EphemeralStore` as
 # postcard-encoded bytes. Small, fixed-shape payloads. The OCI session-
-# key prefix is `stateful_upload:oci_v2:` to keep old bincode-encoded
-# records out of the new decoder's path. Old keys expire via the
-# existing 1-hour `OCI_SESSION_TTL` — no dual-format read window.
+# key prefix (`upload_session::session_key`, today `stateful_upload:oci_v3:`)
+# is bumped on every record wire-format change so old records stay out of
+# the new decoder's path. Old keys expire via the session max-age TTL
+# (`HORT_OCI_SESSION_MAX_AGE_SECS`) — no dual-format read window.
 # `serde` is the codec driver; the workspace dep is already pulled in
 # for HTTP body deserialisation.
 postcard     = { workspace = true }

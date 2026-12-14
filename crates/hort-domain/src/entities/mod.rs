@@ -2,6 +2,7 @@ pub mod api_token;
 pub mod artifact;
 pub mod artifact_group;
 pub mod caller;
+pub mod condemnations;
 pub mod curation_rule;
 pub mod discovery;
 pub mod managed_by;

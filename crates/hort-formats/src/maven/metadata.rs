@@ -168,7 +168,8 @@ impl MavenMetadataXmlBuilder {
     /// Emit the A-level `g/a/maven-metadata.xml` document.
     ///
     /// `<versions>` = the post-filter entries sorted by `ctx.ordering`
-    /// (the caller wires `MavenVersionOrdering`); `<latest>` = the highest
+    /// (the caller wires `MavenVersionOrdering`), spellings it ranks
+    /// `Equal` by their string; `<latest>` = the highest
     /// overall version; `<release>` = the highest non-`-SNAPSHOT` version
     /// (the element is omitted when every version is a snapshot).
     /// `<lastUpdated>` is derived from the entries' `last_updated` values
@@ -202,7 +203,11 @@ impl MavenMetadataXmlBuilder {
         }
 
         // Sort `<versions>` by the per-call ordering (MavenVersionOrdering).
-        versions.sort_by(|a, b| ctx.ordering.compare(a, b));
+        // Two spellings of one version (`1` and `1.0`) compare `Equal`;
+        // breaking that tie on the string makes `<versions>`, `<latest>`
+        // and `<release>` a function of the version set rather than of the
+        // order the entries arrived in.
+        versions.sort_by(|a, b| ctx.ordering.compare(a, b).then_with(|| a.cmp(b)));
 
         // `<latest>` = highest overall (last after sort). `<release>` =
         // highest non-snapshot (last non-snapshot after sort).
@@ -529,7 +534,8 @@ mod upstream_versions_tests {
 
 #[cfg(test)]
 mod tests {
-    use hort_app::use_cases::index_serve_filter::MavenVersionOrdering;
+    use crate::maven::MavenVersionOrdering;
+    use crate::version_ordering_laws::permutations;
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 
@@ -639,6 +645,38 @@ mod tests {
         // `<release>` = highest NON-snapshot. 2.0-alpha-1 is not a
         // `-SNAPSHOT`, so it IS the release too (alpha is a release).
         assert_eq!(extract_one(&xml, "release"), Some("2.0-alpha-1"));
+    }
+
+    /// `<versions>`, `<latest>` and `<release>` are a function of the
+    /// version set: every arrival order of the same entries builds the same
+    /// document. The set holds `MNG-6568`'s triple (`0`, `x`, `0-alpha`),
+    /// on which a non-transitive comparator gave three different
+    /// `<latest>`s by arrival order, and three spellings of one version
+    /// (`1`, `1.0`, `1-ga`) that compare `Equal`.
+    #[test]
+    fn a_level_document_does_not_depend_on_entry_order() {
+        let set = ["0", "x", "0-alpha", "1", "1.0", "1-ga"];
+        let build_from = |order: &[&str]| {
+            build(
+                "com.example:foo",
+                "20231201000000",
+                order.iter().map(|v| a_entry(v, None)).collect(),
+            )
+        };
+        let expected = build_from(&set);
+        assert_eq!(
+            extract_all(&expected, "version"),
+            vec!["0-alpha", "0", "x", "1", "1-ga", "1.0"]
+        );
+        assert_eq!(extract_one(&expected, "latest"), Some("1.0"));
+        assert_eq!(extract_one(&expected, "release"), Some("1.0"));
+        for order in permutations(&set) {
+            assert_eq!(
+                build_from(&order),
+                expected,
+                "entries arriving as {order:?}"
+            );
+        }
     }
 
     #[test]

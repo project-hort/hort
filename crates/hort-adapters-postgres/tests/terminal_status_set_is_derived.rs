@@ -186,6 +186,30 @@ fn the_bound_terminal_set_is_exactly_what_the_predicate_calls_terminal() {
 }
 
 #[test]
+fn every_statement_consults_the_derived_content_verdict_set() {
+    let source = adapter_source();
+    assert!(source.contains("content_verdict_binding()"));
+    for (name, sql) in statements(&source) {
+        assert!(
+            sql.contains("unnest($4::text[])"),
+            "{name} must bind the verdict axis"
+        );
+        assert!(
+            sql.contains("sibling.checksum_sha256 = a.checksum_sha256"),
+            "{name} must compare the same bytes"
+        );
+        assert!(
+            sql.contains("sibling.repository_id = a.repository_id"),
+            "{name} must stay in the repository"
+        );
+        assert!(
+            sql.contains("sibling.deleted_at IS NULL"),
+            "{name} must ignore retired verdicts"
+        );
+    }
+}
+
+#[test]
 fn the_membership_tests_are_joins_not_array_predicates() {
     for (name, sql) in statements(&adapter_source()) {
         assert!(

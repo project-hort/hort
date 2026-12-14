@@ -1015,10 +1015,12 @@ async fn find_post_coalesce_blob(
 /// The `fetch_blob + ingest_verified` pair is wrapped in
 /// `PullDedup::coalesce_blob` so N parallel callers for the same
 /// `(repo, digest)` produce ≤ 1 upstream HTTP fetch + ≤ 1 CAS write.
-/// The dedup key is `blob_by_hash("sha256", &digest_hex)` — the digest
-/// is always part of the OCI blob URL by spec. Cross-repo coalescing
-/// is the design (the content hash is the natural dedup boundary;
-/// `format` label is `"_any"`).
+/// The dedup key coalesces on the digest — always part of the OCI blob
+/// URL by spec. Cross-repo coalescing is the design (the content hash is
+/// the natural dedup boundary; `format` label is `"_any"`), and a miss
+/// answers only the request that produced it: the path asked for, prefix
+/// and image name included, because a registry answers a blob request
+/// per name.
 /// `pub(crate)` so [`crate::prefetch::fire_prefetch_trigger_oci`] can
 /// spawn background pull-throughs for the config + layer blobs
 /// referenced by a freshly-moved tag manifest. The trigger relies on
@@ -1050,7 +1052,10 @@ pub(crate) async fn try_upstream_blob_pull(
     // Wrap the `fetch_blob + ingest_verified` pair in `coalesce_blob`.
     // The dedup key uses the request's bare hex digest — `DedupKey`
     // already namespaces by the `"sha256"` algorithm string, so we
-    // pass the hex without the `sha256:` URL prefix.
+    // pass the hex without the `sha256:` URL prefix. The request is the
+    // path under this repository, so it carries the path prefix that
+    // selected the upstream and the image name the upstream is asked
+    // under, in the shape the manifest tag leg keys on.
     //
     // Closure-boundary contract: on success the closure returns
     // `Ok(content_hash)`; on failure `Err(AppError)`. The leader sees
@@ -1059,7 +1064,13 @@ pub(crate) async fn try_upstream_blob_pull(
     // rejection); followers observe the cached `Failed` outcome and
     // surface a wrapped `AppError::External` — typed-error
     // discrimination is a leader-only concern by design.
-    let blob_dedup_key = DedupKey::blob_by_hash("sha256", hash.as_ref());
+    let blob_dedup_key = DedupKey::blob_by_hash(
+        "sha256",
+        hash.as_ref(),
+        "oci",
+        repo.id,
+        &format!("/v2/{name}/blobs/{digest_str}"),
+    );
     let blob_proxy = ctx
         .upstream_proxy
         .for_format(&crate::UPSTREAM_PROXY_FORMAT)
@@ -1078,9 +1089,10 @@ pub(crate) async fn try_upstream_blob_pull(
     // can gate the publish-anchored quarantine resolution on it
     // (ADR 0007).
     let blob_trust_publish_time = mapping.trust_upstream_publish_time;
+    let not_found_ttl = mapping.not_found_ttl();
     let coalesce_result = ctx
         .pull_dedup
-        .coalesce_blob(blob_dedup_key, move || async move {
+        .coalesce_blob(blob_dedup_key, not_found_ttl, move || async move {
             let fetch = blob_proxy
                 .fetch_blob(blob_mapping, blob_upstream_name.clone(), blob_digest_str)
                 .await
@@ -3278,12 +3290,10 @@ mod tests {
         );
     }
 
-    /// The other terminal verdict, which answers in the other envelope:
-    /// `503 UNAVAILABLE` and no `Retry-After`, because that hold has no
-    /// self-resolving deadline. Asserted on both shapes so the two cannot
-    /// drift apart.
+    /// An abstention under another name cannot displace the released
+    /// verdict on the asked bytes, on either read shape.
     #[test]
-    fn an_indeterminate_verdict_on_the_bytes_answers_503_without_a_deadline() {
+    fn an_indeterminate_sibling_does_not_withhold_released_bytes() {
         for head in [true, false] {
             let resp = sibling_verdict_response(
                 QuarantineStatus::Released,
@@ -3292,13 +3302,13 @@ mod tests {
                 head,
                 None,
             );
-            assert!(
-                resp.headers().get("Retry-After").is_none(),
-                "this hold has no deadline to advertise (head={head})"
-            );
-            let (status, parsed) = run(refusal_parts(resp));
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "head={head}");
-            assert_eq!(parsed["errors"][0]["code"], "UNAVAILABLE", "head={head}");
+            assert_eq!(resp.status(), StatusCode::OK, "head={head}");
+            let body = run(to_bytes(resp.into_body(), 4 * 1024)).unwrap();
+            if head {
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(body.as_ref(), TERMINAL_BLOB_CONTENT);
+            }
         }
     }
 
@@ -5891,6 +5901,300 @@ mod tests {
         }
     }
 
+    /// A `404` from one repository's upstream does not answer another
+    /// repository asking for the same digest from an upstream that has it —
+    /// inside the first repository's declared hour, over the wire, bytes and
+    /// all. The digest-keyed leg shares one coalescing window across
+    /// repositories; a miss in it is recorded for the repository whose
+    /// upstream produced it.
+    #[test]
+    fn a_digest_one_upstream_lacks_is_served_from_another_repositorys_upstream() {
+        let content = b"a layer only the second upstream carries".to_vec();
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (missed, served, body, fetches) = run(async {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo_a = oci_repo("repo-a");
+            let repo_b = oci_repo("repo-b");
+            mocks.repositories.insert(repo_a.clone());
+            mocks.repositories.insert(repo_b.clone());
+            seed_mapping(
+                &mocks,
+                repo_a.id,
+                "mirror-a/",
+                "https://registry-a.example.com",
+                Some(3600),
+            );
+            seed_mapping(
+                &mocks,
+                repo_b.id,
+                "mirror-b/",
+                "https://registry-b.example.com",
+                None,
+            );
+            mocks.upstream_proxy.insert_blob(
+                "mirror-b/",
+                "library/nginx",
+                &format!("sha256:{hex}"),
+                content.clone(),
+                Some(format!("sha256:{hex}")),
+            );
+
+            let router = blob_router(ctx);
+            let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+            let missed = router
+                .clone()
+                .oneshot(get(format!(
+                    "/v2/repo-a/mirror-a/library/nginx/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap()
+                .status();
+            let resp = router
+                .oneshot(get(format!(
+                    "/v2/repo-b/mirror-b/library/nginx/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap();
+            let served = resp.status();
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (
+                missed,
+                served,
+                body,
+                mocks.upstream_proxy.blob_fetches().len(),
+            )
+        });
+        assert_eq!(
+            missed,
+            StatusCode::NOT_FOUND,
+            "repo-a's upstream lacks the digest"
+        );
+        assert_eq!(
+            served,
+            StatusCode::OK,
+            "repo-b is not handed repo-a's 404 for the hour repo-a's mapping declared"
+        );
+        assert_eq!(
+            body, content,
+            "repo-b gets the bytes its own upstream serves"
+        );
+        assert_eq!(fetches, 2, "each repository asked its own upstream once");
+    }
+
+    /// The same defect inside ONE repository: an OCI repository routes each
+    /// `pathPrefix` to its own upstream, so a `404` from the upstream behind
+    /// `a/` is a statement about that upstream only. The same digest asked
+    /// for through `b/`, inside the hour `a/`'s mapping declared, is fetched
+    /// from `b/`'s upstream and served — bytes and all.
+    #[test]
+    fn a_digest_one_prefixs_upstream_lacks_is_served_through_another_prefix_of_the_repository() {
+        let content = b"a layer only the upstream behind b/ carries".to_vec();
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (missed, served, body, fetches) = run(async {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = oci_repo("mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping(
+                &mocks,
+                repo.id,
+                "a/",
+                "https://registry-a.example.com",
+                Some(3600),
+            );
+            seed_mapping(
+                &mocks,
+                repo.id,
+                "b/",
+                "https://registry-b.example.com",
+                None,
+            );
+            mocks.upstream_proxy.insert_blob(
+                "b/",
+                "library/nginx",
+                &format!("sha256:{hex}"),
+                content.clone(),
+                Some(format!("sha256:{hex}")),
+            );
+
+            let router = blob_router(ctx);
+            let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+            let missed = router
+                .clone()
+                .oneshot(get(format!(
+                    "/v2/mirror/a/library/nginx/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap()
+                .status();
+            let resp = router
+                .oneshot(get(format!(
+                    "/v2/mirror/b/library/nginx/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap();
+            let served = resp.status();
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (
+                missed,
+                served,
+                body,
+                mocks.upstream_proxy.blob_fetches().len(),
+            )
+        });
+        assert_eq!(
+            missed,
+            StatusCode::NOT_FOUND,
+            "the upstream behind a/ lacks the digest"
+        );
+        assert_eq!(
+            served,
+            StatusCode::OK,
+            "b/ is not handed a/'s 404 for the hour a/'s mapping declared"
+        );
+        assert_eq!(body, content, "b/ gets the bytes its own upstream serves");
+        assert_eq!(fetches, 2, "each prefix asked its own upstream once");
+    }
+
+    /// The same defect inside ONE mapping: an OCI upstream answers a blob
+    /// request per image name — a registry serves a digest only under the
+    /// names it is linked into — so a `404` for the digest under
+    /// `library/other` says nothing about `library/nginx`. Asked for under
+    /// `library/nginx` behind the same prefix, inside the hour the mapping
+    /// declared, the digest is fetched from the upstream and served.
+    #[test]
+    fn a_digest_one_image_name_lacks_is_served_under_another_name_behind_the_same_prefix() {
+        let content = b"a layer the upstream links into library/nginx only".to_vec();
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (missed, served, body, fetches) = run(async {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = oci_repo("mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping(
+                &mocks,
+                repo.id,
+                "a/",
+                "https://registry-a.example.com",
+                Some(3600),
+            );
+            mocks.upstream_proxy.insert_blob(
+                "a/",
+                "library/nginx",
+                &format!("sha256:{hex}"),
+                content.clone(),
+                Some(format!("sha256:{hex}")),
+            );
+
+            let router = blob_router(ctx);
+            let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+            let missed = router
+                .clone()
+                .oneshot(get(format!(
+                    "/v2/mirror/a/library/other/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap()
+                .status();
+            let resp = router
+                .oneshot(get(format!(
+                    "/v2/mirror/a/library/nginx/blobs/sha256:{hex}"
+                )))
+                .await
+                .unwrap();
+            let served = resp.status();
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (
+                missed,
+                served,
+                body,
+                mocks.upstream_proxy.blob_fetches().len(),
+            )
+        });
+        assert_eq!(
+            missed,
+            StatusCode::NOT_FOUND,
+            "the upstream does not serve the digest under library/other"
+        );
+        assert_eq!(
+            served,
+            StatusCode::OK,
+            "library/nginx is not handed library/other's 404 for the hour the mapping declared"
+        );
+        assert_eq!(
+            body, content,
+            "library/nginx gets the bytes the upstream serves under that name"
+        );
+        assert_eq!(fetches, 2, "the upstream was asked under each name");
+    }
+
+    /// What the scoping deliberately keeps: two repositories proxying one
+    /// upstream that serves the digest still cost ONE upstream fetch, and
+    /// both serve the bytes.
+    #[test]
+    fn two_repositories_on_one_upstream_share_one_blob_fetch() {
+        let content = b"a layer both repositories ask for".to_vec();
+        let hex = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&content))
+        };
+        let (responses, fetches) = run(async {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo_a = oci_repo("repo-a");
+            let repo_b = oci_repo("repo-b");
+            mocks.repositories.insert(repo_a.clone());
+            mocks.repositories.insert(repo_b.clone());
+            seed_dockerhub_mapping(&mocks, repo_a.id);
+            seed_dockerhub_mapping(&mocks, repo_b.id);
+            mocks.upstream_proxy.insert_blob(
+                "dockerhub/",
+                "library/nginx",
+                &format!("sha256:{hex}"),
+                content.clone(),
+                Some(format!("sha256:{hex}")),
+            );
+
+            let router = blob_router(ctx);
+            let mut responses = Vec::new();
+            for repo in ["repo-a", "repo-b"] {
+                let uri = format!("/v2/{repo}/dockerhub/library/nginx/blobs/sha256:{hex}");
+                let resp = router
+                    .clone()
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                responses.push((status, body));
+            }
+            (responses, mocks.upstream_proxy.blob_fetches().len())
+        });
+        for (status, body) in responses {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, content);
+        }
+        assert_eq!(fetches, 1, "one upstream fetch served both repositories");
+    }
+
     /// Render `UpstreamPullOutcome`'s variant discriminator without
     /// depending on `Debug` (the variants carry an `Artifact` row that
     /// the production type intentionally does not derive `Debug` on).
@@ -5907,6 +6211,34 @@ mod tests {
     }
 
     fn seed_dockerhub_mapping(mocks: &hort_http_core::test_support::MockPorts, repo_id: Uuid) {
+        seed_dockerhub_mapping_with_not_found_ttl(mocks, repo_id, None);
+    }
+
+    fn seed_dockerhub_mapping_with_not_found_ttl(
+        mocks: &hort_http_core::test_support::MockPorts,
+        repo_id: Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) {
+        seed_mapping(
+            mocks,
+            repo_id,
+            "dockerhub/",
+            "https://registry.example.com",
+            not_found_cache_seconds,
+        );
+    }
+
+    /// A mapping for `repo_id` routing `path_prefix` to `upstream_url`. The
+    /// upstream mock keys its fixtures by the mapping's path prefix, so two
+    /// prefixes are two upstreams to it: a blob seeded under one is absent
+    /// from the other.
+    fn seed_mapping(
+        mocks: &hort_http_core::test_support::MockPorts,
+        repo_id: Uuid,
+        path_prefix: &str,
+        upstream_url: &str,
+        not_found_cache_seconds: Option<u32>,
+    ) {
         use hort_domain::entities::managed_by::ManagedBy;
         use hort_domain::ports::repository_upstream_mapping_repository::{
             RepositoryUpstreamMapping, UpstreamAuth,
@@ -5915,8 +6247,8 @@ mod tests {
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
             id: Uuid::new_v4(),
             repository_id: repo_id,
-            path_prefix: "dockerhub/".into(),
-            upstream_url: "https://registry.example.com".into(),
+            path_prefix: path_prefix.into(),
+            upstream_url: upstream_url.into(),
             upstream_name_prefix: None,
             upstream_auth: UpstreamAuth::Anonymous,
             secret_ref: None,
@@ -5929,9 +6261,52 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
+        });
+    }
+
+    /// An OCI mapping's `notFoundCacheSeconds` reaches the blob leg's
+    /// negative-cache window, kept under the request the leg made. Nothing
+    /// is seeded upstream, so the fetch 404s; the window is read back out of
+    /// the store, so a leg that dropped the override reports the 30 s
+    /// deployment default here instead.
+    #[test]
+    fn per_upstream_not_found_ttl_reaches_the_blob_leg() {
+        let hex = "b".repeat(64);
+        let hash: ContentHash = hex.parse().unwrap();
+        run(async {
+            for (declared, expected_secs, label) in [
+                (Some(3600u32), 3600u64, "per-upstream hour"),
+                (None, 30u64, "deployment default"),
+            ] {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let repo = oci_repo("oci-mirror");
+                mocks.repositories.insert(repo.clone());
+                seed_dockerhub_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+
+                let outcome =
+                    try_upstream_blob_pull(&ctx, &repo, "dockerhub/library/nginx", &hash).await;
+                assert!(
+                    matches!(outcome, UpstreamPullOutcome::UpstreamNotFound),
+                    "{label}: an absent blob is a miss, got {}",
+                    outcome_variant_name(&outcome)
+                );
+                let key = DedupKey::blob_by_hash(
+                    "sha256",
+                    &hex,
+                    "oci",
+                    repo.id,
+                    &format!("/v2/dockerhub/library/nginx/blobs/sha256:{hex}"),
+                );
+                let window =
+                    hort_http_core::test_support::not_found_window_secs(&mocks, &key).await;
+                assert!(
+                    window.abs_diff(expected_secs) <= 5,
+                    "{label}: the blob leg's window must be ~{expected_secs}s, got {window}s"
+                );
+            }
         });
     }
 

@@ -41,7 +41,8 @@ use hort_domain::ports::advisory::AdvisoryPort;
 use hort_domain::ports::composite_scan_observation::{CompositeAssessment, GateDecision};
 use hort_domain::ports::event_store::EventStore;
 use hort_domain::ports::format_handler::{
-    FormatHandler, PayloadSbom, PayloadSbomExtraction, SbomResolution,
+    CompositeFormat, FormatHandler, PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction,
+    SbomResolution,
 };
 use hort_domain::ports::jobs_repository::{
     JobStatus, JobsRepository, ResultWriteOutcome, ScanJob, TriggerSource,
@@ -55,8 +56,10 @@ use hort_domain::ports::scanner::{
 };
 use hort_domain::ports::BoxFuture;
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, ComponentRelation, ContentHash, Ecosystem, Finding,
-    FindingStatement, PayloadAccess, Sbom, SbomComponent, SeverityBasis,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, ComponentRelation, CompositionRole,
+    ContentHash, Ecosystem, EvidenceClass, EvidenceClasses, Finding, FindingStatement, LayoutRule,
+    PathSegment, PayloadAccess, PayloadLayout, PayloadShape, Placement, PlacementRule,
+    RelativePath, RowShape, Sbom, SbomComponent, SeverityBasis, ShapeRule,
 };
 
 use super::*;
@@ -64,13 +67,14 @@ use crate::use_cases::quarantine_anchor_assembly::QuarantineAnchorResolver;
 use crate::use_cases::quarantine_use_case::QuarantineUseCase;
 use crate::use_cases::test_support::*;
 
-/// The kind these tests build an outcome under unless the test is about
+/// The role these tests build an outcome under unless the test is about
 /// ADR 0064 D2's role half: a row that is **not** a composition
 /// constituent, so no stored statement can be what produced the verdict
 /// being asserted. The constituent cases wire
-/// `handler_map("oci", ArtifactKind::OciBlob)` and let `run_scan` resolve
-/// it, which is the path that matters for them.
-const TEST_SCAN_KIND: ArtifactKind = ArtifactKind::NpmTarball;
+/// `composing_composing_handler_map("oci", ArtifactKind::OciBlob)` and let
+/// `run_scan` resolve the role through the handler's capability, which is
+/// the path that matters for them.
+const TEST_SCAN_ROLE: CompositionRole = CompositionRole::Neither;
 
 /// Assert `record_outcome` left the `jobs` row alone.
 ///
@@ -257,11 +261,21 @@ struct MockScanner {
     /// a test can assert the registry's statement reached the backend
     /// rather than only that a scan happened.
     seen_layer_role: Mutex<Option<LayerRole>>,
-    /// The formats this backend claims to analyse — the mock's
-    /// programmable [`ScannerPort::applies_to`]. `None` (the default)
-    /// means "every format", which is what the tests that drive
-    /// dispatch purely from the policy's backend list want.
-    covers: Option<Vec<String>>,
+    /// The payload layout the last `scan` call was handed — `Some(None)`
+    /// for a target that carried none — so a test can assert the layout is
+    /// the format's declaration for the row's shape rather than a default.
+    seen_layout: Mutex<Option<Option<PayloadLayout>>>,
+    /// The rows this backend claims a verdict for — the mock's
+    /// programmable [`ScannerPort::produces_verdict_for`]. The default
+    /// claims every row, which is what the tests that drive dispatch
+    /// purely from the policy's backend list want. Only the composite path
+    /// asks it, for the composition; whether the backend is invoked on a
+    /// row is the capability map's per-format pairing, which never asks.
+    claims: fn(&RowShape) -> bool,
+    /// Every row shape the orchestrator asked this backend about, in
+    /// order — so a test can assert the per-row gate decided without
+    /// asking.
+    asked: Mutex<Vec<RowShape>>,
     /// What this backend looked at — the mock's programmable
     /// [`ScannerPort::evidence_basis`]. The default mirrors the
     /// out-of-the-box backend (`trivy`, which materialises the payload);
@@ -286,11 +300,13 @@ impl MockScanner {
             calls: Mutex::new(0),
             seen_kind: Mutex::new(None),
             seen_layer_role: Mutex::new(None),
+            seen_layout: Mutex::new(None),
             seen_format: Mutex::new(None),
             seen_path: Mutex::new(None),
             seen_units: Mutex::new(Vec::new()),
             composite_response: Mutex::new(None),
-            covers: None,
+            claims: |_| true,
+            asked: Mutex::new(Vec::new()),
             evidence: EvidenceBasis::MaterialisedPayload,
         }
     }
@@ -303,21 +319,28 @@ impl MockScanner {
         self
     }
 
-    /// Narrow this backend's capability to `formats` — the mock's half
-    /// of the scanner capability map. Used by the tests that pin the
-    /// orchestrator's consult-before-invoke behaviour, where the whole
-    /// point is a backend that answers `false` for the job's format.
-    fn covering(mut self, formats: &[&str]) -> Self {
-        self.covers = Some(formats.iter().map(|f| (*f).to_string()).collect());
+    /// Narrow the rows this backend claims a verdict for. Used by the
+    /// test that pins the per-row gate *not* consulting the claim inside a
+    /// covered pairing, where the whole point is a backend that would
+    /// answer `false` for the row.
+    fn claiming(mut self, claims: fn(&RowShape) -> bool) -> Self {
+        self.claims = claims;
         self
     }
 
     /// Declare this backend SBOM-driven: it consumes the component list
     /// it is handed and never opens the payload, the way the osv adapter
-    /// and the advisory-enrichment path do.
+    /// and the advisory-enrichment path do — and so, like the osv adapter,
+    /// claims every row but the composition, which is handed no BOM.
     fn sbom_driven(mut self) -> Self {
         self.evidence = EvidenceBasis::SuppliedSbom;
+        self.claims = |row| row.role != CompositionRole::Composition;
         self
+    }
+
+    /// The row shapes the orchestrator asked this backend about.
+    fn asked(&self) -> Vec<RowShape> {
+        self.asked.lock().unwrap().clone()
     }
 
     /// How many times `scan` was invoked — the assertion that separates
@@ -332,6 +355,10 @@ impl MockScanner {
 
     fn seen_layer_role(&self) -> Option<LayerRole> {
         *self.seen_layer_role.lock().unwrap()
+    }
+
+    fn seen_layout(&self) -> Option<Option<PayloadLayout>> {
+        self.seen_layout.lock().unwrap().clone()
     }
 
     fn seen_format(&self) -> Option<String> {
@@ -363,16 +390,14 @@ impl ScannerPort for MockScanner {
     fn name(&self) -> &str {
         &self.name_
     }
-    /// Programmable via [`MockScanner::covering`]. The default is "every
-    /// format", because most tests here drive dispatch from the policy's
-    /// backend list rather than from the capability map; the tests that
-    /// pin the orchestrator's consult narrow it deliberately. The map's
-    /// real truth is asserted against the static record and the live
-    /// adapters in the worker's parity guard.
-    fn applies_to(&self, format: &str) -> bool {
-        self.covers
-            .as_ref()
-            .is_none_or(|formats| formats.iter().any(|f| f == format))
+    /// Programmable via [`MockScanner::claiming`]. The default is "every
+    /// row", because most tests here drive dispatch from the policy's
+    /// backend list rather than from the claim; the tests that pin the
+    /// orchestrator's per-row consult narrow it deliberately. The real
+    /// adapters' claims are asserted cell by cell in the worker's guards.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+        self.asked.lock().unwrap().push(*shape);
+        (self.claims)(shape)
     }
     fn evidence_basis(&self) -> EvidenceBasis {
         self.evidence
@@ -385,6 +410,7 @@ impl ScannerPort for MockScanner {
         *self.calls.lock().unwrap() += 1;
         *self.seen_kind.lock().unwrap() = Some(target.kind);
         *self.seen_layer_role.lock().unwrap() = Some(target.layer_role);
+        *self.seen_layout.lock().unwrap() = Some(target.layout.cloned());
         *self.seen_format.lock().unwrap() = Some(target.format.to_string());
         *self.seen_path.lock().unwrap() = Some(target.coords.path.clone());
         let shape = match target.unit {
@@ -823,6 +849,10 @@ fn make_uc_with_refs(
         content_refs.clone(),
         scanners,
         handlers,
+        // The map shaped like the build's, independent of the handlers a
+        // test registers — as production's is of the worker's enabled
+        // scanners.
+        crate::scanning::doubles::coverage(),
         quarantine,
         Arc::new(ShadowObservationSink::new(observations.clone())),
         config,
@@ -1237,7 +1267,7 @@ fn merge_never_lets_a_not_contained_row_disarm_a_condemning_one() {
             "{other:?}: must outrank an established non-containment",
         );
         assert!(
-            winner.may_condemn_artifact(TEST_SCAN_KIND),
+            winner.may_condemn_artifact(TEST_SCAN_ROLE),
             "{other:?}: the merged finding must keep the authority an input had",
         );
     }
@@ -1421,7 +1451,7 @@ async fn run_scan_completed_with_single_backend_returns_findings_without_writing
         assessment: ScanAssessment::Analysed,
         scanner,
         findings,
-        kind: _,
+        role: _,
         sbom: _,
     } = outcome
     else {
@@ -1498,7 +1528,7 @@ async fn run_scan_continues_when_one_of_two_backends_fails() {
         assessment: ScanAssessment::Analysed,
         scanner,
         findings,
-        kind: _,
+        role: _,
         sbom: _,
     } = outcome
     else {
@@ -1848,7 +1878,7 @@ async fn record_outcome_skipped_no_backends_calls_record_scan_result_with_zeros(
         .record_outcome(
             &job,
             ScanRunOutcome::SkippedNoBackends {
-                kind: TEST_SCAN_KIND,
+                role: TEST_SCAN_ROLE,
             },
         )
         .await
@@ -1891,7 +1921,7 @@ async fn record_outcome_completed_first_ever_scan_emits_no_artifact_became_vulne
         SeverityThreshold::Critical,
     )];
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: findings.clone(),
@@ -1948,7 +1978,7 @@ async fn record_outcome_completed_with_prior_clean_emits_artifact_became_vulnera
 
     let new_findings = vec![finding("pkg:npm/foo@1", "CVE-1", SeverityThreshold::High)];
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: new_findings.clone(),
@@ -2039,7 +2069,7 @@ async fn record_outcome_completed_with_a_delta_past_the_event_cap_still_records_
     ));
 
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: new_findings.clone(),
@@ -2123,7 +2153,7 @@ async fn record_outcome_completed_with_prior_partial_overlap_emits_only_new_find
         finding("pkg:npm/foo@1", "CVE-B", SeverityThreshold::Critical),
     ];
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: current,
@@ -2187,7 +2217,7 @@ async fn record_outcome_completed_identical_findings_emits_no_artifact_became_vu
     );
 
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: prior_findings.clone(),
@@ -2227,7 +2257,7 @@ async fn no_record_outcome_arm_writes_the_jobs_row() {
             "skipped-no-backends",
             1,
             ScanRunOutcome::SkippedNoBackends {
-                kind: TEST_SCAN_KIND,
+                role: TEST_SCAN_ROLE,
             },
             ScanRowDisposition::Completed,
         ),
@@ -2604,6 +2634,7 @@ fn make_uc_with_lifecycle(
         content_refs.clone(),
         HashMap::new(),
         HashMap::new(),
+        crate::scanning::doubles::coverage(),
         quarantine,
         Arc::new(ShadowObservationSink::new(Arc::new(
             MockCompositeScanObservationRepository::new(),
@@ -2808,7 +2839,7 @@ async fn record_outcome_path_a_single_batch_after_item_12() {
     );
 
     let outcome = ScanRunOutcome::Completed {
-        kind: TEST_SCAN_KIND,
+        role: TEST_SCAN_ROLE,
         assessment: ScanAssessment::Analysed,
         scanner: "trivy".into(),
         findings: vec![finding("pkg:npm/foo@1", "CVE-1", SeverityThreshold::High)],
@@ -4513,7 +4544,7 @@ mod metrics_emission_tests {
                 uc.record_outcome(
                     &job,
                     ScanRunOutcome::SkippedNoBackends {
-                        kind: TEST_SCAN_KIND,
+                        role: TEST_SCAN_ROLE,
                     },
                 )
                 .await
@@ -4692,7 +4723,7 @@ mod metrics_emission_tests {
                 uc.record_outcome(
                     &job,
                     ScanRunOutcome::SkippedNoBackends {
-                        kind: TEST_SCAN_KIND,
+                        role: TEST_SCAN_ROLE,
                     },
                 )
                 .await
@@ -4718,7 +4749,7 @@ mod metrics_emission_tests {
                 let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
                 let job = sample_scan_job(artifact_id, 1);
                 let outcome = ScanRunOutcome::Completed {
-                    kind: TEST_SCAN_KIND,
+                    role: TEST_SCAN_ROLE,
                     assessment: ScanAssessment::Analysed,
                     scanner: "trivy".into(),
                     findings: vec![],
@@ -4737,36 +4768,127 @@ mod metrics_emission_tests {
     }
 
     #[test]
-    fn hort_scan_terminal_total_rejected_on_completed_with_findings() {
+    fn hort_scan_terminal_total_distinguishes_recorded_findings_from_rejection() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let (uc, _jobs, _events, _storage, artifacts, repositories, _policy) = make_uc(
-                    vec!["trivy".into()],
-                    HashMap::new(),
-                    Arc::new(MockAdvisory::ok(vec![])),
-                );
-                let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-                let job = sample_scan_job(artifact_id, 1);
-                let outcome = ScanRunOutcome::Completed {
-                    kind: TEST_SCAN_KIND,
-                    assessment: ScanAssessment::Analysed,
-                    scanner: "trivy".into(),
-                    findings: vec![finding(
-                        "pkg:npm/foo@1",
-                        "CVE-1",
-                        SeverityThreshold::Critical,
-                    )],
-                    sbom: None,
-                };
-                uc.record_outcome(&job, outcome)
+                for (enforcement, rejected) in [
+                    (ScanEnforcement::Record, false),
+                    (ScanEnforcement::Reject, true),
+                ] {
+                    let policy = Arc::new(MockPolicyProjectionRepository::new());
+                    policy.insert(ScanPolicyProjection {
+                        enforcement,
+                        ..seed_global_policy(vec!["trivy".into()])
+                    });
+                    let (uc, _jobs, events, _storage, artifacts, repositories, _policy) =
+                        make_uc_with_policy_repo(
+                            HashMap::new(),
+                            Arc::new(MockAdvisory::ok(vec![])),
+                            policy,
+                        );
+                    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+                    let job = sample_scan_job(artifact_id, 1);
+                    uc.record_outcome(
+                        &job,
+                        ScanRunOutcome::Completed {
+                            role: TEST_SCAN_ROLE,
+                            assessment: ScanAssessment::Analysed,
+                            scanner: "trivy".into(),
+                            findings: vec![finding(
+                                "pkg:npm/foo@1",
+                                "CVE-1",
+                                SeverityThreshold::Critical,
+                            )],
+                            sbom: None,
+                        },
+                    )
                     .await
                     .expect("record_outcome");
+                    let committed: Vec<_> = events
+                        .appended_batches()
+                        .into_iter()
+                        .flat_map(|batch| batch.events.into_iter().map(|event| event.event))
+                        .collect();
+                    assert!(committed.iter().any(|event| matches!(
+                        event,
+                        DomainEvent::ScanCompleted(scan)
+                            if scan.finding_count == 1 && scan.severity_summary.critical == 1
+                    )));
+                    assert_eq!(
+                        committed
+                            .iter()
+                            .any(|event| matches!(event, DomainEvent::ArtifactRejected(_))),
+                        rejected
+                    );
+                    assert_eq!(
+                        artifacts.get(artifact_id).unwrap().quarantine_status
+                            == QuarantineStatus::Rejected,
+                        rejected
+                    );
+                }
             })
         });
         assert_eq!(
             find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
                 == Some(&"rejected")),
             Some(1)
+        );
+        assert_eq!(
+            find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
+                == Some(&"completed")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn hort_scan_terminal_total_counts_a_rejecting_redecision() {
+        let snap = capture_async_metrics(|| {
+            Box::pin(async move {
+                let (uc, _jobs, events, _storage, artifacts, repositories, _policy) = make_uc(
+                    vec!["trivy".into()],
+                    HashMap::new(),
+                    Arc::new(MockAdvisory::ok(vec![])),
+                );
+                let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+                let job = sample_scan_job(artifact_id, 1);
+                for _ in 0..2 {
+                    uc.record_outcome(
+                        &job,
+                        ScanRunOutcome::Completed {
+                            role: TEST_SCAN_ROLE,
+                            assessment: ScanAssessment::Analysed,
+                            scanner: "trivy".into(),
+                            findings: vec![finding(
+                                "pkg:npm/foo@1",
+                                "CVE-1",
+                                SeverityThreshold::Critical,
+                            )],
+                            sbom: None,
+                        },
+                    )
+                    .await
+                    .expect("record_outcome");
+                }
+                assert_eq!(
+                    artifacts.get(artifact_id).unwrap().quarantine_status,
+                    QuarantineStatus::Rejected
+                );
+                assert_eq!(
+                    events
+                        .appended_batches()
+                        .iter()
+                        .flat_map(|batch| batch.events.iter())
+                        .filter(|event| matches!(event.event, DomainEvent::ArtifactRejected(_)))
+                        .count(),
+                    1,
+                    "the second decision must not append a duplicate transition"
+                );
+            })
+        });
+        assert_eq!(
+            find_counter(&snap, "hort_scan_terminal_total", |l| l.get("result")
+                == Some(&"rejected")),
+            Some(2)
         );
     }
 
@@ -4999,7 +5121,7 @@ mod metrics_emission_tests {
                     );
 
                     let outcome = ScanRunOutcome::Completed {
-                        kind: TEST_SCAN_KIND,
+                        role: TEST_SCAN_ROLE,
                         assessment: ScanAssessment::Analysed,
                         scanner: "trivy".into(),
                         findings: vec![
@@ -5079,7 +5201,7 @@ mod metrics_emission_tests {
                         ],
                     );
                     let outcome = ScanRunOutcome::Completed {
-                        kind: TEST_SCAN_KIND,
+                        role: TEST_SCAN_ROLE,
                         assessment: ScanAssessment::Analysed,
                         scanner: "trivy".into(),
                         findings: vec![finding("pkg:npm/foo@1", "CVE-9", SeverityThreshold::High)],
@@ -5183,21 +5305,16 @@ mod metrics_emission_tests {
     fn run_scan_emits_inert_pairing_metric_for_the_backend_it_skips() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let trivy: Arc<dyn ScannerPort> = Arc::new(
-                    MockScanner::new("trivy", Ok(vec![]))
-                        .covering(&["oci", "maven", "pypi", "npm", "cargo"]),
-                );
-                let osv: Arc<dyn ScannerPort> = Arc::new(
-                    MockScanner::new("osv", Ok(vec![]))
-                        .covering(&["npm", "pypi", "cargo", "maven"]),
-                );
+                let trivy: Arc<dyn ScannerPort> = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+                let osv: Arc<dyn ScannerPort> =
+                    Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
                 let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
                 scanners.insert("trivy".into(), trivy);
                 scanners.insert("osv".into(), osv);
                 let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
                     vec!["trivy".into(), "osv".into()],
                     scanners,
-                    handler_map("oci", ArtifactKind::OciBlob),
+                    composing_handler_map("oci", ArtifactKind::OciBlob),
                 );
                 let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
                 let job = scan_job_for_format(artifact_id, "oci");
@@ -5257,7 +5374,7 @@ mod metrics_emission_tests {
                 let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
                     vec!["trivy".into()],
                     one_scanner(scanner),
-                    handler_map("oci", ArtifactKind::OciManifest),
+                    composing_handler_map("oci", ArtifactKind::OciManifest),
                 );
                 let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
                 let job = sample_scan_job(artifact_id, BUDGET_SPENT);
@@ -5308,8 +5425,7 @@ mod metrics_emission_tests {
     fn run_scan_emits_no_failure_metric_when_no_backend_covers_the_format() {
         let snap = capture_async_metrics(|| {
             Box::pin(async move {
-                let trivy: Arc<dyn ScannerPort> =
-                    Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
+                let trivy: Arc<dyn ScannerPort> = Arc::new(MockScanner::new("trivy", Ok(vec![])));
                 let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
                 scanners.insert("trivy".into(), trivy);
                 let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
@@ -5318,9 +5434,17 @@ mod metrics_emission_tests {
                     handler_map("maven", ArtifactKind::MavenJar),
                 );
                 let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-                let job = scan_job_for_format(artifact_id, "gradle");
+                // No handler is registered under `conda`, and no backend
+                // covers it: the arm this test is about.
+                let job = scan_job_for_format(artifact_id, "conda");
                 let outcome = uc.run_scan(&job).await.expect("run_scan");
-                assert!(matches!(outcome, ScanRunOutcome::Completed { .. }));
+                assert!(matches!(
+                    outcome,
+                    ScanRunOutcome::Completed {
+                        assessment: ScanAssessment::NotApplicable,
+                        ..
+                    }
+                ));
             })
         });
         let any = find_counter(&snap, "hort_scan_record_outcome_failures_total", |_| true);
@@ -5430,6 +5554,7 @@ mod metrics_emission_tests {
             content_refs.clone(),
             HashMap::new(),
             HashMap::new(),
+            crate::scanning::doubles::coverage(),
             quarantine,
             Arc::new(ShadowObservationSink::new(Arc::new(
                 MockCompositeScanObservationRepository::new(),
@@ -5976,10 +6101,14 @@ mod metrics_emission_tests {
 
 /// A handler that answers `scan_kind` with a fixed value, so a test can
 /// prove the orchestrator asks the artifact's own handler rather than
-/// defaulting.
+/// defaulting — and, when `composite` is set, answers the composite
+/// capability too, so a test that needs a constituent or a composition
+/// has to wire a handler that composes rather than name a shape.
 struct FixedKindHandler {
     key: &'static str,
     kind: ArtifactKind,
+    composite: Option<&'static dyn CompositeFormat>,
+    materialisation: Option<&'static dyn PayloadMaterialisation>,
 }
 
 impl FormatHandler for FixedKindHandler {
@@ -5995,11 +6124,105 @@ impl FormatHandler for FixedKindHandler {
     fn scan_kind(&self, _artifact: &Artifact) -> ArtifactKind {
         self.kind
     }
+    fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        self.composite
+    }
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        self.materialisation
+    }
 }
 
-fn handler_map(key: &'static str, kind: ArtifactKind) -> HashMap<String, Arc<dyn FormatHandler>> {
+/// A materialisation that lays an npm-shaped row out under the row's own
+/// name and gives every other shape nothing — so a test can tell the
+/// layout was asked for the shape the handler gave *and* for the row the
+/// scan is about.
+struct InstalledUnderOwnName;
+
+impl PayloadMaterialisation for InstalledUnderOwnName {
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        (kind == ArtifactKind::NpmTarball).then(|| {
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: PlacementRule::Under(own_name_dir),
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )
+        })
+    }
+}
+
+/// The row's own name, as the one directory it is installed under.
+fn own_name_dir(artifact: &Artifact) -> RelativePath {
+    RelativePath::new(vec![
+        PathSegment::new(&artifact.name).expect("a contained name")
+    ])
+    .expect("one segment")
+}
+
+fn installed_under(name: &str) -> PayloadLayout {
+    PayloadLayout::new(
+        PayloadShape::Tree {
+            container: ArchiveContainer::GzipTar,
+            placement: Placement::Under(
+                RelativePath::new(vec![PathSegment::new(name).expect("a contained name")])
+                    .expect("one segment"),
+            ),
+        },
+        EvidenceClasses::only(EvidenceClass::Installed),
+    )
+}
+
+/// A registry whose one handler answers `kind` and declares
+/// [`InstalledUnderOwnName`] as its materialisation.
+fn materialising_handler_map(
+    key: &'static str,
+    kind: ArtifactKind,
+) -> HashMap<String, Arc<dyn FormatHandler>> {
     let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-    handlers.insert(key.to_string(), Arc::new(FixedKindHandler { key, kind }));
+    handlers.insert(
+        key.to_string(),
+        Arc::new(FixedKindHandler {
+            key,
+            kind,
+            composite: None,
+            materialisation: Some(&InstalledUnderOwnName),
+        }),
+    );
+    handlers
+}
+
+/// A registry whose one handler answers `kind` and composes nothing, so
+/// every row it serves has the role *neither* whatever its shape.
+fn handler_map(key: &'static str, kind: ArtifactKind) -> HashMap<String, Arc<dyn FormatHandler>> {
+    fixed_kind_registry(key, kind, None)
+}
+
+/// A registry whose one handler answers `kind` and carries the
+/// [`LayeredComposite`] capability, so a blob-shaped row is a
+/// constituent and a manifest-shaped row the composition.
+fn composing_handler_map(
+    key: &'static str,
+    kind: ArtifactKind,
+) -> HashMap<String, Arc<dyn FormatHandler>> {
+    fixed_kind_registry(key, kind, Some(&LayeredComposite))
+}
+
+fn fixed_kind_registry(
+    key: &'static str,
+    kind: ArtifactKind,
+    composite: Option<&'static dyn CompositeFormat>,
+) -> HashMap<String, Arc<dyn FormatHandler>> {
+    let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
+    handlers.insert(
+        key.to_string(),
+        Arc::new(FixedKindHandler {
+            key,
+            kind,
+            composite,
+            materialisation: None,
+        }),
+    );
     handlers
 }
 
@@ -6058,6 +6281,49 @@ async fn run_scan_hands_the_backend_the_kind_from_the_artifacts_format_handler()
         Some("my-pkg/1.0.0/my-pkg-1.0.0.tar.gz"),
         "the target must carry the artifact's real coordinates, not a digest"
     );
+    assert_eq!(
+        scanner.seen_layout(),
+        Some(None),
+        "a format without the materialisation capability declares no layout"
+    );
+}
+
+/// The scan target carries the payload layout the artifact's own format
+/// declares, asked for the shape that same handler gave the row and for
+/// the row itself — the declaration a scanner adapter executes.
+#[tokio::test]
+async fn run_scan_hands_the_backend_the_layout_the_format_declares_for_the_rows_shape() {
+    let scanner = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(scanner.clone()),
+        materialising_handler_map("npm", ArtifactKind::NpmTarball),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = sample_scan_job(artifact_id, 1);
+
+    uc.run_scan(&job).await.expect("run_scan");
+    assert_eq!(scanner.seen_kind(), Some(ArtifactKind::NpmTarball));
+    assert_eq!(scanner.seen_layout(), Some(Some(installed_under("my-pkg"))));
+}
+
+/// The same format, giving the row a shape it declares no layout for: the
+/// layout follows the handler's classification, so the backend is handed
+/// none — never the layout of a shape the row was not given.
+#[tokio::test]
+async fn run_scan_hands_the_backend_no_layout_for_a_shape_its_format_does_not_lay_out() {
+    let scanner = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(scanner.clone()),
+        materialising_handler_map("npm", ArtifactKind::Other),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = sample_scan_job(artifact_id, 1);
+
+    uc.run_scan(&job).await.expect("run_scan");
+    assert_eq!(scanner.seen_kind(), Some(ArtifactKind::Other));
+    assert_eq!(scanner.seen_layout(), Some(None));
 }
 
 /// With no handler registered for the repository's format there is no one
@@ -6077,6 +6343,11 @@ async fn run_scan_passes_other_when_no_handler_is_registered_for_the_format() {
 
     uc.run_scan(&job).await.expect("run_scan");
     assert_eq!(scanner.seen_kind(), Some(ArtifactKind::Other));
+    assert_eq!(
+        scanner.seen_layout(),
+        Some(None),
+        "no handler, no declaration: the backend is handed no layout"
+    );
 }
 
 /// The core regression. A backend that could not assess an *expected*
@@ -6092,6 +6363,8 @@ async fn run_scan_returns_nothing_analysable_not_a_clean_completion() {
         NotAnalysable::UnusableArchive,
         NotAnalysable::UnsupportedContainer,
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
     ] {
         let scanner = Arc::new(MockScanner::with_analysis(
             "trivy",
@@ -6405,7 +6678,7 @@ async fn record_outcome_composition_not_produced_leaves_a_terminal_artifact_alon
         let (uc, jobs, events, artifacts, repositories) = make_uc_with_handler(
             vec!["trivy".into()],
             one_scanner(scanner),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
         );
         let artifact = sample_artifact(terminal);
         let mut repo = sample_repository();
@@ -6459,7 +6732,7 @@ async fn record_outcome_composition_not_produced_appends_nothing_to_an_existing_
     let (uc, jobs, events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into()],
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let before = artifacts.get(artifact_id).expect("artifact");
@@ -6512,7 +6785,7 @@ async fn run_scan_all_not_applicable_is_a_completed_not_applicable_assessment() 
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into()],
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let job = sample_scan_job(artifact_id, 1);
@@ -6544,28 +6817,30 @@ async fn run_scan_all_not_applicable_is_a_completed_not_applicable_assessment() 
 
 /// Pins the specific regression observed in staging UAT: a Trivy `rootfs`
 /// scan of a package-less OCI layer (a CA-certificate-only layer, no
-/// package database) reports an empty result, the adapter abstains
-/// `NotApplicable`, and that abstention must release the layer — never
-/// hold it as `scan_indeterminate`. This is the same partition
-/// `run_scan_all_not_applicable_is_a_completed_not_applicable_assessment`
-/// pins generically, kept as its own test because it is the exact shape
-/// (`OciBlob`, single backend) that hung every multi-layer image before
-/// the fix.
+/// package database) reports an empty result, and that abstention must
+/// release the layer — never hold it as `scan_indeterminate`. The stub
+/// answers what the Trivy adapter answers for that report over a tree it
+/// walked whole: an absence of analysis, which on a composition
+/// constituent is the composition's to carry. Kept as its own test because
+/// it is the exact shape (`OciBlob`, single backend) that hung every
+/// multi-layer image before the fix — and because the same abstention on
+/// a row that is nobody's constituent is a hold, so what releases the
+/// layer here is its role and nothing else.
 #[tokio::test]
 async fn run_scan_releases_a_package_less_layer_whose_rootfs_scan_came_back_empty() {
     let scanner = Arc::new(MockScanner::with_analysis(
         "trivy",
         Ok(ScanAnalysis::NothingAnalysable(
-            NotAnalysable::NotApplicable,
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
         )),
     ));
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into()],
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = sample_scan_job(artifact_id, 1);
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {
@@ -6583,9 +6858,10 @@ async fn run_scan_releases_a_package_less_layer_whose_rootfs_scan_came_back_empt
 /// The false-authority case the scanner capability map closes.
 ///
 /// An OCI repository policed by `[trivy, osv]` on a package-less layer:
-/// Trivy walks the root filesystem, finds no package surface and abstains
-/// `NotApplicable`; `osv` has no SBOM to read, because OCI has no SBOM
-/// source at all. The outcome must be a completed **not-applicable**
+/// Trivy walks the root filesystem, no analyzer claims anything in it, and
+/// it abstains with that empty report's own cause, which does not hold a
+/// layer; `osv` has no SBOM to read, because OCI has no SBOM source at
+/// all. The outcome must be a completed **not-applicable**
 /// assessment — the honest "nothing to assess".
 ///
 /// What must not happen is a clean `ScanCompleted`. An empty finding
@@ -6601,7 +6877,7 @@ async fn run_scan_on_an_oci_layer_neither_backend_can_read_records_not_applicabl
     let trivy = Arc::new(MockScanner::with_analysis(
         "trivy",
         Ok(ScanAnalysis::NothingAnalysable(
-            NotAnalysable::NotApplicable,
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
         )),
     ));
     // The OSV adapter's own no-SBOM answer: an abstention, not a clean
@@ -6620,10 +6896,10 @@ async fn run_scan_on_an_oci_layer_neither_backend_can_read_records_not_applicabl
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into(), "osv".into()],
         scanners,
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = sample_scan_job(artifact_id, 1);
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {
@@ -6796,7 +7072,7 @@ async fn record_outcome_not_applicable_records_scan_authority_and_does_not_hold(
             &job,
             ScanRunOutcome::Completed {
                 scanner: "trivy".into(),
-                kind: TEST_SCAN_KIND,
+                role: TEST_SCAN_ROLE,
                 findings: Vec::new(),
                 assessment: ScanAssessment::NotApplicable,
                 sbom: None,
@@ -6865,7 +7141,7 @@ async fn record_outcome_skipped_no_backends_still_records_an_analysed_assessment
         .record_outcome(
             &job,
             ScanRunOutcome::SkippedNoBackends {
-                kind: TEST_SCAN_KIND,
+                role: TEST_SCAN_ROLE,
             },
         )
         .await
@@ -6900,36 +7176,43 @@ fn scan_job_for_format(artifact_id: Uuid, format: &str) -> ScanJob {
     }
 }
 
-/// The built-in default `[trivy]` pointed at a format Trivy does not
-/// analyse, while another compiled-in backend does. The backend is never
-/// invoked — an invocation could only return the absence of a verdict —
-/// and the expected-but-unassessed surface holds the artifact
-/// fail-closed, exactly as a `NoAnalyzerMatched` abstention does.
+/// A backend pointed at a format the capability map says it does not
+/// analyse, while another compiled-in backend does: `osv` on an OCI
+/// repository, which exposes no SBOM. The backend is never invoked — an
+/// invocation could only return the absence of a verdict — and is not
+/// even asked about the row, because the pairing is decided per format
+/// before the backend's own claim is consulted. The
+/// expected-but-unassessed surface holds the artifact fail-closed,
+/// exactly as a `NoAnalyzerMatched` abstention does.
 #[tokio::test]
 async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
-    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
-    scanners.insert("trivy".into(), trivy.clone());
+    scanners.insert("osv".into(), osv.clone());
 
-    let (uc, _jobs, events, artifacts, repositories) = make_uc_with_handler(
-        vec!["trivy".into()],
-        scanners,
-        handler_map("npm", ArtifactKind::NpmTarball),
-    );
+    // No handler: the row has no composition role to change the gating,
+    // so the inert pairing reads as what it is — a surface left
+    // unassessed.
+    let (uc, _jobs, events, artifacts, repositories) =
+        make_uc_with_handler(vec!["osv".into()], scanners, HashMap::new());
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    // `osv` covers npm, so the pairing is a policy mistake rather than
+    // `trivy` covers oci, so the pairing is a policy mistake rather than
     // an unscannable format — the gating arm.
-    let job = scan_job_for_format(artifact_id, "npm");
+    let job = scan_job_for_format(artifact_id, "oci");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::NothingAnalysable { ref reason, .. } = outcome else {
         panic!("an inert pairing leaves the surface unassessed and must hold, got {outcome:?}");
     };
-    assert!(reason.contains("trivy=no_analyzer_matched_inert_pairing"));
+    assert!(reason.contains("osv=no_analyzer_matched_inert_pairing"));
     assert_eq!(
-        trivy.calls(),
+        osv.calls(),
         0,
         "the orchestrator must consult the capability map BEFORE spending an invocation"
+    );
+    assert!(
+        osv.asked().is_empty(),
+        "a pairing the map rules out never reaches the backend's row claim"
     );
     assert_eq!(
         uc.record_outcome(&job, outcome)
@@ -6948,8 +7231,66 @@ async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
     assert!(trail.iter().any(|entry| matches!(
         &entry.event,
         DomainEvent::ScanIndeterminate(event)
-            if event.reason.contains("trivy=no_analyzer_matched_inert_pairing")
+            if event.reason.contains("osv=no_analyzer_matched_inert_pairing")
     )));
+}
+
+/// Trivy's claim, as its leaf states it: the composition by role, any
+/// other row only with a layout to read.
+fn claims_like_trivy(row: &RowShape) -> bool {
+    row.role == CompositionRole::Composition || row.layout.is_some()
+}
+
+/// **Both pairing questions stay per format, and the row is the backend's
+/// to answer.** A covered format's row with no declared layout — a
+/// checksum sidecar, a module descriptor — under a payload backend whose
+/// own claim produces no verdict for that shape. The run does not ask the
+/// claim and does not hold the row as an inert pairing: it invokes the
+/// backend, which answers for the row itself ("not applicable", as the
+/// real adapter does before any read), and the artifact is released as not
+/// applicable. Asked per shape, the pairing would have read the row as
+/// "this backend cannot, and another can" — `osv` covers maven — and held
+/// it.
+#[tokio::test]
+async fn a_covered_formats_unlaid_out_row_is_answered_by_the_backend_not_held_as_inert() {
+    let unlaid_out = RowShape::new(CompositionRole::Neither, None);
+    assert!(
+        !claims_like_trivy(&unlaid_out),
+        "the premise: the backend's own claim produces no verdict for this shape"
+    );
+    let trivy = Arc::new(
+        MockScanner::with_analysis(
+            "trivy",
+            Ok(ScanAnalysis::NothingAnalysable(
+                NotAnalysable::NotApplicable,
+            )),
+        )
+        .claiming(claims_like_trivy),
+    );
+    let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+        vec!["trivy".into()],
+        one_scanner(trivy.clone()),
+        handler_map("maven", ArtifactKind::Other),
+    );
+    let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+    let job = scan_job_for_format(artifact_id, "maven");
+
+    let outcome = uc.run_scan(&job).await.expect("run_scan");
+    let ScanRunOutcome::Completed {
+        findings,
+        assessment,
+        ..
+    } = outcome
+    else {
+        panic!("a row with no surface must not hold, got {outcome:?}");
+    };
+    assert_eq!(assessment, ScanAssessment::NotApplicable);
+    assert!(findings.is_empty());
+    assert_eq!(trivy.calls(), 1, "the backend answers for the row itself");
+    assert!(
+        trivy.asked().is_empty(),
+        "the row gate asks the capability map, never the backend's row claim"
+    );
 }
 
 /// A covering backend's verdict stands while the inert one beside it is
@@ -6958,19 +7299,15 @@ async fn run_scan_does_not_invoke_a_backend_that_cannot_analyse_the_format() {
 /// Trivy's verdict alone rather than being held by OSV's abstention.
 #[tokio::test]
 async fn run_scan_keeps_the_covering_backends_verdict_and_never_invokes_the_inert_one() {
-    let trivy = Arc::new(
-        MockScanner::new(
-            "trivy",
-            Ok(vec![finding(
-                "pkg:oci/zlib1g@1.2.11",
-                "CVE-2018-25032",
-                SeverityThreshold::High,
-            )]),
-        )
-        .covering(&["oci", "maven", "pypi", "npm", "cargo"]),
-    );
-    let osv =
-        Arc::new(MockScanner::new("osv", Ok(vec![])).covering(&["npm", "pypi", "cargo", "maven"]));
+    let trivy = Arc::new(MockScanner::new(
+        "trivy",
+        Ok(vec![finding(
+            "pkg:oci/zlib1g@1.2.11",
+            "CVE-2018-25032",
+            SeverityThreshold::High,
+        )]),
+    ));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
     scanners.insert("trivy".into(), trivy.clone());
     scanners.insert("osv".into(), osv.clone());
@@ -6978,7 +7315,7 @@ async fn run_scan_keeps_the_covering_backends_verdict_and_never_invokes_the_iner
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into(), "osv".into()],
         scanners,
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let job = scan_job_for_format(artifact_id, "oci");
@@ -7006,8 +7343,8 @@ async fn run_scan_keeps_the_covering_backends_verdict_and_never_invokes_the_iner
 /// assessment instead of holding forever.
 #[tokio::test]
 async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
-    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])).covering(&["oci"]));
-    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).covering(&["npm"]));
+    let trivy = Arc::new(MockScanner::new("trivy", Ok(vec![])));
+    let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
     let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
     scanners.insert("trivy".into(), trivy.clone());
     scanners.insert("osv".into(), osv.clone());
@@ -7015,12 +7352,13 @@ async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
     let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
         vec!["trivy".into(), "osv".into()],
         scanners,
-        // No handler is registered under `gradle`, so its artifacts are
-        // kind `Other` — the map's own answer for the format.
+        // No handler is registered under `conda` — the native conda
+        // format ships none — so its artifacts are kind `Other`, the
+        // map's own answer for the format.
         handler_map("maven", ArtifactKind::MavenJar),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = scan_job_for_format(artifact_id, "gradle");
+    let job = scan_job_for_format(artifact_id, "conda");
 
     let outcome = uc.run_scan(&job).await.expect("run_scan");
     let ScanRunOutcome::Completed {
@@ -7035,6 +7373,67 @@ async fn run_scan_records_not_applicable_when_no_backend_covers_the_format() {
     assert!(findings.is_empty());
     assert_eq!(trivy.calls(), 0);
     assert_eq!(osv.calls(), 0);
+}
+
+/// **The four aliases get a real scan.** `gradle`, `poetry`, `yarn` and
+/// `pnpm` each resolve their protocol's handler — the registry holds it
+/// under the alias key — and the map the run pairs through is joined over
+/// those keys, so it covers each alias exactly where it covers the
+/// protocol. Both backends are invoked and the run completes on their
+/// verdict. A map keyed by a written-out list of protocol names covered no
+/// alias: both backends abstained as not applicable, and the artifact was
+/// released with nothing having read it.
+#[tokio::test]
+async fn an_alias_formats_artifact_is_scanned_by_the_backends_that_cover_its_protocol() {
+    for (alias, kind) in [
+        ("gradle", ArtifactKind::MavenJar),
+        ("poetry", ArtifactKind::PyWheel),
+        ("yarn", ArtifactKind::NpmTarball),
+        ("pnpm", ArtifactKind::NpmTarball),
+    ] {
+        let trivy = Arc::new(MockScanner::new(
+            "trivy",
+            Ok(vec![finding(
+                "pkg:generic/aliased@1.0.0",
+                "CVE-2021-44228",
+                SeverityThreshold::Critical,
+            )]),
+        ));
+        let osv = Arc::new(MockScanner::new("osv", Ok(vec![])).sbom_driven());
+        let mut scanners: HashMap<String, Arc<dyn ScannerPort>> = HashMap::new();
+        scanners.insert("trivy".into(), trivy.clone());
+        scanners.insert("osv".into(), osv.clone());
+
+        let (uc, _jobs, _events, artifacts, repositories) = make_uc_with_handler(
+            vec!["trivy".into(), "osv".into()],
+            scanners,
+            handler_map(alias, kind),
+        );
+        let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
+        let job = scan_job_for_format(artifact_id, alias);
+
+        let outcome = uc.run_scan(&job).await.expect("run_scan");
+        let ScanRunOutcome::Completed {
+            findings,
+            assessment,
+            ..
+        } = outcome
+        else {
+            panic!("{alias}: a covered format's scan must complete, got {outcome:?}");
+        };
+        assert_eq!(assessment, ScanAssessment::Analysed, "{alias}");
+        assert_eq!(
+            findings.len(),
+            1,
+            "{alias}: the payload backend's finding stands"
+        );
+        assert_eq!(trivy.calls(), 1, "{alias}: the payload backend is invoked");
+        assert_eq!(
+            osv.calls(),
+            1,
+            "{alias}: the supplied-BOM backend is invoked"
+        );
+    }
 }
 
 // ===========================================================================
@@ -7170,7 +7569,7 @@ fn a_pypi_declarations_components_cannot_condemn_the_artifact_but_an_unjoined_fi
     let mut f = finding("pkg:pypi/x@1", "CVE-0", SeverityThreshold::Critical);
     f.component_relation = matched;
     assert!(
-        !f.may_condemn_artifact(TEST_SCAN_KIND),
+        !f.may_condemn_artifact(TEST_SCAN_ROLE),
         "a dependency the wheel merely declares must not condemn the wheel"
     );
 
@@ -7183,7 +7582,7 @@ fn a_pypi_declarations_components_cannot_condemn_the_artifact_but_an_unjoined_fi
     let mut f = finding("pkg:pypi/x@1", "CVE-0", SeverityThreshold::Critical);
     f.component_relation = unmatched;
     assert!(
-        f.may_condemn_artifact(TEST_SCAN_KIND),
+        f.may_condemn_artifact(TEST_SCAN_ROLE),
         "an absence of evidence about the relation reads fail-closed"
     );
 
@@ -7193,7 +7592,7 @@ fn a_pypi_declarations_components_cannot_condemn_the_artifact_but_an_unjoined_fi
     assert_eq!(subject, ComponentRelation::Subject);
     let mut f = finding("pkg:pypi/x@1", "CVE-0", SeverityThreshold::Critical);
     f.component_relation = subject;
-    assert!(f.may_condemn_artifact(TEST_SCAN_KIND));
+    assert!(f.may_condemn_artifact(TEST_SCAN_ROLE));
 }
 
 /// The opposite format shape: an image carries its layers, so the same
@@ -7393,11 +7792,11 @@ fn the_tagging_pass_writes_the_relation_and_not_the_statement() {
     // The role is what tells the two apart, at the predicate and nowhere
     // earlier.
     assert!(
-        !layer[0].may_condemn_artifact(ArtifactKind::OciBlob),
+        !layer[0].may_condemn_artifact(CompositionRole::Constituent),
         "the layer's isolated package set is evidence; the composition carries the verdict"
     );
     assert!(
-        package[0].may_condemn_artifact(ArtifactKind::NpmTarball),
+        package[0].may_condemn_artifact(CompositionRole::Neither),
         "an npm tarball's materialised tree is the artifact's own, so the \
          same stored statement still gates it"
     );
@@ -7905,7 +8304,10 @@ async fn run_scan_tags_findings_when_no_handler_is_registered() {
     let (uc, _jobs, _events, artifacts, repositories) =
         make_uc_with_handler(vec!["trivy".into()], one_scanner(scanner), HashMap::new());
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
-    let job = scan_job_for_format(artifact_id, "generic");
+    // A format the payload backend covers, with its handler left out of
+    // the registry: the row reaches the backend, and nothing about it
+    // comes from a handler.
+    let job = scan_job_for_format(artifact_id, "npm");
 
     let ScanRunOutcome::Completed { findings, .. } = uc.run_scan(&job).await.expect("run_scan")
     else {
@@ -8056,7 +8458,7 @@ async fn run_scan_with_an_unresolvable_composition_holds_the_manifest() {
     let (uc, _events, _storage, artifacts, repositories) = make_uc_with_handler_and_storage(
         vec!["trivy".into()],
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let job = scan_job_for_format(artifact_id, "oci");
@@ -8085,7 +8487,7 @@ async fn run_scan_on_a_non_manifest_row_runs_one_blob_invocation() {
     let (uc, _events, _storage, artifacts, repositories) = make_uc_with_handler_and_storage(
         vec!["trivy".into()],
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let job = scan_job_for_format(artifact_id, "oci");
@@ -8231,7 +8633,7 @@ async fn a_repository_with_no_policy_still_records_an_observation() {
         one_scanner(scanner.clone()),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -8289,7 +8691,7 @@ async fn run_scan_acquires_a_cold_proxy_compositions_layers_and_then_assesses_it
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -8394,7 +8796,7 @@ async fn an_assembled_composition_with_no_package_surface_completes_as_not_appli
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -8481,7 +8883,7 @@ async fn a_failing_observation_write_leaves_the_outcome_the_events_and_the_job_r
         one_scanner(scanner.clone()),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -8571,7 +8973,7 @@ async fn an_unresolvable_exclusion_set_records_no_observation_and_fails_no_scan(
         one_scanner(scanner.clone()),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -8599,7 +9001,7 @@ async fn an_unresolvable_exclusion_set_records_no_observation_and_fails_no_scan(
 
 /// Every other artifact in every other format reaches the composite
 /// call, and none of them pays a round trip for a row that is never
-/// written: the exclusion read is gated on the one kind the composite
+/// written: the exclusion read is gated on the one role the composite
 /// path acts on.
 #[tokio::test]
 async fn a_non_manifest_row_costs_no_exclusion_read_and_leaves_no_observation() {
@@ -8665,7 +9067,7 @@ async fn run_scan_on_a_hosted_row_with_an_absent_constituent_attempts_no_fetch()
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -8718,7 +9120,7 @@ async fn a_transient_acquisition_failure_asks_for_another_attempt() {
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -8783,7 +9185,7 @@ async fn an_exhausted_attempt_budget_declines_the_retry_without_settling_the_ref
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -8894,7 +9296,7 @@ fn make_uc_for_a_whole_attempt_budget(
         one_scanner(scanner),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -9342,7 +9744,7 @@ async fn a_transient_acquisition_failure_never_delays_a_finding() {
         make_uc_with_handler_storage_and_upstream(
             vec!["trivy".into()],
             one_scanner(scanner.clone()),
-            handler_map("oci", ArtifactKind::OciManifest),
+            composing_handler_map("oci", ArtifactKind::OciManifest),
             ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
@@ -9442,7 +9844,7 @@ async fn a_composite_finding_rejects_the_manifest() {
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -9505,7 +9907,7 @@ async fn a_clean_composition_completes_the_manifest_as_analysed() {
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -9563,7 +9965,7 @@ async fn a_deterministic_refusal_holds_the_manifest_indeterminate() {
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
 
@@ -9640,7 +10042,7 @@ async fn a_composition_with_no_analyzer_match_holds_the_manifest() {
     let (uc, _events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -9703,12 +10105,34 @@ async fn constituent_scan(
     ScanOrchestrationUseCase,
     ScanJob,
 ) {
-    let scanner = Arc::new(MockScanner::with_analysis("trivy", analysis));
-    let (uc, events, _storage, artifacts, repositories) = make_uc_under_policy(
+    blob_shaped_scan(
         policy,
-        one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciBlob),
-    );
+        analysis,
+        composing_handler_map("oci", ArtifactKind::OciBlob),
+    )
+    .await
+}
+
+/// One scan of a blob-shaped row under `handlers`, which decides whether
+/// the row is a constituent: [`constituent_scan`] wires a handler that
+/// composes, and the fail-open test below one that answers the same shape
+/// and composes nothing.
+#[allow(clippy::type_complexity)]
+async fn blob_shaped_scan(
+    policy: ScanPolicyProjection,
+    analysis: DomainResult<ScanAnalysis>,
+    handlers: HashMap<String, Arc<dyn FormatHandler>>,
+) -> (
+    ScanRunOutcome,
+    Arc<MockEventStore>,
+    Arc<MockArtifactRepository>,
+    Uuid,
+    ScanOrchestrationUseCase,
+    ScanJob,
+) {
+    let scanner = Arc::new(MockScanner::with_analysis("trivy", analysis));
+    let (uc, events, _storage, artifacts, repositories) =
+        make_uc_under_policy(policy, one_scanner(scanner), handlers);
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     let job = scan_job_for_format(artifact_id, "oci");
     let outcome = uc.run_scan(&job).await.expect("run_scan");
@@ -10048,6 +10472,69 @@ async fn a_constituent_does_not_hold_when_no_analyzer_matched_its_tree() {
     );
 }
 
+/// **The fail-open hole, closed end to end.** A row's shape alone does
+/// not make it a constituent. The same blob-shaped row, scanned through a
+/// handler that gives the same `scan_kind` but carries no composite
+/// capability, keeps both obligations the constituent above passes to its
+/// composition: an absent analysis of its tree holds it, and a filesystem
+/// finding condemns it. A format that composes nothing has nothing for
+/// either obligation to move to, so neither moves.
+///
+/// Each half is the exact input that releases a constituent in the tests
+/// above. Only the handler's capability differs, so the capability is
+/// what moved the obligation there.
+#[tokio::test]
+async fn a_blob_shaped_row_of_a_format_that_composes_nothing_keeps_both_obligations() {
+    let (outcome, _events, artifacts, artifact_id, uc, job) = blob_shaped_scan(
+        seed_global_policy(vec!["trivy".into()]),
+        Ok(ScanAnalysis::NothingAnalysable(
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+        )),
+        handler_map("oci", ArtifactKind::OciBlob),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ScanRunOutcome::NothingAnalysable { .. }),
+        "with no composition above it, the unanalysed tree is this row's own: {outcome:?}"
+    );
+    uc.record_outcome(&job, outcome)
+        .await
+        .expect("record_outcome");
+    assert_eq!(
+        artifacts
+            .get(artifact_id)
+            .expect("the artifact row")
+            .quarantine_status,
+        QuarantineStatus::ScanIndeterminate,
+    );
+
+    let (outcome, events, artifacts, artifact_id, uc, job) = blob_shaped_scan(
+        seed_global_policy(vec!["trivy".into()]),
+        Ok(ScanAnalysis::Analysed(vec![filesystem_finding(
+            "CVE-2022-FILESYSTEM",
+            SeverityThreshold::Critical,
+        )])),
+        handler_map("oci", ArtifactKind::OciBlob),
+    )
+    .await;
+    uc.record_outcome(&job, outcome)
+        .await
+        .expect("record_outcome");
+    assert!(
+        committed_events(&events)
+            .iter()
+            .any(|e| matches!(e, DomainEvent::ArtifactRejected(_))),
+        "a filesystem finding on a row with no composition above it condemns that row"
+    );
+    assert_eq!(
+        artifacts
+            .get(artifact_id)
+            .expect("the artifact row")
+            .quarantine_status,
+        QuarantineStatus::Rejected,
+    );
+}
+
 /// And the other refusals keep holding a constituent too — only
 /// the two that state an *absence of analysis* moved. Stated separately
 /// from the pairs above because this is about the rest of the enum: a
@@ -10092,10 +10579,10 @@ async fn a_constituent_still_holds_on_every_other_refusal() {
 /// ADR 0064 says nothing about them ("Not decided here").
 ///
 /// This is the test that scopes the loosening. The loosening is carried
-/// by `NotAnalysable::gates_release`, which reads the artifact's kind
-/// alone, and only an OCI blob is a composition constituent — so making
-/// the composite verdict authoritative for an OCI estate cannot thereby
-/// disarm an npm one.
+/// by `NotAnalysable::gates_release`, which reads the artifact's role
+/// alone, and only a format whose handler carries the composite
+/// capability has a constituent — so making the composite verdict
+/// authoritative for an OCI estate cannot thereby disarm an npm one.
 #[tokio::test]
 async fn the_loosening_does_not_reach_a_format_adr_0064_leaves_undecided() {
     let scanner = Arc::new(MockScanner::with_analysis(
@@ -10149,7 +10636,7 @@ async fn a_manifests_composite_findings_still_condemn_it() {
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -10187,7 +10674,7 @@ async fn the_composite_verdict_does_not_make_an_image_index_gate() {
     let (uc, _events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     storage.insert_content(VALID_SHA256.parse().unwrap(), stored_image_index());
@@ -10230,7 +10717,7 @@ async fn the_composite_verdict_does_not_gate_an_artifact_manifest() {
     let (uc, _events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
 
@@ -10299,7 +10786,7 @@ async fn an_artifact_manifest_records_an_authority_and_neither_holds_nor_rejects
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
 
@@ -10390,7 +10877,7 @@ async fn an_attestation_manifest_records_an_authority_and_neither_holds_nor_reje
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
 
@@ -10493,7 +10980,7 @@ async fn under_record_enforcement_a_composite_finding_is_recorded_not_enforced()
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         policy,
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -10545,7 +11032,7 @@ async fn record_enforcement_does_not_withhold_a_compositions_absence() {
     let (uc, _events, storage, artifacts, repositories) = make_uc_under_policy(
         policy,
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
 
@@ -10596,7 +11083,7 @@ async fn a_composite_rejection_reblocks_a_timer_released_manifest() {
     let (uc, events, storage, artifacts, repositories) = make_uc_under_policy(
         seed_global_policy(vec!["trivy".into()]),
         one_scanner(scanner.clone()),
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
     );
     let artifact_id = seed_quarantined_artifact(&artifacts, &repositories);
     seed_two_layer_composition(&storage);
@@ -10660,7 +11147,7 @@ async fn a_composite_run_still_records_its_observation_and_the_row_agrees() {
         one_scanner(scanner.clone()),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -10733,7 +11220,7 @@ async fn a_transient_refusal_holds_the_manifest_once_the_budget_is_spent() {
         one_scanner(scanner.clone()),
         Arc::new(MockAdvisory::ok(vec![])),
         policy_projections,
-        handler_map("oci", ArtifactKind::OciManifest),
+        composing_handler_map("oci", ArtifactKind::OciManifest),
         ScanOrchestrationConfig::defaults_for_worker("test-worker"),
         Arc::new(MockUpstreamResolver::new()),
     );
@@ -10862,7 +11349,7 @@ async fn the_cutover_makes_a_permanently_held_layer_deliverable_through_its_mani
     let (uc, _events, storage, artifacts, repositories) = make_uc_with_handler_and_storage(
         vec!["trivy".into()],
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
 
     let repo_id = Uuid::new_v4();
@@ -11013,7 +11500,7 @@ async fn the_cutover_leaves_a_manifest_withheld_when_the_reached_verdict_blocks(
     let (uc, _events, storage, artifacts, repositories) = make_uc_with_handler_and_storage(
         vec!["trivy".into()],
         one_scanner(scanner),
-        handler_map("oci", ArtifactKind::OciBlob),
+        composing_handler_map("oci", ArtifactKind::OciBlob),
     );
 
     let repo_id = Uuid::new_v4();
@@ -11225,7 +11712,7 @@ fn seed_scanned_blob(
 #[tokio::test]
 async fn run_scan_tells_the_backend_an_image_manifests_layer_is_one() {
     let (uc, scanner, storage, artifacts, repositories, refs) =
-        make_uc_for_layer_role(handler_map("oci", ArtifactKind::OciBlob));
+        make_uc_for_layer_role(composing_handler_map("oci", ArtifactKind::OciBlob));
     let blob = seed_scanned_blob(&artifacts, &repositories);
     claim_scanned_blob_as_a_layer(
         &storage,
@@ -11259,7 +11746,7 @@ async fn run_scan_tells_the_backend_an_image_manifests_layer_is_one() {
 #[tokio::test]
 async fn run_scan_tells_the_backend_an_artifact_manifests_layer_is_not_one() {
     let (uc, scanner, storage, artifacts, repositories, refs) =
-        make_uc_for_layer_role(handler_map("oci", ArtifactKind::OciBlob));
+        make_uc_for_layer_role(composing_handler_map("oci", ArtifactKind::OciBlob));
     let blob = seed_scanned_blob(&artifacts, &repositories);
     claim_scanned_blob_as_a_layer(
         &storage,
@@ -11294,7 +11781,7 @@ async fn run_scan_tells_the_backend_an_artifact_manifests_layer_is_not_one() {
 #[tokio::test]
 async fn run_scan_leaves_the_role_unknown_when_no_manifest_names_the_blob() {
     let (uc, scanner, _storage, artifacts, repositories, _refs) =
-        make_uc_for_layer_role(handler_map("oci", ArtifactKind::OciBlob));
+        make_uc_for_layer_role(composing_handler_map("oci", ArtifactKind::OciBlob));
     let blob = seed_scanned_blob(&artifacts, &repositories);
 
     uc.run_scan(&scan_job_for_format(blob.id, "oci"))
@@ -11309,12 +11796,12 @@ async fn run_scan_leaves_the_role_unknown_when_no_manifest_names_the_blob() {
 }
 
 /// A row that is not a composition constituent carries `Unknown` even
-/// when the registry *would* answer — the kind scopes ADR 0064 to the OCI
-/// image, which is the one format its measurement is about.
+/// when the registry *would* answer — the role scopes ADR 0064 to the
+/// constituents of a composing format's composition.
 #[tokio::test]
 async fn run_scan_does_not_read_a_layer_role_for_a_non_constituent_row() {
     let (uc, scanner, storage, artifacts, repositories, refs) =
-        make_uc_for_layer_role(handler_map("oci", ArtifactKind::MavenJar));
+        make_uc_for_layer_role(composing_handler_map("oci", ArtifactKind::MavenJar));
     let blob = seed_scanned_blob(&artifacts, &repositories);
     claim_scanned_blob_as_a_layer(
         &storage,
@@ -11331,7 +11818,7 @@ async fn run_scan_does_not_read_a_layer_role_for_a_non_constituent_row() {
     assert_eq!(
         scanner.seen_layer_role(),
         Some(LayerRole::Unknown),
-        "the edge set would answer ImageLayer; the kind is what keeps the \
+        "the edge set would answer ImageLayer; the role is what keeps the \
          question from being asked"
     );
 }

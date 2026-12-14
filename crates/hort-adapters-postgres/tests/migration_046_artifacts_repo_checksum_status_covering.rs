@@ -145,7 +145,7 @@ async fn the_content_verdict_read_plans_an_index_only_scan() {
 
     let wanted = vec![format!("{:0>64}", "61")];
     // `AssertSqlSafe` over an `EXPLAIN` prefix on a compile-time `const`
-    // — no caller-supplied text reaches the statement; the three values
+    // — no caller-supplied text reaches the statement; the four values
     // the fold binds are still bound.
     let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
         "EXPLAIN (FORMAT TEXT) {STRONGEST_TERMINAL_CONSTITUENT_SQL}"
@@ -153,6 +153,7 @@ async fn the_content_verdict_read_plans_an_index_only_scan() {
     .bind(asked_repo)
     .bind(&wanted)
     .bind(PgConstituentStatusReader::terminal_status_binding())
+    .bind(PgConstituentStatusReader::content_verdict_binding())
     .fetch_all(&pool)
     .await
     .expect("explain the content-verdict read");

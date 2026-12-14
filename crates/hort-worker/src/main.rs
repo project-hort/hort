@@ -3,7 +3,7 @@
 //! Multi-kind worker. Claims jobs from the shared `jobs` table and
 //! dispatches each row to the [`hort_app::task_handlers::TaskHandler`]
 //! registered for its `kind` (scan, cron-rescan-tick,
-//! advisory-watch-tick, staging-sweep, noop). The scan-specific poll
+//! advisory-watch-tick, noop, and more). The scan-specific poll
 //! loop is replaced by the generalised [`TaskDispatcher`] driven by a
 //! [`CancellationToken`]. The heartbeat loop retains its
 //! `watch::channel` mechanism unchanged.

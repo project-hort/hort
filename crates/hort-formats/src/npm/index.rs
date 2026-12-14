@@ -90,7 +90,7 @@
 //! intersection, or was never set). Then it points at the
 //! **resolved-latest of the served set, excluding pre-releases** —
 //! i.e. the max over `entries` per [`BuildContext::ordering`] whose
-//! [`VersionOrdering::is_prerelease`](hort_app::use_cases::index_serve_filter::VersionOrdering::is_prerelease)
+//! [`VersionOrdering::is_prerelease`](hort_domain::ports::format_handler::VersionOrdering::is_prerelease)
 //! is `false`, computed *after* the filter pipeline. This mirrors the
 //! npm ecosystem contract: a pre-release is never `latest` while any
 //! release is served, so a bare `npm i`/`pnpm add` never installs a
@@ -548,7 +548,7 @@ impl IndexBuilder for NpmIndexBuilder {
 
 #[cfg(test)]
 mod tests {
-    use hort_app::use_cases::index_serve_filter::NpmSemverOrdering;
+    use crate::npm::NpmSemverOrdering;
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 

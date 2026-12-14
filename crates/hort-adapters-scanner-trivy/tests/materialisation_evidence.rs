@@ -1,5 +1,14 @@
 //! Evidence tests — a **real** `trivy` binary, one case per artifact
-//! kind, proving the materialisation actually reaches the analyzers.
+//! kind, proving the materialisation each format declares actually reaches
+//! the analyzers.
+//!
+//! **This is where a format's evidence obligation lives.** A format's
+//! `PayloadMaterialisation` declaration says how its bytes are laid out
+//! and what they are read for; whether an analyzer then claims them is a
+//! fact about the scanner, which only running it establishes. Every
+//! compiled-in format has its cases here, and a contributed format adds
+//! its own — a known-vulnerable fixture, materialised through its handler's
+//! declaration, that yields a finding.
 //!
 //! # Why these exist and why they need a real binary
 //!
@@ -38,8 +47,10 @@
 //!
 //! # What each case pins
 //!
-//! The target column is the adapter's own choice, derived from the kind
-//! — these tests exercise it rather than set it, which is the point: a
+//! The layout column is the format's declaration, read off its registered
+//! handler, and the target column is the adapter's map from the declared
+//! evidence class (`Declaration` → `fs`, `Installed` → `rootfs`) — these
+//! tests exercise both rather than set either, which is the point: a
 //! post-build artifact scanned under `fs` runs no analyzer at all, and
 //! the finding assertions below are what catches that.
 //!
@@ -53,7 +64,10 @@
 //! | `CargoCrate` | a `.crate` whose `Cargo.lock` pins `smallvec 1.6.0` | `fs` | a `smallvec` finding |
 //! | `NpmTarball` | a manifest-only tarball                       | `rootfs` | analysed, no findings |
 //! | `CargoCrate` | a lockfile-less `.crate`                      | `fs`     | analysed, no findings |
-//! | `OciBlob` | a CA-certificate-only layer, no package database | `rootfs` | `NotApplicable` |
+//! | `OciBlob` | a CA-certificate-only layer, no package database | `rootfs` | no verdict that holds a layer |
+//! | `PySdist` | a PEP 517 sdist whose `requirements.txt` pins `jinja2 2.10` | `fs` + `rootfs` | a `jinja2` finding |
+//! | `PySdist` | a setuptools sdist whose `*.egg-info/PKG-INFO` names `urllib3 1.26.4` | `fs` + `rootfs` | ≥ 1 finding |
+//! | `PySdist` | a PEP 517 sdist with neither                   | `fs` + `rootfs` | every target abstained, held |
 //!
 //! Together these are the evidence behind every "yes" in the scanner
 //! capability map's `trivy` row — the rule being that a cell is "yes"
@@ -71,8 +85,15 @@
 //! coverage; if a future Trivy release starts attributing advisories to
 //! `package.json` ranges, that test failing is the signal to revisit the
 //! map, not a defect. The CA-certificate-layer row is a different
-//! outcome again: no package identity at all, which every analyzer
-//! agrees on, so it must come back `NotApplicable` rather than held.
+//! outcome again: no package identity at all, which no analyzer claims —
+//! an absence of analysis, which on a layer is the composition's to carry,
+//! so it must not hold the layer.
+//!
+//! The three `PySdist` rows are why an sdist is read under both targets:
+//! its declarations are read only under `fs`, its egg metadata only under
+//! `rootfs`, and either target alone leaves the other's finding
+//! unreachable. The third is what an sdist neither target claims anything
+//! in comes to — held, not released as having no surface.
 //!
 //! # Fixtures are built here, not committed
 //!
@@ -91,12 +112,15 @@ use std::sync::Arc;
 use hort_adapters_scanner_trivy::{TrivyAdapter, TrivyConfig};
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
+use hort_domain::ports::format_handler::payload_layout_of;
 use hort_domain::ports::scanner::{
-    LayerRole, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
+    LayerRole, NoAnalyzerCause, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
 };
 use hort_domain::ports::storage::{PutResult, StoragePort};
 use hort_domain::ports::BoxFuture;
-use hort_domain::types::{ArtifactCoords, ArtifactKind, ByteRange, ContentHash, Finding};
+use hort_domain::types::{
+    ArtifactCoords, ArtifactKind, ByteRange, CompositionRole, ContentHash, Finding,
+};
 use tokio::io::AsyncRead;
 
 /// The `trivy` binary under test, or `None` to skip.
@@ -164,7 +188,13 @@ fn coords(
     }
 }
 
-/// Run the real `trivy` against `bytes` materialised as `kind`.
+/// Run the real `trivy` against `bytes` materialised as the registered
+/// handler for `coords.format` declares a row of shape `kind` at `coords`.
+///
+/// The layout is the handler's own declaration — never one written down
+/// here — so each case is evidence for the declaration production
+/// executes, and a contributed format's case is one more call of this
+/// helper with its own handler registered.
 ///
 /// Returns `None` when `TRIVY_BIN` is unset, so each test can self-skip.
 async fn scan_fixture(
@@ -181,19 +211,27 @@ async fn scan_fixture(
         db_dir: std::env::var("TRIVY_CACHE_DIR").ok().map(PathBuf::from),
         ..TrivyConfig::default()
     };
+    let handlers = hort_formats::compiled_in_format_handlers();
     let adapter = TrivyAdapter::new(config, Arc::new(FixtureStorage { bytes }));
+    let format = match coords.format {
+        RepositoryFormat::Maven => "maven",
+        RepositoryFormat::Npm => "npm",
+        RepositoryFormat::Cargo => "cargo",
+        RepositoryFormat::Pypi => "pypi",
+        _ => "oci",
+    };
+    let mut row = hort_formats::test_support::artifact_row_at(&coords.path);
+    row.name.clone_from(&coords.name);
+    row.name_as_published.clone_from(&coords.name_as_published);
+    row.version.clone_from(&coords.version);
+    let layout = payload_layout_of(handlers[format].as_ref(), kind, &row);
     let hash = placeholder_hash();
     let target = ScanTarget {
         unit: ScanUnit::Blob(&hash),
-        format: match coords.format {
-            RepositoryFormat::Maven => "maven",
-            RepositoryFormat::Npm => "npm",
-            RepositoryFormat::Cargo => "cargo",
-            RepositoryFormat::Pypi => "pypi",
-            _ => "oci",
-        },
+        format,
         coords,
         kind,
+        layout: layout.as_ref(),
         // These fixtures prove an analyzer claims each format's
         // materialisation. For the OCI layer that means the layer
         // materialisation, so the role is the one a manifest declaring
@@ -502,11 +540,13 @@ fn package_less_layer() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// The other half of the OS-package layer test above: a layer that
-/// carries files but no package database at all must come back
-/// `NotApplicable`, not held as `NoAnalyzerMatched` — the defect observed
-/// in staging UAT on `nginx:alpine`'s CA-certificate layer.
+/// carries files but no package database at all must not be held — the
+/// defect observed in staging UAT on `nginx:alpine`'s CA-certificate
+/// layer. What no analyzer claimed in a layer is the composition's to
+/// assess, so the abstention, whichever walk produced it, does not gate a
+/// constituent.
 #[tokio::test]
-async fn a_package_less_layer_is_not_applicable() {
+async fn a_package_less_layer_does_not_hold_the_layer() {
     let c = coords(
         "library/nginx",
         None,
@@ -517,11 +557,137 @@ async fn a_package_less_layer_is_not_applicable() {
         return;
     };
     match result {
-        Ok(ScanAnalysis::NothingAnalysable(NotAnalysable::NotApplicable)) => {}
-        Ok(other) => {
-            panic!("package-less layer: expected NotApplicable (nothing to assess), got {other:?}")
-        }
+        Ok(ScanAnalysis::NothingAnalysable(why)) => assert!(
+            !why.gates_release(CompositionRole::Constituent),
+            "package-less layer: {why} must not hold a layer"
+        ),
+        Ok(other) => panic!("package-less layer: expected no verdict, got {other:?}"),
         Err(e) => panic!("package-less layer: the trivy invocation failed: {e:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PySdist — two targets over one tree
+// ---------------------------------------------------------------------------
+
+/// An sdist named `name-version`, with a root `PKG-INFO` naming it and the
+/// extra `(path, body)` entries under its root directory.
+fn sdist(name: &str, version: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let root = format!("{name}-{version}");
+    let pkg_info = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+    let mut entries: Vec<(String, Vec<u8>)> =
+        vec![(format!("{root}/PKG-INFO"), pkg_info.into_bytes())];
+    for (path, body) in extra {
+        entries.push((format!("{root}/{path}"), body.to_vec()));
+    }
+    let borrowed: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_slice()))
+        .collect();
+    gzip(&tar_of(&borrowed))
+}
+
+fn sdist_coords(name: &str, version: &str) -> ArtifactCoords {
+    coords(
+        name,
+        Some(version),
+        &format!("simple/{name}/{name}-{version}.tar.gz"),
+        RepositoryFormat::Pypi,
+    )
+}
+
+/// **A PEP 517 sdist's declarations are reachable.** A flit-core or
+/// hatchling build writes no `*.egg-info/`, so `rootfs` reads nothing in
+/// it; the `requirements.txt` the project ships is read under `fs` only.
+/// The measured case is `flask 3.1.3`: nothing under `rootfs`, 17
+/// vulnerabilities under `fs`.
+#[tokio::test]
+async fn a_pep517_sdist_yields_the_advisory_its_declarations_carry() {
+    let bytes = sdist(
+        "evidence",
+        "1.0.0",
+        &[
+            (
+                "pyproject.toml",
+                b"[build-system]\nbuild-backend = \"flit_core.buildapi\"\n",
+            ),
+            ("requirements.txt", b"jinja2==2.10\n"),
+        ],
+    );
+    let c = sdist_coords("evidence", "1.0.0");
+    let Some(result) = scan_fixture(ArtifactKind::PySdist, &c, bytes).await else {
+        return;
+    };
+    let findings = expect_verdict(result, "PEP 517 sdist");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.purl.to_ascii_lowercase().contains("jinja2")),
+        "expected an advisory against the declared jinja2 2.10, got {:?}",
+        findings
+            .iter()
+            .map(|f| (&f.vulnerability_id, &f.purl))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// **A setuptools sdist's egg metadata is reachable too** — read under
+/// `rootfs` only, which is why adding `fs` must not replace it. The
+/// measured case is `six 1.17.0`: one result under `rootfs`, none under
+/// `fs`.
+#[tokio::test]
+async fn a_setuptools_sdist_yields_the_advisory_its_egg_metadata_carries() {
+    let bytes = sdist(
+        "urllib3",
+        "1.26.4",
+        &[(
+            "urllib3.egg-info/PKG-INFO",
+            b"Metadata-Version: 2.1\nName: urllib3\nVersion: 1.26.4\n",
+        )],
+    );
+    let c = sdist_coords("urllib3", "1.26.4");
+    let Some(result) = scan_fixture(ArtifactKind::PySdist, &c, bytes).await else {
+        return;
+    };
+    let findings = expect_verdict(result, "setuptools sdist");
+    assert!(
+        !findings.is_empty(),
+        "expected at least one advisory against urllib3 1.26.4 read from its egg metadata"
+    );
+}
+
+/// **An sdist neither target claims anything in is held.** Root
+/// `PKG-INFO` only, no declaration and no egg metadata — the measured
+/// case is `httpx 0.29.0`, nothing under either target. That is no
+/// statement that the sdist has no package surface, so it must not be
+/// released as one.
+#[tokio::test]
+async fn an_sdist_neither_target_claims_anything_in_is_held() {
+    let bytes = sdist(
+        "evidence",
+        "1.0.0",
+        &[
+            (
+                "pyproject.toml",
+                b"[build-system]\nbuild-backend = \"hatchling.build\"\n",
+            ),
+            ("src/evidence/__init__.py", b""),
+        ],
+    );
+    let c = sdist_coords("evidence", "1.0.0");
+    let Some(result) = scan_fixture(ArtifactKind::PySdist, &c, bytes).await else {
+        return;
+    };
+    match result {
+        Ok(ScanAnalysis::NothingAnalysable(why)) => {
+            assert_eq!(
+                why,
+                NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained)
+            );
+            assert!(why.gates_release(CompositionRole::Neither));
+        }
+        Ok(other) => panic!("PKG-INFO-only sdist: expected every target to abstain, got {other:?}"),
+        Err(e) => panic!("PKG-INFO-only sdist: the trivy invocation failed: {e:?}"),
     }
 }
 

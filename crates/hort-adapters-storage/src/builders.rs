@@ -6,8 +6,33 @@ use object_store::ClientOptions;
 use object_store::ObjectStore;
 
 use crate::extra_ca::apply_to_object_store_options;
+use crate::metadata_mirror::ObjectStoreMetadataMirror;
 use crate::metrics::values;
 use crate::object_store_backend::ObjectStoreStorage;
+use crate::object_store_stateful_upload_staging::ObjectStoreStatefulUploadStaging;
+use hort_domain::ports::metadata_mirror_store::MetadataMirrorStore;
+use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
+use hort_domain::ports::storage::StoragePort;
+
+/// Ports backed by one object-store client and connection pool.
+pub struct S3StoragePorts {
+    pub storage: Arc<dyn StoragePort>,
+    pub metadata_mirror: Arc<dyn MetadataMirrorStore>,
+    pub stateful_upload_staging: Arc<dyn StatefulUploadStagingPort>,
+}
+
+/// Build all S3 storage ports over one shared object-store handle.
+pub fn build_s3_ports(opts: &S3StorageOpts<'_>) -> Result<S3StoragePorts, object_store::Error> {
+    let store = build_s3_object_store(opts)?;
+    Ok(S3StoragePorts {
+        storage: Arc::new(ObjectStoreStorage::new(store.clone(), values::BACKEND_S3)),
+        metadata_mirror: Arc::new(ObjectStoreMetadataMirror::new(
+            store.clone(),
+            values::BACKEND_S3,
+        )),
+        stateful_upload_staging: Arc::new(ObjectStoreStatefulUploadStaging::new(store)),
+    })
+}
 
 /// Server-side-encryption mode for S3 puts.
 ///
@@ -415,6 +440,17 @@ mod tests {
             result.is_ok(),
             "build_s3_object_store must accept https:// endpoint when allow_http=false; got {:?}",
             result.err(),
+        );
+    }
+
+    #[test]
+    fn shared_s3_builder_constructs_all_three_ports() {
+        let ports = build_s3_ports(&opts("https://s3.example.com", false))
+            .expect("a valid S3 configuration builds every storage port");
+        let _ = (
+            ports.storage,
+            ports.metadata_mirror,
+            ports.stateful_upload_staging,
         );
     }
 

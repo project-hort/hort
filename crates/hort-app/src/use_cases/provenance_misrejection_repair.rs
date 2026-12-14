@@ -62,18 +62,16 @@
 //!
 //! 1. `quarantine_status = Rejected` — the listing filter, re-checked by
 //!    the domain's source-state guard.
-//! 2. nothing terminal on the stream — resolved via
-//!    [`TerminalRejectionRecord::from_events`], which *calls* the same
-//!    `has_terminal_rejection_event` predicate the D6 structural guard
-//!    (`hort-domain/tests/rejected_requires_terminal_event.rs`) applies to
-//!    the emitting side. One definition, two consumers. It also
-//!    classifies a **historical CAS corruption tombstone** separately:
-//!    that path now writes the `ArtifactRejected` D6 requires, but every
-//!    stream written before it does not, and the event store is
-//!    append-only. Without that second classification an
-//!    `ArtifactRejected`-only test would let one of those
-//!    verified-then-corrupted artifacts through and hand corrupt bytes
-//!    back to the release sweep.
+//! 2. nothing **in force** on the stream — the pairing's one fold
+//!    ([`ArtifactAtVersion::condemnations`], the same
+//!    `CondemnationsInForce` `release` and `re_evaluate` take), not "no
+//!    `ArtifactRejected` was ever recorded". A live rejection on any axis
+//!    is in force, and so is a **historical CAS corruption tombstone**
+//!    that carries `ArtifactCorrupted` alone (the fold reads that event as
+//!    the corruption condemnation it is) — repairing one would hand
+//!    corrupt bytes back to the release sweep. A rejection a competent
+//!    authority has since lifted is in the history and no longer in
+//!    force, so such a row is judged on conjunct 3 like any other.
 //! 3. provenance evidence on the stream that this terminalisation was
 //!    never valid — resolved by [`provenance_rejection_evidence`] into
 //!    the domain's [`ProvenanceRejectionEvidence`]. **A disjunction of
@@ -98,14 +96,22 @@
 //!      carry a signature of its own, and for which the first arm's proof
 //!      can therefore never arrive.
 //!
-//!    Both refusals are load-bearing: a **positive disproof** on the
+//!    The refusals are load-bearing: a **positive disproof** on the
 //!    stream (a signature present and wrong) is terminal by D1/D4, and a
 //!    stream with no provenance verdict at all establishes nothing about
-//!    why the artifact is `Rejected`. See [`ProvenanceRejectionEvidence`].
+//!    why the artifact is `Rejected`. And a positive disproof with **no
+//!    companion of its own** is refused before anything else is read —
+//!    a pre-D6 disproof carries its `ProvenanceRejected` alone, so the
+//!    fold holds nothing for it and nothing was ever lifted; without that
+//!    refusal a verification anywhere on its stream would answer
+//!    `Contradicted` and the sweep would read the same verification as
+//!    `Cleared`. See [`unpaired_positive_disproof`] for the pairing rule
+//!    and its stated limit, and [`ProvenanceRejectionEvidence`] for the
+//!    four cases over a positive disproof.
 //!
 //! Conjunct 2 is evaluated first because it is the cheap, highly
-//! selective one: almost every `Rejected` artifact has a terminal event,
-//! so the evidence scan is reached only by the few that do not.
+//! selective one: almost every `Rejected` artifact has a rejection in
+//! force, so the evidence scan is reached only by the few that do not.
 //!
 //! # Exit
 //!
@@ -136,12 +142,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use hort_domain::entities::artifact::{
-    ProvenanceClearance, ProvenanceRejectionEvidence, QuarantineStatus, TerminalRejectionRecord,
+    ProvenanceClearance, ProvenanceRejectionEvidence, QuarantineStatus,
 };
 use hort_domain::entities::scan_policy::ProvenanceMode;
 use hort_domain::events::{
     Actor, ApiActor, ArtifactReEvaluated, DomainEvent, PersistedEvent, ReEvaluationTrigger,
-    NO_POLICY,
+    RejectionReason, NO_POLICY,
 };
 use hort_domain::ports::artifact_lifecycle::ArtifactLifecyclePort;
 use hort_domain::ports::artifact_repository::ArtifactRepository;
@@ -231,20 +237,101 @@ pub struct RepairReport {
     pub failed: Vec<(Uuid, String)>,
 }
 
+/// The first positive provenance disproof on `stream` that has **no
+/// `ArtifactRejected{Provenance}` companion of its own**, with its reason
+/// and stream position — or `None` when every positive disproof is
+/// paired (or there is none).
+///
+/// # The pairing rule — an observation, not a proof of one append
+///
+/// Neither payload carries a reference to the other, so a companion is
+/// recognised by what the one production writer leaves on the read path:
+/// `Artifact::complete_provenance` returns `ProvenanceRejected` and then
+/// its `ArtifactRejected{Provenance}` in one batch, which the store writes
+/// at consecutive positions under one correlation id. A disproof is
+/// therefore **paired** exactly when the event read immediately after it
+/// — the next `stream_position`, since `stream` is the complete capped
+/// read in position order — is an `ArtifactRejected` on the provenance
+/// axis **and** carries the disproof's `correlation_id`:
+///
+/// - **both halves are required**, and either failing reads as unpaired.
+///   An adjacent provenance rejection with a different id is exactly the
+///   shape the correlation half exists to exclude, and a same-id rejection
+///   further along the stream is the shape the adjacency half excludes;
+/// - **an `ArtifactRejected` on any other axis never pairs**, whatever
+///   its position or id;
+/// - **one companion covers one disproof.** It is per disproof, never
+///   stream-wide: "some `ArtifactRejected{Provenance}` exists" admits a
+///   stream whose first disproof was paired and waived and whose later
+///   one was never recorded at all.
+///
+/// It is not a proof that the two were one append, and nothing on the
+/// read path could be: the store exposes no append boundary to a reader,
+/// the port's correlation id is one batch-level id with no uniqueness per
+/// append (it is server-generated, which is about where it comes from —
+/// bulk curation reuses one id across several per-artifact appends), and
+/// the adapter writes it onto every event of the batch. Two adjacent
+/// appends sharing an id are indistinguishable from one. The rule is an
+/// accepted heuristic resting on a **census**: the one production
+/// `ProvenanceRejected` construction writes its companion next in the
+/// same batch, and the one production `RejectionReason::Provenance`
+/// construction is that companion — so an unpaired disproof and a lone
+/// provenance rejection are each stored history only, and the shape that
+/// defeats the rule needs both, adjacent and sharing an id. A future
+/// writer of a bare `ArtifactRejected{Provenance}` widens that residual.
+///
+/// Ambiguity resolves to **unpaired**, and unpaired refuses: a false
+/// refusal costs an operator a repairable artifact and is visible, while
+/// a false pairing lets the repair move a disproven artifact toward
+/// release.
+fn unpaired_positive_disproof(stream: &[PersistedEvent]) -> Option<(u64, ProvenanceRejectReason)> {
+    stream.iter().enumerate().find_map(|(index, persisted)| {
+        let DomainEvent::ProvenanceRejected(rejected) = &persisted.event else {
+            return None;
+        };
+        if rejected.reason == ProvenanceRejectReason::Unsigned {
+            return None;
+        }
+        let paired = stream
+            .get(index + 1)
+            .is_some_and(|next| is_provenance_companion_of(persisted, next));
+        (!paired).then_some((persisted.stream_position, rejected.reason))
+    })
+}
+
+/// Is `next` — the event read immediately after `disproof` — its
+/// companion? See [`unpaired_positive_disproof`] for why both observations
+/// are required and what they cannot prove.
+fn is_provenance_companion_of(disproof: &PersistedEvent, next: &PersistedEvent) -> bool {
+    next.correlation_id == disproof.correlation_id
+        && matches!(
+            &next.event,
+            DomainEvent::ArtifactRejected(rejected)
+                if rejected.rejected_by == RejectionReason::Provenance
+        )
+}
+
 /// Resolve conjunct 3 over a stream the caller already holds: does this
 /// artifact's provenance evidence establish that its `Rejected` status
 /// records a verdict that was never entitled to be terminal?
 ///
 /// The two accepting arms are the module docs' disjunction. The order is
-/// load-bearing in both directions:
+/// load-bearing in every direction:
 ///
-/// - **The contradiction is tested first**, through
+/// - **An unpaired positive disproof is looked for first** and outranks
+///   everything, a verification included
+///   ([`ProvenanceRejectionEvidence::UnpairedDisproof`]). Testing the
+///   verification first is what let a pre-D6 disproof answer
+///   `Contradicted`: it carries its `ProvenanceRejected` alone, so the
+///   fold has nothing in force for it, and a verification anywhere on
+///   the stream would then return the row to `Quarantined` for a sweep
+///   that reads the same verification as `Cleared`.
+/// - **The contradiction is tested next**, through
 ///   [`provenance_clearance_from`] so this path cannot drift from the
-///   release gate's own reading of `Cleared`. A stream carrying both a
-///   verification and a disproof therefore classifies `Contradicted`,
-///   exactly as the release gate classifies it `Cleared` — and is refused
-///   at conjunct 2 regardless, because a disproof writes the
-///   `ArtifactRejected` companion.
+///   release gate's own reading of `Cleared`. Reached with every disproof
+///   paired, a stream carrying a verification and a disproof whose
+///   rejection is no longer in force — case 4, a curator's waive — is
+///   admitted here.
 /// - **A positive disproof then wins over an `Unsigned`.** The scan
 ///   returns on the first non-`Unsigned` reason rather than accumulating,
 ///   which is what makes "`Unsigned` and nothing else" the condition:
@@ -258,6 +345,10 @@ pub struct RepairReport {
 /// variant is therefore a disproof by construction, and classifying it
 /// as one refuses the repair.
 fn provenance_rejection_evidence(stream: &[PersistedEvent]) -> ProvenanceRejectionEvidence {
+    if let Some((_, reason)) = unpaired_positive_disproof(stream) {
+        return ProvenanceRejectionEvidence::UnpairedDisproof(reason);
+    }
+
     if provenance_clearance_from(stream, ProvenanceMode::Required) == ProvenanceClearance::Cleared {
         return ProvenanceRejectionEvidence::Contradicted;
     }
@@ -323,12 +414,16 @@ impl ProvenanceMisrejectionRepairUseCase {
                 repository_id: request.repository_id,
                 artifact_id: request.artifact_id,
                 status: Some(QuarantineStatus::Rejected),
-                // Deliberately unfiltered: the discriminator the queue
-                // projects is derived from the very `ArtifactRejected`
-                // conjunct 2 asserts is ABSENT, so these rows carry no
-                // kind at all. Filtering on it here would also be a
-                // second place the predicate lives. The listing supplies
-                // candidates; the stream decides.
+                // Deliberately unfiltered. The discriminator the queue
+                // projects is the reason of the artifact's **latest
+                // recorded** `ArtifactRejected` — a historical fact, not
+                // what is in force — so a repairable row can carry any
+                // kind: none at all (nothing was ever recorded), or
+                // `provenance` and any other axis a competent authority
+                // has since lifted. Filtering on it, null-only or
+                // otherwise, would drop exactly that second population,
+                // and would be a second place the predicate lives. The
+                // listing supplies candidates; the stream decides.
                 rejection_reason_kind: None,
                 limit,
             })
@@ -424,19 +519,41 @@ impl ProvenanceMisrejectionRepairUseCase {
 
         // Conjunct 2 — cheap and highly selective, so it runs first and
         // short-circuits the clearance check for every genuine rejection.
-        // Only `Absent` continues: `Present` is a recorded verdict and
-        // `CorruptionTombstone` is a CAS integrity failure recorded before
-        // that axis wrote its companion — both genuine.
-        let terminal_record =
-            TerminalRejectionRecord::from_events(persisted.iter().map(|p| &p.event));
-        if terminal_record != TerminalRejectionRecord::Absent {
+        // Read off the pairing's one fold, the same value both domain
+        // calls below receive, so the preflight and the transition cannot
+        // disagree about what is in force. A rejection lifted since it was
+        // recorded is not in force and continues; a live one on any axis,
+        // and a legacy corruption tombstone, stop here.
+        let condemnations = paired.condemnations()?.clone();
+        if condemnations.any_in_force() {
             return Ok(false);
         }
 
-        // Conjunct 3 — a disjunction of two proofs. See the module docs
-        // for both arms, and on why `Required` is passed literally
-        // rather than resolved from the repository's policy.
+        // Conjunct 3 — a disjunction of two proofs, behind the
+        // companion-less refusal. See the module docs for both arms, and
+        // on why `Required` is passed literally rather than resolved from
+        // the repository's policy.
         let provenance = provenance_rejection_evidence(persisted);
+        if let ProvenanceRejectionEvidence::UnpairedDisproof(reason) = provenance {
+            // The one per-row line this pass writes for a refusal. A
+            // non-matching row is otherwise silent (every genuinely
+            // rejected artifact is one), but an operator who narrowed a
+            // dry run to this artifact sees only its absence from
+            // `affected`, and this is the reason behind that absence.
+            let position = unpaired_positive_disproof(persisted).map(|(position, _)| position);
+            tracing::info!(
+                artifact_id = %artifact_id,
+                disproof_position = ?position,
+                reason = ?reason,
+                "provenance-misrejection repair left an artifact alone: its stream carries \
+                 a positive provenance disproof with no ArtifactRejected{{Provenance}} \
+                 companion of its own, so no rejection was ever recorded for it and nothing \
+                 lifted it, whatever verification the stream carries. The pairing is an \
+                 observation, not a proof of one append: a companion is the next event on \
+                 the stream carrying the disproof's correlation id, and either observation \
+                 failing reads as unpaired"
+            );
+        }
         if !provenance.disproves_terminality() {
             return Ok(false);
         }
@@ -457,7 +574,7 @@ impl ProvenanceMisrejectionRepairUseCase {
             // runs against a throwaway clone and the loaded artifact is
             // discarded either way.
             let mut probe = paired.artifact().clone();
-            probe.repair_provenance_misrejection(terminal_record, provenance, derived)?;
+            probe.repair_provenance_misrejection(&condemnations, provenance, derived)?;
             return Ok(true);
         }
 
@@ -472,7 +589,7 @@ impl ProvenanceMisrejectionRepairUseCase {
         let previous_status = paired.artifact().quarantine_status;
         let quarantined = paired
             .artifact_mut()
-            .repair_provenance_misrejection(terminal_record, provenance, derived)
+            .repair_provenance_misrejection(&condemnations, provenance, derived)
             .map_err(AppError::Domain)?;
         let new_status = paired.artifact().quarantine_status;
         let artifact = paired.into_artifact();
@@ -515,9 +632,9 @@ impl ProvenanceMisrejectionRepairUseCase {
             actor_id = %actor.user_id,
             correlation_id = %correlation_id,
             evidence = ?provenance,
-            "repaired a provenance misrejection: Rejected with no ArtifactRejected on the \
-             stream, and provenance evidence that the rejection was never entitled to be \
-             terminal — returned to Quarantined for the ordinary release sweep"
+            "repaired a provenance misrejection: Rejected with no condemnation in force on \
+             its paired stream, and provenance evidence satisfying the repair — returned to \
+             Quarantined for the ordinary release sweep"
         );
         Ok(true)
     }

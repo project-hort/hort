@@ -93,8 +93,8 @@ use std::sync::Arc;
 use hort_domain::entities::artifact::QuarantineStatus;
 use hort_domain::entities::repository::{PrefetchTrigger, Repository};
 
-use crate::use_cases::index_serve_filter::VersionOrdering;
 use crate::use_cases::prefetch_use_case::{PrefetchPlan, PrefetchUseCase};
+use hort_domain::ports::format_handler::VersionOrdering;
 
 /// Fire the shared per-format hot-path prefetch trigger sequence —
 /// the four steps (enabled-check, parse, latest-divergence check,
@@ -126,9 +126,9 @@ use crate::use_cases::prefetch_use_case::{PrefetchPlan, PrefetchUseCase};
 ///   result for `(repo, package)`. Used both by the planner (to
 ///   classify `already_held` / `not_newer`) and by the helper itself
 ///   for the `OnDistTagMove`-gate divergence check.
-/// - `ordering` — the per-format [`VersionOrdering`] (`NpmSemverOrdering`,
-///   `Pep440Ordering`, or `CargoSemverOrdering` which is the npm
-///   alias). Trait-object reference so the helper can be invoked
+/// - `ordering` — the per-format [`VersionOrdering`] (each format's
+///   comparator sits beside its handler in `hort-formats`; Cargo's is
+///   npm's). Trait-object reference so the helper can be invoked
 ///   with each per-format ordering without monomorphisation.
 /// - `parser` — extracts `(upstream_versions, optional_explicit_latest)`
 ///   from the format-native body. Contract:
@@ -290,7 +290,7 @@ mod tests {
     use metrics_util::MetricKind;
     use uuid::Uuid;
 
-    use crate::use_cases::index_serve_filter::{NpmSemverOrdering, Pep440Ordering};
+    use crate::use_cases::test_support::DottedNumericOrdering;
 
     // ------------------------------------------------------------------
     // Test fixtures
@@ -440,7 +440,7 @@ mod tests {
                 "express",
                 b"body bytes",
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| {
                     *parser_called_for_closure.lock().unwrap() = true;
@@ -520,7 +520,7 @@ mod tests {
                 "express",
                 b"body",
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| (vec!["1.0.0".into(), "2.0.0".into()], None),
                 spawner,
@@ -586,7 +586,7 @@ mod tests {
                 "express",
                 b"body",
                 &pkg_status,
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| {
                     (
@@ -647,7 +647,7 @@ mod tests {
                 "express",
                 b"body",
                 &pkg_status,
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| (vec!["1.0.0".into(), "2.0.0".into()], Some("2.0.0".into())),
                 spawner,
@@ -700,7 +700,7 @@ mod tests {
                 "express",
                 b"body",
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| (vec!["1.0.0".into()], Some("1.0.0".into())),
                 spawner,
@@ -756,7 +756,7 @@ mod tests {
                 "express",
                 b"body",
                 &pkg_status,
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| {
                     (
@@ -789,12 +789,12 @@ mod tests {
 
     // ------------------------------------------------------------------
     // 7. max_by(ordering) — None explicit-latest synthesises via the
-    //    per-format ordering. Famous case: 1.10.0 must beat 1.9.0
-    //    under semver, not lex. Pins the synthesis branch.
+    //    supplied ordering. Famous case: 1.10.0 must beat 1.9.0
+    //    numerically, not lex. Pins the synthesis branch.
     // ------------------------------------------------------------------
 
     #[test]
-    fn computed_latest_via_npm_semver_ordering_picks_semantic_max() {
+    fn computed_latest_via_the_supplied_ordering_picks_numeric_max() {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 
@@ -804,7 +804,7 @@ mod tests {
             "npm-mirror",
             enabled_policy(vec![PrefetchTrigger::OnDistTagMove], 5),
         );
-        // Hort holds 1.9.0 (lex-max, semver-not-max). Upstream
+        // Hort holds 1.9.0 (lex-max, numeric-not-max). Upstream
         // advertises 1.9.0 and 1.10.0; the parser returns
         // explicit-latest = None, so the helper must synthesise
         // 1.10.0 as the latest and fire OnDistTagMove (not held).
@@ -819,7 +819,7 @@ mod tests {
                 "express",
                 b"body",
                 &pkg_status,
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| (vec!["1.9.0".into(), "1.10.0".into()], None),
                 spawner,
@@ -830,10 +830,10 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].trigger, PrefetchTrigger::OnDistTagMove);
         // The OnDistTagMove plan must include 1.10.0 (the synthesised
-        // latest), proving the synthesis used semver ordering not lex.
+        // latest), proving the synthesis used the ordering, not lex.
         assert!(
             calls[0].plan.versions.iter().any(|v| v == "1.10.0"),
-            "OnDistTagMove plan must include the semver-max 1.10.0, not lex-max 1.9.0",
+            "OnDistTagMove plan must include the numeric max 1.10.0, not lex-max 1.9.0",
         );
 
         let snapshot = snapshotter.snapshot().into_vec();
@@ -846,48 +846,79 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // 7b. max_by(ordering) for PyPI / PEP 440 — proves the trait-
-    //     object boundary works for the second concrete ordering.
-    //     PEP 440 `1.0a1` < `1.0` (pre-release ordering); helper
-    //     must pick `1.0` as latest.
+    // 7b. max_by(ordering) — the supplied ordering, not a fixed one,
+    //     decides the synthesised latest. Two orderings that disagree
+    //     about `1.0a1` vs `1.0` give two answers on the same input:
+    //     under `DottedNumericOrdering` `1.0a1` is the max and Hort
+    //     already holds it; under a pre-release-shaped ordering `1.0`
+    //     is the max and the tag-move gate fires.
     // ------------------------------------------------------------------
 
+    /// Ranks a version carrying a letter below the same version without
+    /// one, the way PEP 440 ranks a pre-release below its release; bytewise
+    /// on a remaining tie so the order is total.
+    struct LetteredBelowPlain;
+    impl VersionOrdering for LetteredBelowPlain {
+        fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+            fn split(v: &str) -> (&str, bool) {
+                match v.find(|c: char| c.is_ascii_alphabetic()) {
+                    Some(i) => (&v[..i], true),
+                    None => (v, false),
+                }
+            }
+            let ((a_base, a_lettered), (b_base, b_lettered)) = (split(a), split(b));
+            DottedNumericOrdering
+                .compare(a_base, b_base)
+                .then(b_lettered.cmp(&a_lettered))
+                .then(a.cmp(b))
+        }
+    }
+
     #[test]
-    fn computed_latest_via_pep440_ordering_picks_release_over_pre_release() {
+    fn computed_latest_is_the_supplied_ordering_s_max() {
         let ctx = Arc::new(TestCtx);
         let planner = PrefetchUseCase::new();
         let repo = repo_with_policy(
             "pypi-mirror",
             enabled_policy(vec![PrefetchTrigger::OnDistTagMove], 5),
         );
-        // Hort holds the pre-release. Upstream offers the final
-        // release; computed latest under PEP 440 ordering picks the
-        // release.
+        // Hort holds the lettered version; upstream also offers the
+        // plain one.
         let pkg_status = vec![("1.0a1".to_string(), QuarantineStatus::Released)];
-        let (spawner_calls, spawner) = recording_spawner();
+        let fire = |ordering: &dyn VersionOrdering| {
+            let (spawner_calls, spawner) = recording_spawner();
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || {
+                fire_hot_path_trigger(
+                    &ctx,
+                    &planner,
+                    &repo,
+                    "requests",
+                    b"body",
+                    &pkg_status,
+                    ordering,
+                    "pypi",
+                    |_body| (vec!["1.0a1".into(), "1.0".into()], None),
+                    spawner,
+                );
+            });
+            let calls = spawner_calls.lock().unwrap();
+            calls
+                .iter()
+                .map(|c| (c.trigger, c.plan.versions.clone()))
+                .collect::<Vec<_>>()
+        };
 
-        let recorder = DebuggingRecorder::new();
-        metrics::with_local_recorder(&recorder, || {
-            fire_hot_path_trigger(
-                &ctx,
-                &planner,
-                &repo,
-                "requests",
-                b"body",
-                &pkg_status,
-                &Pep440Ordering,
-                "pypi",
-                |_body| (vec!["1.0a1".into(), "1.0".into()], None),
-                spawner,
-            );
-        });
-
-        let calls = spawner_calls.lock().unwrap();
-        assert_eq!(calls.len(), 1, "tag-move detected → OnDistTagMove spawn");
-        assert_eq!(calls[0].trigger, PrefetchTrigger::OnDistTagMove);
         assert!(
-            calls[0].plan.versions.iter().any(|v| v == "1.0"),
-            "OnDistTagMove plan must include the PEP 440-max release 1.0"
+            fire(&DottedNumericOrdering).is_empty(),
+            "under DottedNumericOrdering 1.0a1 is the max, and Hort holds it: no tag move",
+        );
+        let calls = fire(&LetteredBelowPlain);
+        assert_eq!(calls.len(), 1, "tag-move detected → OnDistTagMove spawn");
+        assert_eq!(calls[0].0, PrefetchTrigger::OnDistTagMove);
+        assert!(
+            calls[0].1.iter().any(|v| v == "1.0"),
+            "OnDistTagMove plan must include 1.0, the max under the supplied ordering",
         );
     }
 
@@ -919,7 +950,7 @@ mod tests {
                 "express",
                 b"body",
                 &[],
-                &NpmSemverOrdering,
+                &DottedNumericOrdering,
                 "npm",
                 |_body| (Vec::new(), None),
                 spawner,

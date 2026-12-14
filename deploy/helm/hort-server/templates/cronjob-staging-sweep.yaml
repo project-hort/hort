@@ -1,13 +1,24 @@
 {{/*
 Staging sweep task CronJob.
 
-Periodically invokes `hort-cli admin task invoke staging-sweep` to expire
-staging-area uploads that have been pending for longer than the configured
-window (`HORT_STAGING_MAX_AGE_SECS`). This task keeps hort-server
-scheduler-free by running the sweep externally on a CronJob cadence.
+Periodically invokes `hort-cli admin task invoke staging-sweep`. The sweep
+runs inside hort-server, on the replica the Service routes the invocation
+to, over that replica's own staging directory: it reclaims staged upload
+bytes whose session the owning format reports ended and whose last write
+is older than the staging window (`HORT_STAGING_MAX_AGE_SECS`, default and
+floor `HORT_OCI_SESSION_MAX_AGE_SECS`). The CronJob only decides when; the
+server schedules nothing itself.
 
-Default schedule: every 15 minutes (matching `HORT_STAGING_SWEEP_INTERVAL_SECS
-= 900`). Operators with high upload volume or a shorter staging window may
+One invocation sweeps one replica. With several hort-server replicas each
+tick reaches whichever one the Service picks, so a replica is swept only on
+the ticks that land on it, not on each — an orphan costs disk, not
+correctness, and waits for a tick that reaches its replica.
+
+The invocation answers with the run's result: 200 with a `result_summary`
+when the sweep completed, a non-2xx (and so a failed Job) when it could not
+run — for instance a replica whose staging directory is missing.
+
+Default schedule: every 15 minutes. Operators with high upload volume may
 want a more frequent schedule.
 
 Gated by `scheduledTasks.stagingSweep.enabled` (default false). The parent toggle
@@ -34,9 +45,9 @@ metadata:
 spec:
   schedule: {{ .Values.scheduledTasks.stagingSweep.schedule | quote }}
   timeZone: {{ .Values.scheduledTasks.timeZone | quote }}
-  # Forbid concurrent sweeps. A sweep that runs long (large staging table)
-  # should not be interrupted by the next tick — the second run would see
-  # the same expired uploads and perform duplicate work.
+  # Forbid concurrent invocations. A sweep that runs long (large staging
+  # directory) should not be overlapped by the next tick — each replica
+  # also serializes its own sweeps, so an overlapping one only waits.
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3

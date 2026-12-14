@@ -421,8 +421,24 @@ mod tests {
             h.oidc_issuers.clone(),
             h.service_accounts.clone(),
             h.users.clone(),
+            // The provenance capability set the build's verifier claims
+            // derive (same harness posture).
+            crate::use_cases::test_support::provenance_capable_formats(),
             // See `build_harness_with_lint_config` — same default posture.
             Arc::new(["npm".to_string()].into_iter().collect()),
+            // The composing set the shipped registry derives (see
+            // `build_harness_with_lint_config`).
+            Arc::new(["oci".to_string()].into_iter().collect()),
+            // A map shaped like the build's (same harness posture).
+            crate::scanning::doubles::coverage(),
+            // The formats the build's serving crates declare they serve
+            // virtually, so row 19 judges a harness config as a deployment's.
+            crate::lint::static_validate::doubles::served_virtually(),
+            // The formats whose fetches read `indexUpstreamUrl` and carry
+            // `upstreamNamePrefix` in the shipped build, so rows 20 and 21
+            // judge a harness config as a deployment's.
+            crate::lint::static_validate::doubles::index_upstream_url_readers(),
+            crate::lint::static_validate::doubles::name_prefix_carriers(),
             // No retention projection in this harness. Explicit,
             // not inherited: the slot is a required argument so a
             // composition that skips retention says so, and the

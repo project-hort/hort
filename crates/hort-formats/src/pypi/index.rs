@@ -329,7 +329,7 @@ impl IndexBuilder for PypiJsonIndexBuilder {
 
 #[cfg(test)]
 mod tests {
-    use hort_app::use_cases::index_serve_filter::Pep440Ordering;
+    use crate::pypi::Pep440Ordering;
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 

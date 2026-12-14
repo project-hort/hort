@@ -265,12 +265,15 @@ async fn run_async() -> anyhow::Result<()> {
     // mirror (ADR 0026) from the SAME `StorageConfig` (and the same
     // already-parsed
     // `extra_trust_anchors`) in one call, so the S3 branch constructs its
-    // `Arc<dyn ObjectStore>` exactly once and shares it between both
-    // adapters — no duplicate reqwest client / connection pool /
-    // trust-anchor parse. The mirror follows the operator's storage choice.
-    let (storage_port, metadata_mirror) =
-        storage::build_with_mirror(&cfg.storage, extra_trust_anchors.as_ref())
-            .context("building storage + metadata mirror adapters")?;
+    // object-store handle exactly once and shares it among all three
+    // ports — no duplicate reqwest client or connection pool.
+    // Mirror and staging follow the operator's storage choice.
+    let storage::StoragePorts {
+        storage: storage_port,
+        metadata_mirror,
+        object_store_staging,
+    } = storage::build_with_mirror(&cfg.storage, extra_trust_anchors.as_ref())
+        .context("building storage + metadata mirror adapters")?;
     info!(?cfg.storage, "storage adapter wired");
     info!("metadata mirror adapter wired");
 
@@ -646,6 +649,9 @@ async fn run_async() -> anyhow::Result<()> {
         // Raw upstream-metadata mirror (ADR 0026) built above from
         // the same `StorageConfig` as `storage_port`.
         metadata_mirror,
+        object_store_staging,
+        // Reported on the boot line beside the staging adapter it decided.
+        cfg.storage.effective_backend(),
         metrics_handle,
         cfg.include_repository_label,
         cfg.include_service_account_label,
@@ -785,6 +791,13 @@ async fn run_async() -> anyhow::Result<()> {
         // DSN-only boot). Parked on `AppContext` for
         // `GET /api/v1/admin/gitops/apply-status`.
         gitops_apply_status,
+        // The in-process staging sweep's window and the OCI session
+        // lifetime it must not undercut — the same
+        // `oci_session_max_age_secs` the OCI routes are built with below.
+        composition::StagingSweepTiming {
+            oci_session_max_age: Duration::from_secs(cfg.oci_session_max_age_secs),
+            window: cfg.staging_max_age_secs.map(Duration::from_secs),
+        },
     )
     .await
     .context("building app context")?;

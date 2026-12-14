@@ -490,8 +490,11 @@ pub const QUARANTINE_TRANSITIONS: &[QuarantineTransitionRow] = &[
         from: QuarantineStatus::Rejected,
         to: &[QuarantineStatus::Quarantined, QuarantineStatus::Released],
         required_triggers: &[
-            "rejection_reason must be scan-clearable (Scanner | ScanPolicyRetroactive) \
-             — ADR 0041 invariant #6(a), else Err without mutating",
+            "the rejections in force on the stream (CondemnationsInForce, folded by the \
+             caller from the stream it paired) must be non-empty and every one \
+             scan-clearable (Scanner | ScanPolicyRetroactive), whichever is the latest — \
+             CondemnationsInForce::check_re_judgement, ADR 0041 invariant #6(a), else Err \
+             without mutating",
             "quarantine_deadline > now -> re-quarantine (Quarantined), window preserved",
             "quarantine_deadline <= now -> Released only if provenance in \
              {NotRequired, Cleared} AND curation == Cleared (ADR 0041 invariant #6(b)(c))",
@@ -535,16 +538,19 @@ pub const QUARANTINE_TRANSITIONS: &[QuarantineTransitionRow] = &[
         from: QuarantineStatus::Rejected,
         to: &[QuarantineStatus::Quarantined],
         required_triggers: &[
-            "TerminalRejectionRecord::Absent — no ArtifactRejected anywhere on the \
-             stream (ADR 0039's 2026-09-12 amendment, D6's illegal state); a Present \
-             record is a genuine terminal rejection and is refused",
+            "nothing in force — CondemnationsInForce over the complete paired stream \
+             holds no rejection; a rejection still in force (a legacy corruption \
+             tombstone included) is a genuine condemnation and is refused, while one a \
+             competent authority has since lifted no longer condemns",
             "ProvenanceRejectionEvidence::{Contradicted, NeverTerminal} — the stream's \
              provenance evidence establishes that this terminalisation was never valid: \
              either a ProvenanceVerified contradicts the rejection, or the only \
              provenance verdict on the stream is a ProvenanceRejected{Unsigned}, which \
              is a statement about a point in time and may never be terminal (ADR 0039 \
-             D1). A positive disproof, and a stream with no provenance verdict at all, \
-             are refused",
+             D1). A positive disproof with no adjacent, same-correlation \
+             ArtifactRejected{Provenance} companion of its own is refused whatever \
+             verification the stream carries; so are a paired disproof with no \
+             verification, and a stream with no provenance verdict at all",
         ],
     },
     QuarantineTransitionRow {
@@ -565,14 +571,26 @@ const RELEASE_PAIRING_TRIGGER: &str =
      (reason, authz) pair is denied at the authorization step, independent of \
      source state, ReleaseReason::Admin included (no path mints it)";
 
+/// The rejection axis, which binds a [`QuarantineEvent::Release`] from
+/// every source state — a held row can carry a rejection a re-evaluation
+/// did not lift — stated once for both row sets below.
+const RELEASE_AXIS_TRIGGER: &str =
+    "the rejections in force on the stream (CondemnationsInForce, folded by the caller \
+     from the stream it paired — every reason recorded by an ArtifactRejected and not \
+     since lifted, not only the latest) must admit the release, through \
+     CondemnationsInForce::check_release: refused with InvalidState when a rejection no \
+     waive lifts (Corruption, Admin) is in force, the message naming every such axis \
+     once in a stable order; when the authority is unattended and anything is in force; \
+     and when the row is Rejected and nothing is in force";
+
 /// Who may trigger [`QuarantineEvent::Release`] from the two states every
 /// pairing reaches. This list — not a second event variant — is where the
 /// table states which authorities reach it.
-const RELEASE_TRIGGERS: &[&str] = &[RELEASE_PAIRING_TRIGGER];
+const RELEASE_TRIGGERS: &[&str] = &[RELEASE_PAIRING_TRIGGER, RELEASE_AXIS_TRIGGER];
 
-/// The same pairing rule plus the two conjuncts that make `Rejected` the
-/// manual authority's own source state (ADR 0007, "The axis boundary for a
-/// `Rejected` artifact").
+/// The same pairing rule, the conjunct that makes `Rejected` the manual
+/// authority's own source state, and the rejection axis every source state
+/// shares (ADR 0007, "The axis boundary for a `Rejected` artifact").
 const RELEASE_FROM_REJECTED_TRIGGERS: &[&str] = &[
     RELEASE_PAIRING_TRIGGER,
     "only (Curator, CuratorWaiver) reaches this source state — (Timer, _) and \
@@ -580,12 +598,7 @@ const RELEASE_FROM_REJECTED_TRIGGERS: &[&str] = &[
      because an override of a recorded verdict is a human decision taken with that \
      verdict in view and both of those run unattended; the unattended exit from a \
      rejection stays ReEvaluate",
-    "rejection_reason must be curator-overridable (Scanner | ScanPolicyRetroactive | \
-     Curator | CurationRetroactive | Provenance — see \
-     hort_domain::entities::artifact::is_curator_overridable); Corruption, Admin and \
-     None are refused with InvalidState, the message naming the axis. The caller must \
-     have re-hydrated the reason from the latest ArtifactRejected, as ReEvaluate's \
-     eligibility guard already requires",
+    RELEASE_AXIS_TRIGGER,
 ];
 
 const COMPLETE_PROVENANCE_TRIGGERS: &[&str] = &[

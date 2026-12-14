@@ -166,7 +166,7 @@ pub struct CargoIndexBuilder;
 impl IndexBuilder for CargoIndexBuilder {
     fn build(&self, ctx: BuildContext<'_>, entries: Vec<VersionEntry>) -> Bytes {
         // Sort by `vers` using the per-call ordering (CargoSemverOrdering
-        // = NpmSemverOrdering — see hort-app::use_cases::index_serve_filter).
+        // = NpmSemverOrdering — see `crate::cargo::CargoSemverOrdering`).
         // The cargo spec does not require a canonical order, but the
         // unified builder pins one for bit-stable proxy responses and
         // human-readable hosted output (see module-level rustdoc).
@@ -279,7 +279,8 @@ impl IndexBuilder for CargoIndexBuilder {
 
 #[cfg(test)]
 mod tests {
-    use hort_app::use_cases::index_serve_filter::{CargoSemverOrdering, NpmSemverOrdering};
+    use crate::cargo::CargoSemverOrdering;
+    use crate::npm::NpmSemverOrdering;
     use hort_domain::entities::artifact::QuarantineStatus;
     use hort_domain::entities::repository::IndexMode;
 
@@ -655,7 +656,7 @@ mod tests {
         // produce the same ordering decision.
         let alias: CargoSemverOrdering = NpmSemverOrdering;
         let underlying = NpmSemverOrdering;
-        use hort_app::use_cases::index_serve_filter::VersionOrdering;
+        use hort_domain::ports::format_handler::VersionOrdering;
         assert_eq!(
             alias.compare("1.2.0", "1.10.0"),
             underlying.compare("1.2.0", "1.10.0")

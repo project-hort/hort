@@ -347,12 +347,20 @@ the post-filter entries, and return wire bytes:
   hort's, to erase.
 
 The orderings (`NpmSemverOrdering`, `Pep440Ordering`,
-`CargoSemverOrdering` in
-`crates/hort-app/src/use_cases/index_serve_filter.rs`) compare
+`CargoSemverOrdering`, `MavenVersionOrdering`) implement the domain's
+`VersionOrdering` trait and sit beside their handlers in `hort-formats`
+(`crates/hort-formats/src/{npm,pypi,maven}/version_ordering.rs`; Cargo's
+is npm's, under an alias); each handler answers its own through
+`VersionDiscovery::version_ordering`. They compare
 version strings the way the format's own resolver would, and degrade
 to a lexicographic fallback on malformed input rather than panicking
 — one weird upstream version string must never take down the serve
-path.
+path. Maven is the one deliberate departure: `ComparableVersion` is
+not a total order (`MNG-6568`), a sort over an inconsistent comparator
+fails the request outright, and the port's contract is a consistent
+order over every string — so on the pairs that lie on one of those
+cycles, and only there, hort's order is its own. The comparator states
+which edge changes.
 
 ## Filtering happens at serve time
 
@@ -364,7 +372,9 @@ therefore reflected on the next request without waiting out a cache
 TTL. For the inverse direction — a rejection that should also stop a
 cached *projection* from being served stale — the rejection event
 drives explicit cache invalidation
-(`crates/hort-app/src/use_cases/upstream_index_cache_invalidator.rs`).
+(`crates/hort-app/src/use_cases/upstream_index_cache_invalidator.rs`),
+which evicts the row named by the format handler's
+`upstream_index_projection_key` — the same call the writing crate makes.
 The serve path is also where the hot-path prefetch trigger observes
 the upstream version set (see [the prefetch
 pipeline](prefetch-pipeline.md)): the proxy source fires the trigger

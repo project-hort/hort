@@ -72,11 +72,10 @@ pub mod index_filters;
 // implementations would otherwise need a circular `hort-app →
 // hort-formats` edge. `hort-formats::index_serve` is a re-export façade.
 pub mod index_serve;
-// Quarantine-aware index-serve filter, the
-// format-agnostic core (`filter_served_versions`) + the npm reference
-// `VersionOrdering` implementation (`NpmSemverOrdering`). Reused
-// unchanged for PyPI / Cargo / Maven with their respective
-// `VersionOrdering` implementations.
+// Quarantine-aware index-serve filter, the format-agnostic core
+// (`filter_served_versions`). Each format passes its own
+// `VersionOrdering`; the comparators sit beside their handlers in
+// `hort-formats`.
 pub mod index_serve_filter;
 pub mod ingest_use_case;
 // "Do any of hort's own manifests make this blob a layer of a composed
@@ -235,6 +234,10 @@ pub mod scanner_worker_query_use_case;
 // `GET /api/v1/repositories/:name/security-score` and
 // `GET /api/v1/security-score`.
 pub mod security_score_use_case;
+// Staging-orphan sweep (kind `staging-sweep`). An in-process task: it
+// runs on the server replica that receives the invocation, because the
+// staging bytes it reclaims live on that replica's own staging volume.
+pub mod staging_sweep;
 // Pure-async filter evaluation function. See
 // `docs/architecture/explanation/event-notifications.md`.
 pub mod subscription_filter;
@@ -280,6 +283,7 @@ use std::time::Duration as StdDuration;
 use uuid::Uuid;
 
 use hort_domain::entities::artifact::Artifact;
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::{PersistedEvent, StreamCategory, StreamId};
 use hort_domain::ports::artifact_repository::ArtifactRepository;
@@ -324,9 +328,10 @@ use crate::error::{AppError, AppResult};
 ///
 ///   A caller that has to refuse a **batch of appends across several
 ///   artifacts before the first one lands** asks the same question one
-///   step earlier, through [`observed_artifact_stream_len`] — which is a
-///   pre-flight and not a replacement: the refusal in the appending
-///   function still runs, because between the two the stream can grow.
+///   step earlier, over [`ArtifactAtVersion::stream_len`] of a pre-flight
+///   pairing — which is a pre-flight and not a replacement: the refusal in
+///   the appending function still runs, because between the two the
+///   stream can grow.
 /// - **Read side.** [`read_artifact_stream`] reads `STREAM_EVENT_CAP + 1`
 ///   events: a read that comes back with at most `STREAM_EVENT_CAP` has
 ///   provably seen the entire stream, and one that comes back with more
@@ -404,8 +409,8 @@ const STREAM_EVENT_CAP: u64 = 1000;
 ///
 /// A batch verb that must not apply part of itself establishes the cap
 /// precondition for every entry ahead of its loop, reading each length
-/// with [`observed_artifact_stream_len`] and asking **this** predicate
-/// about it. Re-deriving the comparison there would put a second
+/// off a pre-flight pairing ([`ArtifactAtVersion::stream_len`]) and asking
+/// **this** predicate about it. Re-deriving the comparison there would put a second
 /// definition of where the cap is next to a batch that refuses on it; the
 /// pre-flight and the appending function have to agree, so they call one
 /// function. The appending function's own refusal stays regardless — the
@@ -460,47 +465,6 @@ pub(crate) fn refuse_append_past_cap_at_version(
         }
     };
     refuse_append_past_cap(stream_id, stream_len, appended)
-}
-
-/// An artifact stream's length as one capped read observes it — the
-/// left-hand side of [`refuse_append_past_cap`] for a caller asking the
-/// cap question **before** it appends anything.
-///
-/// # Why a length and deliberately nothing else
-///
-/// A batch verb that refuses the whole batch rather than applying part of
-/// it has to establish, per entry and ahead of its loop, that the entry's
-/// append has somewhere to go. The cap is the one such precondition that
-/// is readable in advance, so the batch's pre-validation reads it — and
-/// this function hands back **only** the length, which is the whole
-/// design:
-///
-/// - **Not the [`ExpectedVersion`].** The version an append carries is
-///   what turns a concurrent append into a conflict. A version taken at
-///   pre-validation time and carried into the apply step would describe a
-///   stream the apply step never looked at, converting a benign
-///   concurrent append into a failure — the opposite of what a
-///   pre-flight is for. The apply step takes its own pairing
-///   ([`ArtifactAtVersion`]), and this function cannot be mistaken for
-///   one.
-/// - **Not the events.** A pre-flight decides nothing from the stream's
-///   content; a caller that did would be deriving a decision from one
-///   read and protecting it with another, which is what
-///   [`ArtifactAtVersion`] exists to prevent.
-///
-/// The returned length is the read's own observation, exactly as
-/// [`ArtifactAtVersion::stream_len`] is: on a stream past the cap it is
-/// the read's budget (`STREAM_EVENT_CAP + 1`) rather than the true
-/// length, which is the value that tells [`refuse_append_past_cap`] the
-/// stream has already crossed rather than is about to. See that function
-/// for why those are different answers, and why only the second is a
-/// refusal.
-pub(crate) async fn observed_artifact_stream_len(
-    events: &dyn EventStore,
-    stream_id: &StreamId,
-) -> AppResult<u64> {
-    let read = capped_artifact_read(events, stream_id).await?;
-    Ok(read.events.len() as u64)
 }
 
 /// One capped `ReadFrom::Start` read of a bounded artifact stream, plus
@@ -588,9 +552,28 @@ async fn capped_artifact_read(
 }
 
 /// The refusal an over-cap artifact stream earns when a decision was
-/// going to be derived from it.
+/// going to be derived from it — the **one** refusal for that state,
+/// whichever read meets it: [`read_artifact_stream`],
+/// [`read_artifact_stream_at_version`], [`ArtifactAtVersion::evidence`]
+/// and an [`OverCapStream::Refuse`] pairing all return this value.
+///
+/// # The error kind
+///
+/// [`DomainError::InvalidState`]. A stream past the cap is a reachable
+/// state of the resource — nothing in the system shortens a stream, and a
+/// caller can POST a verb against such an artifact — not a broken
+/// invariant, so ADR 0025's criterion applies: 409 with the real message,
+/// which names the cap. As [`DomainError::Invariant`] it was an opaque
+/// 500 `internal error` on the single waive while the bulk waive reported
+/// the same situation as `stream_full`; as [`DomainError::Conflict`], the
+/// shape the `Refuse` pairing used to return, it would be both a misuse of
+/// the variant the HTTP boundary reserves for optimistic-concurrency
+/// version conflicts and a trap: [`append_any_with_conflict_retry`]
+/// retries `Conflict` and nothing else, and re-reading never changes this
+/// answer, so a retry-wrapped caller would spend its whole budget waiting
+/// for a stream to get shorter.
 fn over_cap_refusal(stream_id: &StreamId) -> AppError {
-    DomainError::Invariant(format!(
+    DomainError::InvalidState(format!(
         "stream {stream_id} exceeds the {STREAM_EVENT_CAP}-event cap — \
          a capped read cannot prove it reached the tail, so no decision \
          is derived from it"
@@ -623,12 +606,12 @@ fn over_cap_refusal(stream_id: &StreamId) -> AppError {
 ///   [`STREAM_EVENT_CAP`]", so a superseded scan verdict reads as the
 ///   current one and a rejection that came after it is invisible.
 ///
-/// The refusal is [`DomainError::Invariant`] and deliberately NOT
-/// [`DomainError::Conflict`]: the condition is a breach that re-reading
-/// cannot change, and [`append_any_with_conflict_retry`] retries
-/// `Conflict` and nothing else — a `Conflict` here would let a
-/// retry-wrapped caller spend its entire budget waiting for a stream
-/// length to shrink.
+/// The refusal is [`over_cap_refusal`]'s — [`DomainError::InvalidState`],
+/// and deliberately NOT [`DomainError::Conflict`]: the condition is a
+/// breach that re-reading cannot change, and
+/// [`append_any_with_conflict_retry`] retries `Conflict` and nothing
+/// else — a `Conflict` here would let a retry-wrapped caller spend its
+/// entire budget waiting for a stream length to shrink.
 ///
 /// **Reading the stream here and the append version separately is the
 /// wrong order when a decision sits between the two.** Use
@@ -769,8 +752,9 @@ pub(crate) async fn read_artifact_stream_at_version(
 /// exhausted and it cannot prove it reached the tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverCapStream {
-    /// Refuse the pairing with [`DomainError::Conflict`]. For a site
-    /// whose append must not even be attempted against a stream of
+    /// Refuse the pairing with [`over_cap_refusal`] — the same refusal
+    /// [`ArtifactAtVersion::evidence`] gives a `Tolerate` pairing. For a
+    /// site whose append must not even be attempted against a stream of
     /// unknown length.
     Refuse,
     /// Pair anyway, with a version derived from the prefix's tail. The
@@ -783,6 +767,55 @@ pub(crate) enum OverCapStream {
     /// unprovable *version* is fail-closed (the append loses), while
     /// deriving a decision from an unprovable *prefix* is fail-open.
     Tolerate,
+}
+
+/// What the site handing an [`ArtifactAtVersion::pair`] its row believes
+/// about that row — the pairing's second mandatory disposition, beside
+/// [`OverCapStream`].
+///
+/// # Why the pairing has to be told
+///
+/// A paired row is as old as the page it came from; the stream is read
+/// now. A condemnation that commits in between — a curator's block, a
+/// corruption tombstone, a concurrent pass's re-hold — or a curator's
+/// waive lifting one, is in the paired stream and in the version it
+/// fixes, but not in the row. The site then consults the entity's
+/// transition table against a status that is no longer true, and its
+/// append does not conflict, because the version it carries already
+/// contains the foreign event. The version check protects a decision
+/// against an append *after* the pairing, never against one *before*
+/// it that the row does not know about.
+///
+/// What would contradict a row depends on which population the site
+/// selected it from, and the pairing does not know that. So the site
+/// states it, and the pairing checks the one fact both readings share:
+/// whether anything is **in force** on the stream it read, taken from
+/// the one fold every authority decision on the rejection axis reads
+/// ([`ArtifactAtVersion::condemnations`]). The reason is deliberately not
+/// compared — the row does not carry one — and a condemnation an entitled
+/// authority has since lifted is not in force, so a `Released` row over a
+/// lifted rejection is no contradiction.
+///
+/// A contradicted row is refused with [`DomainError::InvalidState`]; so
+/// is an over-cap stream under either checking variant, because a stream
+/// that cannot be read to its tail is no evidence the row agrees with it
+/// (the same refusal [`ArtifactAtVersion::evidence`] gives it).
+///
+/// No `Default` and no `Option` on purpose: a site added later has to
+/// choose a variant before it compiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowExpectation {
+    /// The row was selected as **uncondemned** (`Released` /
+    /// `Quarantined`). Anything in force on the stream contradicts it.
+    Uncondemned,
+    /// The row was selected as **condemned** (`Rejected`). A stream with
+    /// nothing in force contradicts it — whether a waive or a re-judgement
+    /// lifted what was there since the page was read, or the stream never
+    /// recorded a reason for the row's status at all.
+    Condemned,
+    /// The site decides from its row without checking it against the
+    /// stream. Every site choosing this states why where it stands.
+    Unchecked,
 }
 
 /// An artifact, the complete event stream it was read with, and the
@@ -833,6 +866,11 @@ pub(crate) struct ArtifactAtVersion {
     /// The capped read's events, and whether its budget was exhausted —
     /// the pair [`Self::evidence`] needs to refuse honestly.
     read: CappedArtifactRead,
+    /// The rejections in force at the tail of [`Self::read`], folded once
+    /// when the pairing is assembled; `None` exactly when the read is over
+    /// the cap, where there is no tail to fold to. See
+    /// [`Self::condemnations`].
+    condemnations: Option<CondemnationsInForce>,
     stream_id: StreamId,
     expected_version: ExpectedVersion,
 }
@@ -868,14 +906,59 @@ impl ArtifactAtVersion {
     /// site decides. What it does fix is that everything the site reads
     /// for itself from here on — the evidence — shares one observation
     /// with the version its append will carry.
+    ///
+    /// What it can do about the row is refuse one its stream contradicts:
+    /// `row` states what the site believes about it, and a row the
+    /// paired stream proves stale is refused rather than handed back for
+    /// a decision. See [`RowExpectation`].
     pub(crate) async fn pair(
         events: &dyn EventStore,
         artifact: Artifact,
         over_cap: OverCapStream,
+        row: RowExpectation,
     ) -> AppResult<Self> {
         let stream_id = StreamId::artifact(artifact.id);
         let read = Self::read_or_refuse(events, &stream_id, over_cap).await?;
-        Ok(Self::assemble(artifact, stream_id, read))
+        let paired = Self::assemble(artifact, stream_id, read);
+        paired.refuse_contradicted_row(row)?;
+        Ok(paired)
+    }
+
+    /// Refuse a row whose paired stream contradicts what the site believes
+    /// about it — see [`RowExpectation`]. Reads the pairing's one fold, so
+    /// the check and every decision taken on this pairing afterwards read
+    /// the same value.
+    fn refuse_contradicted_row(&self, row: RowExpectation) -> AppResult<()> {
+        let selected_as_condemned = match row {
+            RowExpectation::Unchecked => return Ok(()),
+            RowExpectation::Uncondemned => false,
+            RowExpectation::Condemned => true,
+        };
+        let condemnations = self.condemnations()?;
+        if condemnations.any_in_force() == selected_as_condemned {
+            return Ok(());
+        }
+        let artifact_id = self.artifact.id;
+        let status = self.artifact.quarantine_status;
+        let found = if selected_as_condemned {
+            "its stream records no rejection in force".to_string()
+        } else {
+            format!(
+                "its stream has {} in force",
+                condemnations.in_force_kinds().join(", ")
+            )
+        };
+        let selected = if selected_as_condemned {
+            "condemned"
+        } else {
+            "uncondemned"
+        };
+        Err(DomainError::InvalidState(format!(
+            "artifact {artifact_id} was selected as {selected} (its row reads {status}), but \
+             {found} — the row is older than the stream it was paired with, or contradicts \
+             it, so no decision is taken from it"
+        ))
+        .into())
     }
 
     async fn read_or_refuse(
@@ -885,19 +968,19 @@ impl ArtifactAtVersion {
     ) -> AppResult<CappedArtifactRead> {
         let read = capped_artifact_read(events, stream_id).await?;
         if read.over_cap && over_cap == OverCapStream::Refuse {
-            return Err(DomainError::Conflict(format!(
-                "stream {stream_id} exceeds {STREAM_EVENT_CAP}-event cap"
-            ))
-            .into());
+            return Err(over_cap_refusal(stream_id));
         }
         Ok(read)
     }
 
     fn assemble(artifact: Artifact, stream_id: StreamId, read: CappedArtifactRead) -> Self {
         let expected_version = read.expected_version();
+        let condemnations =
+            (!read.over_cap).then(|| scan_history::condemnations_in_force(&read.events));
         Self {
             artifact,
             read,
+            condemnations,
             stream_id,
             expected_version,
         }
@@ -925,7 +1008,7 @@ impl ArtifactAtVersion {
     /// The artifact's stream in full — the evidence any decision at this
     /// site rests on.
     ///
-    /// Refuses with [`DomainError::Invariant`] when the stream breached
+    /// Refuses with [`over_cap_refusal`] when the stream breached
     /// [`STREAM_EVENT_CAP`], for exactly the reason
     /// [`read_artifact_stream`] refuses: a reverse scan over a truncated
     /// prefix answers about the *oldest* events while looking like an
@@ -937,6 +1020,23 @@ impl ArtifactAtVersion {
             return Err(over_cap_refusal(&self.stream_id));
         }
         Ok(&self.read.events)
+    }
+
+    /// The rejections in force at the tail of [`Self::evidence`] — the
+    /// pairing's **one** fold of
+    /// [`scan_history::condemnations_in_force`], taken when the pairing
+    /// was assembled. [`ArtifactAtVersion::pair`]'s row check reads it,
+    /// and so does every decision a site then takes on the pairing that
+    /// needs the set, so the check and the decision cannot be two
+    /// derivations that disagree.
+    ///
+    /// Refuses an over-cap stream with [`over_cap_refusal`], exactly as
+    /// [`Self::evidence`] does and for the same reason: a fold over an
+    /// oldest-prefix can miss the condemnation that matters.
+    pub(crate) fn condemnations(&self) -> AppResult<&CondemnationsInForce> {
+        self.condemnations
+            .as_ref()
+            .ok_or_else(|| over_cap_refusal(&self.stream_id))
     }
 
     /// The artifact's stream id — the stream an append built from this
@@ -1222,112 +1322,6 @@ mod refuse_append_past_cap_tests {
         assert!(
             err.to_string().contains("ExpectedVersion::Any"),
             "the error must name what it was asked of; got {err}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod observed_artifact_stream_len_tests {
-    use std::sync::Arc;
-
-    use hort_domain::events::StreamId;
-
-    use super::*;
-    use crate::use_cases::test_support::*;
-
-    fn seed(events: &Arc<MockEventStore>, artifact_id: Uuid, count: u64) -> StreamId {
-        let stream_id = StreamId::artifact(artifact_id);
-        let dummy: Vec<_> = (0..count)
-            .map(|i| dummy_persisted_event(&stream_id, artifact_id, i))
-            .collect();
-        events.set_stream(&stream_id, dummy);
-        stream_id
-    }
-
-    #[tokio::test]
-    async fn an_absent_stream_is_length_zero() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::artifact(Uuid::new_v4());
-        assert_eq!(
-            observed_artifact_stream_len(&*events, &stream_id)
-                .await
-                .expect("an absent stream is an answer, not a failure"),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn a_short_stream_reads_its_own_length() {
-        let events = Arc::new(MockEventStore::new());
-        let artifact_id = Uuid::new_v4();
-        let stream_id = seed(&events, artifact_id, 7);
-        assert_eq!(
-            observed_artifact_stream_len(&*events, &stream_id)
-                .await
-                .expect("readable"),
-            7
-        );
-    }
-
-    /// The pair of lengths the cap refusal has to tell apart: a stream
-    /// sitting exactly ON the cap reads as the cap (so one more event is
-    /// a crossing), and a stream past it reads as the read's budget (so
-    /// the refusal sees "already crossed" and, deliberately, does not
-    /// refuse).
-    #[tokio::test]
-    async fn the_cap_boundary_and_beyond_it_read_as_different_lengths() {
-        let events = Arc::new(MockEventStore::new());
-        let artifact_id = Uuid::new_v4();
-
-        let at_cap = seed(&events, artifact_id, STREAM_EVENT_CAP);
-        let len = observed_artifact_stream_len(&*events, &at_cap)
-            .await
-            .expect("readable");
-        assert_eq!(len, STREAM_EVENT_CAP);
-        refuse_append_past_cap(&at_cap, len, 1).expect_err("one more would cross");
-
-        let past_cap = seed(&events, artifact_id, STREAM_EVENT_CAP + 4);
-        let len = observed_artifact_stream_len(&*events, &past_cap)
-            .await
-            .expect("readable");
-        assert_eq!(
-            len,
-            STREAM_EVENT_CAP + 1,
-            "the read's budget, not the true length — which is all the refusal needs"
-        );
-        refuse_append_past_cap(&past_cap, len, 1).expect("already past is not crossing");
-    }
-
-    /// A read failure is the caller's to handle, not a length this
-    /// function invents: a pre-flight that could not establish the
-    /// precondition must not report that the precondition holds.
-    #[tokio::test]
-    async fn a_read_failure_propagates_rather_than_answering_zero() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::artifact(Uuid::new_v4());
-        events.fail_next_read_stream(DomainError::Invariant("event store down".into()));
-
-        let err = observed_artifact_stream_len(&*events, &stream_id)
-            .await
-            .expect_err("an unreadable stream has no observed length");
-        assert!(err.to_string().contains("event store down"), "got {err}");
-    }
-
-    /// Inherits [`capped_artifact_read`]'s category guard: a capped
-    /// forward scan states a length only for a stream the cap bounds.
-    #[tokio::test]
-    async fn rejects_non_artifact_stream_category() {
-        let events = Arc::new(MockEventStore::new());
-        let stream_id = StreamId::user(Uuid::new_v4());
-
-        let err = observed_artifact_stream_len(&*events, &stream_id)
-            .await
-            .expect_err("an unbounded stream has no capped length");
-        assert!(err.to_string().contains("non-artifact stream"), "got {err}");
-        assert_eq!(
-            events.read_stream_call_count(),
-            0,
-            "the category guard must fire before any read_stream I/O"
         );
     }
 }
@@ -1961,35 +1955,326 @@ mod artifact_at_version_tests {
         let artifact_id = artifact.id;
         seed_stream(&events, artifact_id, 5);
 
-        let paired = ArtifactAtVersion::pair(&*events, artifact, OverCapStream::Tolerate)
-            .await
-            .unwrap();
+        // Unchecked: what is under test is which row and how many reads the
+        // pairing uses, not the row check, which has its own tests below.
+        let paired = ArtifactAtVersion::pair(
+            &*events,
+            artifact,
+            OverCapStream::Tolerate,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(paired.artifact().name, "from-the-page");
         assert_eq!(paired.expected_version(), ExpectedVersion::Exact(4));
         assert_eq!(events.read_stream_call_count(), 1);
     }
 
-    /// `Refuse` rejects an over-cap stream at construction, with the
-    /// `Conflict` the capping version callers have always produced.
+    // -- the row check: `RowExpectation` --------------------------------
+
+    use hort_domain::events::{RejectionReason, ReleaseReason};
+
+    /// Pair `status`'s row over `stream` (built for the row's id) under
+    /// `row`, through a `Tolerate` pairing — the disposition both
+    /// population walks take.
+    async fn pair_over(
+        status: QuarantineStatus,
+        stream: impl FnOnce(Uuid) -> Vec<PersistedEvent>,
+        row: RowExpectation,
+    ) -> AppResult<ArtifactAtVersion> {
+        let events = Arc::new(MockEventStore::new());
+        let artifact = sample_artifact(status);
+        let stream_id = StreamId::artifact(artifact.id);
+        let seeded = stream(artifact.id);
+        for event in &seeded {
+            event
+                .event
+                .validate_for_storage()
+                .expect("premise: a stream a producer could have written");
+        }
+        events.set_stream(&stream_id, seeded);
+        ArtifactAtVersion::pair(&*events, artifact, OverCapStream::Tolerate, row).await
+    }
+
+    fn curator() -> RejectionReason {
+        RejectionReason::Curator {
+            curator_id: Uuid::from_u128(7),
+        }
+    }
+
+    fn refusal_text(result: AppResult<ArtifactAtVersion>) -> String {
+        match result {
+            Err(AppError::Domain(DomainError::InvalidState(msg))) => msg,
+            other => panic!("expected an InvalidState refusal, got {other:?}"),
+        }
+    }
+
+    /// **An uncondemned row over a condemnation in force is refused** —
+    /// the stale tighten row: paged `Quarantined`, a curator's block
+    /// committed before the pairing read the stream. The refusal names
+    /// the artifact, what the row reads and what is in force.
     #[tokio::test]
-    async fn refuse_rejects_an_over_cap_stream_with_conflict() {
+    async fn an_uncondemned_row_over_a_condemnation_in_force_is_refused() {
+        for status in [QuarantineStatus::Quarantined, QuarantineStatus::Released] {
+            let mut id = Uuid::nil();
+            let msg = refusal_text(
+                pair_over(
+                    status,
+                    |a| {
+                        id = a;
+                        vec![persisted_artifact_rejected(a, curator(), 0)]
+                    },
+                    RowExpectation::Uncondemned,
+                )
+                .await,
+            );
+            assert!(msg.contains(&id.to_string()), "{msg}");
+            assert!(msg.contains("selected as uncondemned"), "{msg}");
+            assert!(msg.contains(&status.to_string()), "{msg}");
+            assert!(msg.contains("curator in force"), "{msg}");
+        }
+    }
+
+    /// **A condemned row over a stream with nothing in force is refused**
+    /// — the stale loosen row (a curator's waive lifted what the row
+    /// claims) and the incoherent one (the stream never recorded a reason).
+    #[tokio::test]
+    async fn a_condemned_row_over_nothing_in_force_is_refused() {
+        let waived = |a| {
+            vec![
+                persisted_artifact_rejected(a, RejectionReason::Scanner, 0),
+                persisted_artifact_released(a, ReleaseReason::Curator, 1),
+            ]
+        };
+        let never = |a| vec![persisted_scan_completed(a, 0, 0)];
+        for msg in [
+            refusal_text(
+                pair_over(
+                    QuarantineStatus::Rejected,
+                    waived,
+                    RowExpectation::Condemned,
+                )
+                .await,
+            ),
+            refusal_text(
+                pair_over(QuarantineStatus::Rejected, never, RowExpectation::Condemned).await,
+            ),
+        ] {
+            assert!(msg.contains("selected as condemned"), "{msg}");
+            assert!(msg.contains("no rejection in force"), "{msg}");
+        }
+    }
+
+    /// The other half of each rule: a row its stream agrees with pairs.
+    /// This is what keeps the check off the ordinary row — a refusal that
+    /// fired here would stop every walk from judging anything.
+    #[tokio::test]
+    async fn a_row_its_stream_agrees_with_pairs() {
+        let held = |a| vec![persisted_scan_completed(a, 0, 0)];
+        let rejected = |a| vec![persisted_artifact_rejected(a, RejectionReason::Scanner, 0)];
+        pair_over(
+            QuarantineStatus::Quarantined,
+            held,
+            RowExpectation::Uncondemned,
+        )
+        .await
+        .expect("an uncondemned row over nothing in force");
+        pair_over(
+            QuarantineStatus::Rejected,
+            rejected,
+            RowExpectation::Condemned,
+        )
+        .await
+        .expect("a condemned row over a condemnation in force");
+    }
+
+    /// **A legacy corruption tombstone pairs as a condemned row.** Its
+    /// stream carries the scrub's `ArtifactCorrupted` and no
+    /// `ArtifactRejected`; the fold reads the corruption axis off the axis
+    /// event, so a row paged as condemned over it is coherent and is
+    /// handed on for a decision — where a fold blind to the event refused
+    /// it as "no rejection in force" on every pass, so the
+    /// `policy-reevaluation` job reported it skipped every time. The pairing
+    /// carries the axis it found.
+    #[tokio::test]
+    async fn a_condemned_row_over_a_legacy_corruption_tombstone_pairs() {
+        let legacy = |a| {
+            let mut corrupted = persisted_scan_completed(a, 0, 1);
+            corrupted.event = hort_domain::events::DomainEvent::ArtifactCorrupted(
+                hort_domain::events::ArtifactCorrupted {
+                    artifact_id: a,
+                    computed_hash: format!("{:064x}", 0xC0_22u32).parse().unwrap(),
+                    expected_hash: format!("{:064x}", 0xA1u32).parse().unwrap(),
+                    detected_at: chrono::Utc::now(),
+                },
+            );
+            vec![persisted_scan_completed(a, 0, 0), corrupted]
+        };
+        let paired = pair_over(
+            QuarantineStatus::Rejected,
+            legacy,
+            RowExpectation::Condemned,
+        )
+        .await
+        .expect("a legacy tombstone is a condemned row");
+        assert_eq!(
+            paired.condemnations().unwrap().in_force(),
+            &[RejectionReason::Corruption]
+        );
+    }
+
+    /// A condemnation an entitled authority lifted is **not in force**, so
+    /// a `Released` row over a waived rejection is no contradiction — the
+    /// rule reads the fold, it does not rebuild a status projection.
+    #[tokio::test]
+    async fn an_uncondemned_row_over_a_lifted_condemnation_pairs() {
+        let waived = |a| {
+            vec![
+                persisted_artifact_rejected(a, RejectionReason::Provenance, 0),
+                persisted_artifact_released(a, ReleaseReason::Curator, 1),
+            ]
+        };
+        pair_over(
+            QuarantineStatus::Released,
+            waived,
+            RowExpectation::Uncondemned,
+        )
+        .await
+        .expect("a waived rejection is not in force");
+    }
+
+    /// `Unchecked` is no check: a site that decides from its row gets the
+    /// pairing whatever the stream says.
+    #[tokio::test]
+    async fn unchecked_pairs_a_row_its_stream_contradicts() {
+        let condemned = |a| vec![persisted_artifact_rejected(a, curator(), 0)];
+        pair_over(
+            QuarantineStatus::Released,
+            condemned,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .expect("unchecked");
+        let nothing = |a| vec![persisted_scan_completed(a, 0, 0)];
+        pair_over(
+            QuarantineStatus::Rejected,
+            nothing,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .expect("unchecked");
+    }
+
+    /// **An over-cap stream is no evidence the row agrees with it**, so a
+    /// checking expectation refuses it even under `Tolerate` — with the
+    /// one over-cap refusal, the same `evidence()` gives. `Unchecked`
+    /// keeps `Tolerate`'s meaning.
+    #[tokio::test]
+    async fn a_checking_expectation_refuses_an_over_cap_stream_even_under_tolerate() {
+        let events = Arc::new(MockEventStore::new());
+        for (status, row) in [
+            (QuarantineStatus::Released, RowExpectation::Uncondemned),
+            (QuarantineStatus::Rejected, RowExpectation::Condemned),
+        ] {
+            let artifact = sample_artifact(status);
+            seed_stream(&events, artifact.id, STREAM_EVENT_CAP + 1);
+            let err = ArtifactAtVersion::pair(&*events, artifact, OverCapStream::Tolerate, row)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::InvalidState(_))),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("{STREAM_EVENT_CAP}-event cap")),
+                "{err}"
+            );
+        }
+        let artifact = sample_artifact(QuarantineStatus::Released);
+        seed_stream(&events, artifact.id, STREAM_EVENT_CAP + 1);
+        let tolerated = ArtifactAtVersion::pair(
+            &*events,
+            artifact,
+            OverCapStream::Tolerate,
+            RowExpectation::Unchecked,
+        )
+        .await
+        .expect("Unchecked keeps Tolerate's meaning");
+        assert!(tolerated.condemnations().is_err(), "but there is no fold");
+    }
+
+    /// The pairing's fold is the fold every rejection-axis decision reads
+    /// — [`scan_history::condemnations_in_force`] over the pairing's own
+    /// evidence — and the row check consults it rather than a second one.
+    #[tokio::test]
+    async fn the_pairing_carries_the_one_fold_of_its_evidence() {
+        let paired = pair_over(
+            QuarantineStatus::Rejected,
+            |a| {
+                vec![
+                    persisted_artifact_rejected(a, RejectionReason::Corruption, 0),
+                    persisted_artifact_rejected(a, RejectionReason::Provenance, 1),
+                    persisted_artifact_released(a, ReleaseReason::Curator, 2),
+                ]
+            },
+            RowExpectation::Condemned,
+        )
+        .await
+        .expect("corruption is still in force");
+        assert_eq!(
+            paired.condemnations().unwrap(),
+            &scan_history::condemnations_in_force(paired.evidence().unwrap())
+        );
+        assert_eq!(
+            paired.condemnations().unwrap().in_force(),
+            &[RejectionReason::Corruption]
+        );
+    }
+
+    /// `Refuse` rejects an over-cap stream at construction — with the
+    /// **same** refusal every other read of an over-cap stream gives: one
+    /// state of the resource, one variant, one message. Two refusals for
+    /// one state is how the single waive came to answer an opaque 500
+    /// where the pairing answered 409.
+    #[tokio::test]
+    async fn refuse_rejects_an_over_cap_stream_with_the_one_over_cap_refusal() {
         let events = Arc::new(MockEventStore::new());
         let artifacts = Arc::new(MockArtifactRepository::new());
         let artifact_id = seeded_artifact(&artifacts);
-        seed_stream(&events, artifact_id, STREAM_EVENT_CAP + 1);
+        let stream_id = seed_stream(&events, artifact_id, STREAM_EVENT_CAP + 1);
 
-        let err =
+        let refused =
             ArtifactAtVersion::load(&*artifacts, &*events, artifact_id, OverCapStream::Refuse)
                 .await
                 .unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Conflict(_))),
-            "got {err}"
+            matches!(refused, AppError::Domain(DomainError::InvalidState(_))),
+            "an over-cap stream is a state of the resource (409), got {refused:?}"
         );
-        assert!(err
+        assert!(refused
             .to_string()
             .contains(&format!("{STREAM_EVENT_CAP}-event cap")));
+
+        let tolerated =
+            ArtifactAtVersion::load(&*artifacts, &*events, artifact_id, OverCapStream::Tolerate)
+                .await
+                .unwrap();
+        let from_evidence = tolerated.evidence().unwrap_err();
+        let from_read = read_artifact_stream(&*events, &stream_id)
+            .await
+            .unwrap_err();
+        let from_read_at_version = read_artifact_stream_at_version(&*events, &stream_id)
+            .await
+            .unwrap_err();
+        for other in [&from_evidence, &from_read, &from_read_at_version] {
+            assert_eq!(
+                format!("{other:?}"),
+                format!("{refused:?}"),
+                "every read of an over-cap stream refuses alike"
+            );
+        }
     }
 
     /// A stream at exactly the cap is not over it — the `+ 1` budget was
@@ -2036,7 +2321,7 @@ mod artifact_at_version_tests {
         );
         let err = paired.evidence().unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Invariant(_))),
+            matches!(err, AppError::Domain(DomainError::InvalidState(_))),
             "got {err}"
         );
         assert!(err
@@ -2106,7 +2391,7 @@ mod artifact_at_version_tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, AppError::Domain(DomainError::Invariant(_))),
+            matches!(err, AppError::Domain(DomainError::InvalidState(_))),
             "got {err}"
         );
         assert!(err

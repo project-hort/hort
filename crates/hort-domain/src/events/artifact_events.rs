@@ -969,6 +969,70 @@ pub enum ReEvaluationTrigger {
     /// repaired a structurally invalid rejection"; the operator's
     /// identity rides the append envelope's `actor`.
     ProvenanceMisrejectionRepair,
+    /// An operator asked for a **population pass** over one policy —
+    /// `POST /api/v1/admin/tasks/policy-reevaluation` — with nothing about
+    /// the policy or its exclusions having moved. It exists so a pass that
+    /// was lost (its enqueue failed after the mutation committed, or its
+    /// job ended `failed`) can be run again without changing the gate:
+    /// re-applying an unchanged policy enqueues nothing.
+    ///
+    /// Distinct from the three policy-change variants, which name the
+    /// change that drove the pass — here none did, and naming one would
+    /// put a false cause on every transition the pass writes. Distinct
+    /// from [`Self::CuratorRequested`], which is the **single-artifact**
+    /// verb: this one walks the policy's whole in-scope population in
+    /// both directions, exactly as a policy-change-driven pass does. The
+    /// requesting operator rides the append envelope's `actor`
+    /// (`Actor::Api`), threaded from the `jobs` row the invocation wrote;
+    /// the policy is the event's own `policy_id`. Unit variant for that
+    /// reason — both facts already have a home.
+    ///
+    /// The route stamps this variant server-side; a request body cannot
+    /// choose another.
+    OperatorRequestedPass,
+}
+
+impl ReEvaluationTrigger {
+    /// Did the transition this trigger names **re-derive a scan verdict**
+    /// over the artifact's stored findings?
+    ///
+    /// The release gate asks this of an [`ArtifactReEvaluated`] that
+    /// returned an artifact from `Rejected` to the hold: only a
+    /// re-derived verdict that no longer holds the artifact is evidence
+    /// the release sweep may act on (release authority
+    /// `PolicyReEvaluation`, ADR 0041's un-reject direction). The same
+    /// `ArtifactReEvaluated` + `ArtifactQuarantined` pair is also what
+    /// the provenance-misrejection repair appends, and that repair
+    /// consulted no policy and judged no scan evidence — so the event
+    /// pair alone cannot say which happened, and this discriminator is
+    /// what does.
+    ///
+    /// - The three policy-change triggers re-ran the evaluator over the
+    ///   stored findings under the changed policy.
+    /// - [`Self::CuratorRequested`] re-ran the same evaluator under the
+    ///   current policy, on a curator's request.
+    /// - [`Self::OperatorRequestedPass`] is the policy-change pass with no
+    ///   policy change behind it: the same evaluator over the same stored
+    ///   findings under the current policy, on an operator's request. Who
+    ///   asked does not change what the pass did, and a `false` here would
+    ///   leave an operator-driven pass unable to re-judge a scan-axis
+    ///   rejection — the one thing it exists to recover.
+    /// - [`Self::ProvenanceMisrejectionRepair`] withdrew a structurally
+    ///   invalid rejection; no verdict was reached.
+    ///
+    /// Exhaustive with no wildcard: a future trigger must be classified
+    /// here deliberately, because answering `true` for it widens what the
+    /// release sweep accepts as a re-judgement.
+    pub fn re_derives_scan_verdict(&self) -> bool {
+        match self {
+            ReEvaluationTrigger::ExclusionAdded { .. }
+            | ReEvaluationTrigger::ExclusionRemoved { .. }
+            | ReEvaluationTrigger::PolicyUpdated { .. }
+            | ReEvaluationTrigger::CuratorRequested
+            | ReEvaluationTrigger::OperatorRequestedPass => true,
+            ReEvaluationTrigger::ProvenanceMisrejectionRepair => false,
+        }
+    }
 }
 
 /// Audit record for a re-evaluation pass decision (ADR 0041).
@@ -983,20 +1047,26 @@ pub enum ReEvaluationTrigger {
 /// [`ArtifactQuarantined`] / [`ArtifactReleased`] / [`ArtifactRejected`]
 /// events on the same stream.
 ///
-/// Also emitted for the two **operator-invoked** transitions that have no
-/// policy-side change to name — the curator's single-artifact
-/// re-evaluation ([`ReEvaluationTrigger::CuratorRequested`]) and the
+/// Also emitted for the three **operator-invoked** transitions that have
+/// no policy-side change to name — the curator's single-artifact
+/// re-evaluation ([`ReEvaluationTrigger::CuratorRequested`]), the
 /// corrective path out of D6's illegal state
-/// ([`ReEvaluationTrigger::ProvenanceMisrejectionRepair`]) — so the
-/// "every transition that happened" audit projection stays complete
-/// whatever drove the transition.
+/// ([`ReEvaluationTrigger::ProvenanceMisrejectionRepair`]), and an
+/// operator-requested population pass
+/// ([`ReEvaluationTrigger::OperatorRequestedPass`]) — so the "every
+/// transition that happened" audit projection stays complete whatever
+/// drove the transition.
 ///
 /// `trigger` is the [`ReEvaluationTrigger`] discriminator naming what
-/// drove the pass (invariant #3) — answers "what loosened/tightened this
-/// artifact?" without re-running the evaluator.
+/// drove the pass (invariant #3: the policy change where one drove it,
+/// the requesting operator — on the append envelope's `actor` — where
+/// none did) — answers "what loosened/tightened this artifact?" without
+/// re-running the evaluator.
 /// `policy_id` is the policy the pass evaluated against, for symmetry
-/// with [`PolicyEvaluated`]; the operator-invoked triggers carry
-/// [`NO_POLICY`] since no policy was consulted.
+/// with [`PolicyEvaluated`]. The provenance repair carries [`NO_POLICY`]
+/// since no policy was consulted, and so does a curator's re-evaluation
+/// of an artifact no policy covers; an operator-requested pass always
+/// names the policy it walked.
 ///
 /// # Schema evolution (ADR 0002, append-only)
 ///
@@ -2341,6 +2411,9 @@ mod re_evaluated_event_tests {
             ReEvaluationTrigger::PolicyUpdated {
                 policy_id: Uuid::from_u128(12),
             },
+            ReEvaluationTrigger::CuratorRequested,
+            ReEvaluationTrigger::ProvenanceMisrejectionRepair,
+            ReEvaluationTrigger::OperatorRequestedPass,
         ];
         for trigger in triggers {
             let ev = sample(trigger);
@@ -2487,6 +2560,46 @@ mod re_evaluated_event_tests {
             }
         );
         assert!(!format!("{t:?}").is_empty());
+    }
+
+    /// `re_derives_scan_verdict` over every trigger. The four that
+    /// re-ran the evaluator over stored findings answer `true`; the
+    /// provenance-misrejection repair, which consulted no policy and
+    /// judged no scan evidence, answers `false` — and it is the one the
+    /// release gate must not mistake for a re-judgement, because it
+    /// appends the identical `ArtifactReEvaluated` + `ArtifactQuarantined`
+    /// pair.
+    #[test]
+    fn re_derives_scan_verdict_is_true_for_every_trigger_but_the_provenance_repair() {
+        for (trigger, re_derives) in [
+            (
+                ReEvaluationTrigger::ExclusionAdded {
+                    exclusion_id: Uuid::from_u128(10),
+                },
+                true,
+            ),
+            (
+                ReEvaluationTrigger::ExclusionRemoved {
+                    exclusion_id: Uuid::from_u128(11),
+                },
+                true,
+            ),
+            (
+                ReEvaluationTrigger::PolicyUpdated {
+                    policy_id: Uuid::from_u128(12),
+                },
+                true,
+            ),
+            (ReEvaluationTrigger::CuratorRequested, true),
+            (ReEvaluationTrigger::OperatorRequestedPass, true),
+            (ReEvaluationTrigger::ProvenanceMisrejectionRepair, false),
+        ] {
+            assert_eq!(
+                trigger.re_derives_scan_verdict(),
+                re_derives,
+                "{trigger:?}.re_derives_scan_verdict()"
+            );
+        }
     }
 
     // ---- the new RejectionReason variant round-trips ----

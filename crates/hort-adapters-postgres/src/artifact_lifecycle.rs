@@ -131,6 +131,14 @@ impl ArtifactLifecyclePort for PgArtifactLifecycle {
     /// `quarantine_window_start`) can be stale by the time this commits.
     /// A full-row write-back would clobber whatever a
     /// concurrently-committed transition wrote to those columns.
+    ///
+    /// The anchor is the one column this write may also touch, and only
+    /// to **fill** it: a non-blocking verdict for a `scan_indeterminate`
+    /// artifact returns it to `Quarantined` under an anchor it stamps
+    /// (`Artifact::supersede_absent_verdict`), and where the row has no
+    /// anchor yet that one is persisted. A row that already carries one
+    /// keeps it, whatever the snapshot holds — see
+    /// `PgArtifactRepository::save_verdict_in_tx`.
     #[allow(clippy::too_many_arguments)] // trait-defined shape — see the port.
     fn commit_scan_result_with_score<'a>(
         &'a self,
@@ -155,12 +163,13 @@ impl ArtifactLifecyclePort for PgArtifactLifecycle {
             // cannot lose a race with a concurrent one. See the port doc.
             if artifact.quarantine_status != prior_status {
                 self.artifact_repo
-                    .save_verdict_status_in_tx(
+                    .save_verdict_in_tx(
                         &mut uow,
                         artifact.id,
                         artifact.quarantine_status,
                         artifact.updated_at,
                         prior_status,
+                        artifact.quarantine_window_start,
                     )
                     .await?;
             }

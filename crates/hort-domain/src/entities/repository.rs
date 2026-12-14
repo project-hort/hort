@@ -42,27 +42,39 @@ pub enum RepositoryFormat {
     Conan,
     Cargo,
     Generic,
-    // OCI-based aliases
+    // OCI-family names. Not aliases: no handler lists them in
+    // `FormatHandler::alias_formats`, so none resolves a handler.
     Podman,
     Buildx,
     Oras,
     WasmOci,
     HelmOci,
-    // PyPI-based aliases
+    // Clients of PyPI's protocol (the PyPI handler lists them in
+    // `FormatHandler::alias_formats`, which is what makes them aliases).
     Poetry,
-    Conda,
-    // npm-based aliases
+    // Clients of npm's registry protocol, likewise. `Bower` sits here by
+    // name only: its registry maps a package name to a Git endpoint and
+    // serves no npm packument or tarball, so no handler claims it.
     Yarn,
     Bower,
     Pnpm,
-    // NuGet-based aliases
+    // NuGet-family names (no NuGet handler ships).
     Chocolatey,
     Powershell,
     // Native format handlers
     Terraform,
     Opentofu,
     Alpine,
-    CondaNative,
+    /// The native conda format: `repodata.json` channels serving
+    /// `.conda` and `.tar.bz2` packages. Not PyPI and not an alias of it —
+    /// the two protocols share no index and no package container. No
+    /// handler ships for it yet, so a `conda` repository resolves none.
+    ///
+    /// `conda_native` is a deprecated spelling of this variant
+    /// (`DEPRECATED_FORMAT_SPELLINGS`); the serde alias reads the retired
+    /// `CondaNative` variant name in anything persisted under it.
+    #[serde(alias = "CondaNative")]
+    Conda,
     Composer,
     // Language-specific
     Hex,
@@ -122,7 +134,6 @@ const KNOWN_FORMATS: &[FormatEntry] = &[
     ("wasm_oci", || RepositoryFormat::WasmOci),
     ("helm_oci", || RepositoryFormat::HelmOci),
     ("poetry", || RepositoryFormat::Poetry),
-    ("conda", || RepositoryFormat::Conda),
     ("yarn", || RepositoryFormat::Yarn),
     ("bower", || RepositoryFormat::Bower),
     ("pnpm", || RepositoryFormat::Pnpm),
@@ -131,7 +142,7 @@ const KNOWN_FORMATS: &[FormatEntry] = &[
     ("terraform", || RepositoryFormat::Terraform),
     ("opentofu", || RepositoryFormat::Opentofu),
     ("alpine", || RepositoryFormat::Alpine),
-    ("conda_native", || RepositoryFormat::CondaNative),
+    ("conda", || RepositoryFormat::Conda),
     ("composer", || RepositoryFormat::Composer),
     ("hex", || RepositoryFormat::Hex),
     ("cocoapods", || RepositoryFormat::Cocoapods),
@@ -155,6 +166,16 @@ const KNOWN_FORMATS: &[FormatEntry] = &[
     ("incus", || RepositoryFormat::Incus),
     ("lxc", || RepositoryFormat::Lxc),
 ];
+
+/// Retired format names that still parse, each to the variant it always
+/// meant. A deprecated spelling never renders: `Display` writes the
+/// variant's own name, so a stored or declared deprecated spelling reaches
+/// every format-keyed lookup as the current key.
+///
+/// `conda_native` was a second variant beside `Conda` for the same native
+/// conda format. With `conda` itself naming that format, the two would be
+/// one format under two keys, free to resolve differently.
+const DEPRECATED_FORMAT_SPELLINGS: &[FormatEntry] = &[("conda_native", || RepositoryFormat::Conda)];
 
 impl fmt::Display for RepositoryFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -180,7 +201,6 @@ impl fmt::Display for RepositoryFormat {
             Self::WasmOci => f.write_str("wasm_oci"),
             Self::HelmOci => f.write_str("helm_oci"),
             Self::Poetry => f.write_str("poetry"),
-            Self::Conda => f.write_str("conda"),
             Self::Yarn => f.write_str("yarn"),
             Self::Bower => f.write_str("bower"),
             Self::Pnpm => f.write_str("pnpm"),
@@ -189,7 +209,7 @@ impl fmt::Display for RepositoryFormat {
             Self::Terraform => f.write_str("terraform"),
             Self::Opentofu => f.write_str("opentofu"),
             Self::Alpine => f.write_str("alpine"),
-            Self::CondaNative => f.write_str("conda_native"),
+            Self::Conda => f.write_str("conda"),
             Self::Composer => f.write_str("composer"),
             Self::Hex => f.write_str("hex"),
             Self::Cocoapods => f.write_str("cocoapods"),
@@ -220,11 +240,12 @@ impl fmt::Display for RepositoryFormat {
 impl FromStr for RepositoryFormat {
     type Err = std::convert::Infallible;
 
-    /// Parses a format name. Known formats map to their variant; anything
-    /// else becomes [`Other`](Self::Other). This never fails.
+    /// Parses a format name. Known formats map to their variant, as does
+    /// a deprecated spelling (`DEPRECATED_FORMAT_SPELLINGS`); anything else
+    /// becomes [`Other`](Self::Other). This never fails.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let lower = s.to_lowercase();
-        for &(name, ref ctor) in KNOWN_FORMATS {
+        for &(name, ref ctor) in KNOWN_FORMATS.iter().chain(DEPRECATED_FORMAT_SPELLINGS) {
             if lower == name {
                 return Ok(ctor());
             }
@@ -826,7 +847,6 @@ mod tests {
             ("wasm_oci", RepositoryFormat::WasmOci),
             ("helm_oci", RepositoryFormat::HelmOci),
             ("poetry", RepositoryFormat::Poetry),
-            ("conda", RepositoryFormat::Conda),
             ("yarn", RepositoryFormat::Yarn),
             ("bower", RepositoryFormat::Bower),
             ("pnpm", RepositoryFormat::Pnpm),
@@ -835,7 +855,7 @@ mod tests {
             ("terraform", RepositoryFormat::Terraform),
             ("opentofu", RepositoryFormat::Opentofu),
             ("alpine", RepositoryFormat::Alpine),
-            ("conda_native", RepositoryFormat::CondaNative),
+            ("conda", RepositoryFormat::Conda),
             ("composer", RepositoryFormat::Composer),
             ("hex", RepositoryFormat::Hex),
             ("cocoapods", RepositoryFormat::Cocoapods),
@@ -871,6 +891,39 @@ mod tests {
             assert_eq!(parsed, ctor(), "FromStr for {name}");
             assert_eq!(parsed.to_string(), name, "roundtrip for {name}");
         }
+    }
+
+    /// A deprecated spelling parses to the variant it always meant and
+    /// renders as that variant's current name, so it reaches every
+    /// format-keyed lookup under one key. It is not a known name in its
+    /// own right: the round-trip above would fail for it, and must.
+    #[test]
+    fn deprecated_spellings_parse_to_their_variant_and_render_its_name() {
+        for &(spelling, ref ctor) in DEPRECATED_FORMAT_SPELLINGS {
+            let parsed: RepositoryFormat = spelling.parse().unwrap();
+            assert_eq!(parsed, ctor(), "FromStr for {spelling}");
+            assert_ne!(parsed.to_string(), spelling, "{spelling} must not render");
+            assert!(
+                KNOWN_FORMATS.iter().all(|&(name, _)| name != spelling),
+                "{spelling} is both deprecated and known",
+            );
+        }
+        let conda: RepositoryFormat = "CONDA_NATIVE".parse().unwrap();
+        assert_eq!(conda, RepositoryFormat::Conda);
+        assert_eq!(conda.to_string(), "conda");
+    }
+
+    /// Anything persisted with serde under the retired `CondaNative`
+    /// variant name still reads, as the one conda format; what is written
+    /// now is `Conda`.
+    #[test]
+    fn retired_conda_native_variant_name_deserialises_to_conda() {
+        let read: RepositoryFormat = serde_json::from_str("\"CondaNative\"").unwrap();
+        assert_eq!(read, RepositoryFormat::Conda);
+        assert_eq!(
+            serde_json::to_string(&RepositoryFormat::Conda).unwrap(),
+            "\"Conda\""
+        );
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! `HORT_AUTH_PROVIDER=disabled` that interception `401`'d every credentialed
 //! mint request before the handler ran). The global
 //! `method_based_auth_dispatch` from `hort-http-core::router`
-//! short-circuits on OCI paths and lets this middleware own auth
+//! short-circuits on the paths this crate declares as
+//! [`crate::AUTH_CARVE_OUT`] and lets this middleware own auth
 //! for the OCI surface.
 //!
 //! # Behaviour

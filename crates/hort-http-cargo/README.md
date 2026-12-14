@@ -21,7 +21,10 @@ sparse index (1/2/3/4+-char path tiers), tarball download, and publish.
 
 ## Key types
 
-- `cargo_routes() -> Router<Arc<AppContext>>` — the crate's route table.
+- `cargo_routes(upstream_proxy)` / `cargo_routes_with_publish_limit(upstream_proxy,
+  limit)` — route table builders. Both assert cargo's upstream-proxy
+  instance is in the registry they are handed, so a composition that
+  mounts cargo without it fails at boot.
 - `index_cache` — public specifically so `hort-formats-upstream`'s
   composition seam can call `fetch_raw_with_cache` for upstream index
   metadata.

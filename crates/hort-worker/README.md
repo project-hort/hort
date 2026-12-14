@@ -29,11 +29,16 @@ Every registered `TaskHandler` in `crates/hort-app/src/task_handlers/`:
 `retention-evaluate`, `eventstore-checkpoint`, `retention-purge`,
 `provenance-verify`, `policy-reevaluation`,
 `prefetch-row-retention-sweep`, `seed-import`, `wheel-metadata-backfill`,
-`prefetch-ingest`, `prefetch-dependencies`, `staging-sweep`,
+`prefetch-ingest`, `prefetch-dependencies`,
 `service-account-rotation`, `prefetch-tick`, `replay-seen-prune`,
 `scan-row-retention-sweep`, `oci-membership-edge-backfill`,
 `oci-index-child-ingest`, `jobs-row-retention-sweep`,
 `api-token-retention-sweep`.
+
+`staging-sweep` is not among them: it is an in-process kind that
+`hort-server` runs on the replica receiving the invocation, because the
+staged bytes it reclaims live on that replica's own volume
+(`crates/hort-app/src/use_cases/staging_sweep.rs`).
 
 ## Entrypoint
 

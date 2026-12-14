@@ -33,18 +33,24 @@ pub mod coords;
 pub mod metadata;
 pub mod pom;
 pub mod snapshot;
+// Maven's version ordering (`ComparableVersion`).
+mod version_ordering;
 pub(crate) mod xml;
 
 use std::io::{Cursor, Read, Seek};
 
+use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
-    DependencySpec, FormatHandler, GroupMembership, PayloadSbom, PayloadSbomExtraction,
-    SbomResolution, VersionDiscovery,
+    ChecksumCandidate, ChecksumSource, DependencySpec, DownloadLeg, DownloadMetadataRequest,
+    DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler, GroupMembership,
+    PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction, SbomResolution, VersionDiscovery,
+    VersionOrdering,
 };
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses, LayoutRule,
+    PathSegment, PayloadAccess, Sbom, SbomComponent, ShapeRule,
 };
 
 use crate::publish_identity::IdentityCheck;
@@ -55,6 +61,51 @@ pub use coords::{
     validate_maven_coordinate, MAVEN_KIND_FILE, MAVEN_KIND_METADATA_A, MAVEN_KIND_METADATA_V,
     MAVEN_PATH_KIND_KEY,
 };
+pub use version_ordering::MavenVersionOrdering;
+
+/// The checksum sidecars a Maven artifact is verified against, in
+/// strength-preferring order (ADR 0033): `.sha512` (strongest) →
+/// `.sha256` → `.sha1`, the floor every Maven layout repository publishes.
+/// Each pair is the algorithm the sidecar's digest is checked as and the
+/// extension that names the sidecar beside its artifact.
+pub const SIDECAR_PREFERENCE: [(HashAlgorithm, &str); 3] = [
+    (HashAlgorithm::Sha512, "sha512"),
+    (HashAlgorithm::Sha256, "sha256"),
+    (HashAlgorithm::Sha1, "sha1"),
+];
+
+/// Parse one checksum-sidecar body as `algorithm`'s digest. The body is a
+/// bare hex digest; a trailing ` filename` (the GNU coreutils shape) is
+/// tolerated, because [`parse_sidecar_hex`] takes the first
+/// whitespace-delimited token and lowercases it.
+/// `UpstreamPublishedChecksum::new` then enforces the algorithm's length
+/// and hex-only shape. A sidecar is one digest line, so reading it to a
+/// `String` buffers nothing a stream would have spared.
+fn parse_sidecar_body(
+    algorithm: HashAlgorithm,
+    body: &mut dyn Read,
+) -> DomainResult<UpstreamPublishedChecksum> {
+    let mut buf = String::new();
+    Read::read_to_string(body, &mut buf).map_err(|e| {
+        DomainError::Validation(format!("maven.sidecar: failed to read checksum body: {e}"))
+    })?;
+    let hex = parse_sidecar_hex(&buf)?;
+    UpstreamPublishedChecksum::new(algorithm, hex)
+}
+
+/// The probe for the artifact at `artifact_path`: one candidate per
+/// [`SIDECAR_PREFERENCE`] entry, beside the artifact, strongest first.
+fn sidecar_probe(artifact_path: &str) -> ChecksumSource {
+    ChecksumSource::Probe(
+        SIDECAR_PREFERENCE
+            .iter()
+            .map(|(algorithm, ext)| ChecksumCandidate {
+                path: format!("{artifact_path}.{ext}"),
+                algorithm: *algorithm,
+            })
+            .collect(),
+    )
+}
 
 /// Maven (and Gradle) format handler.
 ///
@@ -454,6 +505,13 @@ impl FormatHandler for MavenFormatHandler {
         "maven"
     }
 
+    /// Gradle publishes to and resolves from Maven-layout repositories over
+    /// the Maven wire protocol; its one addition, the `.module` GMM member,
+    /// is classified here ([`classify_role`]).
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Gradle]
+    }
+
     /// Parse a repo-relative Maven path (the `:repo_key` prefix already
     /// stripped by the HTTP layer) into coordinates, tagging the path shape
     /// on `metadata` (`maven_path_kind`). See [`coords::parse_download_path`].
@@ -623,12 +681,7 @@ impl FormatHandler for MavenFormatHandler {
         body: &mut dyn Read,
         _coords: &ArtifactCoords,
     ) -> DomainResult<UpstreamPublishedChecksum> {
-        let mut buf = String::new();
-        Read::read_to_string(body, &mut buf).map_err(|e| {
-            DomainError::Validation(format!("maven.sidecar: failed to read checksum body: {e}"))
-        })?;
-        let hex = parse_sidecar_hex(&buf)?;
-        UpstreamPublishedChecksum::new(HashAlgorithm::Sha1, hex)
+        parse_sidecar_body(HashAlgorithm::Sha1, body)
     }
 
     /// Maven declares the `VersionDiscovery` capability group (ADR 0005).
@@ -655,9 +708,100 @@ impl FormatHandler for MavenFormatHandler {
     fn payload_sbom(&self) -> Option<&dyn PayloadSbom> {
         Some(self)
     }
+
+    /// `Some(self)` — a Java archive and a POM each have a layout a
+    /// content scanner reads; see the [`PayloadMaterialisation`] impl
+    /// below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+}
+
+/// The name a Java archive is put on disk under when nothing better is
+/// available. Any name in [`JAVA_ARCHIVE_EXTENSIONS`] would do — what
+/// matters is that the suffix is one the Java-archive analyzer claims.
+const FALLBACK_JAVA_ARCHIVE_LEAF: PathSegment = PathSegment::literal("artifact.jar");
+
+/// How a Maven row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for MavenFormatHandler {
+    /// - **A Java archive** is one file, kept whole under a name with its
+    ///   own suffix ([`java_archive_leaf`]): an analyzer selects it by that
+    ///   suffix and opens the archive itself. It is a **built** artifact,
+    ///   read for what it carries — the classes and embedded
+    ///   `pom.properties` coordinates of the code that is installed — so
+    ///   its evidence is [`EvidenceClass::Installed`].
+    /// - **A POM** is one file, placed as `pom.xml`, the name a Maven
+    ///   project's declaration goes under and the only name an analyzer
+    ///   reads one by. It is the **declaration** of what a build will
+    ///   resolve, not of anything installed, so its evidence is
+    ///   [`EvidenceClass::Declaration`].
+    /// - **Anything else** a Maven repository stores — checksum and
+    ///   signature sidecars, `maven-metadata.xml`, `.module` descriptors,
+    ///   packagings outside the Java-archive set — has no layout: no
+    ///   analyzer reads a surface out of it.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        match kind {
+            ArtifactKind::MavenJar => Some(LayoutRule::new(
+                ShapeRule::SingleFile {
+                    leaf: java_archive_leaf,
+                },
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::MavenPom => Some(LayoutRule::new(
+                ShapeRule::SingleFile { leaf: pom_leaf },
+                EvidenceClasses::only(EvidenceClass::Declaration),
+            )),
+            ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
+
+/// The file name a POM row is put on disk under, whatever the row is
+/// called: `pom.xml`, the name a Maven project's declaration goes under.
+fn pom_leaf(_artifact: &hort_domain::entities::artifact::Artifact) -> PathSegment {
+    PathSegment::literal("pom.xml")
+}
+
+/// The file name a Java archive row is put on disk under.
+///
+/// The row's own basename when it is a contained name with a Java-archive
+/// suffix — which keeps `.war` / `.ear` / `.par` as they are — else one
+/// reconstructed from the coordinates (`<artifactId>-<version>.jar`, the
+/// group dropped because its dots would read as extensions), else
+/// [`FALLBACK_JAVA_ARCHIVE_LEAF`]. Every step goes through
+/// [`PathSegment::new`], so repository data can never put a separator or
+/// a relative-path token into the name.
+fn java_archive_leaf(artifact: &hort_domain::entities::artifact::Artifact) -> PathSegment {
+    let basename = artifact.path.rsplit('/').next().unwrap_or(&artifact.path);
+    if is_java_archive_filename(basename) {
+        if let Some(leaf) = PathSegment::new(basename) {
+            return leaf;
+        }
+    }
+    let artifact_id = artifact.name.rsplit(':').next().unwrap_or(&artifact.name);
+    let version = artifact.version.as_deref().unwrap_or("unknown");
+    PathSegment::new(&format!("{artifact_id}-{version}.jar")).unwrap_or(FALLBACK_JAVA_ARCHIVE_LEAF)
 }
 
 impl VersionDiscovery for MavenFormatHandler {
+    /// [`MavenVersionOrdering`] — Maven's `ComparableVersion` order. A
+    /// Gradle repository resolves this handler, so it orders by this too.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &MavenVersionOrdering
+    }
+
     /// Extract the upstream-published version set from an A-level
     /// `maven-metadata.xml` body.
     ///
@@ -838,42 +982,76 @@ impl VersionDiscovery for MavenFormatHandler {
             .map(|candidate| (*candidate).to_string()))
     }
 
-    /// Maven has no separate download-config document — a Maven download
-    /// URL is the mapping base plus the layout path. Same inert value npm
-    /// and pypi supply; a format returning `None` here must never reach
-    /// [`compose_download_url_from_config`](Self::compose_download_url_from_config).
-    fn download_config_path(&self) -> Option<String> {
-        None
+    /// None: Maven composes both of a version's paths from the coordinate
+    /// itself, so there is no document to read before its legs are known.
+    /// `maven-metadata.xml` carries the version list, never per-version
+    /// download locations, and each checksum lives beside its own file.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        let _ = coords;
+        Vec::new()
     }
 
-    /// Unreachable for Maven — see
-    /// [`download_config_path`](Self::download_config_path).
-    fn compose_download_url_from_config(
+    /// The POM, then the jar, each at its layout path relative to the
+    /// repository's upstream mapping and each verified against the
+    /// strongest checksum sidecar upstream publishes beside it
+    /// ([`SIDECAR_PREFERENCE`]).
+    ///
+    /// The POM gates the jar: a jar is attempted only once its POM
+    /// ingested, so a coordinate upstream does not carry costs one probe,
+    /// and a BOM or parent POM — which publishes no jar — completes with
+    /// the POM alone, the jar leg failing as an absent artifact.
+    ///
+    /// **`Err` is the coordinate's refusal**, and it is decided before any
+    /// upstream call: a package that is not the colon-joined
+    /// `groupId:artifactId` form, a version missing from the coordinate,
+    /// or a GAV whose layout path the coordinate guard rejects (path
+    /// traversal, an absolute path, an empty segment). No retry would
+    /// compose a different path.
+    fn download_legs(
         &self,
-        body: &mut dyn Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
-        let _ = (body, package, version, cksum_hex);
-        Err(DomainError::Validation(
-            "compose_download_url_from_config not supported for maven".into(),
-        ))
-    }
-
-    /// Unreachable for Maven. A Maven artifact's download URL is composed
-    /// from the layout path (`build_artifact_logical_path`), not resolved
-    /// out of a metadata body: `maven-metadata.xml` carries the version
-    /// list, never per-version download URLs.
-    fn resolve_download_url_from_metadata(
-        &self,
-        body: &mut dyn Read,
         coords: &ArtifactCoords,
-    ) -> DomainResult<String> {
-        let _ = (body, coords);
-        Err(DomainError::Validation(
-            "resolve_download_url_from_metadata not supported for maven".into(),
-        ))
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
+        let _ = documents;
+        let (_, artifact_id) = split_ga(&coords.name).map_err(|_| {
+            DomainError::Validation(
+                "package must be the colon-joined \"groupId:artifactId\" form".to_string(),
+            )
+        })?;
+        let version = coords.version.as_deref().ok_or_else(|| {
+            DomainError::Validation("a Maven download leg needs a version".to_string())
+        })?;
+        let layout_path = |extension: &str| {
+            build_logical_path(
+                &coords.name,
+                version,
+                Some(&format!("{artifact_id}-{version}.{extension}")),
+            )
+            .map_err(|e| DomainError::Validation(format!("invalid GAV coordinate: {e}")))
+        };
+        let pom_path = layout_path("pom")?;
+        let jar_path = layout_path("jar")?;
+        let leg = |path: String, gates_the_remaining_legs: bool| DownloadLeg {
+            logical_path: path.clone(),
+            filename: None,
+            checksum: sidecar_probe(&path),
+            reference: DownloadRef::MappedPath(path),
+            gates_the_remaining_legs,
+        };
+        Ok(DownloadResolution::Legs(vec![
+            Ok(leg(pom_path, true)),
+            Ok(leg(jar_path, false)),
+        ]))
+    }
+
+    /// One sidecar body, as `algorithm`'s digest — see
+    /// [`SIDECAR_PREFERENCE`] for the order the caller probes them in.
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        parse_sidecar_body(algorithm, body)
     }
 }
 
@@ -1140,11 +1318,33 @@ fn jar_embedded_pom_sbom_from_zip<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::legs_of;
     use hort_domain::entities::repository::RepositoryFormat;
     use hort_domain::error::DomainError;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape};
 
     fn handler() -> MavenFormatHandler {
         MavenFormatHandler
+    }
+
+    /// The ordering the handler answers is Maven's `ComparableVersion`:
+    /// a service pack sorts above the release.
+    #[test]
+    fn version_discovery_orders_versions_by_comparable_version() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("maven participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.0-sp", "1.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
     }
 
     // -- the identity a Java archive declares about itself -----------------
@@ -2374,23 +2574,104 @@ mod tests {
         assert_eq!(out, " 1.0 ");
     }
 
+    // -- download legs -------------------------------------------------------
+
+    fn maven_legs(name: &str, version: Option<&str>) -> DomainResult<DownloadResolution> {
+        let coords =
+            crate::test_support::download_leg_coords(name, version, RepositoryFormat::Maven);
+        discovery().download_legs(&coords, &crate::test_support::InMemoryDocuments(Vec::new()))
+    }
+
     #[test]
-    fn download_config_members_are_inert_for_maven() {
-        assert_eq!(discovery().download_config_path(), None);
-        assert!(discovery()
-            .compose_download_url_from_config(
-                &mut Cursor::new(b"{}".as_slice()),
-                "com.example:foo",
-                "1.0",
-                None,
+    fn download_metadata_requests_are_none_because_the_coordinate_composes_every_path() {
+        let coords = crate::test_support::download_leg_coords(
+            "org.example:demo",
+            Some("1.0"),
+            RepositoryFormat::Maven,
+        );
+        assert!(discovery().download_metadata_requests(&coords).is_empty());
+    }
+
+    #[test]
+    fn download_legs_are_the_pom_gating_the_jar_each_probing_its_own_sidecars() {
+        let legs = legs_of(maven_legs("org.example:demo", Some("1.0")));
+        let leg = |path: &str, gates_the_remaining_legs: bool| DownloadLeg {
+            logical_path: path.to_string(),
+            filename: None,
+            reference: DownloadRef::MappedPath(path.to_string()),
+            checksum: ChecksumSource::Probe(
+                [
+                    (HashAlgorithm::Sha512, "sha512"),
+                    (HashAlgorithm::Sha256, "sha256"),
+                    (HashAlgorithm::Sha1, "sha1"),
+                ]
+                .map(|(algorithm, ext)| ChecksumCandidate {
+                    path: format!("{path}.{ext}"),
+                    algorithm,
+                })
+                .to_vec(),
+            ),
+            gates_the_remaining_legs,
+        };
+        assert_eq!(
+            legs.into_iter().collect::<DomainResult<Vec<_>>>().unwrap(),
+            vec![
+                leg("org/example/demo/1.0/demo-1.0.pom", true),
+                leg("org/example/demo/1.0/demo-1.0.jar", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn download_legs_refuse_a_package_that_is_not_group_colon_artifact() {
+        for name in ["org.example.demo", ":demo", "org.example:"] {
+            let err = maven_legs(name, Some("1.0")).unwrap_err();
+            assert!(
+                err.to_string().contains("\"groupId:artifactId\""),
+                "{name}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_legs_refuse_a_gav_the_path_guard_rejects() {
+        let err = maven_legs("org.example:demo", Some("..")).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid GAV coordinate"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn download_legs_refuse_coords_without_a_version() {
+        let err = maven_legs("org.example:demo", None).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_probed_checksum_reads_the_first_token_as_the_probed_algorithm() {
+        let sha256 = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        let parsed = discovery()
+            .parse_probed_checksum(
+                HashAlgorithm::Sha256,
+                &mut format!("{sha256}  demo-1.0.jar\n").as_bytes(),
             )
-            .is_err());
-        assert!(discovery()
-            .resolve_download_url_from_metadata(
-                &mut Cursor::new(b"<metadata/>".as_slice()),
-                &sample_file_coords(),
-            )
-            .is_err());
+            .unwrap();
+        assert_eq!(parsed.algorithm(), HashAlgorithm::Sha256);
+        assert_eq!(parsed.hex(), sha256.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn parse_probed_checksum_refuses_a_body_that_is_not_the_probed_digest() {
+        let bodies: [&[u8]; 3] = [b"", SHA1_HEX.as_bytes(), b"\xff\xfe"];
+        for body in bodies {
+            assert!(
+                discovery()
+                    .parse_probed_checksum(HashAlgorithm::Sha512, &mut &body[..])
+                    .is_err(),
+                "{body:?}"
+            );
+        }
     }
 
     // -- PayloadSbom / extract_sbom_from_payload ------------------------------
@@ -2974,5 +3255,116 @@ mod tests {
             )),
             ArtifactKind::Other
         );
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    /// A Maven row named `name` at `path`, at `version`.
+    fn maven_row(
+        name: &str,
+        version: Option<&str>,
+        path: &str,
+    ) -> hort_domain::entities::artifact::Artifact {
+        let mut row = crate::test_support::artifact_row_at(path);
+        row.name = name.to_string();
+        row.name_as_published = name.to_string();
+        row.version = version.map(str::to_string);
+        row
+    }
+
+    fn leaf(name: &str, version: Option<&str>, path: &str) -> String {
+        java_archive_leaf(&maven_row(name, version, path))
+            .as_str()
+            .to_string()
+    }
+
+    #[test]
+    fn a_java_archive_keeps_its_own_name_and_suffix() {
+        for (path, expected) in [
+            (
+                "org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar",
+                "log4j-core-2.14.1.jar",
+            ),
+            ("com/example/app/1.0/app-1.0.war", "app-1.0.war"),
+            ("com/example/app/1.0/app-1.0.EAR", "app-1.0.EAR"),
+        ] {
+            assert_eq!(leaf("com.example:app", Some("1.0"), path), expected);
+        }
+    }
+
+    #[test]
+    fn a_java_archive_name_is_reconstructed_from_coordinates_when_the_path_is_unusable() {
+        // A path whose last segment is not a Java archive name at all.
+        assert_eq!(
+            leaf(
+                "org.apache.logging.log4j:log4j-core",
+                Some("2.14.1"),
+                "org/apache/logging/log4j/log4j-core/2.14.1/"
+            ),
+            "log4j-core-2.14.1.jar"
+        );
+        // A Java-archive suffix on a name that is not a contained one.
+        assert_eq!(leaf("g:a", Some("1.0"), "g/a/1.0/a\\1.0.jar"), "a-1.0.jar");
+        // A relative-path token as the last segment.
+        assert_eq!(leaf("g:a", Some("1.0"), "g/a/1.0/.."), "a-1.0.jar");
+        // No version recorded.
+        assert_eq!(leaf("g:a", None, ""), "a-unknown.jar");
+    }
+
+    /// The reconstructed name must never smuggle a path separator out of
+    /// repository data.
+    #[test]
+    fn a_java_archive_name_falls_back_when_the_coordinates_are_not_contained() {
+        assert_eq!(
+            leaf("g:../../evil", Some("1.0"), "no-extension"),
+            FALLBACK_JAVA_ARCHIVE_LEAF.as_str()
+        );
+    }
+
+    #[test]
+    fn a_java_archive_and_a_pom_are_each_one_file_read_for_their_own_class() {
+        let jar = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar");
+        assert_eq!(
+            payload_layout_of(&MavenFormatHandler, ArtifactKind::MavenJar, &jar),
+            Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("a-1.0.jar")
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        let pom = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.pom");
+        assert_eq!(
+            payload_layout_of(&MavenFormatHandler, ArtifactKind::MavenPom, &pom),
+            Some(PayloadLayout::new(
+                PayloadShape::SingleFile {
+                    leaf: PathSegment::literal("pom.xml")
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration)
+            ))
+        );
+        assert!(MavenFormatHandler.payload_materialisation().is_some());
+    }
+
+    /// No shape but the two Maven produces is given a layout here — a
+    /// sidecar included, and every other format's shape.
+    #[test]
+    fn no_other_shape_has_a_maven_layout() {
+        let row = maven_row("g:a", Some("1.0"), "g/a/1.0/a-1.0.jar.sha1");
+        for kind in [
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(
+                payload_layout_of(&MavenFormatHandler, kind, &row),
+                None,
+                "{kind}"
+            );
+        }
     }
 }

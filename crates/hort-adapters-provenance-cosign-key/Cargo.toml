@@ -12,6 +12,11 @@ workspace = true
 
 [dependencies]
 hort-domain = { workspace = true }
+# The backend's own claim — its name and the formats it verifies — which
+# this adapter returns from `ProvenancePort::{name, applies_to}`, so the set
+# a composition root joins from the claim and this adapter's dispatch answer
+# from one statement.
+hort-provenance-claim-cosign-key = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
 # Adapter-layer observability (which fail-closed branch a keyed rejection took;

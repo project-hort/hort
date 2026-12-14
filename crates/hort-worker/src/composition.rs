@@ -20,7 +20,7 @@
 //!   `upsert_self` happens on the heartbeat loop's first tick, NOT here,
 //!   so the row's existence and the loop's liveness are inseparable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +68,6 @@ use hort_adapters_postgres::user_repo::PgUserRepository;
 use hort_adapters_scanner_osv::{OsvScannerAdapter, OsvScannerConfig};
 use hort_adapters_scanner_trivy::{TrivyAdapter, TrivyConfig};
 use hort_adapters_storage::builders::{build_s3_object_store, build_s3_storage, S3StorageOpts};
-use hort_adapters_storage::filesystem_stateful_upload_staging::FilesystemStatefulUploadStaging;
 use hort_adapters_storage::FilesystemStorage;
 use hort_app::destructive_task_reauthorization::DestructiveTaskReauthorizer;
 // The ONE shared event-chain anchoring predicate. The worker (writer)
@@ -78,6 +77,7 @@ use hort_app::destructive_task_reauthorization::DestructiveTaskReauthorizer;
 use hort_app::event_chain_anchoring as anchoring;
 use hort_app::event_store_publisher::EventStorePublisher;
 use hort_app::rbac::RbacEvaluator;
+use hort_app::scanning::ScanCoverage;
 use hort_app::task_dispatcher::TaskDispatcher;
 use hort_app::task_handlers::eventstore_checkpoint::BackfillBaselineConfig;
 use hort_app::task_handlers::{
@@ -89,7 +89,7 @@ use hort_app::task_handlers::{
     ProvenanceVerifyHandler, QuarantineReleaseSweepHandler, ReplaySeenPruneHandler,
     RetentionEvaluateHandler, RetentionPurgeHandler, ScanRowRetentionSweepHandler, ScanTaskHandler,
     ScannerRegistryPruneHandler, SeedImportHandler, ServiceAccountRotationHandler,
-    StagingSweepHandler, WheelMetadataBackfillHandler,
+    WheelMetadataBackfillHandler,
 };
 use hort_app::use_cases::api_token_use_case::{ApiTokenIssuanceConfig, ApiTokenUseCase};
 use hort_config::schema_compat::{
@@ -127,7 +127,7 @@ use hort_domain::ports::kubernetes_secret_writer::KubernetesSecretWriter;
 use hort_domain::ports::permission_grant_repository::PermissionGrantRepository;
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 // The cosign/Sigstore provenance verifier port.
-use hort_domain::ports::provenance::ProvenancePort;
+use hort_domain::ports::provenance::{ProvenanceBackendClaim, ProvenancePort};
 // Release-sweep ports.
 use hort_domain::ports::quarantine_release::QuarantineReleasePort;
 use hort_domain::ports::quarantine_release_candidates::QuarantineReleaseCandidatesRepository;
@@ -142,11 +142,10 @@ use hort_domain::ports::repository_upstream_mapping_repository::RepositoryUpstre
 use hort_domain::ports::rescan_candidates::RescanCandidatesRepository;
 use hort_domain::ports::sbom_component_repository::SbomComponentRepository;
 use hort_domain::ports::scan_findings_repository::ScanFindingsRepository;
-use hort_domain::ports::scanner::ScannerPort;
+use hort_domain::ports::scanner::{ScanBackendClaim, ScannerPort};
 use hort_domain::ports::scanner_registry_repository::ScannerRegistryRepository;
 use hort_domain::ports::secret_port::SecretPort;
 use hort_domain::ports::service_account_repository::ServiceAccountRepository;
-use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
@@ -208,6 +207,63 @@ pub struct BuildOutput {
 #[must_use]
 pub fn compiled_in_format_handlers() -> HashMap<String, Arc<dyn FormatHandler>> {
     hort_formats::compiled_in_format_handlers()
+}
+
+/// Every scanner backend compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes.
+///
+/// The scan run's capability map is joined over **these**, not over the
+/// adapters this worker constructs: an operator enables a subset per
+/// worker, and coverage is a property of the build. A backend missing from
+/// the join reads as covering nothing, which turns a policy's inert
+/// pairing with it into "no backend covers this format" and releases what
+/// the pairing should hold. In `hort_app::scanning::KNOWN_SCAN_BACKENDS`
+/// order; the parity guard pins each claim equal to its adapter's answers.
+#[must_use]
+pub fn scan_backend_claims() -> [ScanBackendClaim; 2] {
+    [
+        hort_scanner_claim_trivy::CLAIM,
+        hort_scanner_claim_osv::CLAIM,
+    ]
+}
+
+/// The scanner capability map the scan run pairs through:
+/// [`scan_backend_claims`] joined with `handlers`, every alias under the
+/// handler it resolves. A pure function of compiled-in values — the
+/// worker's own registry is not read, so the map is the same whether or
+/// not any worker has registered.
+#[must_use]
+pub fn scan_coverage(handlers: &HashMap<String, Arc<dyn FormatHandler>>) -> ScanCoverage {
+    ScanCoverage::join(&scan_backend_claims(), handlers)
+}
+
+/// Every provenance verifier compiled into this build, as the claim its
+/// adapter returns — read from the leaf crate each adapter consumes.
+///
+/// The ingest gate's set is joined over **these**, not over the verifiers
+/// this worker constructs: an operator enables them per worker, and which
+/// formats are verifiable is a property of the build — the server, which
+/// constructs none, joins the same claims for apply and the push path.
+/// The composition tests hold each claim to its verifier's answer over
+/// every registry key, and pin the names the server pins.
+#[must_use]
+pub fn provenance_backend_claims() -> [ProvenanceBackendClaim; 2] {
+    [
+        hort_provenance_claim_cosign::CLAIM,
+        hort_provenance_claim_cosign_key::CLAIM,
+    ]
+}
+
+/// The registry keys some compiled-in verifier verifies:
+/// [`provenance_backend_claims`] asked over `handlers`' keys, alias or not
+/// ([`hort_app::provenance::provenance_capable_formats`]) — the question
+/// the provenance orchestrator asks a verifier at runtime, so the set is
+/// exactly the formats a `provenance-verify` job can reach one for.
+#[must_use]
+pub fn provenance_capable_formats(
+    handlers: &HashMap<String, Arc<dyn FormatHandler>>,
+) -> HashSet<String> {
+    hort_app::provenance::provenance_capable_formats(&provenance_backend_claims(), handlers)
 }
 
 /// Build the full worker context. Steps mirror `hort-server`'s
@@ -438,7 +494,7 @@ pub async fn build_app_context(
             max_report_size: trivy_max_report_size,
             ..TrivyConfig::default()
         };
-        Arc::new(TrivyAdapter::new(trivy_cfg, storage.clone()))
+        trivy_adapter(trivy_cfg, storage.clone())
     };
     let osv: Arc<dyn ScannerPort> = {
         let osv_cfg = OsvScannerConfig {
@@ -489,8 +545,8 @@ pub async fn build_app_context(
     //    cascade reads a stored POM's own compile- and runtime-scope
     //    `<dependencies>` and warms them, and the scheduled
     //    `prefetch-tick` walks a Maven repo like any other participant —
-    //    it resolves `MavenVersionOrdering` through the canonical
-    //    `index_serve_filter::ordering_for_format` mapping.
+    //    it plans with `MavenVersionOrdering`, the comparator the Maven
+    //    handler answers through `VersionDiscovery::version_ordering`.
     //    The leaf-ingest `PrefetchIngestHandler` below is
     //    the consumer that needs the registration unconditionally: without
     //    it, the self-service prefetch endpoint's `prefetch` leaf-ingest
@@ -644,6 +700,11 @@ pub async fn build_app_context(
         // (`FormatHandler::format_key()` + handler lookup), so sharing
         // is safe.
         handlers.clone(),
+        // The scanner capability map each configured backend is paired
+        // with a row's format through — the map the server's apply path
+        // validates a policy against, joined here over the build's
+        // backend claims and the same handler registry.
+        Arc::new(scan_coverage(&handlers)),
         // `quarantine` is also consumed by the
         // QuarantineReleaseSweepHandler registration below (Arc clone
         // preserves single-instance semantics).
@@ -726,8 +787,8 @@ pub async fn build_app_context(
     );
 
     // -----------------------------------------------------------------
-    // 12. Register the cron-rescan, advisory-watch, NoopTaskHandler, and
-    //     StagingSweepHandler. Per-kind concurrency rationale:
+    // 12. Register the cron-rescan, advisory-watch and NoopTaskHandler.
+    //     Per-kind concurrency rationale:
     //
     //       scan                  → 1  (parallelism via replicas)
     //       cron-rescan-tick      → 1  (single-active; bulk-INSERT
@@ -736,7 +797,6 @@ pub async fn build_app_context(
     //                                   `(artifact_id) WHERE kind='scan'`)
     //       advisory-watch-tick   → 1  (per-ecosystem bulk-zip download
     //                                   monopolises bandwidth)
-    //       staging-sweep         → 1  (single-active per worker replica)
     //       noop                  → 16 (parallelism-tolerant; raised
     //                                   in production so the diagnostic
     //                                   canary doesn't head-of-line
@@ -744,6 +804,11 @@ pub async fn build_app_context(
     //
     //     Single-active enforcement is two-layer: this semaphore is the
     //     second layer; k8s `concurrencyPolicy: Forbid` is the first.
+    //
+    //     `staging-sweep` is deliberately absent: it is an in-process
+    //     kind (`IN_PROCESS_TASK_KINDS`) the server runs on the replica
+    //     whose staging volume holds the bytes. A worker sweeping its own
+    //     staging directory would enumerate a directory no upload writes.
     // -----------------------------------------------------------------
     let rescan_candidates: Arc<dyn RescanCandidatesRepository> =
         Arc::new(PgRescanCandidatesRepository::new(pool.clone()));
@@ -751,14 +816,6 @@ pub async fn build_app_context(
         Arc::new(PgAdvisorySyncStateRepository::new(pool.clone()));
     let sbom_components: Arc<dyn SbomComponentRepository> =
         Arc::new(PgSbomComponentRepository::new(pool.clone()));
-    // Filesystem-backed staging port. The sweep only needs `list` /
-    // `delete` — no `append` / `stream_read` — and the constructor
-    // creates the root if missing (it is mkdir-idempotent). Same adapter
-    // `hort-server` uses.
-    let stateful_upload_staging: Arc<dyn StatefulUploadStagingPort> = Arc::new(
-        FilesystemStatefulUploadStaging::new(cfg.stateful_upload_staging_dir.clone()),
-    );
-
     dispatcher.register(
         Arc::new(CronRescanTickHandler::new(rescan_candidates, jobs.clone())),
         1, // single-active — see table above
@@ -771,13 +828,6 @@ pub async fn build_app_context(
             advisory_sync_state,
             artifacts.clone(),
             repositories.clone(),
-        )),
-        1, // single-active — see table above
-    );
-    dispatcher.register(
-        Arc::new(StagingSweepHandler::new(
-            stateful_upload_staging,
-            ephemeral_evictable.clone(),
         )),
         1, // single-active — see table above
     );
@@ -795,8 +845,8 @@ pub async fn build_app_context(
     //       enqueue-quarantine-release-sweep` subcommand, bypassing the
     //       svc-token / `hort-cli` HTTP path.
     //
-    //       Concurrency = 1 — single-active. Mirrors cron-rescan-tick /
-    //       staging-sweep posture.
+    //       Concurrency = 1 — single-active. Mirrors the cron-rescan-tick
+    //       posture.
     // -----------------------------------------------------------------
     let quarantine_release_candidates: Arc<dyn QuarantineReleaseCandidatesRepository> =
         Arc::new(PgQuarantineReleaseCandidatesRepository::new(pool.clone()));
@@ -1200,6 +1250,11 @@ pub async fn build_app_context(
         content_references.clone(),
         policy_projections.clone(),
         jobs.clone(),
+        // The formats some verifier compiled into this build verifies, joined
+        // from every verifier's leaf claim over this registry — whatever subset
+        // an operator enabled here — so the worker's enqueue gate and late-joiner
+        // clearance read the set the server's do.
+        Arc::new(provenance_capable_formats(&handlers)),
     ));
     // Register the leaf `PrefetchIngestHandler` here (AFTER
     // `ingest_use_case` is constructed; it needs the use case for
@@ -1358,7 +1413,7 @@ pub async fn build_app_context(
     //       + operator anchor keys) the prune only needs the Postgres
     //       pool — the `jwt_replay_seen` table lives in the same
     //       database. The handler is always registered (like
-    //       cron-rescan-tick / staging-sweep) and
+    //       cron-rescan-tick) and
     //       `/api/v1/admin/tasks/replay-seen-prune` is always live.
     //
     //       Concurrency = 1 — a single `DELETE … WHERE expires_at <
@@ -1787,6 +1842,19 @@ pub async fn build_app_context(
 // -----------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------
+
+/// The Trivy adapter over `config` and `storage`, as the scan path's
+/// registry holds it.
+///
+/// Pulled out of [`build_app_context`] so the wiring is unit-testable
+/// without Postgres. Which rows the adapter produces a verdict for is its
+/// own leaf crate's claim, so nothing about the formats is wired here.
+pub(crate) fn trivy_adapter(
+    config: TrivyConfig,
+    storage: Arc<dyn StoragePort>,
+) -> Arc<dyn ScannerPort> {
+    Arc::new(TrivyAdapter::new(config, storage))
+}
 
 /// Apply the load-bearing scanner `enabled` flags BEFORE the `--version`
 /// health probe.
@@ -2825,6 +2893,7 @@ mod tests {
     use hort_domain::error::{DomainError, DomainResult};
     use hort_domain::ports::scanner::{EvidenceBasis, ScanAnalysis, ScanTarget};
     use hort_domain::ports::BoxFuture;
+    use hort_domain::types::RowShape;
     use hort_domain::types::Sbom;
     use tracing_test::traced_test;
 
@@ -2984,6 +3053,96 @@ BBBB
         let _: Arc<dyn StoragePort> = storage;
     }
 
+    /// The worker's Trivy adapter is the one the scan path asks, and it
+    /// answers with its leaf's claim: the composition by role, a row
+    /// without a layout not at all.
+    #[test]
+    fn the_trivy_adapter_answers_with_its_leaf_claim() {
+        use hort_domain::types::{CompositionRole, RowShape};
+
+        let storage = build_storage(&StorageConfig::Filesystem {
+            root: PathBuf::from("/tmp/hort-test"),
+        })
+        .expect("filesystem storage builds");
+        let trivy = trivy_adapter(TrivyConfig::default(), storage);
+        assert_eq!(trivy.name(), "trivy");
+        for (shape, expected) in [
+            (RowShape::new(CompositionRole::Composition, None), true),
+            (RowShape::new(CompositionRole::Neither, None), false),
+        ] {
+            assert_eq!(trivy.produces_verdict_for(&shape), expected, "{shape:?}");
+            assert_eq!(
+                hort_scanner_claim_trivy::produces_verdict_for(&shape),
+                expected
+            );
+        }
+    }
+
+    /// Each verifier this worker can register answers with the claim the
+    /// ingest gate's set is joined from — by name, and by `applies_to` over
+    /// every registry key, aliases included — so the set holds exactly the
+    /// keys a `provenance-verify` job dispatches some verifier for.
+    #[test]
+    fn each_verifier_answers_every_registry_key_with_its_claim() {
+        let trust_root =
+            hort_adapters_provenance_sigstore::CachedTrustRoot::from_trusted_root_json(
+                br#"{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+                "tlogs":[],"certificateAuthorities":[],"ctlogs":[],"timestampAuthorities":[]}"#,
+            )
+            .expect("an empty trusted root parses");
+        let keyless = hort_adapters_provenance_sigstore::SigstoreProvenanceAdapter::new(trust_root);
+        let keyed = hort_adapters_provenance_cosign_key::CosignKeyVerifier::from_pem_keys(&[])
+            .expect("an empty key set constructs");
+        let verifiers: [&dyn ProvenancePort; 2] = [&keyless, &keyed];
+
+        let claims = provenance_backend_claims();
+        let names: Vec<&str> = claims.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["cosign", "cosign-key"]);
+
+        let handlers = compiled_in_format_handlers();
+        for (verifier, claim) in verifiers.iter().zip(claims) {
+            assert_eq!(verifier.name(), claim.name);
+            for key in handlers.keys() {
+                assert_eq!(
+                    verifier.applies_to(key),
+                    (claim.applies_to)(key),
+                    "{} on {key}",
+                    claim.name
+                );
+            }
+        }
+
+        let set = provenance_capable_formats(&handlers);
+        for key in handlers.keys() {
+            let dispatched = verifiers.iter().any(|v| v.applies_to(key));
+            assert_eq!(set.contains(key), dispatched, "{key}");
+        }
+        assert_eq!(set, std::iter::once("oci".to_owned()).collect());
+    }
+
+    /// The claims the scan run's map is joined over are every compiled-in
+    /// backend, in `KNOWN_SCAN_BACKENDS` order — whatever subset an
+    /// operator enables on this worker — and the map joined from them over
+    /// the registry covers each alias where it covers its protocol.
+    #[test]
+    fn the_scan_coverage_is_joined_over_every_compiled_in_backend() {
+        let names: Vec<&str> = scan_backend_claims().iter().map(|c| c.name).collect();
+        assert_eq!(names, hort_app::scanning::KNOWN_SCAN_BACKENDS);
+
+        let map = scan_coverage(&compiled_in_format_handlers());
+        assert!(map.backends().eq(names));
+        assert_eq!(map.covering("oci"), ["trivy"]);
+        for (alias, protocol) in [
+            ("gradle", "maven"),
+            ("yarn", "npm"),
+            ("pnpm", "npm"),
+            ("poetry", "pypi"),
+        ] {
+            assert_eq!(map.covering(alias), map.covering(protocol), "{alias}");
+            assert_eq!(map.covering(alias), ["trivy", "osv"], "{alias}");
+        }
+    }
+
     /// `MockScanner` — minimal `ScannerPort` carrying a name + a
     /// programmable health-check outcome. `scan` is unused for the
     /// health-check tests below.
@@ -2996,10 +3155,10 @@ BBBB
         fn name(&self) -> &str {
             &self.name
         }
-        fn applies_to(&self, _format: &str) -> bool {
+        fn produces_verdict_for(&self, _shape: &RowShape) -> bool {
             // The health-check tests below never dispatch, so the
-            // capability answer is irrelevant to them. The parity guard
-            // uses the real adapters, not this mock.
+            // claim is irrelevant to them. The parity guard uses the
+            // real adapters, not this mock.
             true
         }
         fn evidence_basis(&self) -> EvidenceBasis {

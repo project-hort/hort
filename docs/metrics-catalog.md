@@ -713,7 +713,7 @@ so they don't all hit the snapshot queries on the same edge
 | Metric | Type | Labels | Unit | Description |
 |---|---|---|---|---|
 | `hort_dispatcher_principal_resolved_total` | counter | `source ∈ {snapshot_present, snapshot_empty_admin, snapshot_empty_no_admin}` | — | One increment per principal synthesis in the subscription-delivery dispatcher — one per **active subscription per reconcile pass**, since the principal is re-synthesised for a running task as well as a new one, so the rate tracks the active-subscription count rather than the spawn rate. 3-series. `snapshot_present` = `subscription.snapshot_claims` was non-empty and was used as the evaluation claim set; `snapshot_empty_admin` = `snapshot_claims` empty but the owner carries the admin bit (evaluates with admin authority); `snapshot_empty_no_admin` = `snapshot_claims` empty and owner is not an admin — the operator diagnostic for "subscription created via PAT by a non-admin user" (such a subscription can never match a claims-scoped grant). |
-| `hort_apply_config_linter_total` | counter | `rule`, `result ∈ {pass, warn, reject}` | — | One increment per evaluated lint subject per rule. The subject depends on the rule: `single-claim-grant` / `direct-user-grant-without-justification` / `wildcard-repo-non-admin` / `claim-name-collision` fire per `PermissionGrant`; `trust_upstream_publish_time_requires_scan_backends` fires per `RepositoryUpstreamMapping` (the ADR 0016 cross-opt-in rule); `prefetch_max_age_days_not_implemented` fires per `PrefetchPolicy`-on-repository and `prefetch_trigger_requires_version_discovery` per offending `prefetchPolicy.triggers` entry (the ADR 0015 inert-field rules); `scan_backend_capability` fires per offending (ScanPolicy, repository, `scanBackends` entry) pairing — the same ADR 0015 rule on the scan axis, rejecting a backend the compiled-in scanner capability map says cannot analyse that repository's format; `retention_unused_for_not_implemented` fires per offending `RetentionPolicy` whose predicate uses `UnusedFor` at the root or nested in a `Composite` (the same ADR 0015 rule on the retention axis, in its mislabelled rather than merely inert form — no last-download signal exists, so the evaluator falls back to the creation time and the predicate silently decides on age; the rule is retired when a real last-download anchor is wired); `scan_policy_license_policy_not_implemented` fires per offending `ScanPolicy` declaring a non-inert `licensePolicy` (the scan path evaluates it against an empty licence list, so every rule in it matches nothing — retired when a port surfaces an artifact's licences); `exclusion_scope_not_implemented` fires per offending `Exclusion` whose `scope` names a repository (the finding filter never reads the scope, so the waiver clears its CVE for every repository the parent policy governs — retired when per-repository scoping is enforced); `virtual_member_format_not_enforced` fires per offending (virtual repository, `virtualMembers` entry) pair whose formats differ (nothing compares them, so the member is resolved for the virtual's format and owns the names it holds there — retired when a format-compatibility model ships); `scan_policy_max_artifact_age_not_implemented` fires per offending `ScanPolicy` declaring a `maxArtifactAge` (the cap is projected, event-sourced and persisted while the age evaluator has no caller on any scan, release or retention path, so no artifact is ever flagged for age — retired when a consumer feeds the projected cap and the artifact's ingest instant through `evaluate_age_gates`); `scan_policy_composite_verdict_mode_retired` fires per offending `ScanPolicy` declaring the retired `compositeVerdictMode` — the same ADR 0015 inert-field rule on the composition axis, and like `repository_quota_bytes_retired` a **retirement rather than a deferral**: the composed image's verdict decides its manifest's release unconditionally (ADR 0064 D2), so neither value selects anything and no future implementation gives the field a consumer. In its sharpest form too, because the field used to decide whether the composed verdict reached the artifact at all, so accepting it now would silently void an operator's threat-model decision; the field stays in the `deny_unknown_fields` spec solely so this rejection replaces an `unknown field` parse error (retired when the field leaves the spec); `repository_storage_path_deprecated` fires per offending `ArtifactRepository` declaring the deprecated `storage.path` — the only *lint-row* rule that emits `result="warn"` rather than `result="reject"` (the four grant rules span all three results), because unlike its inert-field siblings the field was effectively mandatory before it became optional, so rejecting it would fail the first apply after an upgrade for every operator at once over a value that routes nothing (placement is the one global CAS selected by `HORT_STORAGE_BACKEND`); retired in the same commit that removes `StorageSpec.path`; `repository_quota_bytes_retired` fires per offending `ArtifactRepository` declaring `quotaBytes` — the same ADR 0015 inert-field rule on the capacity axis, and the only one whose label does not end in `_not_implemented` because the field is **retired rather than deferred**: no use case ever compared the value to a usage figure, so every byte past the declared limit was admitted, and the maintainer decided against enforcing it rather than postponing it. The sharpest form of the anti-pattern in the catalog, because the apply *range-checked* the value and the admin effective-config response echoed it back, which is a stronger claim that a field works than merely accepting it; the field stays in the `deny_unknown_fields` spec solely so this rejection replaces an `unknown field` parse error (retired when the field leaves the spec or gains a real consumer); `oci_repository_requires_scan_backends` fires per offending (ScanPolicy, repository) pairing where an **effective** policy waives scanning outright (`scanBackends: []`) for a `format: oci` repository — the surviving half of the retired `composite_verdict_promoted_requires_scan_backends`, whose other half (`compositeVerdictMode: promoted`) stopped being an operator opt-in when the composed verdict became unconditionally authoritative (ADR 0064 D2). The composition is the unit of assessment for an OCI artifact and the only thing that carries a verdict on one, and the waiver returns before a composition is resolved, so no image is ever assessed while the waiver is itself the release authority. The exact complement of `scan_backend_capability`, which skips the empty list this rule judges, so the two partition `scanBackends`; the waiver stays supported for every non-`oci` format, which is why this is a separate rule rather than a wider reading of that one. Not retired by a future implementation: a waived scan composes nothing under any scanner that ships later. `rule` is one of the fixed lint-rule keys: `single-claim-grant`, `direct-user-grant-without-justification`, `wildcard-repo-non-admin`, `claim-name-collision`, `trust_upstream_publish_time_requires_scan_backends`, `prefetch_max_age_days_not_implemented`, `prefetch_trigger_requires_version_discovery`, `scan_backend_capability`, `retention_unused_for_not_implemented`, `scan_policy_license_policy_not_implemented`, `exclusion_scope_not_implemented`, `virtual_member_format_not_enforced`, `scan_policy_max_artifact_age_not_implemented`, `scan_policy_composite_verdict_mode_retired`, `repository_storage_path_deprecated`, `repository_quota_bytes_retired`, `oci_repository_requires_scan_backends` — cardinality is fixed at the rule count (17). `result`: `pass` = subject satisfied the rule (or the rule did not apply to this shape); `warn` = rule flagged the subject but the configured action is non-blocking (apply continues, CI surfaces the warning); `reject` = rule rejected the subject and the gitops apply fails. Max series = 17 rules × 3 results = 51. |
+| `hort_apply_config_linter_total` | counter | `rule`, `result ∈ {pass, warn, reject}` | — | One increment per evaluated lint subject per rule. The subject depends on the rule: `single-claim-grant` / `direct-user-grant-without-justification` / `wildcard-repo-non-admin` / `claim-name-collision` fire per `PermissionGrant`; `trust_upstream_publish_time_requires_scan_backends` fires per `RepositoryUpstreamMapping` (the ADR 0016 cross-opt-in rule); `prefetch_max_age_days_not_implemented` fires per `PrefetchPolicy`-on-repository and `prefetch_trigger_requires_version_discovery` per offending `prefetchPolicy.triggers` entry (the ADR 0015 inert-field rules); `scan_backend_capability` fires per offending (ScanPolicy, repository, `scanBackends` entry) pairing — the same ADR 0015 rule on the scan axis, rejecting a backend the compiled-in scanner capability map says cannot analyse that repository's format; `retention_unused_for_not_implemented` fires per offending `RetentionPolicy` whose predicate uses `UnusedFor` at the root or nested in a `Composite` (the same ADR 0015 rule on the retention axis, in its mislabelled rather than merely inert form — no last-download signal exists, so the evaluator falls back to the creation time and the predicate silently decides on age; the rule is retired when a real last-download anchor is wired); `scan_policy_license_policy_not_implemented` fires per offending `ScanPolicy` declaring a non-inert `licensePolicy` (the scan path evaluates it against an empty licence list, so every rule in it matches nothing — retired when a port surfaces an artifact's licences); `exclusion_scope_not_implemented` fires per offending `Exclusion` whose `scope` names a repository (the finding filter never reads the scope, so the waiver clears its CVE for every repository the parent policy governs — retired when per-repository scoping is enforced); `virtual_member_format_not_enforced` fires per offending (virtual repository, `virtualMembers` entry) pair whose formats differ (nothing compares them, so the member is resolved for the virtual's format and owns the names it holds there — retired when a format-compatibility model ships); `scan_policy_max_artifact_age_not_implemented` fires per offending `ScanPolicy` declaring a `maxArtifactAge` (the cap is projected, event-sourced and persisted while the age evaluator has no caller on any scan, release or retention path, so no artifact is ever flagged for age — retired when a consumer feeds the projected cap and the artifact's ingest instant through `evaluate_age_gates`); `scan_policy_composite_verdict_mode_retired` fires per offending `ScanPolicy` declaring the retired `compositeVerdictMode` — the same ADR 0015 inert-field rule on the composition axis, and like `repository_quota_bytes_retired` a **retirement rather than a deferral**: the composed image's verdict decides its manifest's release unconditionally (ADR 0064 D2), so neither value selects anything and no future implementation gives the field a consumer. In its sharpest form too, because the field used to decide whether the composed verdict reached the artifact at all, so accepting it now would silently void an operator's threat-model decision; the field stays in the `deny_unknown_fields` spec solely so this rejection replaces an `unknown field` parse error (retired when the field leaves the spec); `repository_storage_path_deprecated` fires per offending `ArtifactRepository` declaring the deprecated `storage.path` — the only *lint-row* rule that emits `result="warn"` rather than `result="reject"` (the four grant rules span all three results), because unlike its inert-field siblings the field was effectively mandatory before it became optional, so rejecting it would fail the first apply after an upgrade for every operator at once over a value that routes nothing (placement is the one global CAS selected by `HORT_STORAGE_BACKEND`); retired in the same commit that removes `StorageSpec.path`; `repository_quota_bytes_retired` fires per offending `ArtifactRepository` declaring `quotaBytes` — the same ADR 0015 inert-field rule on the capacity axis, and the only one whose label does not end in `_not_implemented` because the field is **retired rather than deferred**: no use case ever compared the value to a usage figure, so every byte past the declared limit was admitted, and the maintainer decided against enforcing it rather than postponing it. The sharpest form of the anti-pattern in the catalog, because the apply *range-checked* the value and the admin effective-config response echoed it back, which is a stronger claim that a field works than merely accepting it; the field stays in the `deny_unknown_fields` spec solely so this rejection replaces an `unknown field` parse error (retired when the field leaves the spec or gains a real consumer); `oci_repository_requires_scan_backends` fires per offending (ScanPolicy, repository) pairing where an **effective** policy waives scanning outright (`scanBackends: []`) for a `format: oci` repository — the surviving half of the retired `composite_verdict_promoted_requires_scan_backends`, whose other half (`compositeVerdictMode: promoted`) stopped being an operator opt-in when the composed verdict became unconditionally authoritative (ADR 0064 D2). The composition is the unit of assessment for an OCI artifact and the only thing that carries a verdict on one, and the waiver returns before a composition is resolved, so no image is ever assessed while the waiver is itself the release authority. The exact complement of `scan_backend_capability`, which skips the empty list this rule judges, so the two partition `scanBackends`; the waiver stays supported for every non-`oci` format, which is why this is a separate rule rather than a wider reading of that one. Not retired by a future implementation: a waived scan composes nothing under any scanner that ships later; `virtual_repository_requires_virtual_serve` fires per offending `ArtifactRepository` declaring `type: virtual` on a format no inbound crate the binary mounts declares it serves virtually — the same ADR 0015 inert-field rule on the aggregation axis, since the repository's `virtualMembers` would be persisted as membership edges and served by nothing. The answer is the union of the serving crates' own declarations, aliases included (the Maven crate serves `gradle`), so like `prefetch_trigger_requires_version_discovery` it is not retired by a future implementation: a crate that starts serving a format virtually admits that format with no edit to the rule; `index_upstream_url_requires_consumer` fires per offending `ArtifactRepository` declaring `proxy.indexUpstreamUrl` on a format no fetch reads the override for, and `upstream_name_prefix_requires_consumer` per offending `UpstreamMapping` declaring `upstreamNamePrefix` against a repository whose format no fetch splices it into — the same ADR 0015 inert-field rule on two per-format fields, each answered from the declaration of the component that reads the field (the cargo serving crate, the upstream proxy adapter) expanded over the format registry, so neither is retired by a future implementation; `index_upstream_url_plaintext_requires_opt_in` fires per offending `ArtifactRepository` declaring a plaintext (`http://`) `proxy.indexUpstreamUrl` whose catch-all `UpstreamMapping` does not carry `insecureUpstreamUrl: true` (or which has none), or carries TLS material — the index is fetched through that mapping re-pointed at the override, so the override would carry its credential in the clear, and TLS material requires https whatever the opt-in says; not retired by a future implementation, since the opt-in is the only switch (ADR 0010). `rule` is one of the fixed lint-rule keys: `single-claim-grant`, `direct-user-grant-without-justification`, `wildcard-repo-non-admin`, `claim-name-collision`, `trust_upstream_publish_time_requires_scan_backends`, `prefetch_max_age_days_not_implemented`, `prefetch_trigger_requires_version_discovery`, `scan_backend_capability`, `retention_unused_for_not_implemented`, `scan_policy_license_policy_not_implemented`, `exclusion_scope_not_implemented`, `virtual_member_format_not_enforced`, `scan_policy_max_artifact_age_not_implemented`, `scan_policy_composite_verdict_mode_retired`, `repository_storage_path_deprecated`, `repository_quota_bytes_retired`, `oci_repository_requires_scan_backends`, `virtual_repository_requires_virtual_serve`, `index_upstream_url_requires_consumer`, `upstream_name_prefix_requires_consumer`, `index_upstream_url_plaintext_requires_opt_in` — cardinality is fixed at the rule count (21). `result`: `pass` = subject satisfied the rule (or the rule did not apply to this shape); `warn` = rule flagged the subject but the configured action is non-blocking (apply continues, CI surfaces the warning); `reject` = rule rejected the subject and the gitops apply fails. Max series = 21 rules × 3 results = 63. |
 | `hort_effective_permissions_lookups_total` | counter | `result ∈ {ok, denied, not_found}` | — | One increment per call to the admin effective-permissions endpoint (`GET /api/v1/admin/users/:user_id/effective-permissions`). 3-series. `ok` = admin caller, inspected user resolved, view returned; `denied` = `require_admin()` rejected the caller (emitted before the early return; the inspected user was never resolved); `not_found` = caller was admin but the inspected `user_id` did not resolve to a user row. |
 
 Emitted by
@@ -1595,10 +1595,12 @@ updating this catalog in the same PR.
   already attached to a group. No synthetic event was emitted.
 - `handler_declined` — covers three shapes that the metric treats
   identically (dashboard operators read tracing to disambiguate):
-  1. no handler is wired for the event's format (e.g. a Maven event
-     observed while only pypi/cargo/npm handlers are compiled in),
-  2. the wired handler returned `None` from `classify_group_member`
-     (single-file formats — PyPI sdist, Cargo `.crate`),
+  1. no compiled-in handler serves the event's format (e.g. `conda`,
+     the native conda format, which no shipped handler speaks),
+  2. the handler returned `None` from `classify_group_member` — a
+     format with no grouping concept: the single-file formats (PyPI
+     sdist, Cargo `.crate`), and OCI, whose groups are attached when a
+     manifest is pushed rather than per ingested file,
   3. the artifact's `Artifact` or `Repository` row could not be
      looked up (stale event feed / deleted artifact).
 - `event_read_error` — covers two distinct infrastructure hazards
@@ -1880,22 +1882,32 @@ set (that is the structural fix for the old counter's TTL-refresh leak).
 |--------|------|--------|------|
 | `hort_stateful_upload_staging_orphans_cleaned_total` | counter | `format` | — |
 
-Emitted by the staging-orphan sweep task once per orphaned staging
-entry it deletes. **The sweep is a worker task** — the `StagingSweepHandler`
-`TaskHandler` (`hort_app::task_handlers::staging_sweep`), not an
-in-process `hort-server` scheduler; cadence is
-driven by an external k8s CronJob (or operator host cron) POSTing
-`/api/v1/admin/tasks/staging-sweep`, NOT an `HORT_STAGING_SWEEP_INTERVAL_SECS`
-timer (that knob no longer exists; the historical 300 s default is now
-the documented CronJob `schedule:`). Each tick reaps
-`stateful_upload_staging` filesystem entries whose matching
-`EphemeralStore` session key has already TTL'd out.
+Emitted by the staging-orphan sweep once per orphaned staging entry it
+deletes. **The sweep runs in `hort-server`**, on the replica that
+receives `POST /api/v1/admin/tasks/staging-sweep`
+(`hort_app::use_cases::staging_sweep`, an in-process task kind): staged
+bytes live on the writing replica's own volume, so that is the only
+process that can see them. Nothing inside the server schedules it —
+cadence is an external k8s CronJob (or operator host cron) POSTing the
+route, not an in-process timer. With several replicas, each invocation
+sweeps the one replica it lands on.
+
+An entry is deleted only when its owner is known, its last write is
+older than the staging window (`HORT_STAGING_MAX_AGE_SECS`, never
+shorter than `HORT_OCI_SESSION_MAX_AGE_SECS` and defaulting to it), and
+the owner reports its session ended — for OCI, the session record in
+the durable ephemeral store no longer exists. `format` carries the
+owner's name; `oci` is the only owner today and the value this series
+has always had.
 
 The metric has **no `result` axis** by design: every emission
-represents exactly one successful orphan deletion. Errors during the
-sweep (failed `list`, failed individual `delete`) are logged at
-`warn!` / `error!` and do not increment any counter — the next sweep
-tick retries the same entries.
+represents exactly one successful orphan deletion. Every other
+disposition — live, too young, no owner, unknown owner, undated,
+liveness lookup failed, delete failed — is counted in the run's
+`result_summary` (on the invoke response and the task row), not here; a
+failed `delete` or lookup is retried by the next tick. A sweep whose
+staging area does not exist fails the run (non-2xx to the caller, a
+`failed` task row) rather than reporting an empty tick.
 
 **No `expired` variant on `hort_stateful_upload_sessions_total`.** TTL
 eviction in the ephemeral store is silent: the in-memory adapter's
@@ -1906,11 +1918,12 @@ inferring from this orphan-cleaned counter (an orphaned staging
 entry implies an expired session, but the converse is not true —
 sessions can expire without ever creating a staging file).
 
-`format` cardinality is bounded by the format taxonomy in the
-architectural-direction doc (~40 known formats). Today the
-sweep emits only `format="oci"`; future formats with chunked upload
-(Maven chunked PUT, Git LFS batch transfer) will pass their own
-format token through `staging_sweep::session_key`.
+`format` cardinality is bounded by the set of registered staging owners
+(one per stateful-upload format, ~40 known formats at most). Today the
+sweep emits only `format="oci"`; a future format with chunked upload
+(Maven chunked PUT, Git LFS batch transfer) stages under its own
+`StagingOwner` name and registers its own `StagingOwnerLiveness`, and
+that name is its label value.
 
 ### Staging-sweep liveness
 
@@ -1928,10 +1941,22 @@ pure `hort_domain::policy::evaluate_staging_sweep_liveness` predicate,
 and sets the gauge: `0.0` when a sweep completed within
 `HORT_STAGING_SWEEP_STALENESS_MULTIPLIER × HORT_STAGING_SWEEP_EXPECTED_INTERVAL_SECS`
 (defaults `3 × 300 s`), `1.0` when overdue or when no sweep has ever
-completed. A `warn!` is logged on both the overdue and never-ran
+completed. A sweep run writes its row in the server process that ran
+it; only a run that **completed** counts — a blind run (staging area
+missing) writes a `failed` row and does not reset the clock.
+
+**What `0` does not assert.** That the sweep reclaimed anything, that
+it was able to reclaim anything, that what it deleted was safe to
+delete, or that every replica was reached: a punctual sweep that
+deletes nothing, or everything, reads exactly like a healthy one.
+A sweep that deleted nothing for weeks while running on schedule is the
+failure this gauge cannot see; the run's own `result_summary`
+(`candidate_count`, `orphan_count`, `live_count`, `unowned_count`,
+`unknown_owner_count`, …, on the invoke response and the task row) is
+where that shows. A `warn!` is logged on both the overdue and never-ran
 paths naming the remediation (enable the `staging-sweep` CronJob —
 `scheduledTasks.adminTasksEnabled=true` + `scheduledTasks.stagingSweep.enabled=true`
-— or run `hort-cli admin task staging-sweep`).
+— or run `hort-cli admin task invoke staging-sweep`).
 
 **Why a boolean, why no labels, why boot-only.** `hort-server` is
 deliberately scheduler-free (no in-process `tokio::time` scheduler);
@@ -1945,9 +1970,14 @@ boolean (not a `_staleness_seconds`) is chosen deliberately: the value
 is a boot-time snapshot, so a continuously-decaying seconds gauge
 would be misleading between restarts, whereas the boolean correctly
 reflects "as of the last boot, the sweep was/was not overdue" and is
-the directly-actionable alert signal. **No labels** — there is one
-global staging area per deployment; a per-anything label would be
-unbounded-by-construction with no analytical value. The metric is
+the directly-actionable alert signal. **No labels** — the input is
+the newest completed `staging-sweep` row fleet-wide, so the gauge
+answers "is anybody sweeping", not "has this replica been swept". Each
+replica has its own staging area and one invocation sweeps one replica,
+so with several replicas a replica is swept only on the ticks the Service
+routes to it; a per-replica label would be unbounded by
+construction (pod names) and still could not say which replica an
+invocation will land on. The metric is
 emitted on the healthy path too (`0.0`) so a fresh scrape always sees
 the series (absence vs `0.0` is ambiguous to dashboards), matching the
 `hort_unsafe_config_active` convention.
@@ -2248,34 +2278,6 @@ cascade's `tracing::debug!`/`warn!` lines on the same code path.
 **Forbidden labels.** No `path`, `package` or `artifact_id` — unbounded
 cardinality per the global rule.
 
-### Prefetch tick — missing version ordering
-
-| Metric | Type | Labels | Unit | Label values |
-|--------|------|--------|------|--------------|
-| `hort_prefetch_ordering_missing_total` | counter | `repository`, `format` | — | `format` is the format key (`maven`, `npm`, …) |
-
-Emitted by
-`hort_app::task_handlers::prefetch_tick::PrefetchTickHandler::run`, once
-per `(repository, package)` the scheduled tick had to abandon because
-the repository's format declares the `VersionDiscovery` capability group
-but resolves no comparator through
-`hort_app::use_cases::index_serve_filter::ordering_for_format`.
-
-**This counter should never move.** The two halves are paired by a
-DB-free structural guard
-(`crates/hort-formats/tests/version_discovery_participation.rs`), so a
-non-zero value means they were changed apart in a release. Because
-declaring the capability group is exactly what makes gitops apply
-*accept* `prefetchPolicy.triggers: [scheduled]` on that format, the
-observable consequence is an operator policy that Hort accepted and then
-silently ignores — the ADR 0015 hard block. **Alert on any increase.**
-The accompanying `tracing::error!` names the repository, format and
-package; the fix is the missing arm in the canonical format-to-ordering
-mapping, never a change to the operator's config.
-
-`format` is the low-cardinality format key, not a per-package value; the
-package appears in the log event only.
-
 ### Prefetch amplification
 
 | Metric | Type | Labels | Unit | Label values |
@@ -2449,27 +2451,27 @@ the one this reader answers.
 
 | Metric | Type | Labels | Unit | Label values |
 |--------|------|--------|------|--------------|
-| `hort_discovery_list_versions_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `oci_unsupported` |
-| `hort_prefetch_self_service_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `oci_unsupported`, `rejected_version`, `internal`, `no_upstream_mapping` |
+| `hort_discovery_list_versions_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `format_unsupported` |
+| `hort_prefetch_self_service_total` | counter | `format`, `repository`, `result` | — | `result` ∈ `success`, `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`, `timeout`, `parse_error`, `permission_denied`, `token_kind_denied`, `format_unsupported`, `rejected_version`, `internal`, `no_upstream_mapping` |
 
 `hort_discovery_list_versions_total {format, repository, result}`
 — counter. One tick per discovery-endpoint HTTP call.
 `result ∈ {success, not_found, unauthorized, rate_limited,
 upstream_4xx, upstream_5xx, network_error, timeout,
 parse_error, permission_denied, token_kind_denied,
-oci_unsupported}`. Emitted exclusively from
+format_unsupported}`. Emitted exclusively from
 `hort_app::use_cases::discovery_use_case::DiscoveryUseCase::list_versions`
 (architect-doc *"Emission by layer"* — business metrics emit at
 the hort-app use-case layer, never at the inbound handler).
 
 `hort_prefetch_self_service_total {format, repository, result}`
 — counter. Per-call ticks for short-circuit gates
-(`permission_denied`, `token_kind_denied`, `oci_unsupported`);
+(`permission_denied`, `token_kind_denied`, `format_unsupported`);
 per-item ticks for everything else.
 `result ∈ {success, not_found, unauthorized, rate_limited,
 upstream_4xx, upstream_5xx, network_error, timeout,
 parse_error, permission_denied, token_kind_denied,
-oci_unsupported, rejected_version, internal, no_upstream_mapping}`.
+format_unsupported, rejected_version, internal, no_upstream_mapping}`.
 Emitted exclusively from
 `hort_app::use_cases::self_service_prefetch_use_case::SelfServicePrefetchUseCase::enqueue_self_service`.
 
@@ -2485,8 +2487,11 @@ the canonical taxonomy (architect-doc rule: *"every format module that fetches f
 upstream maps its errors to `UpstreamErrorKind` variants — no custom
 labels"*). The eight values are emitted verbatim rather than coarsened
 to a single `upstream_error` bucket so dashboards retain operator-
-actionable distinctions (timeout → retriable; parse_error → code bug;
-unauthorized → upstream-creds issue; rate_limited → backoff). Future
+actionable distinctions (timeout → retriable; parse_error → a malformed
+upstream response, or a destination the adapter refused — a plaintext
+upstream the mapping does not consent to lands here and is lifted by the
+operator, not by a code change; unauthorized → upstream-creds issue;
+rate_limited → backoff). Future
 endpoint-level metric authors should mirror this taxonomy rather than
 invent ad-hoc result strings.
 
@@ -2520,12 +2525,17 @@ fetch port is called:
   caller of both). PATs are rejected by both endpoints. The two labels are
   therefore the operator's only way to tell a caller refused for its KIND
   from one refused for its AUTHORITY: both return `403`.
-- `oci_unsupported` — caller asked for discovery / self-service
-  prefetch against an OCI-format repo. The
-  [`UpstreamMetadataPort::list_versions`](../crates/hort-app/src/ports/upstream_metadata.rs)
-  dispatch table returns `UpstreamFetchError::UnsupportedFormat`; the
-  use case maps to this label and returns
-  `DomainError::Validation`. Per-call tick.
+- `format_unsupported` — caller asked for discovery / self-service
+  prefetch against a repository whose format's handler declares no
+  version discovery (OCI among the compiled-in formats), or whose
+  format has no handler. Both use cases derive this from the handler
+  registry through
+  [`version_discovery_of`](../crates/hort-app/src/ports/upstream_metadata.rs)
+  before either half of a listing is read, and return
+  `DomainError::Validation` (`400`) naming the format and, where the
+  handler declares one, the request its own protocol answers (OCI:
+  `GET /v2/{repo}/{name}/tags/list`). Per-call tick. Replaces
+  `oci_unsupported`, which was emitted on the same condition.
 - `rejected_version` (`hort_prefetch_self_service_total` ONLY) — Hort
   already holds the requested version in a terminal-non-installable
   state (`Rejected` or `ScanIndeterminate`); re-prefetch is refused
@@ -2554,7 +2564,7 @@ fetch port is called:
 
 All ticks emit from inside the use case (single-layer rule —
 architect-doc *"Emission by layer"*). Per-call short-circuit denials
-(`permission_denied`, `token_kind_denied`, `oci_unsupported`) tick
+(`permission_denied`, `token_kind_denied`, `format_unsupported`) tick
 once per HTTP call from the gate block, then return `Err` before any
 item iteration. All other `result` values tick **once per item**
 processed: a prefetch batch of 100 items with 80 successes + 15
@@ -2586,7 +2596,7 @@ One of the registered format-handler keys (`"npm"`, `"pypi"`,
 `Repository::format.to_string()`. For pre-repo-resolution gate ticks
 (`token_kind_denied`) the format is unknown, so the label collapses
 to the `unknown` sentinel (see *Sentinel label values* near the top of
-this file). The `oci_unsupported` arm resolves the repo first so it
+this file). The `format_unsupported` arm resolves the repo first so it
 emits the real format key.
 
 #### `repository` label
@@ -2642,25 +2652,29 @@ alias became the canonical name.)
 
 `format` is taken at adapter construction time
 (`HttpUpstreamProxyConfig::format_label`), so the **server read path
-builds one instance per served format** — `oci`, `npm`, `pypi`,
+builds one instance per served format** — today `oci`, `npm`, `pypi`,
 `maven`, `cargo` — and each inbound format crate selects its own via
 `AppContext.upstream_proxy` (`UpstreamProxyByFormat::for_format`,
-keyed by the crate-level `UPSTREAM_PROXY_FORMAT` constant). The five
+keyed by the crate-level `UPSTREAM_PROXY_FORMAT` constant). The
 instances share a single `reqwest::Client` (one connection pool);
 only the `format_label` differs. `format` on `hort_upstream_fetch_*`
 and `hort_upstream_insecure_total` is therefore the format that
-actually fetched. No new label *values*: the closed set below is
-unchanged — what changed is that the server read path now emits the
-correct member of it rather than always `oci`. There is deliberately
+actually fetched — one value per served format, never `oci` on
+another format's behalf. A format whose read path is newly mounted
+adds its value, and documents it here in the same change. There is deliberately
 no `HttpUpstreamProxyConfig::default()`: `format_label` has no
 defensible default, and the one it used to carry (`"oci"`) is exactly
 how every non-OCI server-side fetch came to be mis-attributed.
 
-A lookup for a format outside the served set panics rather than
-falling back — `UpstreamProxyByFormat::new` asserts at composition
-that every `READ_PATH_PROXY_FORMATS` entry is wired, so an
-incomplete composition fails at boot. A silent fallback instance is
-the defect, not the remedy.
+There is exactly one instance per served format and no default: a
+lookup for a format with no instance panics rather than falling back.
+Which formats need one is stated by the code that looks them up — each
+inbound format crate asserts its own instance is wired while its routes
+are built (`UpstreamProxyByFormat::assert_wired`), as does the
+upstream-metadata adapter for the formats it dispatches to — so a
+composition that mounts a read path without its instance fails at boot,
+naming the format. A silent fallback instance is the defect, not the
+remedy.
 
 The worker builds four **subsystem-labelled** instances that fetch
 through the same adapter but are not a single artifact format:
@@ -2725,22 +2739,56 @@ operator-supplied or upstream-metadata-derived URLs continues to flow
 through `check_ssrf_safe` (`hort-net-egress::is_routable`) before fetch.
 
 `hort_upstream_insecure_total` is emitted by the `UpstreamProxy`
-adapter (`hort_adapters_upstream_http::HttpUpstreamProxy`) on every
-fetch through a mapping that carries the `insecure_upstream_url:
-true` opt-in. The opt-in is the operator-explicit acknowledgement that
-the configured upstream URL is plaintext (`http://`), and the metric
-plus a `tracing::warn!` line on every fetch make the posture
-impossible to miss in a dashboard. Without the flag, the value-object
-constructor `RepositoryUpstreamMapping::new` rejects an `http://`
-upstream at apply time. Two `reason` values, fixed taxonomy owned by
+adapter (`hort_adapters_upstream_http::HttpUpstreamProxy`) once per
+**logical fetch** — one `UpstreamProxy` call — that let at least one
+plaintext (non-`https`) request through: to the mapping's own `http://`
+upstream, to an `http://` download URL the upstream's metadata named
+(a Cargo `config.json` `dl`), or on a redirect hop. A fetch with
+several plaintext requests (a bearer-challenge retry, the referrers
+tag-scheme fallback, a plaintext redirect chain) ticks once; a fetch
+through a consenting mapping that stays on `https://` does not tick at
+all. The increment is made when the fetch ends, however it ends: a
+fetch its caller drops mid-flight — a deadline around upstream work, a
+client that disconnected from a handler whose pull ran inline — still
+ticks for the plaintext request it had already sent. Each increment
+comes with a `tracing::warn!` line carrying the upstream label, format
+and mapping id.
+
+A plaintext request is sent only if the effective mapping carries the
+`insecure_upstream_url: true` opt-in (gitops `spec.insecureUpstreamUrl`).
+Without it the request — or the redirect hop — is refused before it is
+sent, logs a `WARN` naming the remedy, and counts as
+`hort_upstream_fetch_total{result="parse_error"}`, the classification
+the adapter's other refusals of untrusted destinations use.
+
+**What one increment means, exactly:** a logical fetch in which hort's
+consent gate admitted a plaintext request *and every gate the admitting
+frame owns let it through*. The consent gate's own refusals never tick —
+nothing was admitted. A request the gate admitted **may** tick even if a
+later guard or the transport then refuses it — the connect-time SSRF
+guard, or a target scheme the HTTP client cannot send — because the
+consent was exercised and the request left hort's own gates. The two
+places a fetch is marked differ for that reason. A redirect hop is
+marked only after the hop cap, the origin binding and the routability
+check have all admitted it, since the redirect policy holds all three.
+A request is marked just before it is handed to the HTTP client, since
+the guard after that point lives in the client's connector, which the
+frame sending the request cannot evaluate first. So the counter answers
+"did this deployment exercise a plaintext opt-in", not "how many
+plaintext bytes reached the wire". The prefetch leaf asks the same
+consent question before it calls the adapter, for its own per-leg
+accounting, and does not tick. Without the flag the
+value-object constructor `RepositoryUpstreamMapping::new` also rejects
+an `http://` `upstreamUrl` at apply time, and apply rejects an `http://`
+`proxy.indexUpstreamUrl` whose catch-all mapping lacks it. Two `reason`
+values, fixed taxonomy owned by
 `hort-app::metrics::UpstreamInsecureReason`:
 
-- `scheme_http` — the mapping's `upstream_url` scheme is `http://` and
-  the operator opted in via the per-mapping
-  `insecure_upstream_url: true` flag (gitops YAML field
-  `spec.insecureUpstreamUrl: true`). Every fetch through such a
-  mapping emits one increment plus a WARN log line carrying the
-  upstream label and format.
+- `scheme_http` — a fetch let at least one plaintext request through
+  under the mapping's `insecure_upstream_url: true` opt-in, in the exact
+  sense above. One increment per such fetch, wherever in the fetch the
+  plaintext request was — the first request or any redirect hop. The
+  counter means "the opt-in was exercised", not "the flag is set".
 - `mapping_legacy` — reserved for a future migration that resurrects
   a pre-Item-6 row carrying the insecure posture by inheritance. No
   emission site uses this value today; the column is `NOT NULL
@@ -2858,21 +2906,39 @@ Emitted by `hort_app::pull_dedup::PullDedup::coalesce_metadata` and
 `coalesce_blob` when a format handler wraps an upstream-proxy fetch.
 Two-layer coalescing:
 
-- **Layer A** (`layer="in_process"`) — per-replica
-  `DashMap<DedupKey, broadcast::Sender>`; followers join the in-flight
-  broadcast on the same pod with zero round-trips.
+- **Layer A** (`layer="in_process"`) — per-replica map from the
+  election key to the in-flight leader's `broadcast::Sender`; followers
+  join the in-flight broadcast on the same pod with zero round-trips.
 - **Layer B** (`layer="cluster"`) — `EphemeralStore::put_if_absent`
   keyed lock + status broadcast. Cluster-wide; followers either
   short-circuit on a negative-cache hit, wait on the leader's CAS
-  write, or re-attempt election when the lock TTL expires without a
-  terminal outcome.
+  write, or — when the lock TTL expires without a terminal outcome —
+  fail the request, leaving the next request to elect.
+
+**A miss answers only the request that produced it; a success answers
+everyone.** Coalescing keyed by content hash (`DedupKey::blob_by_hash`)
+elects one leader per digest across every repository, and a fetched
+blob answers all of them. A failure does not: the leader records it
+under a key carrying its request — the URL or path it fetched, in its
+repository — and leaves a short-lived release marker under the election
+key. A follower making the same request adopts the failure; a follower
+making another request — from another repository, through another
+`pathPrefix`, or under another OCI image name — finds no miss of its
+own, and exactly one such follower is re-elected to ask its upstream
+while the rest wait on it. The same holds within one replica: an
+in-process follower adopts a broadcast failure only when it answers its
+own request. Metadata and URL-keyed coalescing already key on the
+request and are unaffected.
 
 **`outcome` label semantics** (closed taxonomy of 10; source of truth:
 `hort_app::metrics::DedupOutcomeLabel`):
 
 - `leader_started` — this caller won leader election (Layer A
-  vacant arm OR Layer B `put_if_absent → true`). The fetch closure
-  ran exactly once across the coalescing window.
+  vacant arm OR Layer B `put_if_absent → true`, or — on a
+  digest-keyed leg — the re-election a released miss hands to a
+  caller making another request). The fetch closure ran exactly once
+  across the coalescing window; on a digest-keyed leg, once per
+  request that missed.
 - `follower_waited_hit` — follower waited on either layer and then
   observed a `Succeeded*` outcome — the leader's fetch landed and
   the follower returned the cached result without contacting the
@@ -2881,7 +2947,9 @@ Two-layer coalescing:
   then observed a `Failed` outcome from the leader (4xx, 5xx,
   timeout, checksum mismatch, …). Follower returned the same error
   to its client without contacting the upstream — the load-bearing
-  negative-cache property.
+  negative-cache property. On a digest-keyed leg only a follower
+  making the leader's request is counted here; a follower making
+  another request is released to its own election instead.
 - `follower_fellthrough_503` — follower waited up to
   `HORT_PULL_DEDUP_FOLLOWER_WAIT_SECS` (default `300`) and the leader
   still had not produced a terminal outcome. Fall-through is a
@@ -2890,12 +2958,16 @@ Two-layer coalescing:
 - `negative_cache_hit` — caller arrived during a `Failed`-with-
   future-`expires_at` window and short-circuited on the cached
   failure WITHOUT re-attempting `put_if_absent`. Distinct from
-  `follower_waited_failure` because no waiting actually happened.
+  `follower_waited_failure` because no waiting actually happened. On
+  a digest-keyed leg the window is the one recorded for the caller's
+  own request.
 - `lock_expired_re_elected` — Layer-B lock TTL expired without a
-  terminal outcome (the previous leader pod died mid-fetch or its
-  heartbeat task crashed). The caller won the re-election
-  `put_if_absent` and became the new leader. Logged at `info!` —
-  operationally interesting transition.
+  terminal outcome while a follower was polling it (the previous
+  leader pod died mid-fetch or its heartbeat task crashed). Despite
+  the name, the follower does not elect itself: its request fails
+  with an error, and the next request for the key finds the lock gone
+  and elects. Logged at `info!` — operationally interesting
+  transition.
 - `follower_lagged` — Layer-A `broadcast::Receiver` returned
   `Lagged(_)` because the channel capacity (64) was exceeded. The
   follower fell through to a Layer-B `get` on the same key —
@@ -2907,15 +2979,19 @@ Two-layer coalescing:
   provides per-replica coalescing for any other concurrent caller
   on the same pod. Cluster-wide coalescing is degraded; correctness
   is preserved by the existing CAS + path-conflict short-circuit.
+  The one exception is a follower whose poll read fails: it returns
+  an error to its caller rather than leading.
 - `leader_timeout` — the leader's fetch closure did not complete
   within `HORT_PULL_DEDUP_LEADER_TIMEOUT_SECS` (default `600`,
   issue #55). The leader is abandoned: a `Failed(Timeout)` terminal
   is written (using `ttl_timeout`'s TTL as the negative-cache
   window) so waiting followers cache the failure rather than
   re-electing immediately, and the Layer-A entry is evicted so the
-  *next* caller elects fresh. **This is the alertable signal for a
-  recurrence of #53 (a wedged coalesce leader poisoning every
-  follower on the pod).** `hort_pull_dedup_wait_seconds` does
+  *next* caller elects fresh. On a digest-keyed leg the timeout is a
+  miss like any other: it answers the leader's request, and
+  followers making other requests are released to re-elect.
+  **This is the alertable signal for a recurrence of #53 (a wedged
+  coalesce leader poisoning every follower on the pod).** `hort_pull_dedup_wait_seconds` does
   **not** cover this case — `emit_wait` fires only after `fetch_fn`
   returns, and a wedged leader's `fetch_fn` never does, so this
   counter is the *only* signal a wedge occurred. Do not "fix" the
@@ -2931,8 +3007,9 @@ Two-layer coalescing:
 taxonomy (`oci`, `pypi`, `npm`, `cargo`, …) for the metadata and
 URL-keyed paths. Content-hash-keyed coalescing (`DedupKey::blob_by_hash`)
 is cross-format — two callers of any shape asking for the same bytes
-share a coalescing window — so the `format` label collapses to the
-literal `_any` sentinel. This keeps the `format`-axis cardinality
+share a coalescing window, and its fetched bytes, though not its
+misses — so the `format` label collapses to the literal `_any`
+sentinel. This keeps the `format`-axis cardinality
 bounded at the same envelope as `hort_upstream_fetch_total` plus one.
 
 **Cardinality envelope:**
@@ -2962,7 +3039,7 @@ skill rule "result enums live with the emitting layer".
 
 **Tunable knobs** (parsed in `hort-server::config`):
 
-- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL.
+- `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS` (default `30`) — `Failed(NotFound)` negative-cache TTL. The deployment default: an `UpstreamMapping` declaring `spec.notFoundCacheSeconds` overrides it for the misses that mapping's upstream produces, on every format's pull-through legs. A miss answers only the request that produced it, digest-keyed legs included.
 - `HORT_PULL_DEDUP_TTL_UNAVAILABLE_SECS` (default `10`) — `Failed(RateLimited | Upstream5xx | Upstream4xx | Unauthorized)`.
 - `HORT_PULL_DEDUP_TTL_TIMEOUT_SECS` (default `10`) — `Failed(Timeout | NetworkError)`.
 - `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (default `60`) — `Failed(ChecksumMismatch | ParseError | BodyTooLarge | PinMismatch | CaUnknown)`.
@@ -3386,10 +3463,20 @@ and are per-*backend*, not per-transition-failure:
   only configured backend the artifact is held `scan_indeterminate`
   (fail-closed, [ADR 0007](adr/0007-fail-closed-quarantine-release-predicate.md)
   — see the scanning-pipeline page's *"Nothing analysable" is not
-  "clean"*). A sustained non-zero rate on this label means a repository is
-  paired with a backend that cannot adjudicate its format, and every
-  artifact there is being held rather than scanned — the fix is the
-  policy's `scanBackends`, not the scanner.
+  "clean"*). A sustained non-zero rate on this label has **two** causes, and
+  they need opposite responses:
+
+  - **A pairing the backend cannot adjudicate at all** — every artifact in the
+    repository is held rather than scanned. The fix is the policy's
+    `scanBackends`, not the scanner. The accompanying `warn!` names
+    format × backend × kind, which is how the two are told apart.
+  - **The backend ran and claimed nothing** — a Java archive, wheel, npm
+    tarball or sdist whose analyzers recognised no package surface. Here
+    `scanBackends` is **not** the fix: the pairing is correct and the artifact
+    is genuinely unassessed, so the response is to look at the artifact
+    (is it the shape it claims to be?) and then either accept the hold or
+    `hort-cli curation block artifact` it. Reading this as a pairing problem and
+    widening `scanBackends` adds a backend that will abstain too.
 
   The *format* is deliberately not a label: the actionable pairing goes on
   the accompanying `warn!` (which names format × backend × kind), and a
@@ -3523,14 +3610,16 @@ same change.
 **`hort_scan_terminal_total.result` semantics** — emitted at exactly
 **one layer**:
 [`ScanOrchestrationUseCase::record_outcome`](../crates/hort-app/src/use_cases/scan_orchestration.rs).
-One increment per **artifact-terminal scan decision**. Distinct from
+One increment per **artifact-terminal scan decision**, including a later
+re-decision on an already-terminal artifact. Distinct from
 `hort_scan_jobs_total` (per-job-attempt state) — this counts
 artifact-terminal outcomes, never job attempts, and must NOT
 double-count (architect "one metric, one layer"). Closed taxonomy of
 4:
 
-- `completed` — the scanner decided: clean. Ticks on the
-  `Completed{findings: [], assessment: analysed}` arm and the
+- `completed` — a non-rejecting scan decision. Ticks on the
+  non-rejecting `Completed{assessment: analysed}` arm (including findings
+  retained under record enforcement) and the
   `SkippedNoBackends` arm (the operator `scan_backends: []` waiver — a
   decision, not a failure).
 - `not_applicable` — there was nothing to decide. The artifact carries
@@ -3544,17 +3633,19 @@ double-count (architect "one metric, one layer"). Closed taxonomy of
   a hold that does not exist — scan authority *is* recorded and the
   release gate opens on the time gate alone). A steady stream of these
   from an OCI repository is the expected shape, not an alert.
-- `indeterminate` — no verdict exists for the artifact and none is
-  coming from this job. Ticks on the **two** arms that transition the
-  artifact to `scan_indeterminate` (fail-closed — ADR 0007), which are
+- `indeterminate` — this scan reached no verdict; an earlier verdict may
+  still exist. Ticks on the **two** arms that transition the
+  artifact to `scan_indeterminate`, or re-decide that status for an
+  already-terminal artifact (fail-closed — ADR 0007), which are
   distinguishable on the per-job counter even though they share this
   value:
   - the retry-exhausted `Failed` arm — the scanner could not decide,
     for a prior status OTHER than `Quarantined` (issue #6 narrowed
     this — see below). A `None`-status artifact (permissive default, no
     quarantine window to fall back into) still hard-blocks here, and an
-    already-terminal artifact hits the idempotent skip (no
-    double-tick). Pairs with `hort_scan_jobs_total{result=failed}`.
+    already-terminal artifact hits the idempotent state-transition skip,
+    while this decision still receives one tick. Pairs with
+    `hort_scan_jobs_total{result=failed}`.
   - the `NothingAnalysable` arm — every configured backend ran and none
     examined the artifact, so there was no verdict to record. Pairs
     with `hort_scan_jobs_total{result=nothing_analysable}`, and its
@@ -3565,9 +3656,15 @@ double-count (architect "one metric, one layer"). Closed taxonomy of
   artifact shows up here, distinctly from a clean rejection — a
   required audit signal; the per-job label is what separates that case
   from a backend that merely has no analyzer for the format.
-- `rejected` — the scanner decided: bad content. Ticks on the
-  `Completed{findings: [..]}` arm; the artifact transitioned to
-  `rejected`.
+- `rejected` — the policy verdict decided rejection. Ticks after the
+  consumer commits the rejecting `Completed` arm, including a re-decision
+  on an already-rejected artifact; findings alone do not select this label.
+  An explicit operator release that outranks a blocking scan verdict keeps
+  the current decision label even though no rejection transition occurs.
+
+The `rejected` label previously counted every scan with findings. Queries and
+dashboards spanning this change will show a step in that series; compare rates
+within a single semantics period.
 
 **Issue #6 refinement — retry exhaustion while `Quarantined` does NOT
 tick this metric at all.** When the artifact's prior status is
@@ -3759,9 +3856,9 @@ the OSV bulk diff).
 | `hort_cron_rescan_eligible_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation; operator alarms on sustained `> batch_size` (cron loop can't keep up) |
 | `hort_cron_rescan_stranded_eligible_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation to the count `RescanCandidatesRepository::select_stranded` returned (issue #6) — artifacts in one of the two holds whose last scan attempt errored and exhausted retries or was never made, plus absent-verdict holds whose last scan request is older than the resolved rescan interval, with no in-flight scan job. Distinct operational signal from the row above: non-zero here means artifacts are stuck because a scanner backend is down or because nothing could analyse them, not that the routine interval-based sweep is falling behind. Operators alarm on sustained `> 0` — a recovered scanner drains this to zero every tick as the sweep re-enqueues each stranded artifact. |
 | `hort_cron_rescan_composite_unassessed_artifacts` | gauge | (none) | artifacts | set per `CronRescanTickHandler` invocation to the count `RescanCandidatesRepository::select_composite_unassessed` returned — live (`released` / permissive-default `NULL`) OCI image manifests with no composite assessment on record, with no in-flight scan job. The third distinct signal from the one handler: not a backlog and not an outage, but images still serving on evidence the composed-verdict rule did not produce (ADR 0064 D2). The number an operator watches drain to zero when driving the existing-estate reassessment after an upgrade; it stays at zero afterwards, because every composite scan records an assessment. |
-| `hort_policy_reevaluation_artifacts_total` | counter | `result` | — | `result ∈ {released, re_held, unchanged}` — per-artifact terminal outcome of an async scan-policy re-evaluation pass (ADR 0041 Item 3). One increment per in-scope artifact the pass reached a verdict for. NO high-cardinality labels (`policy_id` / `artifact_id` forbidden). |
-| `hort_policy_reevaluation_population` | gauge | (none) | artifacts | set once at the completion of a `policy-reevaluation` pass to the in-scope population it walked (loosen + tighten); the **completeness** signal — a partial pass (loosen-list truncation, a tighten-page read failure) reports the population it actually walked, so a population/counter gap is observable rather than silent |
-| `hort_policy_reevaluation_enqueue_failed_total` | counter | (none) | — | incremented when a gate-affecting policy mutation committed but its async `policy-reevaluation` pass failed to enqueue (the best-effort enqueue swallowed the error so the mutation still succeeds). The **alertable signal that a pass never ran** — the `_artifacts_total` / `_population` metrics emit only at pass completion, so a swallowed enqueue is otherwise invisible. For a TIGHTEN, the now-non-compliant population stays downloadable until a later gate-affecting mutation re-enqueues or the operator re-applies the policy; alert on a non-zero rate. Bare counter (no labels — the failed `policy_id` / `trigger` is on the warn-level log line). |
+| `hort_policy_reevaluation_artifacts_total` | counter | `result` | — | `result ∈ {released, re_held, unchanged, not_judged}` — per-artifact outcome of an async scan-policy re-evaluation pass (ADR 0041 Item 3). One increment per row outcome a pass **execution** judged — an artifact the loosen walk released or re-quarantined is counted once, not again by the tighten walk; a retried pass walks again and counts again. NO high-cardinality labels (`policy_id` / `artifact_id` forbidden). |
+| `hort_policy_reevaluation_population` | gauge | (none) | artifacts | set once when a `policy-reevaluation` pass execution ends, to the row outcomes it judged (loosen + tighten) — equal to that execution's per-`result` increments summed. 0 when it walked nothing (a missing or archived policy, a failed pre-flight read). Whether a pass was complete is read off its `jobs` row, not this gauge |
+| `hort_policy_reevaluation_enqueue_failed_total` | counter | (none) | — | incremented when a gate-affecting policy mutation committed but its async `policy-reevaluation` pass failed to enqueue (the best-effort enqueue swallowed the error so the mutation still succeeds). The **alertable signal that a pass never ran** — the `_artifacts_total` / `_population` metrics emit only at pass completion, so a swallowed enqueue is otherwise invisible. For a TIGHTEN, the now-non-compliant population stays downloadable until a later gate-affecting mutation re-enqueues or an operator invokes the pass with `hort-cli admin task invoke policy-reevaluation` (params `{"policy_id": "<uuid>"}` from the log line) — re-applying an unchanged policy enqueues nothing; alert on a non-zero rate. Bare counter (no labels — the failed `policy_id` / `trigger` is on the warn-level log line). |
 | `hort_patch_candidates_listed_total` | counter | `repository`, `result` | — | `repository ∈ {"_all", <key>}` for v1: `_all` for an unscoped read (no `?repository` filter), the resolved repository key when the handler successfully resolved `?repository=<key>` to a row. `"unknown"` is reserved for future non-HTTP / dispatcher paths — the HTTP handler short-circuits to 404 on lookup failure before reaching the use case. `result ∈ {ok, denied, invalid, error}` |
 
 Source of truth for the result enums:
@@ -3774,10 +3871,16 @@ Adding a variant to either enum requires updating this catalog in the
 same change.
 
 **`hort_policy_reevaluation_artifacts_total` result semantics** (closed
-taxonomy of 3; emitted at the completion of a `policy-reevaluation` worker
-pass — [`PolicyUseCase::run_policy_re_evaluation_pass`](../crates/hort-app/src/use_cases/policy_use_case.rs),
+taxonomy of 4; emitted when a `policy-reevaluation` worker pass execution
+ends — [`PolicyUseCase::run_policy_re_evaluation_pass`](../crates/hort-app/src/use_cases/policy_use_case.rs),
 ADR 0041 Item 3 — by folding the per-direction tally buckets, one
-increment per in-scope artifact that reached a terminal verdict):
+increment per row outcome the execution **judged**; every judged row
+carries exactly one value, so the four sum to
+`hort_policy_reevaluation_population`). A row the walk's cursor
+*encounters* is not always judged: the tighten walk passes over every
+artifact the same pass's loosen walk released or re-quarantined, so such
+an artifact is counted once, for its loosen outcome, and one pass never
+both releases and re-holds it:
 
 - `released` — a `Rejected` artifact's stored findings now pass the bumped
   policy AND the cross-axis release conjunction (curation ∧ provenance)
@@ -3785,33 +3888,61 @@ increment per in-scope artifact that reached a terminal verdict):
 - `re_held` — a `Released` / `Quarantined` artifact's stored findings now
   fail the bumped policy → re-held to `Rejected` (the tighten direction,
   the fail-open gap ADR 0041 closes). Blocks **future** downloads; the
-  audit records the moment of non-compliance.
+  audit records the moment of non-compliance. A re-hold decided on the
+  scan's recorded severity counts, because its findings blob could not be
+  used or holds only the most severe findings, counts here too; the job's
+  `result_summary` and the pass-end log line name that subset as
+  `summary_fallback_re_held`, with its cause and the first affected
+  artifact ids.
 - `unchanged` — the artifact's download status was unchanged by the pass:
   a still-rejected loosen candidate, a loosen candidate held by the
   cross-axis conjunction, the loosen re-quarantine arm (stays held), and a
   still-clean tighten candidate all fold here. The dedicated `released` /
   `re_held` labels carry only the status-changing transitions.
 
-A per-artifact infrastructure failure is logged (`warn!`) and skipped — it
-contributes to **no** `result` bucket, so the sum of the three counters
-can be less than `hort_policy_reevaluation_population` after a pass with
-skips; that gap is the "some artifacts were not re-evaluated, a follow-up
-pass is warranted" signal.
+- `not_judged` — the pass reached the artifact and reached no verdict
+  about it. Three kinds fold here, reported separately as `skipped`,
+  `superseded` and `undecidable` in the job's `result_summary` and on the
+  pass-end log line: **skipped** — a transient read or commit failure, a
+  stream at the event cap, or a commit that lost its version race twice,
+  so the pass still owes the artifact a verdict; **superseded** — another
+  writer judged the artifact during the walk: its commit lost a version
+  race, and the pass re-read the artifact and found it outside the
+  direction's population (another status, deleted). A lost race alone is
+  not enough — the re-read artifact still in the population is judged
+  again; **undecidable** — a rejected artifact with no scan evidence to
+  re-derive from.
 
-**`hort_policy_reevaluation_population` semantics** — the completeness
-signal. Set once at pass completion to `loosen_population +
-tighten_population` (the in-scope set the pass actually walked). A pass
-that aborts a direction early (the loosen `list_rejected_for_policy`
-truncation, a tighten `list_active_for_policy` page read failure) reports
-the population it walked, never silently under-counting; operators
-correlate it against the sum of the per-`result` counter increments for
-the same window. The pass is enqueue-triggered (not a cron), so the gauge
-updates only when a gate-affecting policy mutation fires a pass — it is a
-last-pass snapshot, not a steady-state level. The complementary
-`hort_policy_reevaluation_enqueue_failed_total` covers the opposite gap:
-the population/counter correlation only signals a pass that *ran* but
-skipped artifacts; the enqueue-failed counter is the only signal that a
-pass *never ran* (the enqueue itself failed and was swallowed).
+**Completeness is read off the `jobs` row.** Both directions walk their
+whole population by keyset with no cap. A pass that could not do its whole
+job fails its `policy-reevaluation` row retryably rather than completing:
+a failed pre-flight read (nothing walked), a direction stopped on a failed
+page read (the transitions already applied stand), or any `skipped`
+artifact. The `last_error` text names the counts and the first skipped
+artifact ids. `superseded` and `undecidable` do not fail the row. The
+dispatcher's attempt budget applies (`HORT_SCANNER_MAX_ATTEMPTS`, backoff
+1/5/30/60/60 min); a permanent obstruction — a stream at the event cap —
+ends the row terminally `failed` after it, on every pass for that policy,
+until an operator acts. Each failed attempt appends a `TaskFailed` to the
+authorization stream, and a terminal `failed` row is retained for seven
+days. A completed row's `result_summary` describes its **final**
+execution: a retry that finds the earlier execution's releases already
+done reports `released: 0`.
+
+**`hort_policy_reevaluation_population` semantics** — set once when a pass
+execution ends to `loosen_population + tighten_population` (the row
+outcomes it judged), which equals the sum of its per-`result` increments.
+An artifact the loosen walk moved into the active population is counted
+once, on the loosen side. A direction stopped on a failed page read
+reports what it judged; a pass
+that walked nothing (a missing or archived policy, a failed pre-flight
+read) sets 0 rather than leaving the previous pass's value. The pass is
+enqueue-triggered (not a cron), so the gauge is a last-pass snapshot, not a
+steady-state level. The complementary
+`hort_policy_reevaluation_enqueue_failed_total` covers the opposite gap: the
+`jobs` row signals a pass that *ran* and could not finish; the
+enqueue-failed counter is the only signal that a pass *never ran* (the
+enqueue itself failed and was swallowed).
 
 **`hort_scan_jobs_enqueued_total` trigger_source semantics** (closed
 taxonomy of 4; one increment per landed row, NOT per attempted enqueue
@@ -4013,7 +4144,7 @@ Cardinality:
 - `hort_cron_rescan_eligible_artifacts`: 1 gauge (no labels).
 - `hort_cron_rescan_stranded_eligible_artifacts`: 1 gauge (no labels).
 - `hort_cron_rescan_composite_unassessed_artifacts`: 1 gauge (no labels).
-- `hort_policy_reevaluation_artifacts_total`: 3 result values → 3 series.
+- `hort_policy_reevaluation_artifacts_total`: 4 result values → 4 series.
 - `hort_policy_reevaluation_population`: 1 gauge (no labels).
 - `hort_policy_reevaluation_enqueue_failed_total`: 1 counter (no labels).
 - `hort_patch_candidates_listed_total`: 1 + N repository values
@@ -5899,13 +6030,14 @@ The single source of truth for prefix → class mapping is `hort_app::ephemeral_
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `hort_notify_delivery_total` | counter | `target_kind ∈ {webhook, nats_jetstream}`, `result ∈ {delivered, downstream_rejected, failed}` | Counts each per-event delivery attempt by the dispatcher's per-subscription task. NO `subscription_id` label (cardinality). |
-| `hort_notify_delivery_duration_seconds` | histogram | `target_kind`, `result` | Wraps the entire `EventNotifier::notify` call (one event → one transport send). |
+| `hort_notify_delivery_total` | counter | `target_kind ∈ {webhook, nats_jetstream}`, `result ∈ {delivered, downstream_rejected, failed, no_notifier}` | Counts each per-event delivery attempt by the dispatcher's per-subscription task. `no_notifier` counts an event held because no notifier on this server supports the subscription's `target_kind` (e.g. `nats_jetstream` on a server with no `HORT_NATS_URL`, or whose NATS configuration was refused at start-up — a broker that is down is a `failed` delivery, not this): no send was attempted, so it is never counted as `failed`. The event is retried on every pass and the attempt counts against the subscription's failure budget, which disables it when exhausted. **Alert on a non-zero `no_notifier` rate.** NO `subscription_id` label (cardinality). |
+| `hort_notify_delivery_duration_seconds` | histogram | `target_kind`, `result` (never `no_notifier`) | Wraps the entire `EventNotifier::notify` call (one event → one transport send). A `no_notifier` outcome made no call and records no duration. |
 | `hort_notify_broadcast_lagged_total` | counter | (none) | Increments when a per-subscription task observes a lag on the hint channel — on `tokio::sync::broadcast::error::RecvError::Lagged` or while draining queued hints. Operator signal that `HORT_NOTIFY_CHANNEL_CAPACITY` should be raised. A lag costs latency, not an event: delivery is driven by reads of the event store (ADR 0061) and the read that follows covers what the lost hints would have announced. |
 | `hort_notify_store_read_errors_total` | counter | (none) | Increments when a per-subscription task's merged `read_categories` pass fails. The read is fail-closed — the cursor does not move, so nothing is skipped — which makes a *transient* failure invisible except here, and a *deterministic* one (a row this build cannot decode, e.g. mid-rollout or after a rollback) an indefinite stall of every subscription whose filter covers it, delivering nothing. `last_failure` cannot carry this: its `reason` enum describes transport outcomes, and `hort_event_store_reads_total` counts attempts with no outcome. **Alert on a non-zero rate that does not decay.** NO `subscription_id` label (cardinality). |
 | `hort_subscription_total` | gauge | `state ∈ {active, paused, disabled}` | Refreshed by the dispatcher's 30s reconcile. v1 surfaces the active count only — paused/disabled rows are not returned by `list_active`, so they're not enumerated by the reconcile. A future enhancement adds an explicit `list_by_state` call for full breakdown. |
 
 Emitted by [`hort_app::metrics::emit_notify_delivery`](../crates/hort-app/src/metrics.rs),
+[`hort_app::metrics::emit_notify_no_notifier`](../crates/hort-app/src/metrics.rs),
 [`hort_app::metrics::emit_broadcast_lagged`](../crates/hort-app/src/metrics.rs)
 and [`hort_app::metrics::emit_subscription_read_error`](../crates/hort-app/src/metrics.rs)
 from

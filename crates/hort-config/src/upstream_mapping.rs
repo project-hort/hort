@@ -91,9 +91,14 @@ pub struct UpstreamMappingSpec {
     /// Operator-explicit opt-in to a plaintext (`http://`) upstream
     /// URL. Default `false`. When `false`, a non-`https://`
     /// `upstreamUrl` is rejected at apply time by the value-object
-    /// constructor; when `true`, an `http://` upstream is accepted and
-    /// the proxy adapter emits a `WARN` log line plus
-    /// `hort_upstream_insecure_total{format,reason}` on every fetch.
+    /// constructor; when `true`, an `http://` upstream is accepted.
+    ///
+    /// It is also the only consent for any plaintext request a fetch
+    /// through this mapping makes — to an `http://` download URL the
+    /// upstream's metadata names, or on a redirect hop. Without it such a
+    /// request is refused; with it, the proxy adapter emits a `WARN` log
+    /// line plus `hort_upstream_insecure_total{format,reason}` once per
+    /// fetch that let one through.
     #[serde(default, skip_serializing_if = "is_false")]
     pub insecure_upstream_url: bool,
     /// Per-upstream opt-in that admits this upstream's asserted publish
@@ -209,6 +214,36 @@ pub struct UpstreamMappingSpec {
     /// rejection and the invariant cannot drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_found_cache_seconds: Option<u32>,
+}
+
+impl UpstreamMappingSpec {
+    /// The TLS material this mapping declares, by its YAML field names,
+    /// in declaration order — empty when it declares none.
+    ///
+    /// TLS material requires an `https` upstream, and no opt-in lifts
+    /// that: a pinned certificate is never presented and a CA bundle or
+    /// client certificate is never used on a connection with no TLS
+    /// handshake. It is asked of two URLs, so it is stated once here —
+    /// of the mapping's own `upstreamUrl` by [`validate_tls_material`],
+    /// and of a repository's `proxy.indexUpstreamUrl`, which is fetched
+    /// through the catch-all mapping re-pointed at it, by
+    /// `desired::validate_index_upstream_url_plaintext_requires_opt_in`.
+    pub fn tls_material_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.mtls_cert_ref.is_some() {
+            fields.push("mtlsCertRef");
+        }
+        if self.mtls_key_ref.is_some() {
+            fields.push("mtlsKeyRef");
+        }
+        if self.ca_bundle_ref.is_some() {
+            fields.push("caBundleRef");
+        }
+        if self.pinned_cert_sha256.is_some() {
+            fields.push("pinnedCertSha256");
+        }
+        fields
+    }
 }
 
 /// `serde(skip_serializing_if)` predicate for the default-`false`
@@ -365,11 +400,7 @@ fn validate_tls_material(spec: &UpstreamMappingSpec, name: &str) -> Vec<Validati
     //    certificate is never presented and a private CA is never consulted
     //    on a connection that performs no TLS handshake, so the operator
     //    believes a control is in force that cannot be.
-    let any_tls_field = spec.mtls_cert_ref.is_some()
-        || spec.mtls_key_ref.is_some()
-        || spec.ca_bundle_ref.is_some()
-        || spec.pinned_cert_sha256.is_some();
-    if any_tls_field && !spec.upstream_url.starts_with("https://") {
+    if !spec.tls_material_fields().is_empty() && !spec.upstream_url.starts_with("https://") {
         errors.push(ValidationError::Invalid {
             kind,
             name: name.to_string(),
@@ -1125,9 +1156,11 @@ mod tests {
     // -- `upstreamNamePrefix` ------------------------------------------
     //
     // Optional outbound OCI path-prefix injection. The field is
-    // OCI-effective only; cross-format rejection (non-OCI repository
-    // with the field set) lives in `desired::validate()` because it
-    // needs the parent repository's `format` in scope.
+    // OCI-effective only; cross-format rejection (a repository whose
+    // format no fetch splices the prefix into) is the apply-time linter
+    // `desired::validate_upstream_name_prefix_requires_consumer`, because
+    // it needs the parent repository's `format` and the proxy adapter's
+    // declaration in scope.
 
     #[test]
     fn parse_round_trips_upstream_name_prefix_some() {
@@ -1344,6 +1377,45 @@ spec:
                 errs.iter().any(|e| e.to_string().contains("require https")),
                 "TLS material on a plaintext upstream must be rejected; block:\n{tls}\ngot: {errs:?}"
             );
+        }
+    }
+
+    /// `tls_material_fields` names each TLS field the YAML set, by the key
+    /// the operator wrote — the names a refusal quotes back — and nothing
+    /// for a mapping that declares none.
+    #[test]
+    fn tls_material_fields_names_each_field_by_its_yaml_key() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("", &[]),
+            (
+                "  mtlsCertRef:\n    source: env_var\n    location: CLIENT_CERT\n",
+                &["mtlsCertRef"],
+            ),
+            (
+                "  mtlsKeyRef:\n    source: env_var\n    location: CLIENT_KEY\n",
+                &["mtlsKeyRef"],
+            ),
+            (
+                "  caBundleRef:\n    source: env_var\n    location: CA_PEM\n",
+                &["caBundleRef"],
+            ),
+            (
+                "  pinnedCertSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  \
+                 caBundleRef:\n    source: env_var\n    location: CA_PEM\n",
+                &["caBundleRef", "pinnedCertSha256"],
+            ),
+        ];
+        for (tls, expected) in cases {
+            let body = format!(
+                "
+  repository: r
+  upstreamUrl: https://x.example.com
+  auth:
+    type: anonymous
+{tls}"
+            );
+            let env = parse_upstream_mapping(&p(), yaml("u", &body).as_bytes()).unwrap();
+            assert_eq!(env.spec.tls_material_fields(), expected, "block:\n{tls}");
         }
     }
 

@@ -15,10 +15,10 @@ use uuid::Uuid;
 
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::jobs_repository::{
-    BandQueueSample, ClaimReservation, CompensatingDelete, EnqueueOutcome, JobRow, JobStatus,
-    JobsRepository, KindFields, KindQueueSample, ListJobsFilter, ListJobsPage, PendingKindBacklog,
-    PriorityBand, QueueServiceSample, RequeueOutcome, RequeuedJob, ResultWriteOutcome, ScanJob,
-    ScanKindFields, TriggerSource,
+    BandQueueSample, ClaimReservation, CompensatingDelete, EnqueueOutcome, InProcessRunOutcome,
+    InProcessRunRecord, JobRow, JobStatus, JobsRepository, KindFields, KindQueueSample,
+    ListJobsFilter, ListJobsPage, PendingKindBacklog, PriorityBand, QueueServiceSample,
+    RequeueOutcome, RequeuedJob, ResultWriteOutcome, ScanJob, ScanKindFields, TriggerSource,
 };
 use hort_domain::types::{ContentHash, IdempotencyKey};
 use serde_json::Value as JsonValue;
@@ -1654,6 +1654,57 @@ impl JobsRepository for PgJobsRepository {
             .execute(&self.pool)
             .await
             .map_err(|e| map_sqlx_error(&e, "Job", &kind))?;
+            Ok(())
+        })
+    }
+
+    fn record_in_process_run<'a>(
+        &'a self,
+        record: &'a InProcessRunRecord,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        Box::pin(async move {
+            tracing::debug!(job_id = %record.job_id, kind = %record.kind, "record_in_process_run");
+            // A run that already happened, written once and terminal: the
+            // row is born `completed` or `failed` under the id its
+            // `TaskInvoked` audit event already carries, with `attempts = 1`
+            // (it ran exactly once) and no lease. No dispatcher ever claims
+            // it — a claim selects `pending` rows only — so the dispatcher's
+            // fenced result writes never meet it. `completed_at` is set for
+            // a completed run only, so `last_completed_at_by_kind` (the
+            // liveness gauge's input) moves on a run that succeeded and on
+            // nothing else; a `Null` summary is stored as SQL NULL, as
+            // `mark_completed` does.
+            let (status, completed_at, result_summary, last_error) = match &record.outcome {
+                InProcessRunOutcome::Completed { result_summary } => (
+                    "completed",
+                    Some(record.finished_at),
+                    (!result_summary.is_null()).then(|| result_summary.clone()),
+                    None,
+                ),
+                InProcessRunOutcome::Failed { reason } => {
+                    ("failed", None, None, Some(reason.as_str()))
+                }
+            };
+            sqlx::query(
+                "INSERT INTO public.jobs\n\
+                     (id, kind, params, actor_id, status, trigger_source, attempts,\n\
+                      created_at, updated_at, completed_at, result_summary, last_error)\n\
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, $10, $11)",
+            )
+            .bind(record.job_id)
+            .bind(&record.kind)
+            .bind(sqlx::types::Json(&record.params))
+            .bind(record.actor_id)
+            .bind(status)
+            .bind(TriggerSource::Manual.as_str())
+            .bind(record.started_at)
+            .bind(record.finished_at)
+            .bind(completed_at)
+            .bind(result_summary)
+            .bind(last_error)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(&e, "Job", &record.job_id.to_string()))?;
             Ok(())
         })
     }
@@ -5146,6 +5197,115 @@ mod tests {
     // contract (the suite runs in parallel against one shared backend).
     // Silently skips if `DATABASE_URL` is unset (expected locally).
     // -----------------------------------------------------------------
+
+    /// `record_in_process_run` writes one terminal row under the id it is
+    /// given, against the real `kind` / `status` / `trigger_source` CHECKs
+    /// and the `actor_id` FK. A completed run moves
+    /// `last_completed_at_by_kind` (the staging-sweep liveness input) to
+    /// its finish time; a failed run is recorded without moving it.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn record_in_process_run_writes_a_terminal_row_under_the_given_id() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo = PgJobsRepository::new(pool.clone());
+
+        let actor = Uuid::new_v4();
+        let uname = format!("in-process-{}", actor.simple());
+        sqlx::query(
+            "INSERT INTO users (id, username, email, auth_provider, is_service_account) \
+             VALUES ($1, $2, $3, 'local', true)",
+        )
+        .bind(actor)
+        .bind(&uname)
+        .bind(format!("{uname}@example.test"))
+        .execute(&pool)
+        .await
+        .expect("insert actor user");
+
+        let started = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let finished = started + chrono::Duration::seconds(3);
+        let completed = InProcessRunRecord {
+            job_id: Uuid::new_v4(),
+            kind: "staging-sweep".into(),
+            params: serde_json::json!({}),
+            actor_id: actor,
+            started_at: started,
+            finished_at: finished,
+            outcome: InProcessRunOutcome::Completed {
+                result_summary: serde_json::json!({"orphan_count": 2}),
+            },
+        };
+        repo.record_in_process_run(&completed)
+            .await
+            .expect("a completed run is recorded");
+
+        let row = repo
+            .get_job(completed.job_id)
+            .await
+            .expect("get_job")
+            .expect("the row exists under the given id");
+        assert_eq!(row.kind, "staging-sweep");
+        assert_eq!(row.status, JobStatus::Completed);
+        assert_eq!(row.actor_id, Some(actor));
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.trigger_source, "manual");
+        assert_eq!(row.created_at, started);
+        assert_eq!(row.completed_at, Some(finished));
+        assert_eq!(
+            row.result_summary,
+            Some(serde_json::json!({"orphan_count": 2}))
+        );
+        assert_eq!(row.last_error, None);
+        assert_eq!(
+            repo.last_completed_at_by_kind("staging-sweep")
+                .await
+                .unwrap(),
+            Some(finished)
+        );
+
+        let failed = InProcessRunRecord {
+            job_id: Uuid::new_v4(),
+            started_at: finished + chrono::Duration::seconds(60),
+            finished_at: finished + chrono::Duration::seconds(61),
+            outcome: InProcessRunOutcome::Failed {
+                reason: "staging sweep is blind".into(),
+            },
+            ..completed.clone()
+        };
+        repo.record_in_process_run(&failed)
+            .await
+            .expect("a failed run is recorded");
+        let row = repo.get_job(failed.job_id).await.unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Failed);
+        assert_eq!(row.completed_at, None);
+        assert_eq!(row.result_summary, None);
+        assert_eq!(row.last_error.as_deref(), Some("staging sweep is blind"));
+        assert_eq!(
+            repo.last_completed_at_by_kind("staging-sweep")
+                .await
+                .unwrap(),
+            Some(finished),
+            "a failed run must not read as a completed one"
+        );
+
+        // The id is the audit event's: a second write under it is refused,
+        // not silently merged.
+        assert!(repo.record_in_process_run(&completed).await.is_err());
+
+        // A `Null` summary is SQL NULL, as `mark_completed` stores it.
+        let no_summary = InProcessRunRecord {
+            job_id: Uuid::new_v4(),
+            outcome: InProcessRunOutcome::Completed {
+                result_summary: serde_json::Value::Null,
+            },
+            ..completed.clone()
+        };
+        repo.record_in_process_run(&no_summary).await.unwrap();
+        let row = repo.get_job(no_summary.job_id).await.unwrap().unwrap();
+        assert_eq!(row.result_summary, None);
+    }
 
     /// `record_run_completion` inserts a terminal `completed` row whose
     /// `completed_at` is then the value `last_completed_at_by_kind`

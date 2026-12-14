@@ -1064,10 +1064,9 @@ pub fn emit_upstream_parse_error(format: &str, repository: &str) {
 /// `PinMismatch` and `CaUnknown` (transport-layer concerns surfaced on the
 /// dedicated `hort_upstream_tls_handshake_total` metric, not the fetch metric).
 /// `UnsupportedFormat` is the one variant that is NOT a metric label — it is
-/// the OCI / unknown-format short-circuit (discovery deliberately does not
-/// cover OCI) and the use case
-/// converts it to `AppError::Domain(DomainError::Validation(_))`,
-/// mapped to `result = "oci_unsupported"` on the metric
+/// the answer for a format that lists no versions (its handler declares no
+/// version discovery, or it has none), and a consuming use case reports
+/// that as `result = "format_unsupported"` on its own counter
 /// (NOT one of the [`UpstreamErrorKind`] variants).
 ///
 /// **Sanitisation contract.** The two `String`-carrying variants
@@ -1109,11 +1108,13 @@ pub enum UpstreamFetchError {
     /// [`UpstreamErrorKind::ParseError`]. The carried string is
     /// **sanitised** — see the type-level sanitisation contract.
     ParseError(String),
-    /// The requested format is OCI or otherwise unsupported
-    /// by the discovery / self-service-prefetch use cases. NOT a metric
-    /// label of `hort_upstream_fetch_total`; the consuming use cases
-    /// convert this variant to `AppError::Domain(DomainError::Validation(_))`
-    /// and emit `result = "oci_unsupported"` on their own counters.
+    /// The requested format lists no versions: the handler the registry
+    /// resolves for it declares no version discovery, or there is no
+    /// handler (`ports::upstream_metadata::version_discovery_of`). NOT a
+    /// metric label of `hort_upstream_fetch_total`; the consuming use
+    /// cases refuse such a format before calling, as
+    /// `AppError::Domain(DomainError::Validation(_))` with
+    /// `result = "format_unsupported"` on their own counters.
     UnsupportedFormat,
 }
 
@@ -1121,7 +1122,7 @@ impl UpstreamFetchError {
     /// Map a fetch-error variant to the matching [`UpstreamErrorKind`]
     /// metric-label variant. The eight fetch variants map 1:1; the
     /// out-of-band [`Self::UnsupportedFormat`] returns `None` — the use
-    /// case emits `result = "oci_unsupported"` for that path, NOT one of
+    /// case emits `result = "format_unsupported"` for that path, NOT one of
     /// the [`UpstreamErrorKind`] label values.
     ///
     /// This helper exists so the discovery + prefetch use cases
@@ -1153,7 +1154,7 @@ impl UpstreamFetchError {
 /// `not_found`, `unauthorized`, `rate_limited`, `upstream_4xx`,
 /// `upstream_5xx`, `network_error`, `timeout`, `parse_error`) plus three
 /// endpoint-local additions for gates that fire **before** the port is
-/// called: `permission_denied`, `token_kind_denied`, `oci_unsupported`.
+/// called: `permission_denied`, `token_kind_denied`, `format_unsupported`.
 ///
 /// **`UpstreamErrorKind` alignment is load-bearing.** This endpoint-level
 /// metric consumes `UpstreamErrorKind` verbatim
@@ -1197,10 +1198,10 @@ pub enum DiscoveryResult {
     /// Caller's token kind is not `TokenKind::CliSession` — the
     /// amplification-surface gate. Fires before RBAC.
     TokenKindDenied,
-    /// Caller asked for OCI discovery — a deliberate non-goal. The port
-    /// returns `UpstreamFetchError::UnsupportedFormat`; the use case maps
-    /// to this label.
-    OciUnsupported,
+    /// The repository's format lists no versions — its handler declares
+    /// no version discovery, or it has none. Refused before either the
+    /// held or the upstream half is read.
+    FormatUnsupported,
 }
 
 impl DiscoveryResult {
@@ -1219,14 +1220,14 @@ impl DiscoveryResult {
             Self::ParseError => "parse_error",
             Self::PermissionDenied => "permission_denied",
             Self::TokenKindDenied => "token_kind_denied",
-            Self::OciUnsupported => "oci_unsupported",
+            Self::FormatUnsupported => "format_unsupported",
         }
     }
 
     /// Promote an [`UpstreamErrorKind`] from the upstream-fetch port boundary
     /// to a `DiscoveryResult`. The eight upstream-fetch variants map 1:1; the
     /// three endpoint-local additions ([`Self::PermissionDenied`],
-    /// [`Self::TokenKindDenied`], [`Self::OciUnsupported`]) are emitted
+    /// [`Self::TokenKindDenied`], [`Self::FormatUnsupported`]) are emitted
     /// directly by the use-case gate block and never flow through this helper.
     /// `UpstreamErrorKind` variants that are not in the discovery taxonomy
     /// (`ChecksumMismatch`, `BodyTooLarge`, `PinMismatch`, `CaUnknown`) fold
@@ -1289,34 +1290,6 @@ pub fn emit_discovery_list_versions(format: &str, repository: &str, result: Disc
     .increment(1);
 }
 
-/// Emit `hort_prefetch_ordering_missing_total{repository, format}`.
-///
-/// Fires exactly once per (repository, package) the scheduled prefetch
-/// tick had to abandon because the repository's format declares the
-/// `VersionDiscovery` capability group — which is what opens the
-/// apply-time gate for `prefetchPolicy.triggers: [scheduled]` — but
-/// resolves no comparator through
-/// [`ordering_for_format`](crate::use_cases::index_serve_filter::ordering_for_format).
-///
-/// **This counter should never move.** The pairing is enforced by a
-/// DB-free structural guard test, so a non-zero value means the two
-/// halves have been changed apart and every scheduled prefetch on that
-/// repository is silently doing nothing — an operator's policy accepted
-/// at apply and inert at runtime. Alert on any increase; the fix is to
-/// add the format's arm to the canonical mapping, not to the operator's
-/// config.
-///
-/// `format` is the low-cardinality format key (`"maven"`, `"npm"`, …),
-/// not a per-package value.
-pub fn emit_prefetch_ordering_missing(repository: &str, format: &str) {
-    metrics::counter!(
-        "hort_prefetch_ordering_missing_total",
-        labels::REPOSITORY => repository.to_owned(),
-        labels::FORMAT => format.to_owned(),
-    )
-    .increment(1);
-}
-
 // ---------------------------------------------------------------------------
 // Self-service prefetch — `hort_prefetch_self_service_total{format, repository, result}`
 // ---------------------------------------------------------------------------
@@ -1327,7 +1300,7 @@ pub fn emit_prefetch_ordering_missing(repository: &str, format: &str) {
 /// [`UpstreamErrorKind`] (`success`, `not_found`, `unauthorized`,
 /// `rate_limited`, `upstream_4xx`, `upstream_5xx`, `network_error`,
 /// `timeout`, `parse_error`) plus four endpoint-local additions:
-/// `permission_denied`, `token_kind_denied`, `oci_unsupported`, and
+/// `permission_denied`, `token_kind_denied`, `format_unsupported`, and
 /// `rejected_version`. The `rejected_version` value covers BOTH
 /// `RejectionReason::ScanRejected` and `RejectionReason::ScanIndeterminate`
 /// — the operator-facing distinction lives in
@@ -1369,11 +1342,10 @@ pub enum PrefetchSelfServiceResult {
     /// Caller's token kind is not `TokenKind::CliSession` (per-call tick
     /// — short-circuit gate, fires first).
     TokenKindDenied,
-    /// Caller asked for OCI self-service prefetch — a deliberate non-goal
-    /// (per-call tick — short-circuit gate). The port returns
-    /// `UpstreamFetchError::UnsupportedFormat`; the use case maps to
-    /// this label.
-    OciUnsupported,
+    /// The repository's format lists no versions — its handler declares
+    /// no version discovery, or it has none — so there is no version to
+    /// resolve or to warm (per-call tick — short-circuit gate).
+    FormatUnsupported,
     /// The registry already holds the requested version in a terminal-non-
     /// installable state (`Rejected` or `ScanIndeterminate`); re-prefetch
     /// is refused (per-item tick). Operator-facing distinction
@@ -1409,7 +1381,7 @@ impl PrefetchSelfServiceResult {
             Self::ParseError => "parse_error",
             Self::PermissionDenied => "permission_denied",
             Self::TokenKindDenied => "token_kind_denied",
-            Self::OciUnsupported => "oci_unsupported",
+            Self::FormatUnsupported => "format_unsupported",
             Self::RejectedVersion => "rejected_version",
             Self::Internal => "internal",
             Self::NoUpstreamMapping => "no_upstream_mapping",
@@ -1419,7 +1391,7 @@ impl PrefetchSelfServiceResult {
     /// Promote an [`UpstreamErrorKind`] from the upstream-fetch port boundary
     /// to a `PrefetchSelfServiceResult`. The eight upstream-fetch variants map
     /// 1:1; the four endpoint-local additions ([`Self::PermissionDenied`],
-    /// [`Self::TokenKindDenied`], [`Self::OciUnsupported`],
+    /// [`Self::TokenKindDenied`], [`Self::FormatUnsupported`],
     /// [`Self::RejectedVersion`]) are emitted directly by the use-case gate /
     /// pre-flight block and never flow through this helper. `UpstreamErrorKind`
     /// variants that are not in the prefetch taxonomy (`ChecksumMismatch`,
@@ -1490,7 +1462,7 @@ pub fn prefetch_self_service_result_from_item_error(
 /// Tick semantics:
 ///
 /// - Per-call ticks for short-circuit gates (`permission_denied`,
-///   `token_kind_denied`, `oci_unsupported`) — emitted ONCE per call
+///   `token_kind_denied`, `format_unsupported`) — emitted ONCE per call
 ///   from the use-case gate block, then `Err` returned before any
 ///   item iteration.
 /// - Per-item ticks for everything else — a 100-item batch with 80
@@ -1602,9 +1574,9 @@ pub enum DedupLayer {
     InProcess,
     /// Cluster Layer B — `EphemeralStore::put_if_absent` keyed lock
     /// + status broadcast. Followers either short-circuit on a
-    ///   negative-cache hit, wait on the leader's CAS write, or
-    ///   re-attempt election when the lock TTL expires without a
-    ///   terminal outcome.
+    ///   negative-cache hit, wait on the leader's CAS write, or — when
+    ///   the lock TTL expires without a terminal outcome — fail the
+    ///   request, leaving the next request to elect.
     Cluster,
 }
 
@@ -1652,11 +1624,12 @@ pub enum DedupOutcomeLabel {
     /// `FollowerWaitedFailure` because no waiting actually happened —
     /// the cached terminal record was read directly.
     NegativeCacheHit,
-    /// Layer-B lock TTL expired without a terminal outcome (the
-    /// previous leader pod died mid-fetch or its heartbeat task
-    /// crashed). This caller won the re-election `put_if_absent` and
-    /// became the new leader. Logged at `info!` — operationally
-    /// interesting transition.
+    /// Layer-B lock TTL expired without a terminal outcome while a
+    /// follower was polling it (the previous leader pod died mid-fetch
+    /// or its heartbeat task crashed). Despite the name, the follower
+    /// does not elect itself: its request fails with an error, and the
+    /// next request for the key finds the lock gone and elects. Logged
+    /// at `info!` — operationally interesting transition.
     LockExpiredReElected,
     /// Layer-A `broadcast::Receiver` returned `Lagged(_)` because the
     /// channel capacity (64) was exceeded. The follower fell through
@@ -1670,6 +1643,8 @@ pub enum DedupOutcomeLabel {
     /// per-replica coalescing for any other concurrent caller on the
     /// same pod. Cluster-wide coalescing is degraded; correctness is
     /// preserved by the existing CAS + path-conflict short-circuit.
+    /// The one exception is a follower whose poll read fails: it
+    /// returns an error to its caller rather than leading.
     LayerBUnavailable,
     /// The leader's `fetch_fn` did not complete within
     /// `PullDedupConfig::leader_deadline` (issue #55). The leader is
@@ -1745,10 +1720,17 @@ impl DedupOutcomeLabel {
 /// contract owned by `hort-app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamInsecureReason {
-    /// The mapping's `upstream_url` is `http://` and the operator
-    /// explicitly set `insecure_upstream_url: true` to opt in. Every
-    /// fetch through such a mapping fires this counter and a
-    /// `tracing::warn!` line so the posture is impossible to miss.
+    /// A fetch let at least one plaintext (non-`https`) request through —
+    /// to the mapping's own `http://` upstream, to an absolute download
+    /// URL the upstream's metadata named, or on a redirect hop — under the
+    /// mapping's `insecure_upstream_url: true` opt-in: the consent gate
+    /// admitted it and every gate of the frame that admitted it passed it.
+    /// One increment per such fetch, with a `tracing::warn!` line, so the
+    /// posture is impossible to miss. A request without the opt-in is
+    /// refused before it is sent and ticks nothing; a consenting mapping's
+    /// `https` request ticks nothing either. An admitted request a later
+    /// guard refuses may tick (`docs/metrics-catalog.md` states the
+    /// meaning exactly).
     SchemeHttp,
     /// Reserved for a future row that carries the `insecure` posture
     /// for legacy reasons (e.g. a back-fill from a snapshot that
@@ -1769,9 +1751,9 @@ impl UpstreamInsecureReason {
     }
 }
 
-/// Emit `hort_upstream_insecure_total{format,reason}` once per fetch
-/// through a mapping that carries the `insecure_upstream_url: true`
-/// opt-in. Gives operators a single counter to alert on so a plaintext
+/// Emit `hort_upstream_insecure_total{format,reason}` once per logical
+/// fetch — one upstream-proxy call — that let at least one plaintext
+/// request through. Gives operators a single counter to alert on so a plaintext
 /// upstream cannot drift into the deployment unnoticed.
 pub fn emit_upstream_insecure(format: &str, reason: UpstreamInsecureReason) {
     metrics::counter!(
@@ -2668,8 +2650,8 @@ pub fn emit_scan_jobs(result: ScanJobsResult) {
 /// `docs/metrics-catalog.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanTerminalResult {
-    /// The scanner decided: clean. Emitted on the
-    /// `Completed{[], assessment: Analysed}` and `SkippedNoBackends`
+    /// A non-rejecting scan decision. Emitted on the
+    /// `Completed{assessment: Analysed}` and `SkippedNoBackends`
     /// (operator waiver) arms of `record_outcome`.
     Completed,
     /// There was nothing to decide: the artifact carries no package
@@ -2681,13 +2663,15 @@ pub enum ScanTerminalResult {
     /// (which would claim an examination that never happened) nor into
     /// `indeterminate` (which would claim a hold that does not exist).
     NotApplicable,
-    /// No verdict exists for the artifact, and one is not coming from
-    /// this job. Emitted on the two arms that drive the artifact to
-    /// `scan_indeterminate`: the retry-exhausted `Failed` arm (for a
+    /// This scan reached no verdict; an earlier verdict may still exist.
+    /// Emitted on the two arms that drive an
+    /// `scan_indeterminate` decision: the retry-exhausted `Failed` arm (for a
     /// prior status other than `Quarantined` — see the
     /// `hort_scan_terminal_total` section of
     /// `docs/metrics-catalog.md`) and the `NothingAnalysable` arm,
     /// where every backend ran and none examined the artifact.
+    /// An already-terminal artifact can receive another decision without
+    /// a new state transition.
     ///
     /// Both sites are listed because the job-level labels differ while
     /// this one does not: the first ticks
@@ -2696,9 +2680,9 @@ pub enum ScanTerminalResult {
     /// retry-exhausted arm alone would conclude the no-verdict arm
     /// emits no artifact-terminal tick at all.
     Indeterminate,
-    /// The scanner decided: bad content. Emitted on the
-    /// `Completed{findings}` arm — the artifact transitioned to
-    /// `rejected`.
+    /// The scan's policy verdict decided rejection. Emitted on the
+    /// `Completed` arm after the consumer commits, including a rejecting
+    /// re-decision that leaves an already-rejected artifact unchanged.
     Rejected,
 }
 
@@ -4028,8 +4012,13 @@ pub fn set_cron_rescan_composite_unassessed_artifacts(count: u64) {
 /// `policy-reevaluation` worker task — ADR 0041).
 ///
 /// Drives the `result` label on `hort_policy_reevaluation_artifacts_total`.
-/// Closed taxonomy of three — `result` is a low-cardinality enum label;
-/// no high-cardinality labels (`policy_id`, `artifact_id`, …) are emitted.
+/// Closed taxonomy of four, one per **judged** row outcome, so the four sum
+/// to the pass's population. A row the walk's cursor encounters is not
+/// necessarily judged: the tighten walk passes over every artifact the same
+/// pass's loosen walk committed a transition for, and such a row adds no
+/// value here and nothing to the population. `result` is a low-cardinality
+/// enum label; no high-cardinality labels (`policy_id`, `artifact_id`, …)
+/// are emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyReEvaluationResult {
     /// A `Rejected` artifact's stored findings now pass the bumped policy
@@ -4037,7 +4026,10 @@ pub enum PolicyReEvaluationResult {
     /// currently clears — released (loosen direction).
     Released,
     /// A `Released` / `Quarantined` artifact's stored findings now fail
-    /// the bumped policy — re-held to `Rejected` (tighten direction).
+    /// the bumped policy — re-held to `Rejected` (tighten direction). A
+    /// re-hold decided on recorded severity counts because the findings
+    /// could not be used is one of these too; the job's `result_summary`
+    /// names that subset (`summary_fallback_re_held`), this label does not.
     ReHeld,
     /// The artifact's verdict was unchanged by the pass — no transition.
     /// Covers both directions: a still-rejected loosen candidate, a
@@ -4047,6 +4039,14 @@ pub enum PolicyReEvaluationResult {
     /// was; the dedicated `released` / `re_held` labels carry the
     /// download-status-changing transitions.
     Unchanged,
+    /// The pass reached the artifact and reached no verdict about it:
+    /// skipped (the pass still owes it one), superseded (another writer
+    /// judged it during the walk — measured by a re-read after a lost
+    /// version race that found it outside the population, never inferred
+    /// from the race) or undecidable (no scan evidence to re-derive from). The three kinds are reported separately in the
+    /// job's `result_summary`; the label folds them so the per-`result`
+    /// sum stays equal to the population without three more series.
+    NotJudged,
 }
 
 impl PolicyReEvaluationResult {
@@ -4056,13 +4056,17 @@ impl PolicyReEvaluationResult {
             Self::Released => "released",
             Self::ReHeld => "re_held",
             Self::Unchanged => "unchanged",
+            Self::NotJudged => "not_judged",
         }
     }
 }
 
 /// Emit `hort_policy_reevaluation_artifacts_total{result}` — one
-/// increment per in-scope artifact the pass reached a terminal verdict
-/// for, labelled by the [`PolicyReEvaluationResult`] outcome.
+/// increment per row outcome a pass execution judged, labelled by the
+/// [`PolicyReEvaluationResult`] it came to. An artifact the tighten walk
+/// passes over because the loosen walk already judged it is counted once,
+/// for its loosen outcome. A retried pass re-walks, so the count is per
+/// execution, not per pass.
 ///
 /// `count` lets a caller fold a whole tally bucket into one call
 /// (e.g. `released = reset_released`); pass `1` for a per-artifact
@@ -4079,19 +4083,21 @@ pub fn emit_policy_reevaluation_result(result: PolicyReEvaluationResult, count: 
     .increment(count);
 }
 
-/// Set `hort_policy_reevaluation_population` — the **completeness**
-/// signal: the total number of in-scope artifacts a single
-/// `policy-reevaluation` pass observed (loosen population + tighten
-/// population), set once at pass completion.
+/// Set `hort_policy_reevaluation_population` — the number of row outcomes
+/// the last `policy-reevaluation` pass execution judged (loosen population
+/// + tighten population), set once when it ends.
 ///
-/// A pass that aborts a direction early (loosen-list truncation, a
-/// tighten-page read failure) reports the population it *actually*
-/// walked, so a partial pass is observable on the gauge rather than
-/// silently under-counted: operators correlate this against the sum of
-/// the per-`result` counter increments for the same window — a gap means
-/// some artifacts were skipped (best-effort per-artifact failures) and a
-/// follow-up pass is warranted. No labels (population is policy-pass-
-/// scoped, not per-policy — `policy_id` would be high-cardinality).
+/// Every judged row carries exactly one `result` label, so this equals the
+/// sum of that execution's per-`result` increments. The rows the cursors
+/// encountered can be more: the tighten walk passes over the artifacts
+/// the loosen walk committed a transition for, and they are counted once,
+/// on the loosen side. A pass that stopped a direction on a failed page
+/// read reports what it actually judged, and a pass that walked nothing —
+/// a missing policy or a failed
+/// pre-flight read — sets 0 rather than leaving the previous pass's value
+/// standing. Whether a pass was complete is read off its `jobs` row, not
+/// inferred from this gauge. No labels (`policy_id` would be
+/// high-cardinality).
 pub fn set_policy_reevaluation_population(count: u64) {
     metrics::gauge!("hort_policy_reevaluation_population").set(count as f64);
 }
@@ -4106,8 +4112,10 @@ pub fn set_policy_reevaluation_population(count: u64) {
 /// only at pass completion, so a swallowed enqueue is otherwise invisible.
 /// For a TIGHTEN that fails to enqueue, the now-non-compliant population
 /// stays downloadable until the next gate-affecting mutation re-enqueues or
-/// the operator re-applies the policy — operators alert on a non-zero rate
-/// of this counter. A bare counter: no labels (the `policy_id` / `trigger`
+/// an operator invokes the pass (`POST /api/v1/admin/tasks/policy-reevaluation`
+/// with the `policy_id` from the log line) — re-applying an unchanged
+/// policy enqueues nothing. Operators alert on a non-zero rate of this
+/// counter. A bare counter: no labels (the `policy_id` / `trigger`
 /// that failed is high-cardinality and already on the warn-level log line at
 /// the swallow site).
 pub fn increment_policy_reevaluation_enqueue_failed() {
@@ -4204,7 +4212,8 @@ pub fn notify_outcome_label(
 /// `hort_notify_delivery_duration_seconds{target_kind, result}` for a
 /// single per-event delivery attempt. Cardinality is fixed
 /// (`target_kind ∈ {webhook, nats_jetstream}`,
-/// `result ∈ {delivered, downstream_rejected, failed}`).
+/// `result ∈ {delivered, downstream_rejected, failed}` here, plus
+/// [`NOTIFY_RESULT_NO_NOTIFIER`] from [`emit_notify_no_notifier`]).
 pub fn emit_notify_delivery(target_kind: &'static str, result: &'static str, elapsed_secs: f64) {
     metrics::counter!(
         "hort_notify_delivery_total",
@@ -4218,6 +4227,32 @@ pub fn emit_notify_delivery(target_kind: &'static str, result: &'static str, ela
         labels::RESULT => result,
     )
     .record(elapsed_secs);
+}
+
+/// `result` value of `hort_notify_delivery_total` for an event whose
+/// subscription target no registered notifier supports.
+///
+/// Its own closed value rather than `failed`, because `failed` states
+/// that a transport attempt was made and did not succeed, and here none
+/// was made. Without it the incident is invisible to anyone watching
+/// deliveries: the failure row on the subscription is per-subscription
+/// state, not a time series.
+pub const NOTIFY_RESULT_NO_NOTIFIER: &str = "no_notifier";
+
+/// Increment `hort_notify_delivery_total{target_kind,
+/// result="no_notifier"}` — the dispatcher held an event because no
+/// registered notifier supports the subscription's target.
+///
+/// Counter only: `hort_notify_delivery_duration_seconds` times an
+/// `EventNotifier::notify` call, and there was none, so observing a
+/// duration would record a send that never happened.
+pub fn emit_notify_no_notifier(target_kind: &'static str) {
+    metrics::counter!(
+        "hort_notify_delivery_total",
+        TARGET_KIND_LABEL => target_kind,
+        labels::RESULT => NOTIFY_RESULT_NO_NOTIFIER,
+    )
+    .increment(1);
 }
 
 /// Increment `hort_notify_broadcast_lagged_total` (no labels) — emitted
@@ -8020,6 +8055,40 @@ mod tests {
     }
 
     #[test]
+    fn emit_notify_no_notifier_counts_under_its_own_result_without_a_duration() {
+        let snap = capture_metrics(|| {
+            super::emit_notify_no_notifier("nats_jetstream");
+        });
+        let entries = snap.into_vec();
+        let delivery: Vec<_> = entries
+            .iter()
+            .filter(|(k, _, _, _)| k.key().name().starts_with("hort_notify_delivery"))
+            .collect();
+        assert_eq!(
+            delivery.len(),
+            1,
+            "the counter alone — no duration sample for a send that never happened"
+        );
+        let (key, _, _, value) = delivery[0];
+        assert_eq!(key.key().name(), "hort_notify_delivery_total");
+        let lbls: std::collections::HashMap<&str, &str> =
+            key.key().labels().map(|l| (l.key(), l.value())).collect();
+        assert_eq!(
+            lbls,
+            std::collections::HashMap::from([
+                ("target_kind", "nats_jetstream"),
+                ("result", "no_notifier"),
+            ]),
+            "closed labels only, and never `failed`"
+        );
+        assert_eq!(super::NOTIFY_RESULT_NO_NOTIFIER, "no_notifier");
+        assert!(matches!(
+            value,
+            metrics_util::debugging::DebugValue::Counter(1)
+        ));
+    }
+
+    #[test]
     fn emit_broadcast_lagged_increments_counter() {
         let snap = capture_metrics(|| {
             super::emit_broadcast_lagged();
@@ -8494,7 +8563,7 @@ mod tests {
     // maps the eight upstream-fetch variants 1:1 onto the matching
     // `UpstreamErrorKind` label values. The out-of-band
     // `UnsupportedFormat` variant returns `None` — the use case emits
-    // `result = "oci_unsupported"`, NOT one of the
+    // `result = "format_unsupported"`, NOT one of the
     // `UpstreamErrorKind` label values.
 
     #[test]
@@ -8592,9 +8661,9 @@ mod tests {
 
     #[test]
     fn upstream_fetch_error_unsupported_format_does_not_map_to_kind() {
-        // OCI / unknown-format short-circuit — NOT one of the
+        // A format that lists no versions — NOT one of the
         // `UpstreamErrorKind` label values. The use case emits
-        // `result = "oci_unsupported"` and returns
+        // `result = "format_unsupported"` and returns
         // `DomainError::Validation(_)` to the inbound layer.
         let err = UpstreamFetchError::UnsupportedFormat;
         assert_eq!(err.as_upstream_error_kind(), None);

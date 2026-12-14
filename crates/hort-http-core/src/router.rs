@@ -25,11 +25,19 @@ use axum::Router;
 
 use crate::context::AppContext;
 use crate::middleware;
+use crate::middleware::auth::{AuthCarveOut, RequirePrincipalState};
 
 /// Wrap a per-format route tree with the full middleware chain.
 ///
 /// `inner` is the format-agnostic nested router (admin + each per-format
 /// crate's routes).
+///
+/// `carve_out` is the path space whose mounted crate authenticates its own
+/// requests: the auth dispatch passes it through untouched (see
+/// [`AuthCarveOut`]). The crate that owns that protocol declares it and the
+/// composition root supplies it — this crate never names the path — so a
+/// router built here that leaves a self-authenticating crate's paths to the
+/// shared dispatch has to say so at its call site.
 ///
 /// The six layers are attached in the exact order that preserves the
 /// pre-split runtime behaviour. Tower wraps outward: the layer attached
@@ -39,7 +47,11 @@ use crate::middleware;
 ///
 /// [`require_principal`]: crate::middleware::auth::require_principal
 /// [`extract_optional_principal`]: crate::middleware::auth::extract_optional_principal
-pub fn wrap_with_middleware(ctx: Arc<AppContext>, inner: Router<Arc<AppContext>>) -> Router {
+pub fn wrap_with_middleware(
+    ctx: Arc<AppContext>,
+    inner: Router<Arc<AppContext>>,
+    carve_out: AuthCarveOut,
+) -> Router {
     let mut router = inner;
 
     // Write-path / read-path carve-out (ADR 0021).
@@ -70,7 +82,10 @@ pub fn wrap_with_middleware(ctx: Arc<AppContext>, inner: Router<Arc<AppContext>>
     // (no-OIDC + `HORT_NATIVE_TOKENS_ENABLED=true`), the same dispatch
     // attaches so admin routes get an actual auth path.
     if ctx.auth.has_auth() {
-        let dispatch_state = AuthDispatchState { ctx: ctx.clone() };
+        let dispatch_state = AuthDispatchState {
+            ctx: ctx.clone(),
+            carve_out,
+        };
         router = router.layer(axum::middleware::from_fn_with_state(
             dispatch_state,
             method_based_auth_dispatch,
@@ -222,6 +237,9 @@ pub fn wrap_with_middleware(ctx: Arc<AppContext>, inner: Router<Arc<AppContext>>
 #[derive(Clone)]
 struct AuthDispatchState {
     ctx: Arc<AppContext>,
+    /// The path space passed through untouched, and handed on to
+    /// `require_principal` for its challenge selection.
+    carve_out: AuthCarveOut,
 }
 
 /// Route an incoming request to either `require_principal` (write methods)
@@ -247,13 +265,13 @@ async fn method_based_auth_dispatch(
     req: Request,
     next: Next,
 ) -> Response {
-    // The OCI subtree owns its own auth story
-    // via `hort_http_oci::middleware::oci_auth::oci_bearer_auth`.
+    // The carve-out's crate owns its own auth story — for the OCI
+    // subtree, `hort_http_oci::middleware::oci_auth::oci_bearer_auth`.
     // Short-circuit here so we don't run the IdP-bearer/Basic-fallback
-    // pipeline on `/v2/*` requests — the OCI bearer middleware
-    // attached on the OCI router will fire instead, validating the
-    // hort-server-minted JWT from `/v2/auth`.
-    if is_oci_path(req.uri().path()) {
+    // pipeline on its requests — the crate's own middleware fires
+    // instead (for OCI, validating the hort-server-minted JWT from its
+    // token endpoint).
+    if state.carve_out.covers(req.uri().path()) {
         return next.run(req).await;
     }
     // Anonymous endpoints (ADR 0013). RFC 8693 token-exchange
@@ -263,7 +281,7 @@ async fn method_based_auth_dispatch(
     // itself; running the bearer-required middleware in front would
     // 401 every legitimate exchange request with "missing Authorization
     // header" before the handler ever sees the body. Skip the auth
-    // pipeline for this exact path. Same posture as the OCI carve-out
+    // pipeline for this exact path. Same posture as the carve-out
     // above — the handler owns auth.
     if is_anonymous_path(req.uri().path()) {
         return next.run(req).await;
@@ -272,16 +290,11 @@ async fn method_based_auth_dispatch(
         Method::GET | Method::HEAD | Method::OPTIONS => {
             middleware::auth::extract_optional_principal(State(state.ctx), req, next).await
         }
-        _ => middleware::auth::require_principal(State(state.ctx), req, next).await,
+        _ => {
+            let require = RequirePrincipalState::new(state.ctx, state.carve_out);
+            middleware::auth::require_principal(State(require), req, next).await
+        }
     }
-}
-
-/// Identical predicate to `crate::middleware::auth::is_oci_path` —
-/// duplicated here because that one takes a `Request` reference
-/// while we need to inspect the path string-only without forcing
-/// callers to construct a `Request`.
-fn is_oci_path(path: &str) -> bool {
-    path == "/v2" || path == "/v2/" || path.starts_with("/v2/")
 }
 
 /// Paths that bypass the bearer-required / optional-principal auth
@@ -299,6 +312,97 @@ fn is_anonymous_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The auth dispatch passes through exactly the space its
+    /// [`AuthCarveOut`] parameter covers, and challenges a write anywhere
+    /// else. The declaring crate's own space is pinned where it is
+    /// declared; this pins that the dispatch reads the parameter rather
+    /// than a rule of its own.
+    #[test]
+    fn the_auth_dispatch_passes_through_exactly_what_its_carve_out_covers() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request as HttpRequest, StatusCode};
+        use axum::routing::post;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use tower::ServiceExt;
+
+        use hort_app::rbac::RbacEvaluator;
+        use hort_app::use_cases::authenticate_use_case::AuthenticateUseCase;
+        use hort_app::use_cases::test_support::{MockIdentityProvider, MockUserRepository};
+        use hort_domain::ports::identity_provider::IdentityProvider;
+        use hort_domain::ports::user_repository::UserRepository;
+
+        use crate::context::AuthContext;
+        use crate::test_support::{build_mock_ctx, with_auth};
+
+        fn covers_carved_out(path: &str) -> bool {
+            path.starts_with("/carved-out/")
+        }
+
+        let outcomes = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (base, _) = build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
+                let authenticate = Arc::new(AuthenticateUseCase::new(
+                    Arc::new(MockIdentityProvider::new()) as Arc<dyn IdentityProvider>,
+                    Arc::new(MockUserRepository::new()) as Arc<dyn UserRepository>,
+                    Vec::new(),
+                ));
+                let rbac = Arc::new(arc_swap::ArcSwap::from_pointee(RbacEvaluator::new(vec![])));
+                let ctx = with_auth(
+                    &base,
+                    AuthContext::Enabled {
+                        authenticate,
+                        rbac,
+                        issuer_url: None,
+                    },
+                );
+                async fn reached() -> &'static str {
+                    "reached"
+                }
+                let inner: Router<Arc<AppContext>> = Router::new()
+                    .route("/carved-out/thing", post(reached))
+                    .route("/hosted/thing", post(reached));
+                let router = wrap_with_middleware(ctx, inner, AuthCarveOut::new(covers_carved_out));
+                let mut outcomes = Vec::new();
+                for path in ["/carved-out/thing", "/hosted/thing"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            HttpRequest::post(path)
+                                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(
+                                    ([10, 0, 0, 7], 40000),
+                                )))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let challenges = response
+                        .headers()
+                        .get_all(header::WWW_AUTHENTICATE)
+                        .iter()
+                        .count();
+                    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                    outcomes.push((status, challenges, body.to_vec()));
+                }
+                outcomes
+            });
+        assert_eq!(
+            outcomes[0],
+            (StatusCode::OK, 0, b"reached".to_vec()),
+            "a covered write reaches its handler with no credential: the dispatch passed it \
+             through"
+        );
+        assert_eq!(outcomes[1].0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            outcomes[1].1, 2,
+            "an uncovered write is challenged by the shared write path, Bearer then Basic"
+        );
+    }
 
     #[test]
     fn is_anonymous_path_matches_exchange() {

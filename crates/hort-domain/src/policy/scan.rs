@@ -25,7 +25,7 @@
 //!    survivors to the findings that may decide *this* artifact's
 //!    verdict: one naming a component whose code the artifact does not
 //!    carry — or making a filesystem claim about a tree that belongs to
-//!    a composition rather than to this row (`kind`, ADR 0064 D2) — is
+//!    a composition rather than to this row (`role`, ADR 0064 D2) — is
 //!    dropped from the **condemning** set, and
 //!    the summary the tier walk and the negligible lane read is
 //!    recomputed over what is left. Nothing is removed from the record —
@@ -89,7 +89,7 @@ use crate::entities::scan_policy::{
     ExclusionProjection, NegligibleAction, ScanEnforcement, ScanPolicyProjection, SeverityThreshold,
 };
 use crate::events::{PolicyViolation, SeveritySummary};
-use crate::types::{severity_summary_from_findings, ArtifactCoords, ArtifactKind, Finding};
+use crate::types::{severity_summary_from_findings, ArtifactCoords, CompositionRole, Finding};
 
 use super::cve::evaluate_cve_thresholds;
 use super::exclusion::filter_excluded_findings;
@@ -279,18 +279,21 @@ pub fn effective_quarantine_deadline(
 /// fetching the right exclusion set for the resolved policy and
 /// passing it in. An empty slice is the "no exclusions" case.
 ///
-/// `kind` is what the artifact's own format handler says its bytes are
-/// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)),
-/// and it is an assessment input beside `coords` rather than a field on
-/// them: `coords` are request coordinates, and this is a property of the
+/// `role` is the part the artifact plays in a composition, as its own
+/// format's composite capability answers it
+/// ([`CompositionRole::of`]) for the shape its handler says the bytes are
+/// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)).
+/// It is an assessment input beside `coords` rather than a field on them:
+/// `coords` are request coordinates, and this is a property of the
 /// payload. [`Finding::may_condemn_artifact`] spends it on ADR 0064 D2's
 /// role half — whether a filesystem claim is about the filesystem this
 /// artifact *is* or about one it is a constituent of. Every caller
-/// resolves it through the handler registry, never from a path prefix,
-/// which would be a second copy of `scan_kind`.
+/// resolves it through the handler registry, never from a path prefix or
+/// a format key, either of which would be a second copy of the
+/// capability's answer.
 pub fn evaluate_scan_result(
     coords: &ArtifactCoords,
-    kind: ArtifactKind,
+    role: CompositionRole,
     findings: &[Finding],
     policy: Option<&ScanPolicyProjection>,
     exclusions: &[ExclusionProjection],
@@ -337,13 +340,13 @@ pub fn evaluate_scan_result(
     // at the point this function does — the two verdict functions have to
     // agree about which findings may decide one finding list.
     //
-    // The predicate asks a second question of the same input, and `kind`
+    // The predicate asks a second question of the same input, and `role`
     // is what it needs to answer it: a finding about the filesystem one
     // *constituent* of a composition makes in isolation is evidence rather
     // than the verdict, because the composition is the unit of filesystem
     // assessment and its verdict is the only verdict (ADR 0064 D2).
-    // `kind` arrives from the caller, which resolved it from the
-    // artifact's own format handler.
+    // `role` arrives from the caller, which resolved it through the
+    // artifact's own format handler's composite capability.
     //
     // This is the path a **fresh scan** takes, and also the **tighten**
     // re-evaluation over an artifact's stored findings. Both narrow here,
@@ -351,7 +354,7 @@ pub fn evaluate_scan_result(
     // through on a fresh scan is not then re-rejected by the next
     // threshold change.
     let mut condemning = filtered.remaining_findings;
-    condemning.retain(|f| f.may_condemn_artifact(kind));
+    condemning.retain(|f| f.may_condemn_artifact(role));
     let condemning_summary = severity_summary_from_findings(&condemning);
 
     // Step 2 — resolve threshold.
@@ -583,12 +586,12 @@ mod tests {
     use chrono::TimeZone;
     use uuid::Uuid;
 
-    /// The kind every test below evaluates under unless it is about the
+    /// The role every test below evaluates under unless it is about the
     /// role half of ADR 0064 D2's line: a row that is **not** a
     /// composition constituent, so nothing in the statement axis can be
     /// what produced the outcome being asserted. The constituent cases
-    /// name [`ArtifactKind::OciBlob`] literally.
-    const TEST_KIND: ArtifactKind = ArtifactKind::NpmTarball;
+    /// name [`CompositionRole::Constituent`] literally.
+    const TEST_ROLE: CompositionRole = CompositionRole::Neither;
 
     fn ts(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0)
@@ -854,7 +857,7 @@ mod tests {
     fn no_findings_no_policy_returns_clean() {
         let r = evaluate_scan_result(
             &coords("anything"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             None,
             &[],
@@ -875,7 +878,7 @@ mod tests {
         );
         let r = evaluate_scan_result(
             &coords("anything"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             Some(&policy),
             &[],
@@ -889,7 +892,7 @@ mod tests {
         // The default threshold (Critical) lets `high` through.
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(0, 5, 0, 0),
             None,
             &[],
@@ -903,7 +906,7 @@ mod tests {
         let policy = projection(SeverityThreshold::Critical, serde_json::Value::Null);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(0, 1, 0, 0),
             Some(&policy),
             &[],
@@ -918,7 +921,7 @@ mod tests {
     fn critical_finding_no_policy_rejects_via_default() {
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             None,
             &[],
@@ -941,7 +944,7 @@ mod tests {
         let policy = projection(SeverityThreshold::Low, serde_json::Value::Null);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             Some(&policy),
             &[],
@@ -962,7 +965,7 @@ mod tests {
         let policy = projection(SeverityThreshold::High, serde_json::Value::Null);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(0, 1, 0, 0),
             Some(&policy),
             &[],
@@ -985,7 +988,7 @@ mod tests {
         // CVE-id match.
         let critical = vec![finding("CVE-A", SeverityThreshold::Critical)];
         let exs = vec![exclusion(1, "CVE-A", None, None)];
-        let r = evaluate_scan_result(&coords("xz-utils"), TEST_KIND, &critical, None, &exs, ts(0));
+        let r = evaluate_scan_result(&coords("xz-utils"), TEST_ROLE, &critical, None, &exs, ts(0));
         assert_eq!(r, ScanOutcome::Clean);
     }
 
@@ -996,7 +999,7 @@ mod tests {
         let now = ts(2_000_000);
         let critical = vec![finding("CVE-A", SeverityThreshold::Critical)];
         let exs = vec![exclusion(1, "CVE-A", None, Some(ts(1_000_000)))];
-        let r = evaluate_scan_result(&coords("any"), TEST_KIND, &critical, None, &exs, now);
+        let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &critical, None, &exs, now);
         match r {
             ScanOutcome::Reject(v) => assert_eq!(v.len(), 1),
             other => panic!("expected Reject, got {other:?}"),
@@ -1016,7 +1019,7 @@ mod tests {
         );
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             Some(&policy),
             &[],
@@ -1042,7 +1045,7 @@ mod tests {
         );
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             Some(&policy),
             &[],
@@ -1061,7 +1064,7 @@ mod tests {
         let policy = projection(SeverityThreshold::Critical, serde_json::json!({}));
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             Some(&policy),
             &[],
@@ -1083,7 +1086,7 @@ mod tests {
         );
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             Some(&policy),
             &[],
@@ -1116,7 +1119,7 @@ mod tests {
         let findings = vec![informational_finding("RUSTSEC-2026-0173")];
         let r = evaluate_scan_result(
             &coords("proc-macro-error2"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             None,
             &[],
@@ -1131,7 +1134,7 @@ mod tests {
         let findings = vec![informational_finding("RUSTSEC-2026-0173")];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1149,7 +1152,7 @@ mod tests {
         let findings = vec![informational_finding("RUSTSEC-2026-0173")];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1164,7 +1167,7 @@ mod tests {
         let findings = vec![informational_finding("RUSTSEC-2026-0173")];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1188,7 +1191,7 @@ mod tests {
         let policy = projection_with_negligible(NegligibleAction::Block);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(0, 0, 0, 1),
             Some(&policy),
             &[],
@@ -1209,7 +1212,7 @@ mod tests {
         ];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1236,7 +1239,7 @@ mod tests {
         ];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1262,7 +1265,7 @@ mod tests {
         let exs = vec![exclusion(1, "RUSTSEC-2026-0173", None, None)];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &exs,
@@ -1299,7 +1302,7 @@ mod tests {
         let policy = projection_with_enforcement(ScanEnforcement::Record);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             Some(&policy),
             &[],
@@ -1334,7 +1337,7 @@ mod tests {
 
         let rejected = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&reject_policy),
             &[],
@@ -1342,7 +1345,7 @@ mod tests {
         );
         let recorded = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&record_policy),
             &[],
@@ -1366,7 +1369,7 @@ mod tests {
         let policy = projection_with_enforcement(ScanEnforcement::Record);
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(0, 1, 0, 0),
             Some(&policy),
             &[],
@@ -1384,7 +1387,7 @@ mod tests {
         policy.license_policy = serde_json::json!("not-a-policy");
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &no_findings(),
             Some(&policy),
             &[],
@@ -1403,7 +1406,7 @@ mod tests {
         let exs = vec![exclusion(1, "CVE-A", None, None)];
         let r = evaluate_scan_result(
             &coords("xz-utils"),
-            TEST_KIND,
+            TEST_ROLE,
             &critical,
             Some(&policy),
             &exs,
@@ -1422,7 +1425,7 @@ mod tests {
         let findings = vec![informational_finding("RUSTSEC-2026-0173")];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1444,7 +1447,7 @@ mod tests {
         let policy = projection_with_enforcement(ScanEnforcement::Reject);
         let with_policy = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             Some(&policy),
             &[],
@@ -1452,7 +1455,7 @@ mod tests {
         );
         let no_policy = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings(1, 0, 0, 0),
             None,
             &[],
@@ -1491,7 +1494,7 @@ mod tests {
         )];
         let r = evaluate_scan_result(
             &coords("hyper-util"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             None,
             &[],
@@ -1514,7 +1517,7 @@ mod tests {
             ComponentRelation::Contained,
             finding("CVE-LAYER", SeverityThreshold::Critical),
         )];
-        let r = evaluate_scan_result(&coords("app"), TEST_KIND, &findings, None, &[], ts(0));
+        let r = evaluate_scan_result(&coords("app"), TEST_ROLE, &findings, None, &[], ts(0));
         assert!(matches!(r, ScanOutcome::Reject(_)), "{r:?}");
     }
 
@@ -1528,7 +1531,7 @@ mod tests {
             ComponentRelation::NotEstablished,
             finding("CVE-LEGACY", SeverityThreshold::Critical),
         )];
-        let r = evaluate_scan_result(&coords("any"), TEST_KIND, &findings, None, &[], ts(0));
+        let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &findings, None, &[], ts(0));
         assert!(matches!(r, ScanOutcome::Reject(_)), "{r:?}");
     }
 
@@ -1544,7 +1547,7 @@ mod tests {
             ComponentRelation::NotContained,
             finding("CVE-ELSEWHERE", SeverityThreshold::Critical),
         )];
-        let r = evaluate_scan_result(&coords("any"), TEST_KIND, &findings, None, &[], ts(0));
+        let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &findings, None, &[], ts(0));
         assert_eq!(
             r,
             ScanOutcome::Clean,
@@ -1573,7 +1576,7 @@ mod tests {
         pinned.purl = "pkg:cargo/h2@0.4.13".into();
         let r = evaluate_scan_result(
             &coords("hyper-util"),
-            TEST_KIND,
+            TEST_ROLE,
             &[pinned],
             None,
             &[],
@@ -1597,7 +1600,7 @@ mod tests {
                 finding("CVE-HERE", SeverityThreshold::Critical),
             ),
         ];
-        let r = evaluate_scan_result(&coords("any"), TEST_KIND, &findings, None, &[], ts(0));
+        let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &findings, None, &[], ts(0));
         match r {
             ScanOutcome::Reject(violations) => assert_eq!(
                 violations.len(),
@@ -1625,8 +1628,8 @@ mod tests {
             ComponentRelation::NotEstablished,
         ] {
             let one = about(relation, finding("CVE-SWEEP", SeverityThreshold::Critical));
-            let condemns = one.may_condemn_artifact(TEST_KIND);
-            let r = evaluate_scan_result(&coords("any"), TEST_KIND, &[one], None, &[], ts(0));
+            let condemns = one.may_condemn_artifact(TEST_ROLE);
+            let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &[one], None, &[], ts(0));
             assert_eq!(
                 matches!(r, ScanOutcome::Reject(_)),
                 condemns,
@@ -1649,7 +1652,7 @@ mod tests {
         )];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1671,7 +1674,7 @@ mod tests {
         )];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1691,7 +1694,7 @@ mod tests {
     /// A stored finding as the Trivy adapter produced it from a
     /// `Vulnerabilities` entry: a claim about the filesystem the
     /// materialised bytes compose into. Whose filesystem that is, the
-    /// producer does not say — the row's kind decides, which is what
+    /// producer does not say — the row's role decides, which is what
     /// these tests vary.
     fn filesystem_finding(vuln: &str, sev: SeverityThreshold) -> Finding {
         let mut f = finding(vuln, sev);
@@ -1736,7 +1739,7 @@ mod tests {
         assert_eq!(
             evaluate_scan_result(
                 &coords("layer"),
-                ArtifactKind::OciBlob,
+                CompositionRole::Constituent,
                 &fresh,
                 Some(&at_threshold(SeverityThreshold::Critical)),
                 &[],
@@ -1754,7 +1757,7 @@ mod tests {
         assert_eq!(
             evaluate_scan_result(
                 &coords("layer"),
-                ArtifactKind::OciBlob,
+                CompositionRole::Constituent,
                 &stored,
                 Some(&at_threshold(SeverityThreshold::High)),
                 &[],
@@ -1782,7 +1785,7 @@ mod tests {
         let stored: Vec<Finding> = serde_json::from_str(&blob).unwrap();
         let r = evaluate_scan_result(
             &coords("layer"),
-            ArtifactKind::OciBlob,
+            CompositionRole::Constituent,
             &stored,
             Some(&at_threshold(SeverityThreshold::High)),
             &[],
@@ -1798,24 +1801,16 @@ mod tests {
     /// The loosening is **not** a global disarm: the same stored
     /// filesystem finding at the same lowered threshold still rejects
     /// every row whose materialised tree is its own. The rule reaches a
-    /// row by its *role*, so this is the assertion that keeps the OCI
-    /// estate's composition rule from disarming an npm one.
+    /// row by its *role*, so this is the assertion that keeps a composing
+    /// format's rule from disarming the composition itself or a row of a
+    /// format that composes nothing.
     #[test]
     fn the_loosening_does_not_disarm_a_row_whose_filesystem_is_its_own() {
         let stored = vec![filesystem_finding("CVE-2022-TREE", SeverityThreshold::High)];
-        for kind in [
-            ArtifactKind::OciManifest,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PyWheel,
-            ArtifactKind::PySdist,
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::Other,
-        ] {
+        for role in [CompositionRole::Composition, CompositionRole::Neither] {
             let r = evaluate_scan_result(
                 &coords("pkg"),
-                kind,
+                role,
                 &stored,
                 Some(&at_threshold(SeverityThreshold::High)),
                 &[],
@@ -1823,7 +1818,7 @@ mod tests {
             );
             assert!(
                 matches!(r, ScanOutcome::Reject(_)),
-                "{kind}: the materialised tree is this artifact's own, so \
+                "{role:?}: the materialised tree is this artifact's own, so \
                  there is no composition above it to move the claim to: {r:?}",
             );
         }
@@ -1843,7 +1838,7 @@ mod tests {
         )];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1864,7 +1859,7 @@ mod tests {
         )];
         let r = evaluate_scan_result(
             &coords("any"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],
@@ -1889,7 +1884,7 @@ mod tests {
             ),
         ];
         let exs = vec![exclusion(7, "CVE-HERE", None, None)];
-        let r = evaluate_scan_result(&coords("any"), TEST_KIND, &findings, None, &exs, ts(0));
+        let r = evaluate_scan_result(&coords("any"), TEST_ROLE, &findings, None, &exs, ts(0));
         assert_eq!(r, ScanOutcome::Clean, "{r:?}");
     }
 
@@ -2030,7 +2025,7 @@ mod tests {
         let findings = vec![finding("CVE-2024-1", SeverityThreshold::Critical)];
         let from_findings = evaluate_scan_result(
             &coords("lodash"),
-            TEST_KIND,
+            TEST_ROLE,
             &findings,
             Some(&policy),
             &[],

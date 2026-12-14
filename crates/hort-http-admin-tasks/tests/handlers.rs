@@ -11,7 +11,7 @@
 //! 1. `invoke_noop_under_disabled_returns_403`
 //! 2. `invoke_noop_under_disabled_never_calls_use_case`
 //! 3. `invoke_noop_with_valid_principal_and_rbac_returns_202`
-//! 4. `invoke_noop_invalid_params_returns_422`   (label > 256 bytes → 422)
+//! 4. `invoke_noop_params_refused_by_validate_returns_400` (label > 256 bytes → 400)
 //! 5. `invoke_idempotency_key_cache_hit_returns_200`
 //! 6. `invoke_idempotency_key_fresh_returns_202_and_stores_key`
 //! 7. `invoke_unknown_kind_is_not_mounted`       (route simply does not exist)
@@ -240,11 +240,13 @@ async fn invoke_noop_with_valid_principal_and_rbac_returns_202() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4 — invoke noop with invalid params (label > 256 bytes) returns 422
+// Test 4 — invoke noop with params `validate()` refuses (label > 256 bytes)
+// returns 400: a `validate()` refusal is `DomainError::Validation`. 422 is
+// the `Json` extractor's answer to a body that does not deserialise.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn invoke_noop_invalid_params_returns_422() {
+async fn invoke_noop_params_refused_by_validate_returns_400() {
     let (ctx, mocks) = new_ctx();
     let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
     let uc = task_use_case_with_permit(&mocks, events);
@@ -412,7 +414,7 @@ async fn legacy_raw_uuid_cache_entry_is_an_unverified_miss() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 7 — unknown kind returns 404 (route not mounted)
+// Test 7 — unknown kind returns 405 (route not mounted; `GET /{id}` owns the path)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -426,12 +428,11 @@ async fn invoke_unknown_kind_is_not_mounted() {
         .unwrap();
 
     let resp = router.oneshot(req).await.unwrap();
-    // Axum returns 405 Method Not Allowed or 404 — either way not 200/202.
-    assert!(
-        resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED,
-        "unexpected status for unmounted route: {}",
-        resp.status()
-    );
+    // 405, not 404: `POST /<kind>` matches the path of the `GET /{id}`
+    // route, which has no `POST`, so the router refuses the method. The
+    // router's module doc and `cli_advertises_only_routed_task_kinds` both
+    // state this status; this is what they are stating it about.
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,4 +1115,633 @@ async fn identical_header_does_not_fold_retention_dry_run_into_execute() {
         keys[0],
     );
     assert!(keys[1].as_ref().unwrap().as_str().contains(":execute:"));
+}
+
+// ---------------------------------------------------------------------------
+// In-process kinds — `staging-sweep` runs on the replica that receives it
+// ---------------------------------------------------------------------------
+
+/// An in-process `staging-sweep` executor with a scripted outcome that
+/// counts its runs.
+struct ScriptedSweep {
+    outcome: hort_domain::ports::jobs_repository::InProcessRunOutcome,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedSweep {
+    fn new(outcome: hort_domain::ports::jobs_repository::InProcessRunOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl hort_app::use_cases::task_use_case::InProcessTask for ScriptedSweep {
+    fn kind(&self) -> &'static str {
+        "staging-sweep"
+    }
+
+    fn run<'a>(
+        &'a self,
+        _params: &'a serde_json::Value,
+    ) -> hort_domain::ports::BoxFuture<'a, hort_domain::ports::jobs_repository::InProcessRunOutcome>
+    {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let outcome = self.outcome.clone();
+        Box::pin(async move { outcome })
+    }
+}
+
+fn sweep_completed() -> hort_domain::ports::jobs_repository::InProcessRunOutcome {
+    hort_domain::ports::jobs_repository::InProcessRunOutcome::Completed {
+        result_summary: json!({"orphan_count": 2, "live_count": 1}),
+    }
+}
+
+/// A router whose task use case permits `task-admin` and runs `sweep`
+/// in-process.
+fn router_with_sweep(sweep: Arc<ScriptedSweep>) -> (axum::Router, MockPorts) {
+    let (ctx, mocks) = new_ctx();
+    let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
+    let uc = Arc::into_inner(task_use_case_with_permit(&mocks, events))
+        .expect("the permit use case is not shared yet")
+        .with_in_process_task(sweep)
+        .expect("staging-sweep runs in-process");
+    let ctx = with_task_use_case(&ctx, Arc::new(uc));
+    (build_test_router(ctx), mocks)
+}
+
+fn sweep_request(idem_key: Option<&str>, principal: CallerPrincipal) -> Request<Body> {
+    let mut builder = Request::post("/api/v1/admin/tasks/staging-sweep")
+        .header("content-type", "application/json");
+    if let Some(key) = idem_key {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    let mut req = builder.body(Body::from("{}")).unwrap();
+    auth_test::inject_principal(&mut req, principal);
+    req
+}
+
+/// The sweep runs in the request, on this replica: nothing is queued,
+/// the response carries what the run reported, and its terminal row is
+/// written under the id the response names.
+#[tokio::test]
+async fn staging_sweep_runs_in_process_and_answers_with_its_result() {
+    let sweep = ScriptedSweep::new(sweep_completed());
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+
+    let resp = router
+        .oneshot(sweep_request(None, task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+
+    assert_eq!(sweep.runs(), 1);
+    assert!(
+        mocks.jobs.enqueue_calls().is_empty(),
+        "an in-process kind is never queued"
+    );
+    assert_eq!(
+        body["result_summary"],
+        json!({"orphan_count": 2, "live_count": 1})
+    );
+    let rows = mocks.jobs.in_process_runs();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        body["task_job_id"].as_str().unwrap(),
+        rows[0].job_id.to_string()
+    );
+    assert_eq!(rows[0].kind, "staging-sweep");
+    assert_eq!(rows[0].outcome, sweep_completed());
+}
+
+/// A completed run is cached under its `Idempotency-Key`; the retry is
+/// answered from the cache and does not sweep again.
+#[tokio::test]
+async fn staging_sweep_completed_run_is_idempotent_by_key() {
+    let sweep = ScriptedSweep::new(sweep_completed());
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+    let key = "2026-12-06T10:15:staging-sweep";
+
+    let first = router
+        .clone()
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = body_json(first).await;
+
+    let second = router
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = body_json(second).await;
+
+    assert_eq!(sweep.runs(), 1, "the retry must not sweep again");
+    assert_eq!(first["task_job_id"], second["task_job_id"]);
+    assert!(
+        second.get("result_summary").is_none(),
+        "a cache hit ran nothing and reports nothing: {second}"
+    );
+    assert_eq!(mocks.jobs.in_process_runs().len(), 1);
+}
+
+/// A failed run answers 500 with its row's id, and is NOT cached: the
+/// retry runs again rather than being told `200` with the failed id.
+#[tokio::test]
+async fn staging_sweep_failed_run_is_500_and_is_not_cached() {
+    let reason = "staging sweep is blind: the staging directory does not exist";
+    let sweep = ScriptedSweep::new(
+        hort_domain::ports::jobs_repository::InProcessRunOutcome::Failed {
+            reason: reason.into(),
+        },
+    );
+    let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+    let key = "2026-12-06T10:15:staging-sweep";
+
+    let first = router
+        .clone()
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(first).await;
+    assert_eq!(body["error"], reason);
+    assert_eq!(
+        body["task_job_id"].as_str().unwrap(),
+        mocks.jobs.in_process_runs()[0].job_id.to_string()
+    );
+
+    let second = router
+        .oneshot(sweep_request(Some(key), task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        sweep.runs(),
+        2,
+        "a failed run must not be answered from the cache"
+    );
+}
+
+/// A caller without the invoke permission is refused before anything
+/// runs or is recorded.
+#[test]
+fn staging_sweep_refused_caller_runs_nothing_and_counts_rbac_denied() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let sweep = ScriptedSweep::new(sweep_completed());
+
+    let (status, rows) = metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (router, mocks) = router_with_sweep(Arc::clone(&sweep));
+                let mut principal = task_admin_principal();
+                principal.claims = vec!["some-unprivileged-role".into()];
+                let resp = router
+                    .oneshot(sweep_request(None, principal))
+                    .await
+                    .unwrap();
+                (resp.status(), mocks.jobs.in_process_runs().len())
+            })
+    });
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(sweep.runs(), 0);
+    assert_eq!(rows, 0);
+    let entries = snapshotter.snapshot().into_vec();
+    let denied = find_counter(&entries, "hort_admin_tasks_enqueued_total", |labels| {
+        labels
+            .iter()
+            .any(|l| l.key() == "kind" && l.value() == "staging-sweep")
+            && labels
+                .iter()
+                .any(|l| l.key() == "result" && l.value() == "rbac_denied")
+    });
+    assert_eq!(denied, Some(1), "{entries:?}");
+}
+
+/// A server whose composition registered no executor for the kind
+/// answers 500 rather than queueing a row no worker would claim.
+#[tokio::test]
+async fn staging_sweep_without_an_executor_is_500_and_queues_nothing() {
+    let (ctx, mocks) = new_ctx();
+    let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
+    let ctx = with_task_use_case(&ctx, task_use_case_with_permit(&mocks, events));
+    let router = build_test_router(ctx);
+
+    let resp = router
+        .oneshot(sweep_request(None, task_admin_principal()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(mocks.jobs.enqueue_calls().is_empty());
+    assert!(mocks.jobs.in_process_runs().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// policy-reevaluation — an operator-driven pass over one policy
+// ---------------------------------------------------------------------------
+
+fn policy_reevaluation_request(
+    body: &serde_json::Value,
+    principal: CallerPrincipal,
+) -> Request<Body> {
+    let mut req = Request::post("/api/v1/admin/tasks/policy-reevaluation")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    auth_test::inject_principal(&mut req, principal);
+    req
+}
+
+/// A router whose task use case grants `admin_task_invoke` to a
+/// `task-admin` caller (and the destructive pair only to `destructive`).
+fn permitted_router() -> (axum::Router, MockPorts) {
+    let (ctx, mocks) = new_ctx();
+    let events = hort_app::event_store_publisher::wrap_for_test(mocks.events.clone());
+    let ctx = with_task_use_case(&ctx, task_use_case_with_permit(&mocks, events));
+    (build_test_router(ctx), mocks)
+}
+
+/// **The route enqueues exactly one pass for the policy, under the
+/// operator.** One `policy-reevaluation` row whose params are the policy
+/// and the operator-requested trigger, whose requester is the caller, and
+/// which carries no DB idempotency key — the kind is not destructive. The
+/// caller holds `admin_task_invoke` and neither destructive permission.
+#[tokio::test]
+async fn policy_reevaluation_enqueues_one_operator_pass() {
+    let (router, mocks) = permitted_router();
+    let principal = task_admin_principal();
+    let operator = principal.user_id;
+    let policy_id = Uuid::new_v4();
+
+    let resp = router
+        .oneshot(policy_reevaluation_request(
+            &json!({ "policy_id": policy_id }),
+            principal,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let calls = mocks.jobs.enqueue_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (kind, params, actor_id) = &calls[0];
+    assert_eq!(kind, "policy-reevaluation");
+    assert_eq!(
+        params,
+        &json!({ "policy_id": policy_id, "trigger": "OperatorRequestedPass" })
+    );
+    assert_eq!(*actor_id, Some(operator), "the row names the requester");
+    assert_eq!(mocks.jobs.enqueue_idem_keys(), vec![None]);
+}
+
+/// **The caller cannot choose the trigger.** A body naming a policy-change
+/// trigger is accepted and the name discarded: the row carries the
+/// operator-requested trigger regardless. A raw-params route would have
+/// forwarded the body and let the caller write the audit cause.
+#[tokio::test]
+async fn policy_reevaluation_ignores_a_trigger_in_the_body() {
+    let (router, mocks) = permitted_router();
+    let policy_id = Uuid::new_v4();
+    let resp = router
+        .oneshot(policy_reevaluation_request(
+            &json!({
+                "policy_id": policy_id,
+                "trigger": { "ExclusionAdded": { "exclusion_id": Uuid::new_v4() } },
+            }),
+            task_admin_principal(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let calls = mocks.jobs.enqueue_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["trigger"], json!("OperatorRequestedPass"));
+}
+
+/// The nil UUID names no policy and is refused by `validate()` — `400`,
+/// the status every `TaskParams::validate` refusal maps to — with nothing
+/// enqueued. A well-formed id naming no policy is accepted: the pass
+/// treats it as the no-op it is, and saying so would need a projection
+/// read the validator has no business making.
+#[tokio::test]
+async fn policy_reevaluation_refuses_the_nil_policy_and_accepts_an_unknown_one() {
+    let (router, mocks) = permitted_router();
+    let resp = router
+        .clone()
+        .oneshot(policy_reevaluation_request(
+            &json!({ "policy_id": Uuid::nil() }),
+            task_admin_principal(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(mocks.jobs.enqueue_calls().is_empty());
+
+    let resp = router
+        .oneshot(policy_reevaluation_request(
+            &json!({ "policy_id": Uuid::new_v4() }),
+            task_admin_principal(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(mocks.jobs.enqueue_calls().len(), 1);
+}
+
+/// A body with no `policy_id` does not deserialise, so the `Json`
+/// extractor refuses it (`422`) before the handler body — and so before
+/// authorization. That is why the authorization test below sends a nil
+/// id: only `validate()` runs after the authz step.
+#[tokio::test]
+async fn policy_reevaluation_without_a_policy_id_is_refused_by_the_extractor() {
+    let (router, mocks) = permitted_router();
+    let resp = router
+        .oneshot(policy_reevaluation_request(
+            &json!({}),
+            task_admin_principal(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(mocks.jobs.enqueue_calls().is_empty());
+}
+
+/// A caller without `admin_task_invoke` is refused `403` before
+/// `validate()` — the nil id it sends would otherwise be a `400` — and
+/// nothing is enqueued.
+#[tokio::test]
+async fn policy_reevaluation_refuses_an_unauthorized_caller_before_validation() {
+    let (ctx, mocks) = new_ctx(); // deny-all RBAC
+    let resp = build_test_router(ctx)
+        .oneshot(policy_reevaluation_request(
+            &json!({ "policy_id": Uuid::nil() }),
+            task_admin_principal(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(mocks.jobs.enqueue_calls().is_empty());
+}
+
+/// A second invocation for the same policy is a second pass: the kind
+/// carries no DB idempotency key, so only a retried request under the
+/// same `Idempotency-Key` header is folded into the first.
+#[tokio::test]
+async fn policy_reevaluation_a_second_invocation_enqueues_a_second_pass() {
+    let (router, mocks) = permitted_router();
+    let policy_id = Uuid::new_v4();
+    for _ in 0..2 {
+        let resp = router
+            .clone()
+            .oneshot(policy_reevaluation_request(
+                &json!({ "policy_id": policy_id }),
+                task_admin_principal(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(mocks.jobs.enqueue_calls().len(), 2);
+
+    let retried = || {
+        let mut req =
+            policy_reevaluation_request(&json!({ "policy_id": policy_id }), task_admin_principal());
+        req.headers_mut()
+            .insert("Idempotency-Key", "retry-1".parse().unwrap());
+        req
+    };
+    assert_eq!(
+        router.clone().oneshot(retried()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        router.oneshot(retried()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(mocks.jobs.enqueue_calls().len(), 3);
+}
+
+mod policy_reevaluation_seam {
+    //! **The seam, end to end:** the JSON the route enqueued, and the
+    //! requester it put on the row, fed unchanged to the worker's
+    //! `PolicyReEvaluationHandler::run`. That is what proves the trigger
+    //! the route's struct serialises is one the worker's struct parses,
+    //! and that the requester the route records is who the pass names.
+
+    use super::*;
+
+    use hort_app::task_handlers::PolicyReEvaluationHandler;
+    use hort_app::use_cases::policy_use_case::PolicyUseCase;
+    use hort_app::use_cases::repository_access::{RbacAccess, RepositoryAccessUseCase};
+    use hort_app::use_cases::test_support::{
+        anchor_resolver_without_evidence, persisted_scan_completed, sample_artifact,
+        MockArtifactLifecycle, MockArtifactRepository, MockCurationRuleRepository, MockEventStore,
+        MockJobsRepository, MockPolicyProjectionRepository, MockRepositoryRepository,
+        MockStoragePort,
+    };
+    use hort_domain::entities::artifact::QuarantineStatus;
+    use hort_domain::entities::scan_policy::{
+        NegligibleAction, ProvenanceMode, ScanEnforcement, ScanPolicyProjection, SeverityThreshold,
+    };
+    use hort_domain::events::{
+        Actor, ApiActor, DomainEvent, PolicyScope, ReEvaluationTrigger, StreamId,
+    };
+    use hort_domain::ports::task_handler::{TaskContext, TaskHandler, TaskOutcome};
+
+    /// A policy whose `Low` threshold a single Critical crosses.
+    fn blocking_policy(policy_id: Uuid) -> ScanPolicyProjection {
+        let now = Utc::now();
+        ScanPolicyProjection {
+            policy_id,
+            name: "seam".into(),
+            scope: PolicyScope::Global,
+            severity_threshold: SeverityThreshold::Low,
+            quarantine_duration_secs: 3600,
+            require_approval: false,
+            provenance_mode: ProvenanceMode::Off,
+            provenance_backends: Vec::new(),
+            provenance_identities: Vec::new(),
+            max_artifact_age_secs: None,
+            license_policy: serde_json::Value::Null,
+            archived: false,
+            scan_backends: vec!["trivy".to_string()],
+            rescan_interval_hours: 24,
+            negligible_action: NegligibleAction::Ignore,
+            enforcement: ScanEnforcement::Reject,
+            stream_version: 1,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The worker's handler over the given doubles, wired as the worker's
+    /// composition root wires it.
+    fn worker(
+        artifacts: &Arc<MockArtifactRepository>,
+        events: &Arc<MockEventStore>,
+        lifecycle: &Arc<MockArtifactLifecycle>,
+        projections: Arc<MockPolicyProjectionRepository>,
+    ) -> PolicyReEvaluationHandler {
+        PolicyReEvaluationHandler::new(Arc::new(PolicyUseCase::new(
+            hort_app::event_store_publisher::wrap_for_test(events.clone()),
+            projections,
+            artifacts.clone(),
+            lifecycle.clone(),
+            Arc::new(MockStoragePort::new()),
+            Arc::new(RepositoryAccessUseCase::new(
+                Arc::new(MockRepositoryRepository::new()),
+                RbacAccess::Disabled,
+                true,
+            )),
+            Arc::new(MockCurationRuleRepository::new()),
+            Arc::new(MockJobsRepository::default()),
+            std::collections::HashMap::new(),
+            anchor_resolver_without_evidence(),
+        )))
+    }
+
+    /// The context the dispatcher builds for the row the route wrote: the
+    /// row as claimed, and the timer as the context's actor — what it
+    /// hands every handler, whatever the row says.
+    fn claimed(kind: &str, params: &serde_json::Value, actor_id: Option<Uuid>) -> TaskContext {
+        let mut row = sample_job_row(Uuid::new_v4(), kind);
+        row.status = JobStatus::Running;
+        row.params = Some(params.clone());
+        row.actor_id = actor_id;
+        TaskContext {
+            task_job_id: row.id,
+            actor: hort_domain::events::timer_actor(),
+            correlation_id: Uuid::new_v4(),
+            job_row: row,
+        }
+    }
+
+    /// A well-formed id naming no policy is accepted by the route, and the
+    /// pass the worker then runs is the existing no-op: it completes,
+    /// says the policy was absent, and commits nothing.
+    #[tokio::test]
+    async fn an_unknown_policy_is_accepted_and_its_pass_is_a_no_op() {
+        let (router, jobs_mocks) = permitted_router();
+        let resp = router
+            .oneshot(policy_reevaluation_request(
+                &json!({ "policy_id": Uuid::new_v4() }),
+                task_admin_principal(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let (kind, params, actor_id) = jobs_mocks.jobs.enqueue_calls().remove(0);
+
+        let artifacts = Arc::new(MockArtifactRepository::new());
+        let events = Arc::new(MockEventStore::new());
+        let lifecycle = Arc::new(MockArtifactLifecycle::new(
+            artifacts.clone(),
+            events.clone(),
+        ));
+        let handler = worker(
+            &artifacts,
+            &events,
+            &lifecycle,
+            Arc::new(MockPolicyProjectionRepository::new()),
+        );
+        match handler
+            .run(&params, claimed(&kind, &params, actor_id))
+            .await
+            .unwrap()
+        {
+            TaskOutcome::Completed { result_summary } => {
+                assert_eq!(result_summary["policy_absent"], json!(true));
+                assert_eq!(result_summary["population"], json!(0));
+            }
+            other => panic!("expected the no-op pass to complete, got {other:?}"),
+        }
+        assert!(lifecycle.committed_transitions().is_empty());
+    }
+
+    /// The route enqueues a pass for a policy that now blocks a released
+    /// artifact's recorded Critical; the worker runs the row it wrote.
+    /// The artifact is re-held, the audit event carries the
+    /// operator-requested trigger, and the envelope names the operator
+    /// the route recorded.
+    #[tokio::test]
+    async fn the_row_the_route_writes_is_the_pass_the_worker_runs() {
+        let (router, jobs_mocks) = permitted_router();
+        let principal = task_admin_principal();
+        let operator = principal.user_id;
+        let policy_id = Uuid::new_v4();
+        let resp = router
+            .oneshot(policy_reevaluation_request(
+                &json!({ "policy_id": policy_id }),
+                principal,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let (kind, params, actor_id) = jobs_mocks.jobs.enqueue_calls().remove(0);
+
+        // The worker's side: a released artifact under the policy, whose
+        // only scan recorded one Critical.
+        let artifacts = Arc::new(MockArtifactRepository::new());
+        let events = Arc::new(MockEventStore::new());
+        let lifecycle = Arc::new(MockArtifactLifecycle::new(
+            artifacts.clone(),
+            events.clone(),
+        ));
+        let projections = Arc::new(MockPolicyProjectionRepository::new());
+        projections.insert(blocking_policy(policy_id));
+        let repo_id = Uuid::new_v4();
+        let mut artifact = sample_artifact(QuarantineStatus::Released);
+        artifact.repository_id = repo_id;
+        let artifact_id = artifact.id;
+        artifacts.insert(artifact);
+        artifacts.seed_active_for_policy(policy_id, vec![repo_id]);
+        artifacts.seed_rejected_for_policy(policy_id, vec![repo_id]);
+        events.set_stream(
+            &StreamId::artifact(artifact_id),
+            vec![persisted_scan_completed(artifact_id, 1, 0)],
+        );
+        let handler = worker(&artifacts, &events, &lifecycle, projections);
+        assert_eq!(handler.kind(), kind);
+
+        let outcome = handler
+            .run(&params, claimed(&kind, &params, actor_id))
+            .await
+            .unwrap();
+        match outcome {
+            TaskOutcome::Completed { result_summary } => {
+                assert_eq!(result_summary["re_held"], json!(1), "{result_summary}");
+                assert_eq!(result_summary["trigger"], json!("OperatorRequestedPass"));
+            }
+            other => panic!("expected a completed pass, got {other:?}"),
+        }
+
+        assert_eq!(
+            artifacts.get(artifact_id).unwrap().quarantine_status,
+            QuarantineStatus::Rejected
+        );
+        let transitions = lifecycle.committed_transitions();
+        assert_eq!(transitions.len(), 1);
+        let (_, append, _) = &transitions[0];
+        assert_eq!(append.actor, Actor::Api(ApiActor { user_id: operator }));
+        match &append.events[0].event {
+            DomainEvent::ArtifactReEvaluated(e) => {
+                assert_eq!(e.trigger, ReEvaluationTrigger::OperatorRequestedPass);
+                assert_eq!(e.policy_id, policy_id);
+            }
+            other => panic!("expected the audit event first, got {other:?}"),
+        }
+    }
 }

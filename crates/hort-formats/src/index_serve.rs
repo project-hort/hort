@@ -2,8 +2,9 @@
 //! See explanation/index-construction.md.
 //!
 //! The traits, spine [`VersionEntry`], [`PerVersionPayload`] empty
-//! enum, [`BuildContext`], and the [`VersionOrdering`] re-export all
-//! live in [`hort_app::use_cases::index_serve`] — `hort-app` is the lower
+//! enum, [`BuildContext`], and the [`VersionOrdering`] re-export (the
+//! trait itself is `hort-domain`'s) all live in
+//! [`hort_app::use_cases::index_serve`] — `hort-app` is the lower
 //! layer in the dep graph (`hort-formats → hort-app`), so the trait
 //! definitions live there to let the in-`hort-app` filter
 //! implementations (`NonServableStatusFilter` / `IndexModeFilter` in

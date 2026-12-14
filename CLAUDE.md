@@ -78,16 +78,30 @@ All code lives under `crates/`, organised by hexagonal layer (see the structure 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --lib
+cargo test --workspace --tests        # DATABASE_URL must be UNSET
 cargo audit --deny warnings
 ```
-The full local gate — including the DB-free structural guard tests — is in
-*Pre-push Quality Checklist* below.
+The second test command is GitLab's `test:integration-nodb` job: every
+`crates/*/tests/` target with **no** database, so the DB-gated tests self-skip
+and the DB-free structural guards run. It exists because `test:unit` is `--lib`
+and `test:integration` is `main`-only, which left a guard's first CI run at the
+`main` promotion — failing the release rather than the change that broke it. It
+is deliberately **not** a list of guard target names: `--workspace --tests` asks
+the build graph, so a guard added under `crates/*/tests/` is covered by virtue of
+being a target. `DATABASE_URL` must stay unset there — a URL that is set but
+unreachable is a hard failure by design, not a skip.
+
+The full local gate is in *Pre-push Quality Checklist* below.
 
 ### Integration Tests (Tier 2) — main & release branches only
 ```bash
 # requires PostgreSQL (DATABASE_URL); see TESTING.md
 cargo test --workspace
 ```
+**Tier 2 is now only the DB-backed half.** The `tests/` targets that need no
+database run on every code-changing branch in `test:integration-nodb` (above);
+`test:integration` remains `main`/`release`-only and is the only job that sets
+`DATABASE_URL` and so the only one that exercises the DB-backed tests.
 
 ### E2E (Tier 3) — release/manual only
 ```bash
@@ -151,7 +165,7 @@ cargo llvm-cov --workspace --lib --summary-only | awk '
 - **New/changed lines >= 70%.** The same job's *New code coverage gate* intersects the diff's added `.rs` line numbers with `lcov.info` and fails below 70%, skipping when too few lines changed.
 - **GitLab `test:coverage` enforces nothing.** It runs `cargo llvm-cov --workspace --lib` plus `report --summary-only` and uploads `lcov.info` / `coverage-sonar.xml`; the verdict on new-code coverage is Sonar's own server-side gate.
 
-**The per-change criterion, which is the one to carry into a directive and a review:** *a change adds no uncovered lines.* Measure it as the intersection of the diff's added line numbers with `cargo llvm-cov --show-missing-lines`, per touched file. It is stricter than any percentage threshold — a percentage hides a new uncovered branch behind pre-existing coverage — and, unlike the 100% rows above, it is satisfiable by the change under review. For `hort-domain` and `hort-app` specifically, a new public function or branch without a corresponding test stays a blocking review finding: every match arm, every error path, every boundary condition — not just happy paths.
+**The per-change criterion, which is the one to carry into a directive and a review:** *a change adds no uncovered lines.* Measure it as the intersection of the diff's added line numbers with `cargo llvm-cov --show-missing-lines`, per touched file. **That recipe is blind wherever `lcov` carries no line records** — the body of an `async fn` under `#[tracing::instrument]` has none, so its lines read as "not uncovered" without having been measured — and it never looks at an unchanged arm inside a rewritten function. So intersect the **whole changed function**, not only its added lines, and where `lcov` records nothing, show the body executes with a mutation a test kills. It is stricter than any percentage threshold — a percentage hides a new uncovered branch behind pre-existing coverage — and, unlike the 100% rows above, it is satisfiable by the change under review. For `hort-domain` and `hort-app` specifically, a new public function or branch without a corresponding test stays a blocking review finding: every match arm, every error path, every boundary condition — not just happy paths.
 
 **DB-backed test isolation (parallel-safety contract).** The DB-backed suites have **three modes**, and a reviewer has to know which one a test is in:
 
@@ -687,7 +701,7 @@ inherited rationale when the threat surface changes" rule.
 
 Additionally, before pushing:
 - Check for code duplication: if structurally similar blocks appear 3+ times in new code, refactor into a shared helper
-- Check test coverage: the change adds no uncovered lines (intersect the diff's added line numbers with `cargo llvm-cov --show-missing-lines`, per touched file). The per-crate percentages in *Test Coverage Tiers* above are targets, not gates — no CI job checks one; what CI gates is the workspace-total floor and >= 70% on new/changed lines.
+- Check test coverage: the change adds no uncovered lines (intersect every **changed function** — not only the diff's added lines — with `cargo llvm-cov --show-missing-lines`, per touched file; inside an `async fn` under `#[tracing::instrument]` `lcov` has no line records at all, so prove that body with mutation testing instead — see *Test Coverage Tiers*). The per-crate percentages in *Test Coverage Tiers* above are targets, not gates — no CI job checks one; what CI gates is the workspace-total floor and >= 70% on new/changed lines.
 - Check migration numbering: verify the migration number is not already taken (`ls migrations/ | tail -5`)
 - **Regenerate third-party attribution on ANY dependency-graph change** — if the
   change adds/removes/re-versions a **non-workspace** crate in `Cargo.lock` (a dep

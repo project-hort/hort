@@ -71,12 +71,12 @@ use axum::response::Response;
 use hort_app::error::AppError;
 use hort_app::use_cases::index_filters::{IndexModeFilter, NonServableStatusFilter};
 use hort_app::use_cases::index_serve::{BuildContext, IndexFilter, VersionEntry};
-use hort_app::use_cases::index_serve_filter::Pep440Ordering;
 use hort_app::use_cases::repository_access::AccessLevel;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{Repository, RepositoryType};
 use hort_formats::index_serve::IndexBuilder;
 use hort_formats::pypi::index::{PypiHtmlIndexBuilder, PypiJsonIndexBuilder};
+use hort_formats::pypi::Pep440Ordering;
 use hort_http_core::context::AppContext;
 use hort_http_core::error::ApiError;
 

@@ -78,7 +78,9 @@ use hort_app::pull_dedup::{DedupKey, PullDedup};
 // instantiation is `NpmSemverOrdering`. The alias is still useful at
 // the *type* level (e.g. function signatures that document the format
 // intent), but the value-context constructor is the underlying struct.
-use hort_app::use_cases::index_serve_filter::{CargoSemverOrdering, NpmSemverOrdering};
+use hort_domain::ports::format_handler::FormatHandler;
+use hort_formats::cargo::{CargoFormatHandler, CargoSemverOrdering};
+use hort_formats::npm::NpmSemverOrdering;
 // Prefetch trigger planner. Called from `ProxyCargoSource::fetch` after
 // the fetch; the use case decides which versions to pull-through-prefetch
 // and emits the planning metrics. The format crate then spawns the
@@ -227,10 +229,15 @@ pub async fn fetch_raw_with_cache(
     // `upstream_checksum_metadata_path`, so a Proxy serving `Foo` and
     // `foo` collapses to a single cache row.
     let path = hort_formats::cargo::index_path_for(crate_name);
-    // `cargo_index_proj:` prefix: the entry holds the small PROJECTION,
-    // not the raw body. The prefix versions the key so a rolling deploy
-    // never reads a stale base64-JSON raw-body envelope.
-    let key = format!("cargo_index_proj:{}:{}", mapping.id, path);
+    // The key comes from the handler's member, the same one the
+    // upstream-index cache invalidator evicts by, so a rejected crate's
+    // row is the row written here. The `cargo_index_proj:` prefix is
+    // versioned so a rolling deploy never reads a stale base64-JSON
+    // raw-body envelope. An empty name is the one input the member answers
+    // `None` for, and `index_path_for` above has already panicked on it.
+    let key = CargoFormatHandler
+        .upstream_index_projection_key(mapping.id, crate_name)
+        .expect("a non-empty crate name has a cargo index cache key");
     // The raw body's home is the logical-keyed mirror (separate keyspace
     // from artifact CAS). The `path` package segment matches the Redis
     // cache key's segment so prefetch / serve / tarball-pull all compute
@@ -281,7 +288,7 @@ pub async fn fetch_raw_with_cache(
     let upstream_path_for_closure = upstream_path.clone();
     let mkey_for_closure = mkey.clone();
     let coalesce_result = pull_dedup
-        .coalesce_metadata(dedup_key, move || async move {
+        .coalesce_metadata(dedup_key, mapping.not_found_ttl(), move || async move {
             let outcome = upstream_proxy
                 .fetch_metadata(mapping_for_closure, upstream_path_for_closure, Vec::new())
                 .await
@@ -568,7 +575,9 @@ mod tests {
     // `hort_http_core::test_support` (the npm / cargo / pypi copies
     // are byte-identical).
     use hort_http_core::cache_envelope::CACHE_FORMAT_VERSION;
-    use hort_http_core::test_support::{build_mock_ctx, read_mirror, MockPorts};
+    use hort_http_core::test_support::{
+        build_mock_ctx, not_found_window_secs, read_mirror, MockPorts,
+    };
 
     use hort_app::use_cases::test_support::sample_repository;
 
@@ -587,6 +596,14 @@ mod tests {
     }
 
     fn seed_mapping(mocks: &MockPorts, repo_id: Uuid) -> Uuid {
+        seed_mapping_with_not_found_ttl(mocks, repo_id, None)
+    }
+
+    fn seed_mapping_with_not_found_ttl(
+        mocks: &MockPorts,
+        repo_id: Uuid,
+        not_found_cache_seconds: Option<u32>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let now = Utc::now();
         mocks.upstream_resolver.insert(RepositoryUpstreamMapping {
@@ -606,7 +623,7 @@ mod tests {
             ca_bundle_ref: None,
             pinned_cert_sha256: None,
             allowed_realm_hosts: Vec::new(),
-            not_found_cache_seconds: None,
+            not_found_cache_seconds,
             created_at: now,
             updated_at: now,
         });
@@ -663,6 +680,45 @@ mod tests {
         // Too-short input (< 9-byte header) collapses to a miss.
         assert!(CachedCargoProjection::decode(&[]).is_none());
         assert!(CachedCargoProjection::decode(&[1, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    /// A cargo mapping's `notFoundCacheSeconds` reaches the sparse-index
+    /// serve leg's negative-cache window. Nothing is seeded upstream, so
+    /// the index fetch 404s; the window is read back out of the store,
+    /// so a leg that dropped the override reports the 30 s deployment
+    /// default here instead.
+    #[tokio::test]
+    async fn per_upstream_not_found_ttl_reaches_the_index_leg() {
+        for (declared, expected_secs, label) in [
+            (Some(3600u32), 3600u64, "per-upstream hour"),
+            (None, 30u64, "deployment default"),
+        ] {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let repo = proxy_cargo_repo("crates-mirror");
+            mocks.repositories.insert(repo.clone());
+            seed_mapping_with_not_found_ttl(&mocks, repo.id, declared);
+
+            fetch_raw_with_cache(
+                ctx.upstream_resolver.as_ref(),
+                ctx.ephemeral_evictable.as_ref(),
+                ctx.upstream_proxy
+                    .for_format(&crate::UPSTREAM_PROXY_FORMAT)
+                    .as_ref(),
+                ctx.pull_dedup.as_ref(),
+                None,
+                &repo,
+                "serde",
+            )
+            .await
+            .expect_err("an absent crate is a miss");
+            let path = hort_formats::cargo::index_path_for("serde");
+            let key = DedupKey::metadata("cargo", repo.id, &format!("/{path}"));
+            let window = not_found_window_secs(&mocks, &key).await;
+            assert!(
+                window.abs_diff(expected_secs) <= 5,
+                "{label}: the index leg's window must be ~{expected_secs}s, got {window}s"
+            );
+        }
     }
 
     /// (a) Cache miss + valid upstream → the PROJECTION is returned and

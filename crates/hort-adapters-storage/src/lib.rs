@@ -21,9 +21,11 @@ pub(crate) mod integrity;
 pub mod metadata_mirror;
 pub mod metrics;
 pub mod object_store_backend;
+pub mod object_store_stateful_upload_staging;
 #[cfg(test)]
 pub(crate) mod range_contract;
 
 pub use filesystem::FilesystemStorage;
 pub use metadata_mirror::{FilesystemMetadataMirror, ObjectStoreMetadataMirror};
 pub use object_store_backend::ObjectStoreStorage;
+pub use object_store_stateful_upload_staging::ObjectStoreStatefulUploadStaging;

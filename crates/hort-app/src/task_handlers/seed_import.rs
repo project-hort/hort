@@ -301,6 +301,7 @@ mod tests {
             content_refs,
             policies.clone(),
             jobs,
+            crate::use_cases::test_support::provenance_capable_formats(),
         ));
 
         let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();

@@ -82,14 +82,33 @@ Five invariants, each preserving a foundation:
    by fiat. No "fall-through to released", no degraded authority. The un-reject
    path keeps using authority #5; the release predicate stays enumerated and
    unchanged.
+
+   *Clarified 2026-12-10 (issue #484; ADR 0007's amendment of the same date):
+   "never on a timer" means never on the timer **alone**. Where a loosen lands
+   inside the observation window, the un-reject returns the artifact to
+   `quarantined` and a timer release completes it once the window elapses (the
+   release sweep's, or the scan path's inline one on an unchanged verdict) —
+   expiry is candidacy, the re-judgement is the authority, and it is still
+   authority #5 (`(Timer, PolicyReEvaluation)`). What stays forbidden is a
+   release whose only justification is that time passed. "Unchanged" is
+   likewise about the authorities: the enumeration gains no authority, but it
+   gains that one pairing row.*
 2. **Both directions derive from one evaluation.** Loosening clears
    now-passing rejections; tightening re-holds now-failing releases. Both come
    from the same `evaluate_scan_result` over the same stored findings, so the
    two directions cannot diverge or contradict.
 3. **Audited (ADR 0002).** Every transition *appends* a re-evaluation audit
    event plus the transition event; no past event is mutated. The audit names
-   the policy change (the `PolicyUpdated` / `ExclusionAdded` / `ExclusionRemoved`
-   event) that drove it.
+   the driver — the policy change (the `PolicyUpdated` / `ExclusionAdded` /
+   `ExclusionRemoved` event) where one drove it, the requesting operator where
+   none did.
+
+   *Clarified 2026-12-10 (issue #485): an operator can run the pass with no
+   policy change behind it — the fifth trigger under "Triggers and scope". Its
+   audit events carry `ReEvaluationTrigger::OperatorRequestedPass` and are
+   appended under the operator who invoked it (`Actor::Api`, from the
+   invocation's `jobs` row); a pass a policy change drove still names that
+   change and appends under the system actor.*
 4. **No evidence ⇒ no re-rejection.** An artifact with no stored findings
    evaluates clean and is **never** re-rejected by a scan-policy tighten — there
    is no evidence it violates. (A scope released by waiver — `scan_backends: []`
@@ -148,7 +167,11 @@ Gate-affecting `ScanPolicy` mutations run a bounded re-evaluation pass over the
 policy's in-scope population: `add_exclusion` (already), `remove_exclusion`,
 `update_policy` for the gate fields (severity thresholds, blocked classes,
 `negligible_action`, and — since the field was added — `enforcement`), and
-`reactivate_policy`. The pass generalises today's
+`reactivate_policy`. The fifth trigger is no mutation at all: an operator's
+explicit invocation (`POST /api/v1/admin/tasks/policy-reevaluation`, gated by
+`admin_task_invoke`), which runs the same pass over the policy as it stands so
+that a pass that was lost can be recovered without changing the gate. The pass
+generalises today's
 `list_rejected_for_policy` (un-reject only) to the full active set
 (`Rejected` **and** `Released` / `Quarantined` scanned artifacts).
 
@@ -197,7 +220,13 @@ gate re-run over the artifact's own evidence.
 - **No new release *authority* — but new release *composition*.** The un-reject
   direction reuses authority #5 (`PolicyReEvaluation`); ADR 0007's enumerated
   predicate gains no arm, and the old draft's sixth authority + `scan_backends:[]`
-  guard are gone. It does **not** follow that the loosen direction is free reuse:
+  guard are gone. *(Clarified 2026-12-10, issue #484: no **authority** — but
+  one **pairing row**, `(Timer, PolicyReEvaluation)`. An un-reject that lands
+  in-window returns the artifact to the hold, and without that row the
+  release sweep could not complete it, so the loosening case was not in fact
+  served for an artifact whose window was still open. ADR 0007's amendment of
+  the same date records the row and the stream condition it is constructed
+  from.)* It does **not** follow that the loosen direction is free reuse:
   the `re_evaluate` path must gain the cross-axis conjunction of invariant #6
   (reason guard + provenance precondition), and landing that fixes a pre-existing
   fail-open in the existing post-exclusion pass.

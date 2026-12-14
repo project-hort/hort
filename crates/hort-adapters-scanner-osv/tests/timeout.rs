@@ -117,6 +117,8 @@ async fn osv_scan_timeout_kills_hung_child_within_configured_window() {
         format: "npm",
         coords: &coords,
         kind: ArtifactKind::NpmTarball,
+        // This backend reads the SBOM, never the bytes: no layout.
+        layout: None,
         // An npm tarball is nobody's image layer; the role asks nothing.
         layer_role: LayerRole::Unknown,
     };

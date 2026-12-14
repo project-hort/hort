@@ -132,6 +132,38 @@ from here:
    is complex enough that owning it as a native crate is cleaner than
    threading it through the WASM host.
 
+### One compiled-in registry
+
+`hort_formats::compiled_in_format_handlers` in
+`crates/hort-formats/src/lib.rs` is the single construction of built-in
+handlers and their aliases. Composition roots consume it rather than
+reassemble the handler list; `crates/hort-worker/src/composition.rs` delegates
+to it. This keeps the format keys used by the server and worker aligned with
+the handlers that declare them, within the mechanical registration allowed by
+[ADR 0069 D3](../../adr/0069-a-statement-about-an-artifact-belongs-to-whoever-can-observe-it.md).
+
+`registry_of` registers each handler's `format_key()` and
+`alias_formats()` keys, and panics if two handlers claim the same key instead
+of letting one replace the other. The construction contract is pinned by
+`registry_tests::two_handlers_claiming_one_key_refuse_to_build` in
+`crates/hort-formats/src/lib.rs`.
+
+### Provenance capability at composition
+
+The provenance-capable format set is the intersection of compiled-in verifier
+claims and registered handler keys. `hort_app::provenance::provenance_capable_formats`
+in `crates/hort-app/src/provenance.rs` performs the join, and
+`hort-server::format_capabilities::provenance_capable_formats` in
+`crates/hort-server/src/format_capabilities.rs` supplies the claims and the
+compiled-in registry. Claims describe the build, independent of which verifier
+an operator enables on a worker.
+
+`ApplyConfigUseCase::new` in
+`crates/hort-app/src/use_cases/apply_config_use_case.rs` requires that set as
+an argument. A composition root that omits it fails to compile, instead of
+silently defaulting to an empty set and declaring no formats provenance-capable
+at apply time.
+
 ## How handlers reach data
 
 The read-side data path is structurally narrow
@@ -160,7 +192,7 @@ The read-side data path is structurally narrow
   `pull_dedup` (request-coalescing service — see "Pull-through
   coalescing" below). These represent format-specific coordination,
   not authz-bearing data; the upload state machine, pull-through
-  resolver, Redis-backed staging, and dedup leader/follower
+  resolver, backend-matched upload staging, and dedup leader/follower
   coordination legitimately live in `hort-http-<format>`.
 
 The seven raw data ports (`repositories`, `artifacts`, `refs`,
@@ -182,35 +214,73 @@ JSON metadata, PyPI files, OCI manifests, OCI blobs — runs through
 **`PullDedup`**, a two-layer request-coalescing service that lives in
 `hort-app::pull_dedup` and hangs off `AppContext::pull_dedup`.
 
-The contract is one method per fetch shape:
+The contract is one method per fetch shape, each taking the key, the
+resolved mapping's `404` window and the fetch:
 
 ```rust
 ctx.pull_dedup
-    .coalesce_metadata(dedup_key, || async { /* fetch + verify */ })
+    .coalesce_metadata(dedup_key, mapping.not_found_ttl(), || async { /* fetch + verify */ })
     .await?;
 
 ctx.pull_dedup
-    .coalesce_blob(dedup_key, || async { /* fetch + ingest_verified */ })
+    .coalesce_blob(dedup_key, mapping.not_found_ttl(), || async { /* fetch + ingest_verified */ })
     .await?;
 ```
 
-`DedupKey` is namespaced per-format and per-`repository_id` —
-deliberately: coalescing across formats or
-across repos would couple unrelated trust configurations.
+A `DedupKey` comes from one of three constructors, and each is its own
+keyspace. A key has two halves: the **election key**, which callers wait
+on together and which holds the in-flight lock and a success, and the
+key a **failure** is recorded under.
+
+| Constructor | Election key | Failure recorded under |
+|---|---|---|
+| `DedupKey::metadata(format, repo_id, path)` | `pulldedup:meta:{format}:{repo_id}:{path}` | the election key |
+| `DedupKey::blob_by_url(format, repo_id, path)` | `pulldedup:blob_by_url:{format}:{repo_id}:{path}` | the election key |
+| `DedupKey::blob_by_hash(algorithm, digest, format, repo_id, path)` | `pulldedup:blob_by_hash:{algorithm}:{digest}` | `pulldedup:blob_by_hash_miss:{algorithm}:{digest}:{format}:{repo_id}:{path}` |
+
+**A miss answers only the request that produced it; a success answers
+everyone.** `(format, repo_id, path)` is the request: the URL or path
+the leg fetches, in the repository that fetches it — on OCI the request
+path, which carries the `pathPrefix` and the image name. The first two
+constructors coalesce on the request itself, so a failure is recorded
+under their election key. Nothing in them is shared across formats or
+repositories, because coalescing across those would couple unrelated
+trust configurations: one repository's upstream response would answer
+another repository's request.
+
+The digest leg's election is coarser than any one request. A
+pre-declared digest names the content, so callers from any repository
+and any format asking for the same digest wait on one election and share
+its success — content is content. A failure is not content: a `404`,
+`5xx`, `429`, timeout or refuted checksum is the upstream's answer to
+one request. So it is recorded under the miss key — the digest together
+with the request, which `blob_by_hash` is given exactly as `blob_by_url`
+would be — and it answers only callers making that request. No format
+has to say what its upstream answers per: an upstream that answers per
+path prefix, per image name or per tarball URL answers per request. In
+place of the failure, the election key gets a short-lived release
+marker, so followers making other requests are let go rather than left
+waiting on a lock nobody holds: exactly one of them is re-elected to ask
+its upstream, and the rest wait on that attempt.
 
 The two layers compose:
 
-- **Layer A — in-process, `DashMap<DedupKey, broadcast::Tx>`.** N
-  parallel handler invocations on the same replica for the same
-  `DedupKey` produce one running fetch closure; followers `await` on
-  a `broadcast::Rx`. Sub-microsecond on the hot path; zero
-  allocations on the leader-already-running path.
-- **Layer B — cluster-wide, `EphemeralStore`-backed.** Once a
-  replica wins Layer A leadership, it issues `put_if_absent` on
-  `pulldedup:{format}:{repo_id}:{urlhash}` against the cluster's
-  shared `EphemeralStore`. Whichever replica wins the create runs the
-  fetch closure; other replicas `await` on TTL-bounded polling and
-  then read the result from CAS. The `pulldedup:` keyspace is
+- **Layer A — in-process, `DashMap<String, LayerAEntry>` keyed by the
+  election key.** An entry holds the leader's `broadcast::Sender`
+  (weakly) and the leader's miss key. N parallel handler invocations
+  on the same replica for the same election key produce one running
+  fetch closure; followers `await` on a `broadcast::Receiver`, and
+  adopt a broadcast failure only when the leader's miss key is their
+  own. Sub-microsecond on the hot path; zero allocations on the
+  leader-already-running path.
+- **Layer B — cluster-wide, `EphemeralStore`-backed.** A caller with
+  no in-process leader to join issues `put_if_absent` on the election
+  key against the cluster's shared `EphemeralStore`. Whichever replica
+  wins the create runs the fetch closure; other replicas `await` on
+  TTL-bounded polling of the election key and read the result from
+  its record — the bytes themselves from `coalesce_metadata`, a
+  content hash to re-resolve from CAS from `coalesce_blob` and
+  `coalesce_to_hash`. The `pulldedup:` keyspace is
   registered as **Evictable** in the `KEYSPACE_REGISTRY` (whose
   exhaustiveness is pinned by the `ephemeral_keyspace_exhaustive`
   guard test) —
@@ -220,12 +290,18 @@ The two layers compose:
 Failure outcomes are coalesced too. Upstream `404`, `5xx`, `429`,
 network errors, timeouts, and checksum mismatches each tick
 `hort_pull_dedup_total{layer, format, outcome}` and short-cache the
-failure for a separate per-failure TTL: `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`
+failure — on the digest leg, for the request that produced it — for a
+separate per-failure TTL: `HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS`
 (default 30s), `HORT_PULL_DEDUP_TTL_UNAVAILABLE_SECS` (10s),
 `HORT_PULL_DEDUP_TTL_TIMEOUT_SECS` (10s),
 `HORT_PULL_DEDUP_TTL_CHECKSUM_MISMATCH_SECS` (60s). A single 429 burst
 against the upstream registry produces one upstream request and N
-short-cached `502 Bad Gateway` responses, not N retries.
+short-cached `502 Bad Gateway` responses, not N retries — on the digest
+leg, one upstream request per distinct request in the burst. The `404`
+window alone can also be set per upstream: every format's pull-through
+legs hand the resolved mapping's `spec.notFoundCacheSeconds` to
+`PullDedup` as a mandatory parameter, so a mapping declaring it overrides
+the deployment default whatever its format.
 
 Single-replica deployments get coalescing for free: the in-memory
 `EphemeralStore` adapter is functionally identical to Redis at this

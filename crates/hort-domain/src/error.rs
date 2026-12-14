@@ -60,6 +60,11 @@ pub enum DomainError {
     #[error("{0}")]
     InvalidState(String),
 
+    /// The staging backend cannot append another chunk to this session.
+    /// The caller must end the session and let the client start a new one.
+    #[error("upload session reached the staging chunk limit ({max_chunks}); start a new upload")]
+    StagingChunkLimitExceeded { max_chunks: usize },
+
     /// Write attempted on a row whose
     /// provenance is the gitops apply pipeline. Returned by
     /// `RepositoryUseCase::update`/`delete` (and equivalents on
@@ -69,6 +74,32 @@ pub enum DomainError {
     /// modify the YAML and restart, since gitops is restart-to-apply.
     #[error("{kind} '{name}' is managed by configuration")]
     ManagedByConfiguration { kind: &'static str, name: String },
+
+    /// A repository deletion was refused because the repository still
+    /// holds `artifact_rows` rows in `artifacts` — live **or**
+    /// soft-deleted.
+    ///
+    /// Deleting a repository row takes its artifact rows with it through
+    /// the `artifacts.repository_id … ON DELETE CASCADE` foreign key:
+    /// directly in SQL, with no `ArtifactDeleted` event, and taking every
+    /// `artifact_purge_worklist` entry along (that table cascades off
+    /// `artifacts`), so the CAS bytes those rows referenced lose the only
+    /// route by which they would be reclaimed. The streams survive (the
+    /// `events` table has no foreign key to `artifacts`), so stream and
+    /// projection would disagree permanently. A soft-deleted artifact is
+    /// still a physical row and cascades exactly like a live one, which
+    /// is why the count is deleted-inclusive.
+    ///
+    /// Returned by both deletion paths — the gitops apply (before its
+    /// first write) and `RepositoryUseCase::delete`. Maps to **409
+    /// Conflict** at the HTTP boundary (ADR 0025: a caller-reachable state
+    /// the requested transition is incompatible with); the gitops boot
+    /// treats a pre-write refusal as a config error and parks not-ready.
+    #[error(
+        "repository '{name}' still holds {artifact_rows} artifact row(s), live or \
+         soft-deleted; a repository that holds artifacts cannot be deleted"
+    )]
+    RepositoryNotEmpty { name: String, artifact_rows: u64 },
 
     /// Ingest blocked by a curation rule
     /// (`policy::curation::evaluate_curation` returned
@@ -236,6 +267,18 @@ mod tests {
     fn domain_result_err() {
         let result: DomainResult<u32> = Err(DomainError::Validation("bad".into()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn repository_not_empty_display_carries_name_and_count() {
+        let err = DomainError::RepositoryNotEmpty {
+            name: "npm-internal".into(),
+            artifact_rows: 7,
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("'npm-internal'"), "{rendered}");
+        assert!(rendered.contains("7 artifact row(s)"), "{rendered}");
+        assert!(rendered.contains("soft-deleted"), "{rendered}");
     }
 
     #[test]

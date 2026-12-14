@@ -6,8 +6,12 @@ use std::io::Read;
 use hort_domain::entities::artifact::Artifact;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::oci::{parse_oci_artifact_path, ManifestBlobRef, OciArtifactRole};
-use hort_domain::ports::format_handler::{FormatHandler, GroupMembership};
-use hort_domain::types::{ArtifactCoords, ArtifactKind};
+use hort_domain::ports::format_handler::{
+    CompositeFormat, FormatHandler, GroupMembership, PayloadMaterialisation,
+};
+use hort_domain::types::{
+    ArtifactCoords, ArtifactKind, EvidenceClass, EvidenceClasses, LayoutRule, ShapeRule,
+};
 
 /// Upper bound on the manifest bytes [`OciFormatHandler::extract_oci_manifest_blob_refs`]
 /// reads from the caller's stream before parsing. Mirrors the write path's
@@ -78,6 +82,30 @@ impl FormatHandler for OciFormatHandler {
             Some(OciArtifactRole::Manifest) => ArtifactKind::OciManifest,
             None => ArtifactKind::Other,
         }
+    }
+
+    /// OCI composes: an image is assembled from the blobs a manifest names,
+    /// and the composed image is the unit of filesystem assessment
+    /// (ADR 0064). The capability is this handler itself, so the roles it
+    /// gives are answered by the same implementation that gives the shapes
+    /// they are answered for — see the [`CompositeFormat`] impl below.
+    fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        Some(self)
+    }
+
+    /// `Some(self)` — a blob has a layout a content scanner reads; see the
+    /// [`PayloadMaterialisation`] impl below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        Some(self)
+    }
+
+    /// The tag listing: an OCI repository names its images by tag, not by
+    /// a version a registry could order, so its protocol answers "what is
+    /// published" with the distribution spec's `GET /v2/<name>/tags/list`.
+    /// Hort serves an OCI repository's images under `<repository>/<name>`,
+    /// so that is the `<name>` the request carries.
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        Some(format!("GET /v2/{repository_key}/{package}/tags/list"))
     }
 
     /// OCI image names are canonical as uploaded — the spec's name grammar
@@ -185,9 +213,90 @@ impl FormatHandler for OciFormatHandler {
     }
 }
 
+/// The composition an OCI repository's rows make (ADR 0064 D1–D4), over
+/// the shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl CompositeFormat for OciFormatHandler {
+    /// A manifest row is the composed image — the row the composite
+    /// verdict lives on (ADR 0064 D4).
+    fn composition_kind(&self) -> ArtifactKind {
+        ArtifactKind::OciManifest
+    }
+
+    /// An OCI blob is a constituent: its bytes are one step in building a
+    /// root filesystem, and the package set of the filesystem they end up
+    /// in is not a function of the package sets its layers report on their
+    /// own. A later layer adds packages an earlier one cannot be read for,
+    /// and removes packages it carries. So a statement about what is
+    /// *installed* in a layer's isolated tree is a statement about a tree
+    /// nothing runs, and ADR 0064 D2 places it with the composition. A
+    /// config blob shares the shape — the row cannot tell the two apart,
+    /// see `scan_kind` — and carries no package surface, so answering for
+    /// it moves nothing it has.
+    ///
+    /// The manifest is **not** a constituent: it is the composition, and
+    /// answering `true` for it would move the verdict off the only row
+    /// that holds one. A row `scan_kind` does not claim (`Other`) is
+    /// neither, and no OCI row has any other shape. Exhaustive with no
+    /// wildcard arm, so a new shape has to state which side of the line
+    /// it is on here, where the format that produces it decides.
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool {
+        match kind {
+            ArtifactKind::OciBlob => true,
+            ArtifactKind::OciManifest
+            | ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::Other => false,
+        }
+    }
+}
+
+/// How an OCI row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for OciFormatHandler {
+    /// - **A blob** is [`PayloadShape::Opaque`]: the row cannot say whether
+    ///   it is a `tar+gzip` layer, an uncompressed tar or a JSON config
+    ///   (see `scan_kind`), so the consumer recognises the container from
+    ///   the bytes. What a layer is read for is the installed package
+    ///   database of the root filesystem it is a step towards, so its
+    ///   evidence is [`EvidenceClass::Installed`]. Whether a tar blob is
+    ///   such a step at all is the role the manifests declare for it
+    ///   (ADR 0064 D6), which travels beside the layout rather than in it:
+    ///   it is a statement about other rows, not about this one's bytes.
+    /// - **A manifest** has no layout. It is the composition (ADR 0064 D4),
+    ///   materialised from its constituents' own descriptors rather than
+    ///   from the manifest's bytes — which carry no package content.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        match kind {
+            ArtifactKind::OciBlob => Some(LayoutRule::new(
+                ShapeRule::Opaque,
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::OciManifest
+            | ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::PyWheel
+            | ArtifactKind::PySdist
+            | ArtifactKind::Other => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hort_domain::entities::repository::RepositoryFormat;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{CompositionRole, PayloadLayout, PayloadShape};
 
     use super::*;
 
@@ -198,6 +307,22 @@ mod tests {
     #[test]
     fn format_returns_oci() {
         assert_eq!(handler().format_key(), "oci");
+    }
+
+    /// OCI lists no versions a registry could order, so its refusal
+    /// points at the tag listing — under the repository the image is
+    /// served from, with a nested image name kept whole.
+    #[test]
+    fn native_version_listing_is_the_tag_listing_under_the_repository() {
+        assert!(handler().version_discovery().is_none());
+        assert_eq!(
+            handler().native_version_listing("mikrobi", "rails"),
+            Some("GET /v2/mikrobi/rails/tags/list".to_string())
+        );
+        assert_eq!(
+            handler().native_version_listing("docker-proxy", "library/alpine"),
+            Some("GET /v2/docker-proxy/library/alpine/tags/list".to_string())
+        );
     }
 
     #[test]
@@ -464,5 +589,85 @@ mod tests {
             h.scan_kind(&artifact_at("referrers/sha256:abc")),
             ArtifactKind::Other
         );
+    }
+
+    /// A blob is opaque — the bytes, not the row, say which container it is
+    /// — and read for the installed tree it is a step towards. A manifest
+    /// has none: it is the composition, assembled from its constituents.
+    #[test]
+    fn only_a_blob_has_a_layout_and_it_is_opaque() {
+        let h = handler();
+        let row = artifact_at("blobs/sha256:abc");
+        assert_eq!(
+            payload_layout_of(&h, ArtifactKind::OciBlob, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Opaque,
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(h.payload_materialisation().is_some());
+        for kind in [
+            ArtifactKind::OciManifest,
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(payload_layout_of(&h, kind, &row), None, "{kind}");
+        }
+    }
+
+    // -- composite_format ----------------------------------------------------
+
+    /// OCI composes, and every row it serves answers the role its shape
+    /// gives it: a blob is a constituent, a manifest the composition, an
+    /// unclaimed path neither. Read through `CompositionRole::of` — the
+    /// one place the two answers combine — over rows this handler
+    /// classified itself, so the test is about the roles the scan path
+    /// actually reads.
+    #[test]
+    fn every_oci_row_answers_the_role_its_shape_gives_it() {
+        let h = handler();
+        assert!(h.composite_format().is_some(), "OCI is a composing format");
+        let hex = "d".repeat(64);
+        for (path, role) in [
+            (
+                format!("blobs/library/nginx/sha256:{hex}"),
+                CompositionRole::Constituent,
+            ),
+            (
+                format!("manifests/sha256:{hex}"),
+                CompositionRole::Composition,
+            ),
+            ("manifests/v1.2.3".to_string(), CompositionRole::Neither),
+        ] {
+            let kind = h.scan_kind(&artifact_at(&path));
+            assert_eq!(CompositionRole::of(&h, kind), role, "{path} ({kind})");
+        }
+    }
+
+    /// Every shape outside OCI's two is neither — including the ones other
+    /// formats produce, which an OCI handler never gives a row but which
+    /// the exhaustive match still has to place.
+    #[test]
+    fn no_shape_but_an_oci_blob_is_an_oci_constituent() {
+        let h = handler();
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::PyWheel,
+            ArtifactKind::PySdist,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert!(!h.is_constituent_kind(kind), "{kind}");
+        }
+        assert!(h.is_constituent_kind(ArtifactKind::OciBlob));
+        assert_eq!(h.composition_kind(), ArtifactKind::OciManifest);
     }
 }

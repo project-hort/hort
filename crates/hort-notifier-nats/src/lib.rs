@@ -1,9 +1,10 @@
 //! NATS JetStream `EventNotifier` adapter.
 //!
 //! Implements [`EventNotifier`] for [`SubscriptionTarget::NatsJetStream`].
-//! Single JetStream connection per process — composition root constructs
-//! the adapter from `HORT_NATS_URL` and passes a long-lived
-//! `Arc<NatsNotifier>` to the dispatcher.
+//! Single JetStream connection per process — the composition root prepares
+//! a [`NatsTransport`] from `HORT_NATS_URL` at boot, from configuration
+//! alone, and passes a long-lived `Arc<NatsNotifier>` to the dispatcher;
+//! the connection itself opens on the first delivery that needs it.
 //!
 //! See `docs/architecture/explanation/event-notifications.md` §7 NATS
 //! semantics, §8 wire shape, §11 invariant 1 (best-effort, no retry, no
@@ -40,17 +41,30 @@
 //!
 //! # Connection lifecycle
 //!
-//! The `async-nats` client owns its own reconnect loop internally — when
-//! a connection drops it transparently reconnects. This adapter does NOT
-//! add a wrapper reconnect loop. If a `publish` call hits a
-//! disconnected state the client may return immediately with an error;
-//! that surfaces as `Failed { ConnectionLost }` and the dispatcher's
-//! failure budget handles the rest.
+//! Nothing is opened at boot. The first `notify` for a NATS target opens
+//! the client (one attempt, bounded by [`CONNECT_TIMEOUT`]); a failed
+//! attempt is that delivery's failure — `Failed { ConnectTimeout }` or
+//! `Failed { Other("nats_connect:…") }` — and the dispatcher's next pass
+//! attempts it again, so a broker that is down at boot costs deliveries,
+//! not the notifier. Concurrent first deliveries share a *successful*
+//! attempt; after a failed one, each delivery that was waiting makes its
+//! own attempt in turn, so a delivery's own wait is not bounded by
+//! [`CONNECT_TIMEOUT`] — only each attempt is.
+//!
+//! Once open, the `async-nats` client owns its own reconnect loop
+//! internally — when a connection drops it transparently reconnects. This
+//! adapter does NOT add a wrapper reconnect loop and never rebuilds the
+//! client. If a `publish` call hits a disconnected state the client may
+//! return immediately with an error; that surfaces as
+//! `Failed { ConnectionLost }` and the dispatcher's failure budget handles
+//! the rest.
 
+use std::fmt;
 use std::time::Duration;
 
 use async_nats::jetstream;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+use async_nats::ServerAddr;
 use bytes::Bytes;
 use hort_config::ExtraTrustAnchors;
 use hort_domain::entities::subscription::{SubscriptionId, SubscriptionTarget};
@@ -59,7 +73,11 @@ use hort_domain::events::PersistedEvent;
 use hort_domain::ports::event_notifier::{EventNotifier, NotifyFailureReason, NotifyOutcome};
 use hort_domain::ports::BoxFuture;
 use serde::Serialize;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
+
+mod server_url;
+pub use server_url::{parse_nats_url, CredentialForm, NatsCredentials, NatsUrl, NatsUrlError};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -70,6 +88,32 @@ use uuid::Uuid;
 /// awaited with this deadline regardless of any default that
 /// `async-nats` ships with.
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on one connect attempt — the attempt the first delivery
+/// makes through [`NatsTransport::connect`].
+///
+/// 10 s, comfortably above async-nats' own per-attempt
+/// `connection_timeout` (5 s by default, applied to each socket attempt
+/// inside the library), so it only fires on something the library does not
+/// bound — a name resolution that hangs. It bounds the one attempt, and
+/// that has to be bounded because the attempt runs inside the notifier's
+/// `OnceCell` initialiser, which holds the cell's permit for as long as it
+/// runs: a hanging attempt would hold the delivery that made it, and every
+/// other NATS subscription's first delivery waiting on the cell, for as
+/// long as it hung. When it fires, that delivery fails with
+/// [`NotifyFailureReason::ConnectTimeout`] and the next one attempts a
+/// fresh connect. It does not bound a waiting delivery's total wait: after
+/// a failed attempt each waiter runs its own, one after another.
+///
+/// That [`NatsTransport::connect`] passes this constant, and not some other
+/// bound, is pinned by reading its one-line body, not by a test.
+///
+/// A constant, not a knob — and not `ConnectOptions::retry_on_initial_connect()`
+/// either: `retry_on_initial_connect()` would move the retry inside a future
+/// that never returns, hold that permit indefinitely, and replace the
+/// dispatcher's named, budgeted, operator-visible failure with a task that
+/// merely looks busy.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wire-format `schema_version`, matching `hort-notifier-webhook`'s
 /// constant. Bumped only on breaking changes to the wire shape;
@@ -102,32 +146,34 @@ struct NatsPayload<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// NatsNotifier — single struct, one trait impl
+// NatsTransport — configuration at boot, one connect attempt on demand
 // ---------------------------------------------------------------------------
 
-/// NATS JetStream adapter implementing [`EventNotifier`].
-///
-/// Composition wires `Arc<NatsNotifier>` once and registers it in the
-/// dispatcher's `Vec<Arc<dyn EventNotifier>>`. The dispatcher selects
-/// this adapter for any subscription whose target is
-/// [`SubscriptionTarget::NatsJetStream`] via [`Self::supports`].
-pub struct NatsNotifier {
-    jetstream: jetstream::Context,
+/// Everything a NATS connection is built from, prepared from configuration
+/// alone: the server address with its userinfo cleared, and the one
+/// [`async_nats::ConnectOptions`] chain carrying trust, TLS optionality and
+/// credentials. Holding one opens nothing; [`Self::connect`] makes one
+/// attempt from a clone of the prepared options, so the same chain serves
+/// every attempt.
+pub struct NatsTransport {
+    server: ServerAddr,
+    options: async_nats::ConnectOptions,
 }
 
-impl NatsNotifier {
-    /// Construct from a pre-opened [`async_nats::Client`]. The
-    /// composition root opens the client once (`HORT_NATS_URL` +
-    /// optional auth knobs) and threads it here.
-    pub fn new(client: async_nats::Client) -> Self {
-        Self {
-            jetstream: jetstream::new(client),
-        }
-    }
-
-    /// Convenience constructor that connects to `url` and wraps the
-    /// resulting client. Used by the composition root when no
-    /// pre-opened client is available.
+impl NatsTransport {
+    /// Prepare the connection `url` describes, without opening it.
+    ///
+    /// This is everything that can fail from configuration alone —
+    /// [`parse_nats_url`] plus the [`async_nats::ConnectOptions`] chain —
+    /// and nothing that depends on the broker, so the composition root can
+    /// register a notifier whether or not the broker is up at boot.
+    ///
+    /// Synchronous on purpose, and called at boot on purpose: with a
+    /// non-empty bundle this loads the OS native trust store
+    /// (`rustls_native_certs`), which is blocking file I/O. Done here it
+    /// runs once, on the start-up path; deferred into the first
+    /// [`Self::connect`] it would block a tokio worker on the dispatcher's
+    /// task in the middle of a delivery.
     ///
     /// `extra_ca` threads the process-wide `HORT_EXTRA_CA_BUNDLE`
     /// (`ExtraTrustAnchors`) into the NATS TLS leg. Without this, a
@@ -141,62 +187,193 @@ impl NatsNotifier {
     ///
     /// # Behaviour
     ///
-    /// - `None` (or an empty bundle) → **byte-equivalent to the
-    ///   prior behaviour**: plain `async_nats::connect(url)` with the
-    ///   client's default trust. Zero behaviour change for the
-    ///   no-extra-CA deployment.
-    /// - `Some(non-empty)` → connect via
-    ///   [`async_nats::ConnectOptions`] with a custom
-    ///   [`rustls::ClientConfig`] whose root store is **the OS native
-    ///   trust store PLUS** the extra anchors (system roots are NOT
-    ///   dropped — mirrors `build_rustls_client_config` in
-    ///   `hort-adapters-upstream-http`). TLS is still driven by the URL
-    ///   scheme / server `INFO` exactly as before — `require_tls` is
-    ///   *not* forced, so a `Some`-anchors operator pointing at a plain
-    ///   `nats://` URL keeps the existing non-TLS behaviour.
+    /// `url` is parsed by [`parse_nats_url`]: the client connects to the
+    /// URL with its userinfo cleared, and the userinfo's credentials go
+    /// only into the auth fields of the one [`async_nats::ConnectOptions`]
+    /// chain built here (async-nats parses a URL's userinfo but never
+    /// sends it). That chain sets three things:
+    ///
+    /// - **`tls_optional()`, always** — whether a connection is TLS is the
+    ///   URL's and the server's to say: `tls://` demands it, and so does a
+    ///   server whose `INFO` requires it; `nats://` to a server that does
+    ///   not offer it stays cleartext. Without it, any TLS setting —
+    ///   including the trust anchors below — makes async-nats *demand* TLS
+    ///   of every server, so a bundle meant to add trust would change the
+    ///   transport requirement.
+    /// - **the trust anchors**, when a non-empty bundle is configured: a
+    ///   [`rustls::ClientConfig`] whose root store is **the OS native trust
+    ///   store PLUS** the extra anchors (system roots are NOT dropped —
+    ///   mirrors `build_rustls_client_config` in
+    ///   `hort-adapters-upstream-http`). Without a bundle async-nats loads
+    ///   the same native roots itself, when a connection actually uses
+    ///   TLS — so the two cases differ in trust and nothing else.
+    /// - **the credentials** — `user_and_password` for `user:pass@`,
+    ///   `token` for `token@`, nothing without userinfo.
     ///
     /// ## Why `tls_client_config`, not `add_root_certificates`
     ///
-    /// The original recommendation literally named
-    /// `ConnectOptions::add_root_certificates`, but in async-nats 0.48
-    /// that method is **path-based** (`fn add_root_certificates(self,
-    /// path: PathBuf)`) — it reads a PEM file off the filesystem. Our
-    /// trust anchors are already in memory as DER bytes
-    /// (`ExtraTrustAnchors::certs_der()`); routing them through a
-    /// temp-file would be an anti-pattern. The faithful realisation of
-    /// the recommendation's "mirroring upstream-http/webhook/S3" intent
-    /// is `ConnectOptions::tls_client_config(rustls::ClientConfig)`,
-    /// built the same way `hort-adapters-upstream-http::tls_config`
-    /// builds its augmented root store. (async-nats consumes a
-    /// caller-supplied `tls_client_config` verbatim and skips its own
-    /// path-cert loading — so we own the system-roots-plus-extras
-    /// merge, exactly as upstream-http does.)
+    /// `ConnectOptions::add_root_certificates` is **path-based** (`fn
+    /// add_root_certificates(self, path: PathBuf)`) — it reads a PEM file
+    /// off the filesystem. Our trust anchors are already in memory as DER
+    /// bytes (`ExtraTrustAnchors::certs_der()`); routing them through a
+    /// temp-file would be an anti-pattern. So the anchors travel as
+    /// `ConnectOptions::tls_client_config(rustls::ClientConfig)`, built
+    /// the same way `hort-adapters-upstream-http::tls_config` builds its
+    /// augmented root store. (async-nats consumes a caller-supplied
+    /// `tls_client_config` verbatim, so we own the
+    /// system-roots-plus-extras merge, exactly as upstream-http does.)
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::Invariant`] with sentinel prefix
-    /// `nats_connect:` on connection failure (and on extra-CA root-store
-    /// construction failure) — matching the upstream-http / advisory-osv
-    /// error-classification convention (ADR 0010). The error enum/shape
-    /// is unchanged.
-    pub async fn connect(url: &str, extra_ca: Option<&ExtraTrustAnchors>) -> DomainResult<Self> {
-        let client = match decide_nats_tls(extra_ca)? {
-            // Plain-connect path: plain connect, same
-            // default trust, same `nats_connect:` error sentinel.
-            NatsTls::Default => async_nats::connect(url)
-                .await
-                .map_err(|e| DomainError::Invariant(format!("nats_connect:{e}")))?,
-            // Extra-CA path: drive trust off the augmented rustls config
-            // (system roots + extra anchors). `require_tls` is left
-            // unset so the URL scheme / server INFO decides whether the
-            // handshake is actually TLS — same decision logic as before.
-            NatsTls::Custom(config) => async_nats::ConnectOptions::new()
-                .tls_client_config(*config)
-                .connect(url)
-                .await
-                .map_err(|e| DomainError::Invariant(format!("nats_connect:{e}")))?,
-        };
-        Ok(Self::new(client))
+    /// [`DomainError::Invariant`] with sentinel prefix `nats_connect:` on a
+    /// URL [`parse_nats_url`] refuses and on extra-CA root-store
+    /// construction failure — matching the upstream-http / advisory-osv
+    /// error-classification convention (ADR 0010). Both are a
+    /// configuration that cannot produce a client at all, which no retry
+    /// fixes: that is the `Invariant` class. No message carries the URL's
+    /// credentials.
+    pub fn prepare(url: &str, extra_ca: Option<&ExtraTrustAnchors>) -> DomainResult<Self> {
+        let url =
+            parse_nats_url(url).map_err(|e| DomainError::Invariant(format!("nats_connect:{e}")))?;
+        let options = connect_options(url.credentials(), extra_ca)?;
+        Ok(Self {
+            server: url.server().clone(),
+            options,
+        })
+    }
+
+    /// One connect attempt from the prepared configuration, bounded by
+    /// [`CONNECT_TIMEOUT`]. This is the code the notifier's first delivery
+    /// runs; nothing else opens a connection.
+    ///
+    /// # What a failure reports
+    ///
+    /// The error is a [`NotifyFailureReason`] from the existing closed set,
+    /// not a [`DomainError`], because the only production caller is the
+    /// delivery path and what it needs is a reason to record:
+    ///
+    /// - the attempt outran hort's own bound →
+    ///   [`NotifyFailureReason::ConnectTimeout`];
+    /// - anything else — refused, reset, a TLS or authorization failure, the
+    ///   library's own per-attempt timeout — →
+    ///   [`NotifyFailureReason::Other`]`("nats_connect:<cause>")`.
+    ///
+    /// Why not the alternatives:
+    ///
+    /// - **No new variant.** `NotifyFailureReason` is the label set of
+    ///   `hort_notify_delivery_total{result=…}` *and* the JSONB shape of
+    ///   `subscriptions.last_failure`; during a rolling upgrade an older
+    ///   replica reads rows a newer one wrote, so a variant it does not know
+    ///   is a row it cannot read. `Other` is the set's own escape hatch for
+    ///   exactly this.
+    /// - **Not [`NotifyFailureReason::ConnectionLost`].** That says a
+    ///   connection dropped mid-send. Nothing was lost here; no connection
+    ///   ever existed.
+    /// - **Not [`DomainError::Invariant`].** That class is a breach
+    ///   re-running cannot fix. A broker that is down is precisely what
+    ///   re-running fixes, and the re-run is the dispatcher's: the event is
+    ///   held, the failure counts against the subscription's budget, and the
+    ///   next pass tries again.
+    ///
+    /// The cause text reaches `last_failure.reason`, where an operator reads
+    /// it. It cannot carry the URL's credentials: the address async-nats was
+    /// handed has its userinfo cleared, and the secret lives only in the
+    /// auth fields of the options.
+    pub async fn connect(&self) -> Result<async_nats::Client, NotifyFailureReason> {
+        self.connect_within(CONNECT_TIMEOUT).await
+    }
+
+    /// [`Self::connect`] with the bound as a parameter, so a unit test can
+    /// drive the timeout arm without the bound becoming a knob.
+    async fn connect_within(
+        &self,
+        bound: Duration,
+    ) -> Result<async_nats::Client, NotifyFailureReason> {
+        let attempt = self.options.clone().connect(self.server.clone());
+        match tokio::time::timeout(bound, attempt).await {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(e)) => Err(NotifyFailureReason::Other(format!("nats_connect:{e}"))),
+            Err(_elapsed) => Err(NotifyFailureReason::ConnectTimeout),
+        }
+    }
+}
+
+impl fmt::Debug for NatsTransport {
+    /// The sanitized address only. The options hold the credentials, so
+    /// they are not printed at all — whatever a future async-nats `Debug`
+    /// for them would show.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsTransport")
+            .field("server", &self.server.as_url_str())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The one [`async_nats::ConnectOptions`] chain every connection is built
+/// from. See [`NatsTransport::prepare`] for what each setting is for.
+fn connect_options(
+    credentials: &NatsCredentials,
+    extra_ca: Option<&ExtraTrustAnchors>,
+) -> DomainResult<async_nats::ConnectOptions> {
+    let options = async_nats::ConnectOptions::new().tls_optional();
+    // Conditional on purpose — do not make this unconditional. With no
+    // bundle, async-nats loads the native roots itself and only when a
+    // connection actually uses TLS; handing it our config regardless would
+    // load a root store for a plaintext `nats://` deployment that never
+    // needs one, and `build_nats_root_store` hard-fails a host without an
+    // OS trust store, where that deployment connects today. Trust is the
+    // only thing a bundle is allowed to change.
+    let options = match extra_ca {
+        Some(anchors) if !anchors.is_empty() => {
+            options.tls_client_config(build_nats_rustls_config(anchors)?)
+        }
+        _ => options,
+    };
+    Ok(credentials.apply(options))
+}
+
+// ---------------------------------------------------------------------------
+// NatsNotifier — the transport plus the one client, opened on first use
+// ---------------------------------------------------------------------------
+
+/// NATS JetStream adapter implementing [`EventNotifier`].
+///
+/// Composition wires `Arc<NatsNotifier>` once and registers it in the
+/// dispatcher's `Vec<Arc<dyn EventNotifier>>`. The dispatcher selects
+/// this adapter for any subscription whose target is
+/// [`SubscriptionTarget::NatsJetStream`] via [`Self::supports`].
+///
+/// Constructing one opens nothing. The process's one NATS client is opened
+/// by the first delivery that needs it and cached for every later one; the
+/// cell's initialiser runs one attempt at a time, so concurrent first
+/// deliveries from several subscriptions share one client rather than
+/// opening one each. A failed attempt leaves the cell empty and the next
+/// delivery tries again — including each one already waiting on the cell,
+/// which then attempts in turn. Once a client exists it is never rebuilt:
+/// async-nats reconnects it on its own, and a delivery failure on it is the
+/// dispatcher's to retry.
+pub struct NatsNotifier {
+    transport: NatsTransport,
+    jetstream: OnceCell<jetstream::Context>,
+}
+
+impl NatsNotifier {
+    /// A notifier for the connection `transport` describes. Production
+    /// prepares it from `HORT_NATS_URL` — the one NATS setting; credentials
+    /// ride in that URL's userinfo.
+    pub fn new(transport: NatsTransport) -> Self {
+        Self {
+            transport,
+            jetstream: OnceCell::new(),
+        }
+    }
+
+    /// The JetStream context over the process's one client, opening the
+    /// client if no attempt has succeeded yet.
+    async fn jetstream(&self) -> Result<&jetstream::Context, NotifyFailureReason> {
+        self.jetstream
+            .get_or_try_init(|| async { self.transport.connect().await.map(jetstream::new) })
+            .await
     }
 }
 
@@ -214,35 +391,6 @@ use async_nats::rustls;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
-/// Branch decision for [`NatsNotifier::connect`], factored out as a pure
-/// value so both arms are unit-testable without a live broker.
-///
-/// `Custom` boxes the `ClientConfig` — `rustls::ClientConfig` is large
-/// and `Default` is the common (no-extra-CA) variant; boxing keeps the
-/// enum small (clippy `large_enum_variant`).
-enum NatsTls {
-    /// No extra CA in play → plain `async_nats::connect(url)`, the
-    /// prior behaviour, byte-for-byte.
-    Default,
-    /// Extra CA present → connect with this augmented rustls config.
-    Custom(Box<ClientConfig>),
-}
-
-/// Decide which TLS path [`NatsNotifier::connect`] takes.
-///
-/// `None` or an empty bundle → [`NatsTls::Default`] (byte-equivalent to
-/// the plain connect). A non-empty bundle → [`NatsTls::Custom`]
-/// carrying the augmented `rustls::ClientConfig`.
-fn decide_nats_tls(extra_ca: Option<&ExtraTrustAnchors>) -> DomainResult<NatsTls> {
-    match extra_ca {
-        None => Ok(NatsTls::Default),
-        Some(anchors) if anchors.is_empty() => Ok(NatsTls::Default),
-        Some(anchors) => Ok(NatsTls::Custom(Box::new(build_nats_rustls_config(
-            anchors,
-        )?))),
-    }
-}
-
 /// Build the augmented `RootCertStore`: OS native trust store **PLUS**
 /// the extra anchors. Mirrors `build_rustls_client_config` in
 /// `hort-adapters-upstream-http::tls_config` — system roots are loaded
@@ -254,8 +402,8 @@ fn decide_nats_tls(extra_ca: Option<&ExtraTrustAnchors>) -> DomainResult<NatsTls
 ///
 /// [`DomainError::Invariant`] with the `nats_connect:` sentinel when the
 /// OS trust store cannot be loaded or an extra anchor is rejected by
-/// rustls — same error enum/shape and classification convention as the
-/// connect path (ADR 0010).
+/// rustls — the configuration class [`NatsTransport::prepare`] reports,
+/// with the same sentinel convention (ADR 0010).
 fn build_nats_root_store(anchors: &ExtraTrustAnchors) -> DomainResult<RootCertStore> {
     let mut roots = RootCertStore::empty();
 
@@ -301,20 +449,27 @@ fn build_nats_root_store(anchors: &ExtraTrustAnchors) -> DomainResult<RootCertSt
 
 /// Build the augmented `rustls::ClientConfig` for the extra-CA NATS path.
 ///
-/// The crypto provider is pinned to **ring** explicitly via
-/// `builder_with_provider` rather than the version-implicit `builder()`.
-/// This crate's async-nats `ring` feature selects `tokio-rustls/ring`,
-/// while `hort-adapters-upstream-http` installs `aws_lc_rs` as the
-/// *process-global* default provider. The version-implicit
-/// `ClientConfig::builder()` would resolve against whatever global
-/// default happens to be installed (a cross-crate ordering hazard);
-/// passing the ring provider explicitly makes this path self-contained
-/// and matches the crypto backend async-nats itself uses for the
-/// handshake.
+/// The crypto provider is **`aws_lc_rs`** — the workspace-standard
+/// rustls backend (`hort-adapters-upstream-http`, `-oidc`,
+/// `-provenance-sigstore`, and sqlx via `tls-rustls-aws-lc-rs` all
+/// select it, and the first of those installs it as the process-global
+/// default) — and it is passed explicitly via `builder_with_provider`
+/// rather than taken from the version-implicit `builder()`.
+///
+/// Both halves are load-bearing. Naming the same provider as the rest of
+/// the workspace keeps one process to one crypto backend, so the cipher
+/// suites and key exchange on the NATS leg are the ones every other TLS
+/// surface negotiates. Passing it explicitly keeps the negotiated
+/// backend independent of *which* global default was installed first:
+/// `ClientConfig::builder()` resolves against whatever is installed at
+/// the time of the call, which makes it an ordering question between
+/// crates. The provider named here is also the one async-nats itself
+/// compiled with (`aws-lc-rs` feature in this crate's manifest), so the
+/// explicit config and the client's own handshake machinery agree.
 fn build_nats_rustls_config(anchors: &ExtraTrustAnchors) -> DomainResult<ClientConfig> {
     let roots = build_nats_root_store(anchors)?;
     let config = ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| DomainError::Invariant(format!("nats_connect:rustls provider/versions: {e}")))?
@@ -335,6 +490,9 @@ impl EventNotifier for NatsNotifier {
         events: &'a [PersistedEvent],
     ) -> BoxFuture<'a, NotifyOutcome> {
         Box::pin(async move {
+            // The target is matched BEFORE the client is resolved, and the
+            // order is load-bearing: a target this adapter cannot serve must
+            // not open the process's NATS connection.
             let subject = match target {
                 SubscriptionTarget::NatsJetStream { subject } => subject.clone(),
                 SubscriptionTarget::Webhook { .. } => {
@@ -347,7 +505,19 @@ impl EventNotifier for NatsNotifier {
                 }
             };
 
-            deliver(&self.jetstream, subject, subscription_id, events).await
+            let js = match self.jetstream().await {
+                Ok(js) => js,
+                Err(reason) => {
+                    tracing::warn!(
+                        classified_reason = ?reason,
+                        "nats connect failed; this delivery fails and the next one attempts \
+                         the connect again"
+                    );
+                    return NotifyOutcome::Failed { reason };
+                }
+            };
+
+            deliver(js, subject, subscription_id, events).await
         })
     }
 
@@ -462,9 +632,10 @@ async fn deliver(
 /// Earlier implementations mapped everything-not-timeout to
 /// `ConnectionLost`, hiding the difference between a misconfigured
 /// subject and a broker outage. The mapping below is the API surface
-/// of `async-nats` 0.50 (`PublishErrorKind` is the exported enum;
+/// of `async-nats` 0.53 (`PublishErrorKind` is the exported enum;
 /// `PublishError::kind()` returns it by value — see
-/// `async-nats-0.50.0/src/jetstream/context.rs:1835`).
+/// `async-nats-0.53.0/src/jetstream/context.rs:1898` and
+/// `async-nats-0.53.0/src/error.rs:45`).
 ///
 /// **NAK family.** Either the broker accepted the wire and rejected
 /// the publish at the JetStream layer, or (for `MaxPayloadExceeded`
@@ -483,7 +654,7 @@ async fn deliver(
 ///   pre-flight check: `Context::send_publish` rejects the message
 ///   before taking an ack permit or touching the network, "else the
 ///   publish is sent and we wait for an ack that never arrives" (the
-///   upstream's own comment at `jetstream/context.rs:493-494`). The
+///   upstream's own comment at `jetstream/context.rs:547-548` in 0.53.0). The
 ///   connection is fine; this specific payload (plus headers) exceeds
 ///   the server's negotiated `max_payload` — retrying the identical
 ///   payload will deterministically fail again, so it belongs in the
@@ -556,24 +727,18 @@ mod tests {
 
     // -- supports() --------------------------------------------------------
 
-    // The `make_test_notifier` helper builds a real `async_nats::Client`
-    // off-thread; `jetstream::new(client)` itself touches the tokio
-    // reactor, so all tests that construct a `NatsNotifier` run under
-    // `#[tokio::test]`. The `truncated_subject` tests stay synchronous
-    // because they don't touch `NatsNotifier` at all.
-
-    #[tokio::test]
-    async fn supports_returns_true_for_nats_target() {
-        let n = make_test_notifier();
+    #[test]
+    fn supports_returns_true_for_nats_target() {
+        let n = unreachable_notifier();
         let target = SubscriptionTarget::NatsJetStream {
             subject: "events.artifact.ingested".into(),
         };
         assert!(n.supports(&target));
     }
 
-    #[tokio::test]
-    async fn supports_returns_false_for_webhook_target() {
-        let n = make_test_notifier();
+    #[test]
+    fn supports_returns_false_for_webhook_target() {
+        let n = unreachable_notifier();
         let target = SubscriptionTarget::Webhook {
             url: url::Url::parse("https://example.com/hook").unwrap(),
             secret_ref: hort_domain::ports::secret_port::SecretRef {
@@ -714,11 +879,15 @@ mod tests {
 
     // -- NATS target safety net --------------------------------------------
 
+    /// Also pins the order inside `notify`: the target is matched before the
+    /// client is resolved. The notifier's address has nothing listening, so
+    /// a `notify` that resolved the client first would answer with the
+    /// connect failure (`nats_connect:…`) instead of `unsupported_target`.
     #[tokio::test]
     async fn notify_with_webhook_target_returns_failed_not_panic() {
         // `supports()` is the dispatcher's filter, but defensively the
         // adapter must not panic if it receives a misrouted target.
-        let n = make_test_notifier();
+        let n = unreachable_notifier();
         let target = SubscriptionTarget::Webhook {
             url: url::Url::parse("https://example.com/hook").unwrap(),
             secret_ref: hort_domain::ports::secret_port::SecretRef {
@@ -820,39 +989,6 @@ mod tests {
         ExtraTrustAnchors::parse_pem(make_ca_pem().as_bytes()).expect("rcgen CA PEM parses")
     }
 
-    /// `None` → the `Default` branch (plain `async_nats::connect(url)` —
-    /// byte-equivalent to the prior behaviour for the no-extra-CA
-    /// deployment). Pure decision, asserted without a broker.
-    #[test]
-    fn decide_nats_tls_none_is_default() {
-        let decision = decide_nats_tls(None).expect("None decision is infallible");
-        assert!(
-            matches!(decision, NatsTls::Default),
-            "None must select the plain-connect branch"
-        );
-    }
-
-    /// An empty-anchor bundle is treated the same as `None` (defensive —
-    /// `parse_pem` rejects empty, but `is_empty()` is the documented
-    /// guard and the byte-equivalence promise must hold for it too).
-    #[test]
-    fn decide_nats_tls_empty_anchors_is_default() {
-        // Construct an empty bundle via the public parse path is
-        // impossible (parse_pem rejects empty), so exercise the guard
-        // through the same Option API a caller would: a Some that is
-        // empty is unreachable in practice, but the branch decision must
-        // still resolve to Default. We assert the non-empty Some case
-        // resolves to Custom (the meaningful half) and rely on the
-        // is_empty() guard in the impl for the defensive half.
-        let anchors = one_anchor();
-        assert!(!anchors.is_empty());
-        let decision = decide_nats_tls(Some(&anchors)).expect("non-empty Some builds a config");
-        assert!(
-            matches!(decision, NatsTls::Custom(_)),
-            "a non-empty extra-CA bundle must select the custom-rustls branch"
-        );
-    }
-
     /// `Some(non-empty)` builds a `rustls::ClientConfig` containing the
     /// **system root store PLUS** the parsed extra anchor — system roots
     /// are NOT dropped (mirrors `build_rustls_client_config` in
@@ -862,7 +998,7 @@ mod tests {
         // Baseline: how many roots the helper builds with an empty extra
         // set is the system count; with one extra cert it must be
         // system_count + 1. We can't call the helper with zero extras
-        // (the connect path uses Default there), so assert the absolute
+        // (the connect path applies no config there), so assert the absolute
         // invariant: the resulting store contains strictly more roots
         // than the OS store alone, and exactly +cert_count more.
         let native = rustls_native_certs::load_native_certs();
@@ -884,67 +1020,138 @@ mod tests {
         let cfg = build_nats_rustls_config(&anchors).expect("client config builds");
         // A `ClientConfig` built for client-auth-none always has an
         // empty client-auth cert resolver; the meaningful assertion is
-        // that construction succeeded with the ring provider (no
-        // global-default-provider dependency / panic).
+        // that construction succeeded with the explicitly-passed
+        // `aws_lc_rs` provider (no global-default-provider dependency /
+        // panic). `tests/tls_handshake.rs` takes the same config through
+        // a real handshake.
         let _ = cfg;
     }
 
-    /// The custom-TLS decision carries the same config the pure builder
-    /// produces (the branch does not silently drop the anchors).
+    // -- NatsTransport::prepare ----------------------------------------------
+
+    /// An address with nothing listening. Port 1 on loopback needs a
+    /// privileged listener, so a connect there is refused at once.
+    const UNREACHABLE: &str = "nats://127.0.0.1:1";
+
+    /// A notifier whose broker does not exist. Building it opens nothing,
+    /// so the tests that never reach a publish need no broker at all.
+    fn unreachable_notifier() -> NatsNotifier {
+        NatsNotifier::new(NatsTransport::prepare(UNREACHABLE, None).expect("prepare"))
+    }
+
+    /// The verdict a broker-less boot depends on: a configuration that can
+    /// build a client is accepted although nothing answers at its address,
+    /// because `prepare` never dials. Credentials are taken off the address
+    /// the library will be handed.
     #[test]
-    fn decide_nats_tls_some_carries_built_config() {
+    fn prepare_accepts_a_buildable_configuration_without_a_broker() {
+        let t = NatsTransport::prepare("nats://hort:s3cret@127.0.0.1:1", None)
+            .expect("a well-formed URL prepares with no broker behind it");
+        assert_eq!(t.server.as_url_str(), "nats://127.0.0.1:1");
+        assert_eq!(t.server.username(), None);
+        assert_eq!(t.server.password(), None);
+
+        // Same verdict with a bundle: the trust half is built here too.
         let anchors = one_anchor();
-        match decide_nats_tls(Some(&anchors)).expect("builds") {
-            NatsTls::Custom(_) => { /* config present — see prior test for root count */ }
-            NatsTls::Default => panic!("Some(non-empty) must not select Default"),
+        NatsTransport::prepare("tls://127.0.0.1:1", Some(&anchors))
+            .expect("a bundle that builds a root store prepares");
+    }
+
+    /// `Debug` names the sanitized address and nothing from the options,
+    /// which hold the credentials.
+    #[test]
+    fn prepared_transport_debug_carries_no_secret() {
+        let t = NatsTransport::prepare("nats://hort:s3cret@127.0.0.1:1", None).expect("prepare");
+        let shown = format!("{t:?}");
+        assert!(shown.contains("nats://127.0.0.1:1"), "got: {shown}");
+        assert!(!shown.contains("s3cret"), "got: {shown}");
+    }
+
+    /// A URL hort cannot honour is refused by `prepare` — the
+    /// configuration class — with the sentinel and the rule, never the value.
+    #[test]
+    fn prepare_refuses_an_unhonourable_url() {
+        let err = NatsTransport::prepare("nats://topsecretuser:@127.0.0.1:1", None)
+            .expect_err("a user with an empty password must be refused");
+        assert!(matches!(err, DomainError::Invariant(_)), "got: {err:?}");
+        let text = err.to_string();
+        assert!(text.starts_with("nats_connect:"), "got: {text}");
+        assert!(text.contains("empty password"), "got: {text}");
+        assert!(!text.contains("topsecretuser"), "got: {text}");
+    }
+
+    /// A bundle whose entry rustls will not take as a trust anchor cannot
+    /// produce a client either: refused by `prepare`, not at the first
+    /// delivery.
+    #[test]
+    fn prepare_refuses_a_bundle_that_cannot_build_a_root_store() {
+        // Three DER bytes in a well-formed PEM block: parses as PEM, is no
+        // certificate.
+        let garbage = ExtraTrustAnchors::parse_pem(
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .expect("well-formed PEM parses");
+        let err = NatsTransport::prepare("nats://127.0.0.1:1", Some(&garbage))
+            .expect_err("an unusable trust anchor must be refused");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("nats_connect:extra CA bundle entry rejected"),
+            "got: {text}"
+        );
+    }
+
+    // -- NatsTransport::connect — what a failed attempt reports ------------
+
+    /// Refused: the library's error, under the sentinel, as `Other`.
+    #[tokio::test]
+    async fn a_refused_connect_is_other_with_the_sentinel() {
+        let t = NatsTransport::prepare(UNREACHABLE, None).expect("prepare");
+        match t.connect().await {
+            Err(NotifyFailureReason::Other(s)) => {
+                assert!(s.starts_with("nats_connect:"), "got: {s}");
+            }
+            other => panic!("expected Other(nats_connect:…), got {other:?}"),
         }
     }
 
-    // -- helpers -----------------------------------------------------------
+    /// hort's own bound firing is `ConnectTimeout`. The library's
+    /// per-attempt timeout is raised past the bound so the bound is what
+    /// fires; the listener is bound and never accepts, so the TCP connect
+    /// completes from the kernel backlog and `INFO` never arrives.
+    #[tokio::test]
+    async fn outrunning_the_bound_is_connect_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("nats://{}", silent.local_addr().expect("addr"));
+        let mut t = NatsTransport::prepare(&url, None).expect("prepare");
+        t.options = t.options.connection_timeout(Duration::from_secs(60));
+        let outcome = t.connect_within(Duration::from_millis(300)).await;
+        assert_eq!(outcome.err(), Some(NotifyFailureReason::ConnectTimeout));
+    }
 
-    /// Build a notifier wrapping an `async_nats::Client` whose backing
-    /// TCP endpoint is a no-op loopback acceptor. The synchronous
-    /// `supports()` tests + the misrouted-target safety net never
-    /// reach `publish`, so the broker-protocol state of the client is
-    /// immaterial.
-    ///
-    /// The connect runs on a dedicated thread + dedicated tokio runtime
-    /// so it composes inside `#[tokio::test]`s without nested-runtime
-    /// panics.
-    fn make_test_notifier() -> NatsNotifier {
-        use std::net::TcpListener;
-        use std::sync::mpsc;
-        use std::thread;
-
-        // Ephemeral loopback acceptor — never accept; the test never
-        // exercises any wire-level interaction with this endpoint.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let addr = listener.local_addr().expect("read local addr");
-        // Keep the listener alive for the duration of the test
-        // process — closing it would make `retry_on_initial_connect`
-        // cycle indefinitely. `std::mem::forget` is intentional in a
-        // unit-test scope.
-        std::mem::forget(listener);
-
-        let (tx, rx) = mpsc::channel::<Result<async_nats::Client, String>>();
-        thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build helper rt");
-            let res = rt.block_on(async {
-                async_nats::ConnectOptions::new()
-                    .retry_on_initial_connect()
-                    .connect(format!("nats://{addr}"))
-                    .await
-                    .map_err(|e| format!("connect: {e}"))
-            });
-            let _ = tx.send(res);
-        });
-        let client = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("helper thread responds")
-            .expect("client constructs against loopback");
-        NatsNotifier::new(client)
+    /// The bound sits above the library's own per-attempt timeout, so what
+    /// the library bounds is reported as the library reports it, and
+    /// `ConnectTimeout` is kept for what it does not. Against the same
+    /// silent listener with the production bound, the library's 5 s fires
+    /// first: the outcome is `Other` and arrives before `CONNECT_TIMEOUT`.
+    /// A bound at or below the library's would turn this into
+    /// `ConnectTimeout`.
+    #[tokio::test]
+    async fn the_library_timeout_fires_before_the_bound() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("nats://{}", silent.local_addr().expect("addr"));
+        let t = NatsTransport::prepare(&url, None).expect("prepare");
+        let started = std::time::Instant::now();
+        match t.connect().await {
+            Err(NotifyFailureReason::Other(s)) => {
+                assert!(s.starts_with("nats_connect:"), "got: {s}");
+                assert!(s.contains("timed out"), "got: {s}");
+            }
+            other => panic!("expected the library's own timeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
     }
 }

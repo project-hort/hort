@@ -1041,13 +1041,13 @@ const CENSUS: [(&str, usize, usize, usize, usize, usize); 7] = [
         0,
         0,
     ),
-    // The reference implementation: cast once in the `wanted` CTE,
-    // covering both statements' joins.
+    // Both statements join the cast `wanted` hash and compare the
+    // checksum against the same typed column on a sibling row.
     (
         "crates/hort-adapters-postgres/src/constituent_status.rs",
+        4,
+        0,
         2,
-        0,
-        0,
         2,
         0,
     ),
@@ -1177,19 +1177,23 @@ fn the_reference_implementation_is_still_in_the_corpus() {
         .collect();
     assert_eq!(
         reference.len(),
-        2,
-        "`constituent_status` holds the two statements whose `wanted` CTE is this \
-         guard's model; the scan sees:\n{reference:#?}"
+        4,
+        "both statements have two typed comparisons: {reference:#?}"
     );
-    for comparison in &reference {
-        assert_eq!(
-            comparison.verdict,
-            Verdict::CastInDerived,
-            "the reference implementation casts once in its CTE; this one reads \
-             as {:?}:\n{comparison:#?}",
-            comparison.verdict
-        );
-    }
+    assert_eq!(
+        reference
+            .iter()
+            .filter(|c| c.verdict == Verdict::CastInDerived)
+            .count(),
+        2
+    );
+    assert_eq!(
+        reference
+            .iter()
+            .filter(|c| c.verdict == Verdict::TypedChar64)
+            .count(),
+        2
+    );
 }
 
 /// Every verdict the classifier can reach is reached by a real statement.

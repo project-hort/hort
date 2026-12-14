@@ -704,21 +704,19 @@ mod tests {
         );
     }
 
-    /// The other terminal verdict over the bytes answers in the other
-    /// envelope — `503` with no deadline to advertise.
+    /// An abstention under another name contributes no refusal when the
+    /// asked row has a released verdict. The forced storage failure remains
+    /// a server error because there is no content refusal to translate it to.
     #[test]
-    fn a_servable_row_whose_bytes_are_indeterminate_answers_503_without_a_deadline() {
+    fn a_servable_row_with_an_indeterminate_sibling_keeps_a_storage_failure() {
         let out = answer(ReadRoute::Blob, &forbidden(), |mocks| {
             let asked = seed_row(mocks, QuarantineStatus::Released);
             seed_sibling(mocks, &asked, QuarantineStatus::ScanIndeterminate);
             asked.id
         });
-        assert_eq!(out.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(out.envelope["code"], "UNAVAILABLE");
-        assert!(
-            !out.advertises_a_deadline,
-            "this verdict has no self-resolving deadline"
-        );
+        assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(out.mentions(DOWNLOAD_FAILED));
+        assert_no_refusal_line(&out.events);
     }
 
     /// A hold over the bytes is not a verdict about them, so there is

@@ -207,7 +207,7 @@ pub(crate) struct WaiveEntryReportDto {
     /// Stable verdict discriminator: `releasable`, `already_released`,
     /// `unresolvable`, `ambiguous`, `state_not_releasable`.
     pub verdict: &'static str,
-    /// For `ambiguous`: every live artifact id carrying these bytes.
+    /// For `ambiguous`: every live artifact id carrying this address.
     /// This is the field the curator re-addresses the decision with, and
     /// the reason the refusal is worth more than a 404 would be.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -271,7 +271,7 @@ fn outcome_response(outcome: WaiveOutcome) -> Response {
             .into_response(),
         // ADR 0025 — a state precondition the caller can see and act on.
         // The report is the body, not a message: the curator needs the
-        // per-entry verdicts and, for an ambiguous digest, the candidate
+        // per-entry verdicts and, for an ambiguous address, the candidate
         // ids.
         WaiveOutcome::Aborted { entries } => (
             StatusCode::CONFLICT,
@@ -543,7 +543,7 @@ mod tests {
     /// apart from a full apply, and the failed entry named.
     ///
     /// Driven through the use case (the moved row is armed on the
-    /// resolver's own read) rather than by handing the handler a
+    /// pre-flight's own `find_by_id`) rather than by handing the handler a
     /// constructed variant, so this test fails if the apply loop stops
     /// producing the outcome.
     #[tokio::test]
@@ -564,12 +564,13 @@ mod tests {
             "blobs/b",
             QuarantineStatus::Quarantined,
         );
-        // The state changes between pre-validation's resolver read and
-        // the apply step's own load — the validate→apply race, which is
-        // the only way a partial apply is reachable.
+        // The state changes between pre-validation's own load of the row
+        // (its first `find_by_id`) and the apply step's — the
+        // validate→apply race, which is the only way a partial apply is
+        // reachable.
         mocks
             .artifacts
-            .set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+            .set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
 
         let body = format!(
             r#"{{"repository":"{REPO_KEY}","digests":["{DIGEST_A}","{DIGEST_B}"],"justification":"reviewed"}}"#
@@ -650,7 +651,7 @@ mod tests {
         );
         mocks
             .artifacts
-            .set_status_after_next_checksum_read(moved, QuarantineStatus::Rejected);
+            .set_status_after_find_by_id_at(moved, 0, QuarantineStatus::Rejected);
         let body = format!(
             r#"{{"repository":"{REPO_KEY}","digests":["{DIGEST_A}","{DIGEST_B}"],"justification":"reviewed"}}"#
         );
@@ -1069,6 +1070,39 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["released_artifact_ids"][0], id.to_string());
         assert_eq!(mocks.lifecycle.committed_transitions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn waive_versions_reports_ambiguous_live_rows_without_releasing() {
+        let (router, mocks) = harness();
+        let repo_id = seed_repo(&mocks);
+        let mut ids = Vec::new();
+        for path in ["left-pad/source", "left-pad/wheel"] {
+            let mut artifact = sample_artifact(QuarantineStatus::Quarantined);
+            artifact.repository_id = repo_id;
+            artifact.name = "left-pad".into();
+            artifact.version = Some("1.3.0".into());
+            artifact.path = path.into();
+            ids.push(artifact.id);
+            mocks.artifacts.insert(artifact);
+        }
+        let body = format!(
+            r#"{{"repository":"{REPO_KEY}","package":"left-pad","versions":["1.3.0"],"justification":"valid"}}"#
+        );
+        let resp = router
+            .oneshot(post_json(
+                "/api/v1/admin/curation/waive-versions",
+                &body,
+                Some(principal_with_claims(&["curate"])),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let v = body_json(resp).await;
+        assert_eq!(v["entries"][0]["verdict"], "ambiguous");
+        let candidates = v["entries"][0]["candidate_artifact_ids"].to_string();
+        assert!(ids.iter().all(|id| candidates.contains(&id.to_string())));
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 
     /// `waive-versions` enforces the same 25-entry cap and the same

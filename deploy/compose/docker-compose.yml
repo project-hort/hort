@@ -147,7 +147,7 @@ services:
     # up AND the realm import has finished), then exits 0. hort-server
     # waits for this container's `service_completed_successfully`
     # rather than Keycloak's own healthcheck.
-    image: curlimages/curl:8.23.0
+    image: curlimages/curl:8.24.0
     container_name: hort-keycloak-ready
     depends_on:
       - keycloak
@@ -175,7 +175,7 @@ services:
     # volume root once at stack-up time so the non-root containers can
     # mkdir / write inside it. Pinning a tiny alpine image rather than
     # reusing hort-server keeps this layer cheap and root-only.
-    image: alpine:3.24
+    image: alpine:3.25
     container_name: hort-cas-init
     command: ["sh", "-c", "chown 65532:65532 /var/lib/hort-server/cas && chmod 0750 /var/lib/hort-server/cas"]
     user: "0:0"
@@ -365,8 +365,8 @@ services:
   hort-worker:
     # Multi-kind worker companion to hort-server. Polls `jobs` and
     # dispatches each row to the registered `TaskHandler` for its
-    # `kind` (scan, cron-rescan-tick, advisory-watch-tick,
-    # staging-sweep, noop). Lives behind a docker-compose profile so
+    # `kind` (scan, cron-rescan-tick, advisory-watch-tick, noop, and
+    # more; `staging-sweep` runs in hort-server). Lives behind a docker-compose profile so
     # the rest of the smoke set keeps booting without it; the
     # vulnerability-scan smoke turns the profile on explicitly via
     # `--profile worker`.

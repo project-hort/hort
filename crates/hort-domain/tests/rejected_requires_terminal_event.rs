@@ -148,10 +148,13 @@ fn classify(event: QuarantineEvent) -> RejectedArmVerdict {
         // `Rejected` for `Quarantined` and reaches no other state, so it
         // can never *create* the condition this guard polices. Its own
         // safety — that it cannot reach a genuine terminal rejection —
-        // is the inverse property, enforced by the
-        // `TerminalRejectionRecord::Present` refusal in
-        // `Artifact::repair_provenance_misrejection` (which asks the same
-        // `has_terminal_rejection_event` predicate this file does).
+        // is the inverse property, enforced by the nothing-in-force
+        // refusal in `Artifact::repair_provenance_misrejection`, which
+        // reads the rejections in force (`CondemnationsInForce`) rather
+        // than the `has_terminal_rejection_event` predicate this file
+        // asks: a lifted rejection is in the history and no longer
+        // condemns, and a legacy corruption tombstone condemns without
+        // an `ArtifactRejected`.
         QuarantineEvent::RepairProvenanceMisrejection => Unreachable,
         // ADR 0007's "A reached verdict supersedes an absent one": the
         // non-blocking half of a verdict reached for an artifact held

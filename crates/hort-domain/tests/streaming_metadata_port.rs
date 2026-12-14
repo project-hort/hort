@@ -59,12 +59,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The three `FormatHandler` metadata methods whose body/content
-/// parameter must be a streaming reader (ADR 0026).
+/// The format-contract metadata methods whose body/content parameter must
+/// be a streaming reader (ADR 0026) — `FormatHandler`'s checksum parser and
+/// `VersionDiscovery`'s version, dependency and probed-checksum parsers.
 const STREAMING_METADATA_METHODS: &[&str] = &[
     "parse_upstream_checksum",
     "extract_upstream_versions",
     "extract_dependency_specs",
+    "parse_probed_checksum",
 ];
 
 /// Locate the workspace `crates/` directory from `CARGO_MANIFEST_DIR`

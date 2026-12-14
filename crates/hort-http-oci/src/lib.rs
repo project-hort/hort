@@ -24,6 +24,7 @@ use axum::Router;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_http_core::context::AppContext;
 use hort_http_core::limits::BoundedPath;
+use hort_http_core::middleware::auth::AuthCarveOut;
 
 use hort_domain::entities::repository::RepositoryFormat;
 
@@ -35,7 +36,37 @@ use hort_domain::entities::repository::RepositoryFormat;
 /// `format` label on `hort_upstream_fetch_total`,
 /// `hort_upstream_fetch_duration_seconds` and — security-relevant —
 /// `hort_upstream_insecure_total`.
+///
+/// [`oci_routes_with_publish_limit`] — which the other two route
+/// builders delegate to — asserts this key is wired in the context's
+/// registry while the routes are built: this crate is the party that
+/// looks it up, so it is the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Oci;
+
+/// The request-path space this crate authenticates itself: the OCI
+/// Distribution surface, `/v2` and everything under `/v2/`.
+///
+/// This crate owns the auth story there — `oci_bearer_auth` is the only
+/// gate on the routes [`oci_routes_with_publish_limit`] registers, and the
+/// `/v2/auth` token endpoint validates its own credential — so the fact
+/// "these paths are authenticated by the OCI crate" is this crate's to
+/// state. The composition root hands it to
+/// `hort_http_core::router::wrap_with_middleware`, whose auth dispatch then
+/// passes these paths through untouched, and to
+/// `hort_http_core::middleware::auth::require_principal` wherever that
+/// layer is attached directly, which answers these paths' `401` with the
+/// lone `Basic` challenge Distribution clients can follow.
+pub const AUTH_CARVE_OUT: AuthCarveOut = AuthCarveOut::new(is_oci_path);
+
+/// Whether a request path lies in the OCI Distribution surface — the one
+/// definition [`AUTH_CARVE_OUT`] declares.
+///
+/// `/v2` itself is in it although no route is registered there: the
+/// shared auth dispatch passes it through to the unmatched-route `404`
+/// rather than challenging it.
+fn is_oci_path(path: &str) -> bool {
+    path == "/v2" || path == "/v2/" || path.starts_with("/v2/")
+}
 
 pub mod blobs;
 pub mod catalog;
@@ -69,6 +100,10 @@ pub mod referrers;
 // handlers call it from their own withholding gates and nothing outside
 // the crate emits an OCI refusal.
 pub(crate) mod refusal;
+// The OCI upload as the owner of its staged bytes: the staging sweep asks
+// it whether a session is still live (`OciStagingOwner`), and every OCI
+// staging write carries its name (`OCI_STAGING_OWNER`).
+pub mod staging_owner;
 pub(crate) mod tag;
 pub mod tags;
 pub(crate) mod tail;
@@ -413,11 +448,23 @@ pub fn oci_routes_with_config(
 /// default — capping the request body here would break that, and
 /// `OciError::SizeInvalid` already owns the size answer for this
 /// surface.
+///
+/// Before building anything it asserts that `ctx.upstream_proxy` holds
+/// an instance for OCI, so a composition that mounts these routes
+/// without wiring OCI's proxy fails at boot, naming the format, instead
+/// of panicking on the first pull-through request. [`oci_routes`] and
+/// [`oci_routes_with_config`] both delegate here, so no OCI route tree
+/// is built without the check.
+///
+/// # Panics
+///
+/// When `ctx.upstream_proxy` has no instance for OCI.
 pub fn oci_routes_with_publish_limit(
     config: &OciHttpConfig,
     ctx: Arc<AppContext>,
     publish_limit: usize,
 ) -> Router<Arc<AppContext>> {
+    ctx.upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
     // Split the OCI route tree into two sub-routers so the upload-write
     // surface can opt out of the global 5-minute request deadline.
     //
@@ -700,7 +747,7 @@ mod tests {
     /// per-format upstream-proxy instance every on-miss fetch from this
     /// crate goes through, and therefore the `format` label on
     /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The
-    /// mock context maps every served format to one proxy, so a wrong
+    /// mock context maps every format it serves to one proxy, so a wrong
     /// constant here is invisible to the handler tests — this assertion
     /// is what catches it.
     #[test]
@@ -710,11 +757,68 @@ mod tests {
             hort_domain::entities::repository::RepositoryFormat::Oci
         );
         assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "oci");
-        assert!(
-            hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-                .contains(&UPSTREAM_PROXY_FORMAT),
-            "composition only builds instances for READ_PATH_PROXY_FORMATS"
+    }
+
+    /// The path space this crate declares it authenticates: `/v2` exactly,
+    /// and everything under `/v2/`. Each row decides whether the shared
+    /// hosted-format auth layer runs on that path and which challenge a
+    /// directly attached write layer answers it with, so a changed row is
+    /// a changed auth posture for that path, not a refactor.
+    #[test]
+    fn the_auth_carve_out_is_the_distribution_surface_and_nothing_beside_it() {
+        let cases: &[(&str, bool)] = &[
+            // The exact-match edges.
+            ("/v2", true),
+            ("/v2/", true),
+            // A consume path, a push path, the token endpoint, the catalog.
+            ("/v2/foo", true),
+            ("/v2/r/library/nginx/manifests/latest", true),
+            ("/v2/foo/blobs/uploads/", true),
+            ("/v2/auth", true),
+            ("/v2/_catalog", true),
+            ("/v2//", true),
+            // Neighbours that share a prefix or a segment and are not it.
+            ("/v2x", false),
+            ("/v20/", false),
+            ("/V2/", false),
+            ("//v2/", false),
+            ("/api/v2/auth/exchange", false),
+            ("/v1/", false),
+            // Every other mounted surface.
+            ("/admin", false),
+            ("/admin/repositories", false),
+            ("/api/v1/admin/users", false),
+            ("/api/v1/auth/exchange", false),
+            ("/pypi/test/simple/", false),
+            ("/npm/r/pkg", false),
+            ("/cargo/r/api/v1/crates/new", false),
+            ("/maven/r/a/b/1/b-1.jar", false),
+            ("/metrics", false),
+            ("/", false),
+            ("", false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                AUTH_CARVE_OUT.covers(path),
+                *expected,
+                "AUTH_CARVE_OUT.covers({path:?})"
+            );
+        }
+    }
+
+    /// The route tree refuses to be built over a context whose registry
+    /// has no instance for OCI, and says which format is missing.
+    /// Through the outermost builder, so every public constructor is
+    /// shown to reach the assertion.
+    #[tokio::test]
+    #[should_panic(expected = "read path for format oci built with no upstream proxy wired")]
+    async fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+        let (ctx, _mocks) = build_mock_ctx(PrometheusBuilder::new().build_recorder().handle());
+        let ctx = hort_http_core::test_support::with_upstream_proxy(
+            &ctx,
+            hort_domain::ports::upstream_proxy::UpstreamProxyByFormat::new(std::iter::empty()),
         );
+        let _ = oci_routes(ctx);
     }
 
     use super::*;

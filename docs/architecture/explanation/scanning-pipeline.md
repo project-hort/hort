@@ -35,17 +35,19 @@ The port is **format-aware**, and both halves of its signature are
 load-bearing:
 
 - `ScanTarget` carries the content hash *plus* the artifact's format key,
-  its coordinates, and an `ArtifactKind` — what the bytes are
-  (`MavenJar`, `MavenPom`, `NpmTarball`, `CargoCrate`, `PyWheel`,
-  `PySdist`, `OciBlob`, `OciManifest`, `Other`). A content scanner
-  selects its analyzers by file name and directory layout, so an adapter
-  handed only a hash has no way to write the bytes down under a name any
-  analyzer will look at. The kind comes from the artifact's own format
-  handler (`FormatHandler::scan_kind`), classified from what that handler
-  already knows about its layout — a Maven path's extension, an OCI row's
-  path prefix, the single payload shape npm and cargo publish. A format
-  with no registered handler gets `Other`, which is a refusal rather than
-  a guess.
+  its coordinates, an `ArtifactKind` — the shape the row's handler gives
+  it (`MavenJar`, `MavenPom`, `NpmTarball`, `CargoCrate`, `PyWheel`,
+  `PySdist`, `OciBlob`, `OciManifest`, `Other`) — and the **payload
+  layout** the format declares for that shape. A content scanner selects
+  its analyzers by file name and directory layout, so an adapter handed
+  only a hash has no way to write the bytes down under a name any
+  analyzer will look at. Both come from the artifact's own format handler:
+  the shape from `FormatHandler::scan_kind`, classified from what that
+  handler already knows about its rows — a Maven path's extension, an OCI
+  row's path prefix, the single payload shape npm and cargo publish — and
+  the layout from its `PayloadMaterialisation` declaration for that shape.
+  A format with no registered handler gets `Other` and no layout, which is
+  a refusal rather than a guess.
 - `ScanAnalysis` separates **a verdict** (`Analysed(findings)`, empty or
   not) from **no verdict** (`NothingAnalysable(reason)`). See
   *["Nothing analysable" is not "clean"](#nothing-analysable-is-not-clean)*
@@ -55,7 +57,8 @@ load-bearing:
 Two families ship:
 
 - **Trivy** (`crates/hort-adapters-scanner-trivy/`) pulls the artifact
-  bytes from `StoragePort::get`, **materialises them by kind** into a
+  bytes from `StoragePort::get`, **materialises them as their format
+  declares** into a
   `tempfile::TempDir` (removed on drop, including panic and error paths),
   shells out to `trivy fs`, `trivy rootfs` or `trivy image --input` with
   `--format json`, and parses the report. It ignores the supplied SBOM and rediscovers
@@ -405,9 +408,15 @@ Trivy selects analyzers by **file name, extension and directory layout**,
 and in filesystem mode it does not open archives. A directory holding one
 opaque blob is therefore handing it nothing: no analyzer claims the file,
 the report comes back with no analysed target, and — read as a finding
-list — that is an empty one. So the Trivy adapter materialises each
-artifact according to its `ArtifactKind`
-(`crates/hort-adapters-scanner-trivy/src/workspace.rs`):
+list — that is an empty one. So each format declares, beside its own
+handler, how a row of each shape is laid out on disk and what it is read
+for — a `Declaration` (pre-build manifests and lockfiles) or `Installed`
+(post-build package metadata and archives) — and the Trivy adapter
+executes that declaration
+(`crates/hort-adapters-scanner-trivy/src/workspace.rs`), choosing the
+target from the evidence class: `Declaration` → `fs`, `Installed` →
+`rootfs`, and a shape read for both runs both. Per shape, as the
+compiled-in formats declare it:
 
 | kind | on disk | Trivy target | why that target |
 |---|---|---|---|
@@ -415,7 +424,7 @@ artifact according to its `ArtifactKind`
 | `MavenPom` | one file named `pom.xml` | `fs` | `pom.xml` is pre-build: Filesystem and Repository only |
 | `NpmTarball` | gzip-tar extracted to `node_modules/<name>/`, the archive's own root directory stripped | `rootfs` | a `package.json` is claimed only under `node_modules`, by the Image and Rootfs targets |
 | `CargoCrate` | gzip-tar extracted into the workspace | `fs` | `Cargo.lock` is read by every target; `fs` also reads the pre-build side |
-| `PySdist` | gzip-tar extracted into the workspace | `rootfs` | `*.egg-info/PKG-INFO` is post-build egg metadata: Image and Rootfs only |
+| `PySdist` | gzip-tar extracted into the workspace | `fs`, then `rootfs`, over the one extracted tree | the declarations a project ships (`requirements.txt`, `uv.lock`, `poetry.lock`) are pre-build: Filesystem and Repository only; `*.egg-info/PKG-INFO` is post-build egg metadata: Image and Rootfs only. An sdist carries either, both or neither, so neither target covers the other |
 | `PyWheel` | ZIP extracted into the workspace | `rootfs` | `*.dist-info/METADATA` is post-build: Image and Rootfs only |
 | `OciBlob` — a tar layer no manifest declares otherwise | tar / gzip-tar extracted as a root filesystem | `rootfs` | a layer *is* a root filesystem |
 | `OciBlob` — declared by a manifest as something other than an image layer | nothing; not even a CAS read | — | nothing here composes an image from these bytes, so they are not a filesystem — see [only a layer is a filesystem](#only-a-layer-is-a-filesystem) |
@@ -437,8 +446,24 @@ by all four. Picking the wrong one is silent: the analyzer never runs,
 the report names no analysed target, and the artifact can never get a
 verdict. A JAR scanned with `trivy fs` produces exactly that non-result.
 
-The table's target column is `rootfs` or `fs` because it is about **one
-stored object**. The Container Image target was once written off here —
+**A shape read for two evidence classes is scanned under both targets,
+over one materialisation.** A source distribution is the case. A PEP 517
+build (`flit_core`, `hatchling`) writes no `*.egg-info/`, so `rootfs`
+claims nothing in it while `fs` reads the `requirements.txt` it ships; a
+setuptools build writes egg metadata `fs` never reads. Switching the one
+target would only move which of the two goes unread. So the adapter
+extracts the archive once and points `trivy fs`, then `trivy rootfs`, at
+the same directory, and folds the two reports the way the orchestrator
+folds backends: a verdict from either target is the verdict, the findings
+of both are unioned, and only when every target abstains is there no
+verdict — `no_analyzer_matched` with the cause `all_targets_abstained`,
+distinct from a single target's own abstention, and gating exactly as
+each of its parts would. A target whose invocation fails fails the scan
+even beside the other's verdict, so a retry re-reads both rather than
+recording half an assessment.
+
+The table's target column is `rootfs`, `fs` or both because it is about
+**one stored object**. The Container Image target was once written off here —
 "hort has no container image to scan" — and that was a derivation rather
 than a decision: hort holds the manifest, the config and every layer, and
 the manifest's bytes name them in order. [ADR
@@ -827,10 +852,14 @@ are otherwise the same log line.
 
 The **level follows the outcome**. Where the empty report is a hold it is
 a `warn!` carrying all of it, because the hold is actionable. Where it is
-a completed "nothing to assess" fact — a `rootfs` tree walked whole, an
-`image` layout assembled whole — it is one `info!` stating the fact, with
-the `materialised` listing kept at `debug!` for an operator who doubts
-it. The listing never drops out of the log entirely: it is the evidence
+a completed "nothing to assess" fact — an `image` layout assembled
+whole — it is one `info!` stating the fact, with the `materialised`
+listing kept at `debug!` for an operator who doubts it. A `rootfs` tree
+walked whole that nothing claimed is an `info!` as well, because the
+adapter does not know the row's role: on a layer it is no hold, and on an
+artifact of its own the orchestrator logs the hold where it is one. That
+line carries the listing, since where it is a hold the listing is what
+tells "nothing here to claim" from a tree this adapter built wrong. The listing never drops out of the log entirely: it is the evidence
 that tells a correct answer from a materialisation this adapter got
 wrong, and that question survives the outcome being benign.
 
@@ -838,11 +867,27 @@ wrong, and that question survives the outcome being benign.
 
 Whether a backend can produce a verdict for a repository format is a
 **compiled-in fact of this build**, not an operator choice. The backends
-own it (`ScannerPort::applies_to`); `hort_app::scanning` mirrors it for
-the apply path, which constructs no adapters; and the `hort-worker`
-parity guard asserts the two never disagree.
+own the truth it is built from: each states which **row shapes** it
+produces a verdict for (`ScannerPort::produces_verdict_for`, declared in
+the leaf crate its adapter consumes — `hort-scanner-claim-trivy`,
+`hort-scanner-claim-osv`), and a format is covered when a row its handler
+stores is one of them — for `osv`, whose only input is the supplied SBOM,
+when the handler also exposes one. Nothing records that per format: each
+composition root joins the backends' claims with the row shapes each
+registered format can store — derived from the format's own capabilities
+with no row in hand (`RowShape::range_of`) — into one map
+(`hort_app::scanning::ScanCoverage`), and hands it to the apply path,
+which constructs no adapters, and to the scan run's pairing. The join
+reads only values compiled into the binary, never the live
+`scanner_registry`, so the gitops boot can answer it before any worker
+has registered.
 
-| backend | `oci` | `maven` | `pypi` | `npm` | `cargo` | any other format |
+A format here is the repository's declared `format:` — the key its
+handler is registered under — so an alias is covered exactly where the
+protocol whose handler it resolves is: a `gradle` repository stores the
+rows a `maven` repository stores, and both backends read them.
+
+| backend | `oci` | `maven`, `gradle` | `pypi`, `poetry` | `npm`, `yarn`, `pnpm` | `cargo` | any other format |
 |---|---|---|---|---|---|---|
 | `trivy` | **yes** | **yes** | **yes** | **yes** | **yes** | no |
 | `osv` | no | **yes** | **yes** | **yes** | **yes** | no |
@@ -864,6 +909,7 @@ What each "yes" actually covers, and what proves it:
 | `trivy` × `cargo` | **a shipped `Cargo.lock` only** — i.e. published *binary* crates. A library crate (`Cargo.toml` alone, the common case on crates.io) still yields nothing attributable under Trivy; `osv` × `cargo` is the cell that covers it | `a_binary_crate_with_a_lockfile_yields_a_dependency_advisory` (`smallvec 1.6.0`); `a_cargo_crate_is_analysed_with_nothing_to_attribute` pins the ceiling |
 | `osv` × `npm` / `pypi` / `cargo` / `maven` | the payload SBOM the format handler extracts, subject **and** components ([ADR 0056](../../adr/0056-payload-sbom-extraction.md)) — which is what covers a library crate's declared dependency set where Trivy cannot | `a_known_vulnerable_{npm,pypi,cargo,maven}_sbom_yields_a_finding`; the compose e2e `maven-osv-e2e` scenario; the dogfood `hort-crates` / `npm-proxy` policies in production |
 | `osv` × `oci` | — **no cell.** OCI exposes no SBOM source, so this backend has nothing to read. The parity guard asserts the OCI handler is not SBOM-capable, so the "no" cannot rot into a "yes" by accident | `oci_is_covered_by_trivy_alone_and_the_handler_confirms_it_has_no_sbom` |
+| either backend × `gradle` / `poetry` / `yarn` / `pnpm` | exactly what the protocol's cell covers: the alias resolves the protocol's handler, so its rows have the same shapes, the same layouts and the same SBOM | the protocol's evidence above; `every_alias_is_covered_where_its_protocol_is_and_was_covered_by_nobody` pins the alias to its protocol, and `an_alias_formats_artifact_is_scanned_by_the_backends_that_cover_its_protocol` the run |
 
 Both new Trivy cells (`npm`, `cargo`) were proven against **Trivy
 0.70.0**, the version `docker/Dockerfile.worker` pins, and neither rests
@@ -878,7 +924,7 @@ column above), but a third "partial" state would attach a caveat to
 nearly every non-OCI cell, which is noise rather than signal. The nuance
 belongs here, in prose, not in the type.
 
-**Two consumers, one record.**
+**Two consumers, one map.**
 
 - **At apply time**, the `StaticConfigValidator`'s row 7c rejects a
   `ScanPolicy.scanBackends` entry paired with a repository format it
@@ -891,14 +937,20 @@ belongs here, in prose, not in the type.
   catches both offline. The one thing the row never rejects is
   `scanBackends: []` — that is the operator's explicit "this repository
   is not scanned", a decision rather than an inert pairing.
-- **At scan time**, the orchestrator consults the same map before
-  invoking a backend, which covers the paths apply-time rejection cannot
-  reach: the built-in default backend list (no policy declared at all)
-  and a policy that predates the row. A backend that does not apply is
+- **At scan time**, the orchestrator consults the same map — per
+  format, for both of its questions, with the row itself answered by the
+  backend's own scan — before invoking a backend, which covers the paths
+  apply-time rejection cannot reach: the built-in default backend list
+  (no policy declared at all) and a policy that predates the row. A
+  backend that does not apply is
   never invoked; the abstention it records instead is
   `no_analyzer_matched` when another backend covers the format (the
   pairing is wrong, so the surface stays unassessed and the artifact
-  holds — see [*"Nothing analysable" is not "clean"*](#nothing-analysable-is-not-clean)),
+  holds — see [*"Nothing analysable" is not "clean"*](#nothing-analysable-is-not-clean)
+  — unless the row is a composition **constituent**, whose obligation
+  is its composition's: `osv` × an OCI layer blob is inert and does
+  **not** hold the blob, while `osv` × the image manifest the layers
+  compose into does hold),
   ticking `hort_scan_record_outcome_failures_total{result="inert_pairing"}`,
   and `not_applicable` when nobody covers it (there is no surface to
   assess, so a hold would have nothing to wait on).
@@ -960,23 +1012,15 @@ A backend returns `NothingAnalysable(reason)` in five situations:
 
 - `not_applicable` — the kind carries no package surface (an OCI manifest
   or image config, a payload no handler claims). No scanner is invoked and
-  no CAS read is paid. The same reason also covers a Trivy `rootfs`-mode
-  invocation that *was* run and came back with no `Results` section — a
-  layer's package surface belongs to the composition it is part of (ADR
-  0064, amending ADR 0007), so an empty result over one layer is not an
-  unassessed pairing. Without that mapping a layer would never reach a
-  release authority of its own.
+  no CAS read is paid. A Trivy `rootfs`-mode invocation that came back
+  with no `Results` section is **not** this reason, even over a tree
+  walked whole: it is the post-build analyzers claiming nothing, which is
+  not the tree carrying no package surface — a declaration beside them is
+  read only under `fs` — so it is `no_analyzer_matched` (below), and on a
+  layer it still does not gate.
 
-  That narrowing holds only over a tree the analyzers walked **whole**.
-  The extractor never materialises a link entry, and Trivy selects
-  analyzers by path, so a layer whose `skipped_links` is nonzero was
-  handed a strict subset of what the archive declared and "every analyzer
-  agreed there is no package surface" is a statement about a tree that is
-  not the artifact. The narrowing is withdrawn there and the empty report
-  reads as `no_analyzer_matched` instead.
-
-  An **`image`-mode** invocation that came back with no `Results` is the
-  same reason, and its completeness half costs the adapter nothing to
+  An **`image`-mode** invocation that came back with no `Results` is this
+  reason, and its completeness half costs the adapter nothing to
   establish: a composed image layout is returned whole or not at all
   (above), so the tree the analyzers walked is every constituent the
   manifest declared and there is no unread surface the empty report could
@@ -1010,9 +1054,15 @@ A backend returns `NothingAnalysable(reason)` in five situations:
   reported no analysed target at all (for Trivy, a report with no
   `Results` section — absent, `null`, or empty). In `fs` mode that targets
   one artifact whose analyzer either engages or does not, so an empty
-  result stays an expected surface left unassessed. In `rootfs` mode over
-  a layer whose link entries were skipped (above) it is the withdrawn
-  narrowing. An `image`-mode invocation does not reach it at all — an
+  result stays an expected surface left unassessed. In `rootfs` mode it is
+  the post-build analyzers claiming nothing in the tree, which is no
+  statement that the tree has no package surface. Over a tree that was
+  not materialised whole it is not even about the archive: the extractor
+  never materialises a link entry, and Trivy selects analyzers by path,
+  so a layer whose `skipped_links` is nonzero was handed a strict subset
+  of what the archive declared — kept apart as its own cause. A shape
+  read under both targets reaches it when both abstain (above). An
+  `image`-mode invocation does not reach it at all — an
   assembled composition nothing claimed is `not_applicable` (above), and
   one that was never assembled is `incomplete_composition`. Whether it
   gates is decided by the **row**, not by the mode that produced it: an
@@ -1123,8 +1173,9 @@ If no backend produced a verdict:
   [recovering stranded artifacts](../how-to/recover-stranded-artifacts.md)
   for the operator-side split between this population and a real
   scanner outage.
-- **Every abstention was `not_applicable`** → a **completed assessment
-  with nothing to assess.** The orchestrator records a `ScanCompleted`
+- **Every backend abstained, none of them gating** — `not_applicable`
+  anywhere, or an absence of analysis on an OCI blob — → a **completed
+  assessment with nothing to assess.** The orchestrator records a `ScanCompleted`
   with no findings and `assessment = not_applicable`, so scan authority
   exists and the release gate opens on the time gate alone, and ticks
   `hort_scan_terminal_total{result="not_applicable"}`. This is what makes

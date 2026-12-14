@@ -57,6 +57,7 @@ use crate::lint::{LintConfig, RuleAction};
 // The ScanPolicy wire->domain provenance mappers are shared
 // with apply via `hort_app::provenance` (single source, no duplication).
 use crate::provenance::{provenance_identities_from_spec, provenance_mode_from_spec};
+use crate::scanning::ScanCoverage;
 use crate::storage_backend::EffectiveStorageBackend;
 
 /// `rule` label value for
@@ -273,13 +274,15 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 /// `rule` label value for
 /// `hort_apply_config_linter_total` emitted when a `ScanPolicy` waives
 /// scanning outright (`scanBackends: []`) for a repository whose format
-/// is `oci`.
+/// composes its artifacts before assessing them — today `oci`, the one
+/// format whose handler carries the composite capability.
 ///
 /// A composed OCI image's scan verdict decides its manifest's release,
 /// and it is now the **only** verdict that does (ADR 0064 D2): an OCI
 /// blob is a composition constituent
-/// ([`ArtifactKind::is_composition_constituent`](hort_domain::types::ArtifactKind::is_composition_constituent)),
-/// so nothing a layer reports in isolation condemns or clears anything.
+/// ([`CompositionRole::of`](hort_domain::types::CompositionRole::of)
+/// answers so through the format's own capability), so nothing a layer
+/// reports in isolation condemns or clears anything.
 /// `ScanOrchestrationUseCase::run_scan` returns `SkippedNoBackends` on an
 /// empty backend list **before** a composition is resolved, so under this
 /// pairing no manifest the policy governs is ever composed and no image is
@@ -296,17 +299,18 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 /// not stay a per-envelope rule: the second half is now the governed
 /// repository's `format`, which no single `ScanPolicy` envelope carries.
 ///
-/// **Scoped to `oci` deliberately, and this is the load-bearing half.**
+/// **Scoped to the composing formats deliberately, and this is the
+/// load-bearing half.**
 /// `scanBackends: []` is a supported, documented operator waiver for
 /// every other format — a hosted npm or Maven repository the operator has
 /// decided not to scan releases on `ScanWaived` exactly as before, and a
 /// blanket ban would delete that surface
 /// ([`hort_config::desired::validate_trust_upstream_publish_time_against_scan_backends`]
 /// is the only other row that reads an empty list, and it too rejects a
-/// *pairing* rather than the waiver itself). What makes `oci` different
-/// is not that scanning matters more there but that the composition is
-/// the unit of assessment, so a waiver removes the assessment of the
-/// artifact rather than of its parts.
+/// *pairing* rather than the waiver itself). What makes a composing
+/// format different is not that scanning matters more there but that the
+/// composition is the unit of assessment, so a waiver removes the
+/// assessment of the artifact rather than of its parts.
 ///
 /// **Not retired by a future implementation**, like
 /// [`RULE_TRUST_UPSTREAM_PUBLISH_TIME_REQUIRES_SCAN_BACKENDS`] and unlike
@@ -320,25 +324,75 @@ pub(crate) const RULE_REPOSITORY_QUOTA_BYTES_RETIRED: &str = "repository_quota_b
 pub(crate) const RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS: &str =
     "oci_repository_requires_scan_backends";
 
-/// The repository `format:` string whose artifacts are **composed** before
-/// they are assessed.
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// `type: virtual` repository declares a format no mounted inbound crate
+/// serves virtually. Its `virtualMembers` would be persisted as membership
+/// edges and served by nothing — the ADR 0015 inert-field block, of which
+/// `virtualMembers` was the canonical instance.
 ///
-/// Read directly rather than injected, exactly as
-/// [`collect_scan_backend_capability`] reads the scanner capability map:
-/// the offline `validate-config` CLI, `gitops_boot` and the apply-test
-/// harness all reach row 18 through one call, so a caller cannot silently
-/// skip the row by forgetting to supply a set, and the fact is a permanent
-/// property of the build rather than of a deployment.
+/// **Not retired by a future implementation**, like
+/// [`RULE_PREFETCH_TRIGGER_REQUIRES_VERSION_DISCOVERY`]: the row's answer
+/// is the set the serving crates declare, so a crate that starts serving a
+/// format virtually lifts the rejection for that format with no edit to the
+/// row. One increment per offending repository. Catalog entry update ships
+/// in the same change (`docs/metrics-catalog.md`).
 ///
-/// It is one string because exactly one format handler produces the
-/// composition: `OciFormatHandler::format_key` is `"oci"` and
-/// `OciFormatHandler::scan_kind` is the only `scan_kind` in the workspace
-/// returning [`ArtifactKind::OciManifest`](hort_domain::types::ArtifactKind::OciManifest)
-/// — the row that carries a composite verdict (ADR 0064 D4) — or
-/// `OciBlob`, the only constituent kind. A repository's declared `format:`
-/// IS that registry key (both composition roots register handlers under
-/// the literal string), which is the same identity row 7c relies on.
-const COMPOSED_FORMAT: &str = "oci";
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE: &str =
+    "virtual_repository_requires_virtual_serve";
+
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// repository declares `proxy.indexUpstreamUrl` on a format no fetch reads
+/// the override for. The override would be persisted and never used — the
+/// ADR 0015 inert-field block.
+///
+/// **Not retired by a future implementation**, like
+/// [`RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE`]: the row's answer is
+/// the set derived from the serving crate's declaration, so a protocol that
+/// starts reading the override lifts the rejection for its formats with no
+/// edit to the row. One increment per offending repository. Catalog entry
+/// update ships in the same change (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER: &str =
+    "index_upstream_url_requires_consumer";
+
+/// `rule` label value for `hort_apply_config_linter_total` emitted when an
+/// `UpstreamMapping` declares `upstreamNamePrefix` against a repository
+/// whose format no fetch splices the prefix into. The prefix would be
+/// persisted and never sent — the ADR 0015 inert-field block.
+///
+/// **Not retired by a future implementation**, for
+/// [`RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER`]'s reason: the answer is
+/// the set derived from the proxy adapter's declaration. One increment per
+/// offending mapping. Catalog entry update ships in the same change
+/// (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER: &str =
+    "upstream_name_prefix_requires_consumer";
+
+/// `rule` label value for `hort_apply_config_linter_total` emitted when a
+/// repository declares a plaintext (`http://`) `proxy.indexUpstreamUrl`
+/// whose catch-all `UpstreamMapping` does not carry `insecureUpstreamUrl:
+/// true`, or carries TLS material. The index documents are fetched through
+/// that mapping re-pointed at the override, so the override would carry the
+/// mapping's credential in the clear without the operator's opt-in — and a
+/// mapping carrying TLS material cannot be re-pointed at a plaintext URL at
+/// all, opt-in or not, because that material requires https.
+///
+/// **Not retired by a future implementation**: a plaintext index is a
+/// credential-leak surface under any implementation, and the opt-in is the
+/// only switch (ADR 0010). One increment per offending repository. Catalog
+/// entry update ships in the same change (`docs/metrics-catalog.md`).
+///
+/// Single source of truth shared between [`LinterRule::metric_rule`] and
+/// the apply caller's emission site.
+pub(crate) const RULE_INDEX_UPSTREAM_URL_PLAINTEXT_REQUIRES_OPT_IN: &str =
+    "index_upstream_url_plaintext_requires_opt_in";
 
 /// The snapshot-free apply-config lint rules.
 ///
@@ -378,10 +432,12 @@ pub enum LinterRule {
     /// Row 7c — a `ScanPolicy.scanBackends` entry paired with a
     /// repository whose format that backend cannot analyse, or a
     /// repository whose format no compiled-in backend covers at all.
-    /// Reject + metric. The record is the compiled-in scanner capability
-    /// map ([`hort_app::scanning::scan_backend_applies_to`](crate::scanning::scan_backend_applies_to)),
-    /// read directly like `KNOWN_SCAN_BACKENDS` is — no injected set, so
-    /// the row always runs wherever the validator does.
+    /// Reject + metric. The answer is the scanner capability map
+    /// ([`ScanCoverage`](crate::scanning::ScanCoverage)) — the join of
+    /// each compiled-in backend's own claim with the shapes each registered
+    /// format can store — handed in as a **required**
+    /// [`StaticConfigValidator::new`] parameter, so the row always runs
+    /// wherever the validator does.
     ScanBackendCapability,
     /// Row 8 — the permission-grant linter
     /// ([`crate::lint::lint_permission_grants`]) run **offline** for the
@@ -450,9 +506,10 @@ pub enum LinterRule {
     /// was.
     RepositoryQuotaBytesRetired,
     /// Row 18 — an **effective** `ScanPolicy` waiving scanning
-    /// (`scanBackends: []`) for a repository whose format is
-    /// [`COMPOSED_FORMAT`]. Reject + metric. The reasoning, and why the
-    /// row is `oci`-scoped rather than a blanket ban on the waiver, is on
+    /// (`scanBackends: []`) for a repository whose format is in
+    /// [`StaticConfigValidator::composite_capable_formats`]. Reject +
+    /// metric. The reasoning, and why the row is scoped to the composing
+    /// formats rather than a blanket ban on the waiver, is on
     /// [`RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS`].
     ///
     /// Evaluated over the **effective** pairing, not the declared scope —
@@ -472,6 +529,52 @@ pub enum LinterRule {
     /// first row with findings, so a finding pushed at row 7c's position
     /// while the table entry sits last would make the two disagree.
     OciRepositoryRequiresScanBackends,
+    /// Row 19 — a `type: virtual` repository whose format is absent from
+    /// [`StaticConfigValidator::virtual_serve_capable_formats`], the formats
+    /// some mounted inbound crate declares it serves virtually. Reject +
+    /// metric. The set is a **required** [`StaticConfigValidator::new`]
+    /// parameter, so the row always runs wherever the validator does.
+    ///
+    /// Appended after row 18 for row 9's own reason: apply aborts on the
+    /// first row with error findings, so appending is the only placement
+    /// that leaves every existing config's reject message exactly as it
+    /// was.
+    VirtualRepositoryRequiresVirtualServe,
+    /// Row 20 — a repository declaring `proxy.indexUpstreamUrl` whose
+    /// format is absent from
+    /// [`StaticConfigValidator::index_upstream_url_formats`], the formats
+    /// whose fetches read the override. Reject + metric. The set is a
+    /// **required** [`StaticConfigValidator::new`] parameter, so the row
+    /// always runs wherever the validator does.
+    ///
+    /// Appended after row 19 for row 9's own reason. The rejection used to
+    /// be part of row 0, so a configuration that also carries a row 1–19
+    /// error now aborts on that error first; the set of configurations
+    /// refused is unchanged.
+    IndexUpstreamUrlRequiresConsumer,
+    /// Row 21 — an `UpstreamMapping` declaring `upstreamNamePrefix` whose
+    /// repository's format is absent from
+    /// [`StaticConfigValidator::upstream_name_prefix_formats`], the formats
+    /// whose fetches carry the prefix. Reject + metric. A **required**
+    /// [`StaticConfigValidator::new`] parameter, for row 20's reason.
+    ///
+    /// Appended after row 20, and formerly part of row 0, for row 20's
+    /// reasons.
+    UpstreamNamePrefixRequiresConsumer,
+    /// Row 22 — a repository declaring a plaintext (`http://`)
+    /// `proxy.indexUpstreamUrl` whose catch-all `UpstreamMapping` does not
+    /// carry `insecureUpstreamUrl: true` (or which has no catch-all mapping
+    /// at all), or carries TLS material, which requires https whatever the
+    /// opt-in says. Reject + metric. Pure function of the desired state, so
+    /// it needs no composition-root set.
+    ///
+    /// The cross-object half of the rule a plaintext `upstreamUrl` already
+    /// meets per envelope in row 0: one envelope cannot see whether the
+    /// mapping the override travels through has opted in. Appended after
+    /// row 21 for row 9's own reason — apply aborts on the first row with
+    /// error findings, so appending is the only placement that leaves every
+    /// existing config's reject message exactly as it was.
+    IndexUpstreamUrlPlaintextRequiresOptIn,
 }
 
 impl LinterRule {
@@ -520,6 +623,18 @@ impl LinterRule {
             Self::RepositoryQuotaBytesRetired => Some(RULE_REPOSITORY_QUOTA_BYTES_RETIRED),
             Self::OciRepositoryRequiresScanBackends => {
                 Some(RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS)
+            }
+            Self::VirtualRepositoryRequiresVirtualServe => {
+                Some(RULE_VIRTUAL_REPOSITORY_REQUIRES_VIRTUAL_SERVE)
+            }
+            Self::IndexUpstreamUrlRequiresConsumer => {
+                Some(RULE_INDEX_UPSTREAM_URL_REQUIRES_CONSUMER)
+            }
+            Self::UpstreamNamePrefixRequiresConsumer => {
+                Some(RULE_UPSTREAM_NAME_PREFIX_REQUIRES_CONSUMER)
+            }
+            Self::IndexUpstreamUrlPlaintextRequiresOptIn => {
+                Some(RULE_INDEX_UPSTREAM_URL_PLAINTEXT_REQUIRES_OPT_IN)
             }
             Self::SaIssuerFk
             | Self::UnderConstrainedFederatedIdentities
@@ -651,6 +766,71 @@ pub struct StaticConfigValidator {
     /// gains (or loses) the capability changes row 6b's verdict with no
     /// edit here.
     version_discovery_capable_formats: Arc<HashSet<String>>,
+    /// Row 18 — the set of repository-format strings whose compiled-in
+    /// `FormatHandler` carries the composite capability
+    /// (`FormatHandler::composite_format`, ADR 0064's 2026-12-05
+    /// amendment): the formats whose artifacts are composed before they
+    /// are assessed, so a scan waiver removes the assessment of the
+    /// artifact rather than of its parts.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: there
+    /// is no default that answers row 18 correctly in either direction.
+    /// Empty would silently stop rejecting the waiver for every composing
+    /// format, and a maintained format list here would be a statement
+    /// about which formats compose held below the formats, a second answer
+    /// beside the capability that could drift from it. Production
+    /// (`gitops_boot` / the offline `validate-config` CLI) passes the set
+    /// derived from the real handler registry's own capability, so a
+    /// format that gains or loses the capability changes row 18's verdict
+    /// with no edit here.
+    composite_capable_formats: Arc<HashSet<String>>,
+    /// Row 7c — the scanner capability map: which compiled-in backend can
+    /// produce a verdict for which repository format, joined from each
+    /// backend's own claim and the shapes each registered format can store
+    /// ([`ScanCoverage::join`]).
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 7c correctly. An empty map would reject every
+    /// non-empty `scanBackends` as covering nothing, and a written-out
+    /// format list here would be a second statement of what the backends
+    /// and the formats already declare — the statement that, keyed by
+    /// format name, named no alias and so rejected a backend on a `gradle`
+    /// repository that reads the same jars it reads under `maven`.
+    /// Production (`gitops_boot` / the offline `validate-config` CLI)
+    /// passes the map joined from the build's compiled-in claims and
+    /// handler registry.
+    scan_coverage: Arc<ScanCoverage>,
+    /// Row 19 — the formats some mounted inbound HTTP crate declares it
+    /// serves as a `type: virtual` repository: the union of each serving
+    /// crate's own declaration, assembled by the composition root. A
+    /// virtual is served by the crate that serves its format, so the fact
+    /// is that crate's — not the format handler's, and not a list held
+    /// here.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 19 correctly. Empty would refuse every virtual
+    /// repository, and a format list written out here would be a second
+    /// statement of what the serving crates declare — the statement that,
+    /// keyed by protocol name, refuses a `gradle` virtual the Maven crate
+    /// serves. Production (`gitops_boot` / the offline `validate-config`
+    /// CLI) passes the union of the mounted crates' declarations.
+    virtual_serve_capable_formats: Arc<HashSet<String>>,
+    /// Row 20 — the format registry keys whose fetches read
+    /// `proxy.indexUpstreamUrl`: every key whose handler speaks the
+    /// protocol the cargo serving crate declares it reads the override
+    /// for, assembled by the composition root. The fact is the reading
+    /// crate's, not a format name held here.
+    ///
+    /// A **required** [`Self::new`] parameter, for row 6b's reason: no
+    /// default answers row 20 correctly. Empty would refuse every override,
+    /// and a format named here is the second statement this field replaced.
+    index_upstream_url_formats: Arc<HashSet<String>>,
+    /// Row 21 — the format registry keys whose fetches carry an
+    /// `UpstreamMapping`'s `upstreamNamePrefix`: every key whose handler
+    /// speaks the protocol the proxy adapter declares it splices the
+    /// prefix for, assembled by the composition root. A **required**
+    /// [`Self::new`] parameter, for row 20's reason.
+    upstream_name_prefix_formats: Arc<HashSet<String>>,
     /// Row 7b — the deployment's effective global storage backend kind.
     /// `None` ⇒ row 7b is skipped (the apply harness / a composition that
     /// did not opt in); the CLI always supplies `Some`.
@@ -686,14 +866,30 @@ impl StaticConfigValidator {
     /// validator that cannot answer the row rather than one that answers
     /// it from an invented default. Both production callers opt in via
     /// [`Self::with_grant_lint_base`]; see that field's doc.
+    ///
+    /// Every capability set is a positional, required argument so that no
+    /// caller can construct a validator that silently skips a row; how the
+    /// composition root assembles them is its own concern, not this
+    /// constructor's.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         provenance_capable_formats: Arc<HashSet<String>>,
         version_discovery_capable_formats: Arc<HashSet<String>>,
+        composite_capable_formats: Arc<HashSet<String>>,
+        scan_coverage: Arc<ScanCoverage>,
+        virtual_serve_capable_formats: Arc<HashSet<String>>,
+        index_upstream_url_formats: Arc<HashSet<String>>,
+        upstream_name_prefix_formats: Arc<HashSet<String>>,
         effective_storage_backend: Option<EffectiveStorageBackend>,
     ) -> Self {
         Self {
             provenance_capable_formats,
             version_discovery_capable_formats,
+            composite_capable_formats,
+            scan_coverage,
+            virtual_serve_capable_formats,
+            index_upstream_url_formats,
+            upstream_name_prefix_formats,
             effective_storage_backend,
             grant_lint_base: None,
         }
@@ -943,13 +1139,13 @@ impl StaticConfigValidator {
         }
 
         // Row 18 — an effective `ScanPolicy` waiving scanning outright
-        // for an OCI repository. The composition is the unit of
-        // assessment for an OCI artifact and now the only thing that
-        // carries a verdict on one (ADR 0064 D2), and the waiver returns
-        // before a composition is resolved — so the images serve on the
-        // waiver's own release authority with nothing having assessed
-        // them. The waiver stays supported for every other format,
-        // which is why this is a separate row rather than a wider
+        // for a repository of a composing format. The composition is the
+        // unit of assessment for such an artifact and now the only thing
+        // that carries a verdict on one (ADR 0064 D2), and the waiver
+        // returns before a composition is resolved — so the images serve
+        // on the waiver's own release authority with nothing having
+        // assessed them. The waiver stays supported for every other
+        // format, which is why this is a separate row rather than a wider
         // reading of row 7c (`collect_oci_scan_waiver` carries the
         // reasoning).
         //
@@ -963,7 +1159,63 @@ impl StaticConfigValidator {
         // config's reject message exactly as it was.
         let (declared_repos, repos_with_scoped_policy) = effective_scope_tables(desired);
         for env in &desired.scan_policies {
-            collect_oci_scan_waiver(env, &repos_with_scoped_policy, &declared_repos, &mut report);
+            collect_oci_scan_waiver(
+                env,
+                &repos_with_scoped_policy,
+                &declared_repos,
+                &self.composite_capable_formats,
+                &mut report,
+            );
+        }
+
+        // Row 19 — a `type: virtual` repository on a format no mounted
+        // inbound crate serves virtually: its `virtualMembers` would be
+        // persisted and served by nothing (ADR 0015). Appended after row 18
+        // for row 9's own reason — apply aborts on the first row with error
+        // findings, so appending is the only placement that leaves every
+        // existing config's reject message exactly as it was.
+        for err in hort_config::desired::validate_virtual_repository_requires_virtual_serve(
+            desired,
+            self.virtual_serve_capable_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::VirtualRepositoryRequiresVirtualServe,
+                err.to_string(),
+            ));
+        }
+
+        // Rows 20 and 21 — a per-format field on a format whose fetches do
+        // not read it: persisted and never used (ADR 0015). Appended after
+        // row 19 for row 9's own reason.
+        for err in hort_config::desired::validate_index_upstream_url_requires_consumer(
+            desired,
+            self.index_upstream_url_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::IndexUpstreamUrlRequiresConsumer,
+                err.to_string(),
+            ));
+        }
+        for err in hort_config::desired::validate_upstream_name_prefix_requires_consumer(
+            desired,
+            self.upstream_name_prefix_formats.as_ref(),
+        ) {
+            report.errors.push(LintFinding::error(
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
+                err.to_string(),
+            ));
+        }
+
+        // Row 22 — a plaintext index override the catch-all mapping has not
+        // opted into: the override would carry that mapping's credential in
+        // the clear. Appended after row 21 for row 9's own reason.
+        for err in
+            hort_config::desired::validate_index_upstream_url_plaintext_requires_opt_in(desired)
+        {
+            report.errors.push(LintFinding::error(
+                LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+                err.to_string(),
+            ));
         }
 
         report
@@ -1175,6 +1427,7 @@ impl StaticConfigValidator {
             self.collect_provenance_config(env, &repo_format_by_name, report);
             collect_scan_backend_capability(
                 env,
+                &self.scan_coverage,
                 &repos_with_scoped_policy,
                 &declared_repos,
                 report,
@@ -1360,15 +1613,18 @@ impl StaticConfigValidator {
 /// Row 7c — reject a `ScanPolicy.scanBackends` entry that cannot
 /// produce a verdict for a repository the policy actually governs.
 ///
-/// The record is the compiled-in **scanner capability map**
-/// ([`crate::scanning::scan_backend_applies_to`] /
-/// [`crate::scanning::any_scan_backend_applies_to`]), read directly the
-/// way `KNOWN_SCAN_BACKENDS` is — not an injected set. That is
-/// deliberate: the offline `validate-config` CLI, `gitops_boot` and the
-/// apply-test harness all reach this row through the same call, so the
-/// row always runs and cannot silently skip on a caller that forgot to
-/// supply a capability set. The map is a permanent property of the
-/// build, so there is no boot-ordering hazard in reading it here.
+/// The answer is the **scanner capability map** (`coverage`,
+/// [`ScanCoverage`]), injected through the validator's required
+/// constructor parameter. It used to be read directly, as a record kept
+/// in `hort-app`, so that no caller could forget to supply it; a required
+/// parameter gives the same guarantee — a caller that forgets it does not
+/// compile — and is what lets the map be the **join** of each backend's
+/// own claim with the shapes each registered format can store, which
+/// `hort-app` cannot compute itself because it links neither the
+/// backends' claim crates nor the format handlers. The join is a pure
+/// function of values compiled into the binary and reads no
+/// `scanner_registry`, so there is no boot-ordering hazard in answering
+/// from it here (H20, see [`crate::scanning`]).
 ///
 /// This is ADR 0015's accepted-but-inert rejection on the scan axis: a
 /// `scanBackends` entry that produces no verdict for a repository's
@@ -1410,6 +1666,7 @@ impl StaticConfigValidator {
 ///    twice.
 fn collect_scan_backend_capability(
     env: &Envelope<ScanPolicySpec>,
+    coverage: &ScanCoverage,
     repos_with_scoped_policy: &HashSet<&str>,
     declared_repos: &[(&str, &str)],
     report: &mut StaticLintReport,
@@ -1419,18 +1676,18 @@ fn collect_scan_backend_capability(
     }
     let policy_name = env.metadata.name.as_str();
     // The repository's declared `format:` IS the format-handler registry
-    // key: both composition roots register handlers under the literal
-    // format string (`hort_worker::composition::compiled_in_format_handlers`),
-    // and the capability map answers in those same keys. A format with no
-    // handler registered under its own name — `gradle`, served by the
-    // Maven handler at the protocol level but registered only under
-    // `maven` — resolves no handler and so falls into shape 2, which is
-    // the honest answer: its artifacts are kind `Other` and no backend
-    // can assess them.
+    // key: the registry holds each handler under its own format string and
+    // under every alias it lists (`hort_formats::registry_of`), and the
+    // capability map is joined over those same keys. An alias — `gradle`,
+    // which resolves the Maven handler — stores the rows its protocol
+    // stores, so it is covered exactly where its protocol is; shape 2 is
+    // left to a format no registered handler serves, whose rows have no
+    // shape any backend reads. The worker pairs on the same map, so what
+    // this row accepts is what the scan run invokes.
     for (repo, format) in
         effective_repositories_for(&env.spec.scope, repos_with_scoped_policy, declared_repos)
     {
-        let covering = crate::scanning::scan_backends_covering(format);
+        let covering = coverage.covering(format);
         if covering.is_empty() {
             report.errors.push(LintFinding::error(
                 LinterRule::ScanBackendCapability,
@@ -1450,7 +1707,7 @@ fn collect_scan_backend_capability(
             .collect::<Vec<_>>()
             .join(", ");
         for backend in &env.spec.scan_backends {
-            if crate::scanning::scan_backend_applies_to(backend, format) {
+            if coverage.covers(backend, format) {
                 continue;
             }
             report.errors.push(LintFinding::error(
@@ -1470,11 +1727,13 @@ fn collect_scan_backend_capability(
 }
 
 /// Row 18 — reject an **effective** `ScanPolicy` that waives scanning
-/// outright (`scanBackends: []`) for a repository whose format is
-/// [`COMPOSED_FORMAT`].
+/// outright (`scanBackends: []`) for a repository whose format is in
+/// `composite_capable_formats` — the formats whose handler carries the
+/// composite capability, handed in by the validator rather than named
+/// here.
 ///
-/// The rejection's reasoning, and why the row is `oci`-scoped rather than
-/// a blanket ban on the waiver, is on
+/// The rejection's reasoning, and why the row is scoped to the composing
+/// formats rather than a blanket ban on the waiver, is on
 /// [`RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS`]. In short: the
 /// composition is the unit of assessment for an OCI artifact and now the
 /// only thing that carries a verdict on one (ADR 0064 D2), and
@@ -1517,16 +1776,17 @@ fn collect_oci_scan_waiver(
     env: &Envelope<ScanPolicySpec>,
     repos_with_scoped_policy: &HashSet<&str>,
     declared_repos: &[(&str, &str)],
+    composite_capable_formats: &HashSet<String>,
     report: &mut StaticLintReport,
 ) {
     if !env.spec.scan_backends.is_empty() {
         return;
     }
     let policy_name = env.metadata.name.as_str();
-    for (repo, _) in
+    for (repo, format) in
         effective_repositories_for(&env.spec.scope, repos_with_scoped_policy, declared_repos)
             .into_iter()
-            .filter(|(_, format)| *format == COMPOSED_FORMAT)
+            .filter(|(_, format)| composite_capable_formats.contains(*format))
     {
         report.errors.push(LintFinding::error(
             LinterRule::OciRepositoryRequiresScanBackends,
@@ -1542,7 +1802,7 @@ fn collect_oci_scan_waiver(
                  (ADR 0064 D2). Declare the backends that should assess the composition \
                  (`scanBackends: [trivy]`), or scope a policy with backends to `{repo}` so \
                  this waiver no longer governs it. The waiver stays supported for every \
-                 non-`{COMPOSED_FORMAT}` format, where the artifact hort stores is the \
+                 non-`{format}` format, where the artifact hort stores is the \
                  artifact it assesses."
             ),
         ));
@@ -1758,6 +2018,41 @@ fn provenance_projection_for_lint(
     }
 }
 
+/// Test doubles for the validator's capability sets.
+#[cfg(test)]
+pub(crate) mod doubles {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    /// The formats a build mounting the cargo, Maven, npm and PyPI crates
+    /// serves virtually — the set `hort-server`'s composition derives from
+    /// those crates' declarations — so row 19 judges a test configuration as
+    /// it judges a deployment's.
+    pub(crate) fn served_virtually() -> Arc<HashSet<String>> {
+        Arc::new(
+            ["cargo", "gradle", "maven", "npm", "pypi"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )
+    }
+
+    /// The formats whose fetches read `proxy.indexUpstreamUrl` in the
+    /// shipped build — the set `hort-server`'s composition derives from the
+    /// cargo serving crate's declaration — so row 20 judges a test
+    /// configuration as it judges a deployment's.
+    pub(crate) fn index_upstream_url_readers() -> Arc<HashSet<String>> {
+        Arc::new(std::iter::once("cargo".to_string()).collect())
+    }
+
+    /// The formats whose fetches carry `upstreamNamePrefix` in the shipped
+    /// build — the set derived from the proxy adapter's declaration — so
+    /// row 21 judges a test configuration as it judges a deployment's.
+    pub(crate) fn name_prefix_carriers() -> Arc<HashSet<String>> {
+        Arc::new(std::iter::once("oci".to_string()).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1781,8 +2076,19 @@ mod tests {
     }
 
     fn oci_validator() -> StaticConfigValidator {
-        // No test in this module exercises row 6b.
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), None)
+        // No test in this module exercises row 6b. Row 18's composing set
+        // is the one the shipped registry derives (`oci`), so the row-18
+        // tests below read the verdict a deployment reads.
+        StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        )
     }
 
     // ---- envelope builders (mirror the apply test-module shapes) ------
@@ -2432,6 +2738,11 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2455,6 +2766,11 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -2497,6 +2813,11 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::S3),
         );
         let report = v.validate(&desired);
@@ -2769,18 +3090,17 @@ mod tests {
         );
     }
 
-    /// Shape 2: `gradle` is served by the Maven handler at the protocol
-    /// level but no handler is registered under that key, so no backend
-    /// can assess its artifacts. Choosing a different backend cannot
-    /// help, so the message offers the waiver instead — and says it once
-    /// per repository, not once per backend.
+    /// Shape 2: `conda` resolves no handler, so its rows have no shape any
+    /// backend reads and no backend assesses its artifacts. Choosing a
+    /// different backend cannot help, so the message offers the waiver
+    /// instead — and says it once per repository, not once per backend.
     #[test]
     fn a_format_no_backend_covers_is_reported_once_with_the_waiver_remedy() {
         let desired = DesiredState {
-            repositories: vec![repo_env("gradle-hosted", "gradle")],
+            repositories: vec![repo_env("conda-hosted", "conda")],
             scan_policies: vec![scan_policy_scoped(
-                "p-gradle",
-                "gradle-hosted",
+                "p-conda",
+                "conda-hosted",
                 vec!["trivy", "osv"],
             )],
             ..Default::default()
@@ -2790,12 +3110,75 @@ mod tests {
         assert_eq!(hits.len(), 1, "{:?}", report.errors);
         assert_eq!(
             hits[0].message,
-            "ScanPolicy `p-gradle`: repository `gradle-hosted` (format `gradle`) has no \
-             compiled-in scanner coverage — every gradle artifact would record a \
+            "ScanPolicy `p-conda`: repository `conda-hosted` (format `conda`) has no \
+             compiled-in scanner coverage — every conda artifact would record a \
              not-applicable assessment, never a scan. Waive scanning explicitly for it \
-             (`scanBackends: []` in a policy scoped to `gradle-hosted`) or exclude it from \
+             (`scanBackends: []` in a policy scoped to `conda-hosted`) or exclude it from \
              this policy's scope."
         );
+    }
+
+    /// **The four aliases are accepted where their protocol is.** `gradle`,
+    /// `poetry`, `yarn` and `pnpm` each resolve their protocol's handler,
+    /// so the map joined over the registry covers them with the backends
+    /// that cover the protocol — and a policy naming both backends on one
+    /// of them applies clean, where it was rejected as shape 2, with the
+    /// scanning waiver as the only remedy offered.
+    ///
+    /// The other direction, from the same validator shape: a map joined
+    /// over the protocols' keys alone — the keys a written-out format list
+    /// named — still rejects every alias as covered by nobody. What moved
+    /// the verdict is that the join reads the registry key.
+    #[test]
+    fn an_alias_is_accepted_by_the_join_and_rejected_by_a_map_that_names_no_alias() {
+        use crate::scanning::doubles::{handlers, PAYLOAD, SUPPLIED_BOM};
+        use crate::scanning::ScanCoverage;
+
+        let protocols_only: HashMap<_, _> = handlers()
+            .into_iter()
+            .filter(|(key, handler)| key.as_str() == handler.format_key())
+            .collect();
+        let names_no_alias = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            Arc::new(ScanCoverage::join(
+                &[PAYLOAD, SUPPLIED_BOM],
+                &protocols_only,
+            )),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        );
+        for alias in ["gradle", "poetry", "yarn", "pnpm"] {
+            let desired = DesiredState {
+                repositories: vec![repo_env("aliased", alias)],
+                scan_policies: vec![scan_policy_scoped(
+                    "p-aliased",
+                    "aliased",
+                    vec!["trivy", "osv"],
+                )],
+                ..Default::default()
+            };
+
+            let report = oci_validator().validate(&desired);
+            assert!(
+                capability_errors(&report).is_empty(),
+                "`{alias}` is covered by both backends: {:?}",
+                report.errors
+            );
+
+            let report = names_no_alias.validate(&desired);
+            let hits = capability_errors(&report);
+            assert_eq!(hits.len(), 1, "{alias}: {:?}", report.errors);
+            assert!(
+                hits[0].message.contains("no compiled-in scanner coverage")
+                    && hits[0].message.contains(&format!("(format `{alias}`)")),
+                "{}",
+                hits[0].message
+            );
+        }
     }
 
     /// Shape 2 reaches a global policy the same way shape 1 does.
@@ -2981,6 +3364,11 @@ mod tests {
         let v = StaticConfigValidator::new(
             formats(&["oci"]),
             formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
             Some(EffectiveStorageBackend::Filesystem),
         );
         let report = v.validate(&desired);
@@ -3141,8 +3529,17 @@ mod tests {
 
     /// A validator with row 8 ENABLED at the secure-default base config.
     fn grant_lint_validator() -> StaticConfigValidator {
-        StaticConfigValidator::new(formats(&["oci"]), formats(&[]), None)
-            .with_grant_lint_base(LintConfig::default())
+        StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        )
+        .with_grant_lint_base(LintConfig::default())
     }
 
     fn claims_grant_env(
@@ -3569,13 +3966,13 @@ mod tests {
 
     /// **The counter-assertion this row exists around.** `scanBackends:
     /// []` is a supported, documented operator waiver for every non-OCI
-    /// format, and a blanket ban would delete that surface. Four formats
+    /// format, and a blanket ban would delete that surface. Five formats
     /// whose artifacts hort assesses as the artifact it stores — one of
-    /// them (`gradle`) with no scanner coverage at all, so it waives for
+    /// them (`conda`) with no scanner coverage at all, so it waives for
     /// the strongest available reason — all apply clean.
     #[test]
     fn row18_a_non_oci_scan_waiver_is_still_accepted() {
-        for format in ["npm", "pypi", "maven", "gradle"] {
+        for format in ["npm", "pypi", "maven", "gradle", "conda"] {
             let desired = DesiredState {
                 repositories: vec![repo_env("not-oci", format)],
                 scan_policies: vec![scan_policy_scoped("p-waived", "not-oci", vec![])],
@@ -3593,6 +3990,65 @@ mod tests {
                 report.errors
             );
         }
+    }
+
+    /// **The row reads the capability, not a format name.** The same OCI
+    /// waiver, judged by a validator whose composing set is empty, is not
+    /// this row's subject: nothing in the row names `oci`, so a format
+    /// that loses the capability leaves the row with no edit here.
+    #[test]
+    fn row18_a_format_outside_the_composing_set_is_not_this_rows_subject() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("oci-proxy", "oci")],
+            scan_policies: vec![scan_policy_scoped("p-oci-waived", "oci-proxy", vec![])],
+            ..Default::default()
+        };
+        let report = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&[]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        )
+        .validate(&desired);
+        assert!(
+            oci_waiver_findings(&report).is_empty(),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    /// And the other direction: a format in the composing set is rejected
+    /// whatever its name, and the remedy line names that format rather
+    /// than one the row assumed.
+    #[test]
+    fn row18_a_format_in_the_composing_set_is_rejected_by_its_own_name() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("layered", "npm")],
+            scan_policies: vec![scan_policy_scoped("p-waived", "layered", vec![])],
+            ..Default::default()
+        };
+        let report = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["npm"]),
+            crate::scanning::doubles::coverage(),
+            doubles::served_virtually(),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        )
+        .validate(&desired);
+        let findings = oci_waiver_findings(&report);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(
+            findings[0].contains("for every non-`npm` format"),
+            "{}",
+            findings[0]
+        );
     }
 
     /// The resolver case that decides the row: a **global** waiver is a
@@ -3740,6 +4196,316 @@ mod tests {
         assert_eq!(
             LinterRule::OciRepositoryRequiresScanBackends.metric_rule(),
             Some("oci_repository_requires_scan_backends"),
+        );
+    }
+
+    // ---- row 19: type: virtual × the formats served virtually -----------
+
+    /// A `type: virtual` repository on `format` aggregating one member the
+    /// bundle does not declare — row 12's dangling-member skip keeps the
+    /// member out of every other row, so row 19 is the only one judging it.
+    fn virtual_env(name: &str, format: &str) -> Envelope<RepositorySpec> {
+        let mut env = repo_env(name, format);
+        env.spec.repo_type = "virtual".into();
+        env.spec.proxy = None;
+        env.spec.virtual_members = Some(vec!["member".into()]);
+        env
+    }
+
+    fn virtual_serve_findings(report: &StaticLintReport) -> Vec<&str> {
+        report
+            .errors
+            .iter()
+            .filter(|f| f.rule == LinterRule::VirtualRepositoryRequiresVirtualServe)
+            .map(|f| f.message.as_str())
+            .collect()
+    }
+
+    /// No inbound crate serves an `oci` virtual, so its `virtualMembers`
+    /// would be served by nothing. The finding renders the set it was
+    /// judged against, so the operator reads what the build serves.
+    #[test]
+    fn row19_rejects_a_virtual_on_a_format_no_crate_serves_virtually() {
+        let desired = DesiredState {
+            repositories: vec![virtual_env("all-oci", "oci")],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = virtual_serve_findings(&report);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`all-oci`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    /// A `gradle` virtual is served by the Maven crate, which declares the
+    /// name; a validator handed the protocol names alone refuses it. The
+    /// second half is what makes the first worth asserting.
+    #[test]
+    fn row19_accepts_a_gradle_virtual_the_maven_crate_serves() {
+        let desired = DesiredState {
+            repositories: vec![virtual_env("all-gradle", "gradle")],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        assert!(
+            virtual_serve_findings(&report).is_empty(),
+            "{:?}",
+            report.errors
+        );
+
+        let protocols_only = StaticConfigValidator::new(
+            formats(&["oci"]),
+            formats(&[]),
+            formats(&["oci"]),
+            crate::scanning::doubles::coverage(),
+            formats(&["cargo", "maven", "npm", "pypi"]),
+            doubles::index_upstream_url_readers(),
+            doubles::name_prefix_carriers(),
+            None,
+        );
+        assert_eq!(
+            virtual_serve_findings(&protocols_only.validate(&desired)).len(),
+            1
+        );
+    }
+
+    /// Row 19 is appended: a bundle tripping row 18 AND row 19 still
+    /// rejects with row 18's message first.
+    #[test]
+    fn row19_is_appended_after_the_existing_rows() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("oci-proxy", "oci"), virtual_env("all-oci", "oci")],
+            scan_policies: vec![scan_policy_scoped("p-oci-waived", "oci-proxy", vec![])],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        assert_eq!(
+            report.errors.first().map(|f| f.rule),
+            Some(LinterRule::OciRepositoryRequiresScanBackends),
+            "row 18 must still be the first error — row 19 is appended last"
+        );
+        assert_eq!(
+            report.errors.last().map(|f| f.rule),
+            Some(LinterRule::VirtualRepositoryRequiresVirtualServe),
+        );
+    }
+
+    /// Row 19's metric key is the one the catalog and the apply's
+    /// emission site share.
+    #[test]
+    fn row19_emits_its_catalogued_linter_metric() {
+        assert_eq!(
+            LinterRule::VirtualRepositoryRequiresVirtualServe.metric_rule(),
+            Some("virtual_repository_requires_virtual_serve"),
+        );
+    }
+
+    // ---- rows 20 and 21: per-format fields × the formats that read them --
+
+    fn findings_of(report: &StaticLintReport, rule: LinterRule) -> Vec<&str> {
+        report
+            .errors
+            .iter()
+            .filter(|f| f.rule == rule)
+            .map(|f| f.message.as_str())
+            .collect()
+    }
+
+    fn with_index_override(name: &str, format: &str) -> Envelope<RepositorySpec> {
+        let mut env = repo_env(name, format);
+        env.spec.proxy = Some(hort_config::repository::ProxySpec {
+            upstream_url: "https://example.com".into(),
+            index_upstream_url: Some("https://index.example.com".into()),
+        });
+        env
+    }
+
+    fn prefixed_mapping(name: &str, repository: &str) -> Envelope<UpstreamMappingSpec> {
+        let mut env = upstream_mapping_env(name, repository, "https://example.com", false);
+        env.spec.upstream_name_prefix = Some("docker.io".into());
+        env
+    }
+
+    /// The ADR 0015 guarantee for `indexUpstreamUrl` at the validator: an
+    /// override on a format no fetch reads it for is an error, and the
+    /// finding renders the set it was judged against. The override on the
+    /// reading format is not.
+    #[test]
+    fn row20_rejects_an_index_override_no_fetch_reads() {
+        let desired = DesiredState {
+            repositories: vec![
+                with_index_override("npm-mirror", "npm"),
+                with_index_override("crates-mirror", "cargo"),
+            ],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlRequiresConsumer);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`npm-mirror`"), "{}", findings[0]);
+        assert!(findings[0].contains("`cargo`"), "{}", findings[0]);
+    }
+
+    /// The ADR 0015 guarantee for `upstreamNamePrefix` at the validator.
+    #[test]
+    fn row21_rejects_a_name_prefix_no_fetch_carries() {
+        let desired = DesiredState {
+            repositories: vec![repo_env("npm-mirror", "npm"), repo_env("oci-mirror", "oci")],
+            upstream_mappings: vec![
+                prefixed_mapping("npm-um", "npm-mirror"),
+                prefixed_mapping("oci-um", "oci-mirror"),
+            ],
+            ..Default::default()
+        };
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::UpstreamNamePrefixRequiresConsumer);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`npm-um`"), "{}", findings[0]);
+        assert!(findings[0].contains("`oci`"), "{}", findings[0]);
+    }
+
+    /// Rows 20 and 21 are appended in that order: a bundle tripping row 19,
+    /// row 20 and row 21 rejects with row 19's message first.
+    #[test]
+    fn rows20_and_21_are_appended_after_the_existing_rows() {
+        let desired = DesiredState {
+            repositories: vec![
+                virtual_env("all-oci", "oci"),
+                with_index_override("npm-mirror", "npm"),
+            ],
+            upstream_mappings: vec![prefixed_mapping("npm-um", "npm-mirror")],
+            ..Default::default()
+        };
+        let rules: Vec<LinterRule> = oci_validator()
+            .validate(&desired)
+            .errors
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                LinterRule::VirtualRepositoryRequiresVirtualServe,
+                LinterRule::IndexUpstreamUrlRequiresConsumer,
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
+            ]
+        );
+    }
+
+    /// Rows 20's and 21's metric keys are the ones the catalog and the
+    /// apply's emission site share.
+    #[test]
+    fn rows20_and_21_emit_their_catalogued_linter_metrics() {
+        assert_eq!(
+            LinterRule::IndexUpstreamUrlRequiresConsumer.metric_rule(),
+            Some("index_upstream_url_requires_consumer"),
+        );
+        assert_eq!(
+            LinterRule::UpstreamNamePrefixRequiresConsumer.metric_rule(),
+            Some("upstream_name_prefix_requires_consumer"),
+        );
+    }
+
+    /// A cargo proxy with a plaintext index override, and its catch-all
+    /// mapping carrying the given opt-in.
+    fn plaintext_index_desired(opted_in: bool) -> DesiredState {
+        let mut repo = repo_env("crates-mirror", "cargo");
+        repo.spec.proxy = Some(hort_config::repository::ProxySpec {
+            upstream_url: "https://example.com".into(),
+            index_upstream_url: Some("http://index.internal".into()),
+        });
+        let mut mapping =
+            upstream_mapping_env("crates-um", "crates-mirror", "https://crates.io", false);
+        mapping.spec.path_prefix = String::new();
+        mapping.spec.insecure_upstream_url = opted_in;
+        DesiredState {
+            repositories: vec![repo],
+            upstream_mappings: vec![mapping],
+            ..Default::default()
+        }
+    }
+
+    /// Row 22 at the validator: a plaintext index override is an error
+    /// unless the catch-all mapping it travels through carries the opt-in.
+    #[test]
+    fn row22_rejects_a_plaintext_index_override_without_the_opt_in() {
+        let report = oci_validator().validate(&plaintext_index_desired(false));
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`crates-mirror`"), "{}", findings[0]);
+        assert!(findings[0].contains("`crates-um`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("insecureUpstreamUrl: true"),
+            "{}",
+            findings[0]
+        );
+
+        let report = oci_validator().validate(&plaintext_index_desired(true));
+        assert!(
+            findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn).is_empty(),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    /// Row 22's TLS half at the validator: a catch-all carrying TLS
+    /// material cannot be re-pointed at a plaintext override even under
+    /// the opt-in — the runtime's `with_upstream_url` refuses it on every
+    /// pull — so the bundle is an error, and its message names the
+    /// conflict rather than the opt-in already set.
+    #[test]
+    fn row22_rejects_a_plaintext_index_override_through_a_catch_all_carrying_tls_material() {
+        let mut desired = plaintext_index_desired(true);
+        desired.upstream_mappings[0].spec.pinned_cert_sha256 = Some("a".repeat(64));
+        let report = oci_validator().validate(&desired);
+        let findings = findings_of(&report, LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn);
+        assert_eq!(findings.len(), 1, "{:?}", report.errors);
+        assert!(findings[0].contains("`crates-um`"), "{}", findings[0]);
+        assert!(
+            findings[0].contains("carries TLS material (pinnedCertSha256)"),
+            "{}",
+            findings[0]
+        );
+        assert!(
+            !findings[0].contains("Set insecureUpstreamUrl: true"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    /// Row 22 is appended after row 21: a bundle tripping both rejects
+    /// with row 21's message first.
+    #[test]
+    fn row22_is_appended_after_row21() {
+        let mut desired = plaintext_index_desired(false);
+        desired.repositories.push(repo_env("npm-mirror", "npm"));
+        desired
+            .upstream_mappings
+            .push(prefixed_mapping("npm-um", "npm-mirror"));
+        let rules: Vec<LinterRule> = oci_validator()
+            .validate(&desired)
+            .errors
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                LinterRule::UpstreamNamePrefixRequiresConsumer,
+                LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn,
+            ]
+        );
+    }
+
+    #[test]
+    fn row22_emits_its_catalogued_linter_metric() {
+        assert_eq!(
+            LinterRule::IndexUpstreamUrlPlaintextRequiresOptIn.metric_rule(),
+            Some("index_upstream_url_plaintext_requires_opt_in"),
         );
     }
 

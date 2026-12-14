@@ -7,6 +7,189 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-13
+
+### Added
+
+- `POST /api/v1/admin/tasks/policy-reevaluation` (`hort-cli admin task invoke
+  policy-reevaluation`, params `{"policy_id": "<uuid>"}`) runs a scan policy's
+  re-evaluation pass without changing the policy, recorded under the invoking
+  operator; use it to recover a pass that never ran (#485).
+
+### Changed
+
+- Outbound TLS 1.3 handshakes now send a P-384 key share beside the post-quantum
+  one, in place of X25519, at a small per-handshake cost (#500).
+
+- The provenance-misrejection repair now refuses a provenance disproof recorded
+  without its rejection, even beside a verification, and reaches a row whose
+  earlier rejection was lifted; a pre-0.14 corruption tombstone is now held as
+  rejected, so `policy-reevaluation` stops reporting it skipped (#496).
+
+- A scan-policy re-evaluation pass that could not judge every artifact now ends
+  its `policy-reevaluation` job `failed` (retried; the error names the
+  artifacts) instead of `completed`, and `hort_policy_reevaluation_artifacts_total`
+  gains `result="not_judged"` (#485).
+
+- A gitops apply that removes a repository still holding artifacts — live or
+  soft-deleted — is now refused before it writes anything (the pod parks
+  not-ready) instead of deleting those artifacts with it. Restore the repository
+  to the configuration to recover; a repository that has ever held an artifact
+  currently cannot be removed (#483).
+
+- Chunked uploads remain available across multiple server replicas. Outside Helm,
+  multi-process deployments require shared storage and a shared session store (#475).
+
+- The `AppContext built` startup line now reports `storage_backend` (`s3` | `filesystem`)
+  and `staging_backend` (`object_store` | `filesystem`); `stateful_upload_staging_dir`
+  appears only when filesystem staging is in use (#493).
+
+- `hort_scan_terminal_total{result="rejected"}` now counts rejecting scan
+  decisions rather than scans with findings. Dashboards and queries spanning
+  the upgrade will show a step in this series (#477).
+
+- `hort_upstream_insecure_total` now counts fetches in which the plaintext opt-in
+  was actually exercised, not every fetch through a flagged mapping; an alert keyed
+  on any increment goes quiet for a mapping that stays on `https://` (#501).
+
+- Outbound TLS — including the NATS leg, now on the same crypto provider as
+  every other TLS surface — offers a post-quantum hybrid key exchange first and
+  prefers P-384 over X25519 and P-256; an operator enforcing a curve policy or
+  inspecting TLS at a middlebox should confirm those exchanges are permitted
+  (#468).
+
+- Repositories declared `gradle`, `yarn`, `pnpm` or `poetry` are handled as
+  Maven, npm and PyPI: prefetch triggers on them now run, `hort-cli
+  list-versions` and a self-service prefetch without a version now answer for
+  them, their artifacts are scanned by `trivy` and `osv` instead of being
+  released unscanned, and a `ScanPolicy` naming those backends for them now
+  applies — remove any `scanBackends: []` waiver added only because that policy
+  was rejected (#469).
+
+- `hort-cli list-versions` on an OCI repository now answers an error instead of
+  an empty list; ask the registry for the image's tags instead
+  (`GET /v2/<repository>/<image>/tags/list`). The `oci_unsupported` result of
+  `hort_discovery_list_versions_total` and `hort_prefetch_self_service_total` is
+  renamed `format_unsupported` (#469).
+
+- `format: conda` now names the native conda format, which hort does not serve
+  yet: re-declare such a repository as `format: pypi` if it held PyPI packages
+  (#469).
+
+- `notFoundCacheSeconds` now takes effect on every format, not only Maven: a
+  mapping declaring it on an npm, PyPI, cargo or OCI repository now applies (#469).
+
+- An artifact held for an indeterminate scan in a scope whose `ScanPolicy`
+  declares no scan backends now releases on the sweep once its quarantine window
+  has elapsed, instead of waiting for a curator's waive (#480).
+
+- A request refused because an artifact's event stream is past its event cap now
+  answers `409` naming the cap instead of an opaque `500` (#492).
+
+### Fixed
+
+- Maven version sets that Maven itself orders in a cycle (`MNG-6568`) — a flat
+  unknown qualifier such as `.BUILD-SNAPSHOT` beside a pre-release of the same
+  base, as Spring names its artifacts — no longer fail their `maven-metadata.xml`
+  request, and version selection no longer depends on the order versions were
+  read in. `<latest>` moves only for a set holding such a pair (#502).
+- PyPI accepts every version spelling PEP 440 normalizes (`1.0-1`, `1.0rev1`,
+  `1.0.rc1`) and sorts an invalid one such as `1.0+` below every valid version;
+  npm, Cargo and PyPI compare numbers past 2^64 by value (#502).
+
+- A scan-policy re-evaluation pass no longer re-holds an artifact it just released;
+  re-holds taken on unusable findings are named as `summary_fallback_re_held` (#495).
+
+- NATS credentials in `HORT_NATS_URL` now reach the broker and the CA bundle no
+  longer forces TLS (use `tls://`); a URL with a path, a control character or an
+  unencoded `/` in a credential now fails the start (#494).
+- The NATS connection opens on the first delivery rather than at boot, and an
+  event whose notifier is missing is retried and counted (`no_notifier`) instead
+  of silently dropped (#494).
+- A non-blocking scan verdict for an artifact held `scan_indeterminate` now
+  stores the quarantine window it stamps, and the release sweep measures a held
+  artifact carrying no stored window from its creation time — such an artifact
+  had no automatic exit at all. Affected artifacts release on the next sweep
+  once their window has elapsed (#488).
+
+- An artifact un-rejected by a policy change while its quarantine window was
+  still open is now released by the timer once the window elapses, instead of
+  staying quarantined indefinitely; affected artifacts release on the next sweep
+  (#484).
+
+- Bulk curation waivers now reach every hold a single waiver reaches: an
+  indeterminate scan, and a rejection a curator may override. Both bulk verbs
+  now resolve a version list exactly: a version past a package's first 256 rows
+  is found instead of reported missing, and a version carrying several files is
+  refused with the candidate artifact ids instead of one being picked (#480).
+
+- The repository security score's scan time no longer moves backwards and now
+  advances on every completed scan (#479). Existing stored values are corrected
+  by the next scan, not on upgrade.
+
+- OCI manifest pushes and pulls now accept released content when another name for
+  the same bytes has an indeterminate scan; rejected content remains withheld (#473).
+
+- `hort-server reconcile-groups` now heals Maven and Gradle artifacts left out of
+  their group; pass `--since` to reach links lost more than seven days ago (#469).
+- A cached upstream `404` now answers only the request that received it, so it no
+  longer hides the same digest from another repository, path prefix or image (#469).
+- Pushing a cosign signature manifest to a repository whose declared format is
+  not `oci` is now refused; declare the repository with the format whose
+  protocol serves it (#472).
+- `staging-sweep` runs in whichever `hort-server` replica the invocation
+  reaches, not on the worker — where, on Helm, it deleted nothing — and fails
+  when it cannot see that replica's staging directory. Uploads staged before
+  the upgrade cannot be resumed; delete their files by hand (#470).
+- A small archive that compresses unusually well — typically a `useradd`
+  layer, whose zero-filled login records compress to almost nothing — is no
+  longer refused for its compression ratio and held `scan_indeterminate` with
+  every image binding it; the ratio now applies only past 256 MiB written. A
+  layer already held that way stays held until rescanned: `hort-cli admin
+  rescan <artifact-id>`, or `cron-rescan-tick` once its rescan interval has
+  elapsed — scheduled by default by the Ansible role, off by default in the Helm
+  chart (#474).
+
+### Security
+
+- A plaintext (`http://`) upstream request, on any hop, is refused unless its mapping carries
+  `insecureUpstreamUrl: true`; an `http://` `indexUpstreamUrl` without it is rejected at apply (#501).
+- A Python sdist is now scanned for the dependencies it declares as well as its
+  egg metadata, and a Java archive, wheel, npm tarball or sdist in which no
+  analyzer recognises anything is now held `scan_indeterminate` instead of
+  released. Artifacts already released that way stay released: rescan them
+  (`hort-cli admin rescan <artifact-id>`, or a `rescanIntervalHours` sweep) so
+  their scan policy judges the vulnerabilities now reachable, and `hort-cli
+  curation block artifact` any whose rescan still finds nothing to analyse (#471).
+- The staging sweep no longer deletes uploads in progress. Wherever the worker
+  shared the server's storage volume — the Ansible role's default, which sweeps
+  every 15 minutes — each run deleted every staged upload and failed pushes in
+  flight. `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
+  now refuses boot (#470).
+- A policy re-evaluation can no longer release a rejected artifact whose
+  observation window ends while the pass runs without its `provenanceMode:
+  required` signature verified; its audit record now names the status reached (#487).
+- A rejection a curator's waive cannot reach — a corruption tombstone, an admin
+  rejection, or one with no recorded reason — now stays in force under a later
+  waivable rejection, so no waive, timer release or re-judgement lifts it, and a
+  bulk waive holding such an entry releases nothing. A corruption tombstone
+  written before 0.14.0 carries no rejection event of its own and is outside
+  this; the release sweep counts an artifact held this way as
+  `held_rejection_in_force` (#492).
+- A scan-policy re-evaluation no longer judges an artifact whose status changed
+  while the pass ran — it re-rejected one a curator had just blocked. A row whose
+  status contradicts its event history is refused instead, so its
+  `policy-reevaluation` job fails naming it; the stranded-artifacts how-to says
+  what to do about each shape (#491).
+
+## [0.19.1] - 2026-12-08
+
+### Security
+
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Both are
+  reachable wherever hort parses JSON it did not author — upstream registry
+  metadata and client request bodies — so operators on 0.19.0 should upgrade.
+
 ## [0.19.0] - 2026-12-04
 
 ### Changed

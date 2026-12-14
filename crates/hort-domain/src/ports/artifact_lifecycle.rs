@@ -161,7 +161,14 @@ pub trait ArtifactLifecyclePort: Send + Sync {
     ///    per-finding rows must NEVER land without a
     ///    corresponding `ScanCompleted` event.
     /// 3. The artifact state mutation (`artifact`) — already mutated
-    ///    by the use case, just persisted here.
+    ///    by the use case, just persisted here: its `quarantine_status`
+    ///    (conditionally — see `prior_status` below), and its
+    ///    `quarantine_window_start` **only where the stored row has
+    ///    none**. A verdict that returns a `scan_indeterminate` artifact
+    ///    to `Quarantined` stamps the anchor it is held under, and a row
+    ///    that never had one must receive it; a row that already carries
+    ///    an anchor keeps it, because `artifact` is a snapshot that can
+    ///    be older than a concurrently-committed transition.
     /// 4. `artifacts.last_scan_at = last_scan_at`.
     /// 5. Optional `repo_security_scores` projection bump
     ///    (`score_delta`).

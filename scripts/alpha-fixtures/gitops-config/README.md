@@ -68,8 +68,9 @@ apply linter's `single-claim-grant` AND `wildcard-repo-non-admin` rules
 (both `reject` by secure default; do NOT downgrade `LintConfig` to
 re-admit the old global single-claim shape).
 They are paired per repo (Read ∧ Prefetch) to satisfy the
-self-service-prefetch requirement. OCI is excluded at the use-case layer
-(`oci_unsupported`), so no OCI grant is declared. The
+self-service-prefetch requirement. OCI is refused at the use-case layer
+(`format_unsupported`: its handler declares no version discovery), so no
+OCI grant is declared. The
 discovery/prefetch endpoints are reachable only via the OIDC CLI-session
 flow — the CliSession access token is a claims-carrying hort-signed JWT,
 so a `test-developers` member's resolved `[developer, ci-pusher]` set

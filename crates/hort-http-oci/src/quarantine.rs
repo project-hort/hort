@@ -79,10 +79,12 @@ use super::error::OciError;
 ///   whose row it returns when the bound is exhausted — and both
 ///   `IngestUseCase` mint paths stamp it from the window they just
 ///   derived. So the only state left is a row the schema permits (the
-///   column is nullable and no CHECK ties it to the status) but no
-///   current code path produces; such a row also sits outside the
-///   release sweep's candidacy filter
-///   (`quarantine_window_start IS NOT NULL`).
+///   column is nullable and no CHECK ties it to the status) and no
+///   current code path produces, though a row an earlier release wrote
+///   can still carry it. The read path computes no deadline for
+///   it, and the release sweep measures it from `created_at` — a
+///   stand-in never earlier than the anchor the row should carry, not
+///   an instant a `Retry-After` could promise.
 /// - A hold waiting on an **external** event
 ///   (`provenance_hold_indefinite`) answers `503` with **no** header at
 ///   all, mirroring [`check_scan_indeterminate`] (ADR 0039's 2026-09-12

@@ -716,14 +716,20 @@ pub struct IngestUseCase {
     /// nothing; the next pull re-triggers), so warn-and-continue is the
     /// correct posture for them.
     jobs: Arc<dyn JobsRepository>,
-    /// The Tier-1 provenance capability map
-    /// ([`crate::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS`]): the set of
-    /// repository-format strings some registered `ProvenancePort`
-    /// `applies_to`. [`Self::new`] is the one authority every composition
-    /// (server and worker alike) gets it from — no caller narrows or widens
-    /// it, so the ingest-time `provenance-verify` enqueue gate and the
-    /// late-joiner self-clear (ADR 0039 §11) run identically wherever an
-    /// ingest commits a quarantine.
+    /// The provenance capability set: the repository formats some verifier
+    /// compiled into the build `applies_to`, joined from the verifiers'
+    /// claims over the format registry
+    /// ([`crate::provenance::provenance_capable_formats`]).
+    ///
+    /// A **required** [`Self::new`] parameter, for the reason the apply
+    /// path's copy is one: an empty set is safe — nothing is enqueued and
+    /// a `Required` artifact simply stays held — but it is wrong, and a
+    /// composition root that could leave it out would boot happily into
+    /// artifacts that never clear. The server and the worker each pass the
+    /// set their composition derives from the same leaf claims, so the
+    /// ingest-time `provenance-verify` enqueue gate and the late-joiner
+    /// self-clear (ADR 0039 §11) run identically wherever an ingest commits
+    /// a quarantine.
     ///
     /// Drives the `provenance-verify` enqueue gate: a job is enqueued
     /// **only when** the resolved `ScanPolicy.provenance_mode != Off` AND
@@ -773,6 +779,7 @@ impl IngestUseCase {
         content_references: Arc<dyn ContentReferenceIndex>,
         policy_projections: Arc<dyn PolicyProjectionRepository>,
         jobs: Arc<dyn JobsRepository>,
+        provenance_capable_formats: Arc<HashSet<String>>,
     ) -> Self {
         let provenance_cascade = ProvenanceCascade::new(
             Arc::clone(&artifacts),
@@ -795,12 +802,7 @@ impl IngestUseCase {
             content_references,
             policy_projections,
             jobs,
-            provenance_capable_formats: Arc::new(
-                crate::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            ),
+            provenance_capable_formats,
             provenance_cascade,
         }
     }
@@ -1709,6 +1711,18 @@ impl IngestUseCase {
         stream: Box<dyn AsyncRead + Send + Unpin>,
         handler: &dyn FormatHandler,
     ) -> AppResult<IngestOutcome> {
+        // 0a. Repository exists and its declared format is the coords'
+        //     format — the same primitive `ingest_direct` and
+        //     `ingest_verified` run, and before any byte is stored so a
+        //     mismatch cannot leave a CAS orphan. The inbound routes stamp
+        //     their own protocol's format on the coords and no extractor
+        //     filters repositories by format, so this comparison is the only
+        //     thing that keeps a repository whose format the route does not
+        //     serve from acquiring an artifact here.
+        self.verify_repository_and_format(repository_id, &coords)
+            .await
+            .map_err(|e| e.0.into_app_error())?;
+
         // 0. Upload-payload metadata cap (`Self::enforce_metadata_cap`),
         //    before the CAS put below. This method writes
         //    `payload_metadata` into `ArtifactIngested.metadata` and the
@@ -6548,6 +6562,7 @@ mod tests {
             content_references,
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -6612,6 +6627,7 @@ mod tests {
             content_references,
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -6677,6 +6693,7 @@ mod tests {
             content_references.clone(),
             policy_projections,
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -7293,6 +7310,152 @@ mod tests {
         );
         // No size_bytes on error.
         assert_metric_absent(&entries, "hort_ingest_size_bytes");
+    }
+
+    /// A repository whose format no handler serves cannot hold an
+    /// artifact: the serving routes that answer for it stamp their own
+    /// protocol's format on the coords (`bower` is answered by the npm
+    /// route, `conda` by the PyPI route), and ingest refuses coords whose
+    /// format differs from the repository's before any byte is stored or
+    /// event written, on all three artifact-creating entry points: the
+    /// upload path, the mount path and the signature-manifest path.
+    ///
+    /// The signature path was the third and was missing from this list
+    /// because it builds its artifact by hand rather than through
+    /// `ingest_inner` or `register_by_hash_inner`, so the two paths that
+    /// shared a check were the two this test could see. A reader finding the
+    /// list later should read three as the complete set: a fourth
+    /// artifact-creating entry point belongs here too.
+    ///
+    /// The upstream-index cache invalidator relies on exactly this: it is
+    /// entered only after an `ArtifactRejected` on an existing artifact,
+    /// so it never has to evict for a format no handler resolves. If this
+    /// check were weakened, such a repository could gain an artifact whose
+    /// rejection leaves its cached index live until TTL, with nothing
+    /// naming the row.
+    #[test]
+    fn a_repository_no_handler_serves_cannot_hold_an_artifact() {
+        for (repo_format, route_format) in [
+            (RepositoryFormat::Bower, RepositoryFormat::Npm),
+            (RepositoryFormat::Conda, RepositoryFormat::Pypi),
+        ] {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, _artifacts, _events, lifecycle, storage, repos) = make_use_case();
+                let mut repo = sample_repository();
+                repo.format = repo_format.clone();
+                let repo_id = repo.id;
+                repos.insert(repo);
+
+                let mut direct = req(repo_id);
+                direct.coords.format = route_format.clone();
+                let err = uc
+                    .ingest_direct(direct, content_stream(b"never stored"), &test_handler())
+                    .await
+                    .expect_err("the upload path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
+                let mut mount = req_legacy(repo_id);
+                mount.coords.format = route_format.clone();
+                let hash: ContentHash = EMPTY_HASH.parse().unwrap();
+                let err = uc
+                    .register_by_hash(mount, hash, None, &test_handler())
+                    .await
+                    .expect_err("the mount path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
+                let mut signature = oci_coords();
+                signature.format = route_format.clone();
+                let err = uc
+                    .ingest_signature_manifest(
+                        repo_id,
+                        signature,
+                        "application/vnd.oci.image.manifest.v1+json".into(),
+                        sample_actor(),
+                        serde_json::Value::Null,
+                        EMPTY_HASH.parse().unwrap(),
+                        None,
+                        &[],
+                        content_stream(b"never stored"),
+                        &test_handler(),
+                    )
+                    .await
+                    .expect_err("the signature path must refuse the route's format");
+                assert!(
+                    matches!(&err, AppError::Domain(DomainError::Validation(m))
+                        if m.contains("format mismatch")),
+                    "{repo_format:?}: {err:?}"
+                );
+
+                assert_eq!(storage.put_call_count(), 0, "{repo_format:?}");
+                assert!(
+                    lifecycle.committed_transitions().is_empty(),
+                    "{repo_format:?}: no artifact row may be minted"
+                );
+            });
+        }
+    }
+
+    /// A repository declared with a format other than the route's cannot
+    /// acquire a signature manifest either. `ingest_signature_manifest` is
+    /// the third artifact-creating entry point, and it must refuse
+    /// mismatched coords before the CAS put — otherwise a repository no
+    /// handler serves is inert on the upload and mount paths yet still
+    /// takes an artifact row through the one route branch that creates
+    /// signatures, and the refusal would leave the manifest bytes
+    /// unreferenced in CAS.
+    #[test]
+    fn a_signature_manifest_cannot_enter_a_repository_of_another_format() {
+        let content: &[u8] = b"cosign bundle referrer manifest bytes";
+        let declared: ContentHash = sha256_of(content).parse().unwrap();
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (uc, lifecycle, storage, repos, _projections, jobs, _artifacts, _refs) =
+                sig_make_use_case();
+            let mut repo = oci_repo();
+            repo.format = RepositoryFormat::Npm;
+            let repo_id = repo.id;
+            repos.insert(repo);
+
+            let err = uc
+                .ingest_signature_manifest(
+                    repo_id,
+                    oci_coords(),
+                    "application/vnd.oci.image.manifest.v1+json".into(),
+                    sample_actor(),
+                    serde_json::Value::Null,
+                    declared,
+                    None,
+                    &[],
+                    content_stream(content),
+                    &sig_handler(),
+                )
+                .await
+                .expect_err("the signature path must refuse a repository of another format");
+
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::Validation(m))
+                    if m.contains("format mismatch")),
+                "expected Validation(format mismatch), got {err:?}"
+            );
+            assert_eq!(
+                storage.put_call_count(),
+                0,
+                "storage.put must not run on a format mismatch — orphan prevention"
+            );
+            assert!(
+                lifecycle.committed_transitions().is_empty(),
+                "no artifact row may be minted"
+            );
+            assert!(jobs.enqueue_calls().is_empty());
+        });
     }
 
     /// coords.format must match repo.format, and the check must fire BEFORE
@@ -8065,6 +8228,7 @@ mod tests {
                     content_references,
                     policy_projections,
                     jobs,
+                    provenance_capable_formats(),
                 );
                 repos.insert(repo);
 
@@ -10005,6 +10169,7 @@ mod tests {
                     content_references,
                     policy_projections,
                     jobs,
+                    provenance_capable_formats(),
                 );
                 repos.insert(repo);
 
@@ -11667,6 +11832,7 @@ mod tests {
             content_references,
             policies.clone(),
             Arc::new(MockJobsRepository::default()),
+            provenance_capable_formats(),
         );
         policies.insert(global_scan_policy());
 
@@ -17114,6 +17280,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
         (
             uc,
@@ -17996,10 +18163,25 @@ mod tests {
     // =====================================================================
 
     /// `make_scan_gated_use_case` variant that hands back `policy_projections`
-    /// and `jobs` for enqueue assertions. `IngestUseCase::new` already
-    /// carries the Tier-1 provenance-capable format set (`{"oci"}`).
+    /// and `jobs` for enqueue assertions, constructed with the provenance
+    /// capability set the build's verifier claims derive (`{"oci"}`).
     #[allow(clippy::type_complexity)]
     fn provenance_make_use_case() -> (
+        IngestUseCase,
+        Arc<MockRepositoryRepository>,
+        Arc<MockPolicyProjectionRepository>,
+        Arc<MockJobsRepository>,
+        Arc<MockArtifactLifecycle>,
+    ) {
+        provenance_make_use_case_with(provenance_capable_formats())
+    }
+
+    /// [`provenance_make_use_case`] over a caller-chosen capability set —
+    /// for a test showing the gate reads the set it was constructed with.
+    #[allow(clippy::type_complexity)]
+    fn provenance_make_use_case_with(
+        capable: Arc<HashSet<String>>,
+    ) -> (
         IngestUseCase,
         Arc<MockRepositoryRepository>,
         Arc<MockPolicyProjectionRepository>,
@@ -18033,6 +18215,7 @@ mod tests {
             content_references,
             policy_projections.clone(),
             jobs.clone(),
+            capable,
         );
 
         (uc, repos, policy_projections, jobs, lifecycle)
@@ -18079,6 +18262,7 @@ mod tests {
             content_references,
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
 
         (uc, repos, policy_projections, jobs, lifecycle, storage)
@@ -19050,6 +19234,58 @@ mod tests {
         });
     }
 
+    /// The gate reads the set the use case was constructed with and
+    /// nothing else: under a composition whose verifier claims cover
+    /// `pypi` and not `oci`, a `VerifyIfPresent` pypi ingest enqueues the
+    /// job and an OCI ingest does not — the opposite of the shipped set.
+    #[test]
+    fn the_gate_reads_the_capability_set_it_was_constructed_with() {
+        let content: &[u8] = b"pypi sdist bytes";
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let pypi_only: Arc<HashSet<String>> =
+                Arc::new(std::iter::once("pypi".to_owned()).collect());
+            let (uc, repos, projections, _jobs, lifecycle) =
+                provenance_make_use_case_with(pypi_only);
+            let pypi = pypi_repository();
+            let pypi_id = pypi.id;
+            repos.insert(pypi);
+            let oci = oci_repo();
+            let oci_id = oci.id;
+            repos.insert(oci);
+            projections.insert(provenance_policy(ProvenanceMode::VerifyIfPresent));
+
+            let req = VerifiedIngestRequest::ProtocolNative {
+                repository_id: pypi_id,
+                coords: sample_coords(),
+                content_type: "application/gzip".into(),
+                actor: sample_actor(),
+                payload_metadata: serde_json::Value::Null,
+                upstream_digest: sha256_of(content).parse().unwrap(),
+                upstream_published_at: None,
+                trust_upstream_publish_time: false,
+            };
+            uc.ingest_verified(req, &[], content_stream(content), &test_handler())
+                .await
+                .expect("pypi ingest must succeed");
+            assert_eq!(provenance_verify_enqueues(&lifecycle), 1, "pypi is covered");
+
+            let manifest: &[u8] = b"oci manifest bytes";
+            uc.ingest_verified(
+                oci_verified_req(oci_id, manifest),
+                &[],
+                content_stream(manifest),
+                &StubFormatHandler::new("oci").with_max_bytes(10 * 1024 * 1024),
+            )
+            .await
+            .expect("oci ingest must succeed");
+            assert_eq!(
+                provenance_verify_enqueues(&lifecycle),
+                1,
+                "oci is not in this composition's set, so it enqueues nothing"
+            );
+        });
+    }
+
     /// (d3a) `VerifyIfPresent` on OCI (cosign applies) → a
     /// `provenance-verify` job IS enqueued, carrying `params.artifact_id`.
     #[test]
@@ -19161,6 +19397,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs,
+            provenance_capable_formats(),
         );
 
         (
@@ -20096,6 +20333,7 @@ mod tests {
             content_references.clone(),
             policy_projections.clone(),
             jobs.clone(),
+            provenance_capable_formats(),
         );
 
         (

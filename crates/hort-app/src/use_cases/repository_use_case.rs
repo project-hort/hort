@@ -228,7 +228,16 @@ impl RepositoryUseCase {
     /// Same `ManagedByConfiguration` check as `update`. The gitops apply
     /// path uses `RepositoryRepository::delete_managed` — a separate port
     /// method that does NOT route through this use case and therefore is
-    /// unaffected.
+    /// unaffected by that check.
+    ///
+    /// **A repository that still holds any artifact row — live or
+    /// soft-deleted — is not deletable**, and the refusal is
+    /// [`DomainError::RepositoryNotEmpty`] carrying the count. Deleting the
+    /// repository row would cascade those rows away in SQL with no
+    /// `ArtifactDeleted` event; the gitops apply refuses the same condition
+    /// for the same reason. The count here answers the common case without
+    /// opening a write; `RepositoryRepository::delete` repeats the refusal
+    /// atomically against an ingest that lands in between.
     #[tracing::instrument(skip(self))]
     pub async fn delete(&self, id: Uuid) -> AppResult<()> {
         let repo = self.repos.find_by_id(id).await?;
@@ -243,6 +252,22 @@ impl RepositoryUseCase {
             return Err(DomainError::ManagedByConfiguration {
                 kind: "repository",
                 name: repo.key,
+            }
+            .into());
+        }
+        let artifact_rows = self.repos.count_artifact_rows(id).await?;
+        if artifact_rows > 0 {
+            tracing::info!(
+                kind = "repository",
+                name = %repo.key,
+                artifact_rows,
+                decision = "rejected_repository_not_empty",
+                op = "delete",
+                "delete blocked — repository still holds artifacts"
+            );
+            return Err(DomainError::RepositoryNotEmpty {
+                name: repo.key,
+                artifact_rows,
             }
             .into());
         }
@@ -267,6 +292,10 @@ mod tests {
         // (e.g. if save was called but happened to write the same data).
         save_calls: std::sync::atomic::AtomicUsize,
         delete_calls: std::sync::atomic::AtomicUsize,
+        /// Artifact rows (live and soft-deleted alike) per repository —
+        /// what `count_artifact_rows` answers and what `delete` refuses
+        /// on, as the adapter does.
+        artifact_rows: Mutex<HashMap<Uuid, u64>>,
     }
 
     impl MockRepositoryRepository {
@@ -275,7 +304,21 @@ mod tests {
                 repos: Mutex::new(HashMap::new()),
                 save_calls: std::sync::atomic::AtomicUsize::new(0),
                 delete_calls: std::sync::atomic::AtomicUsize::new(0),
+                artifact_rows: Mutex::new(HashMap::new()),
             }
+        }
+
+        fn seed_artifact_rows(&self, repo_id: Uuid, rows: u64) {
+            self.artifact_rows.lock().unwrap().insert(repo_id, rows);
+        }
+
+        fn artifact_rows_of(&self, repo_id: Uuid) -> u64 {
+            self.artifact_rows
+                .lock()
+                .unwrap()
+                .get(&repo_id)
+                .copied()
+                .unwrap_or(0)
         }
 
         fn save_call_count(&self) -> usize {
@@ -368,6 +411,17 @@ mod tests {
         fn delete(&self, id: Uuid) -> BoxFuture<'_, hort_domain::error::DomainResult<()>> {
             self.delete_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Refuse what the adapter refuses: a populated repository.
+            let artifact_rows = self.artifact_rows_of(id);
+            if artifact_rows > 0 {
+                let name = self.repos.lock().unwrap()[&id].key.clone();
+                return Box::pin(async move {
+                    Err(DomainError::RepositoryNotEmpty {
+                        name,
+                        artifact_rows,
+                    })
+                });
+            }
             let existed = self.repos.lock().unwrap().remove(&id).is_some();
             Box::pin(async move {
                 if existed {
@@ -417,6 +471,14 @@ mod tests {
             _repo_id: Uuid,
         ) -> BoxFuture<'_, hort_domain::error::DomainResult<u64>> {
             Box::pin(async { Ok(0) })
+        }
+
+        fn count_artifact_rows(
+            &self,
+            repo_id: Uuid,
+        ) -> BoxFuture<'_, hort_domain::error::DomainResult<u64>> {
+            let rows = self.artifact_rows_of(repo_id);
+            Box::pin(async move { Ok(rows) })
         }
 
         // These mock-local impls aren't exercised by the RepositoryUseCase
@@ -707,6 +769,60 @@ mod tests {
         let uc = make_use_case();
         let err = uc.delete(Uuid::new_v4()).await.unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    /// A local repository that still holds artifact rows is refused by the
+    /// use case itself, with the named error and the count, and the port's
+    /// `delete` is never reached. The row count is what the port answers
+    /// for live and soft-deleted rows alike; the DB-backed half of this
+    /// property, including a repository holding only soft-deleted rows,
+    /// lives with the adapter and the composition tests.
+    #[tokio::test]
+    async fn delete_refuses_a_repository_that_still_holds_artifact_rows() {
+        let (uc, mock) = make_use_case_with_mock();
+        let repo = uc.create(hosted_repo_cmd()).await.unwrap();
+        mock.seed_artifact_rows(repo.id, 3);
+
+        let err = uc.delete(repo.id).await.unwrap_err();
+        match err {
+            crate::error::AppError::Domain(DomainError::RepositoryNotEmpty {
+                name,
+                artifact_rows,
+            }) => {
+                assert_eq!(name, "maven-hosted");
+                assert_eq!(artifact_rows, 3);
+            }
+            other => panic!("expected RepositoryNotEmpty, got {other:?}"),
+        }
+        assert_eq!(
+            mock.delete_call_count(),
+            0,
+            "the use case refuses before it reaches the port's delete"
+        );
+        uc.get_by_id(repo.id)
+            .await
+            .expect("the refused repository is still there");
+    }
+
+    /// The mock's own `delete` refuses a populated repository, as the
+    /// adapter's does — the double must not accept a delete production
+    /// refuses, or a test standing on it proves nothing.
+    #[tokio::test]
+    async fn mock_port_delete_refuses_a_populated_repository() {
+        let (uc, mock) = make_use_case_with_mock();
+        let repo = uc.create(hosted_repo_cmd()).await.unwrap();
+        mock.seed_artifact_rows(repo.id, 1);
+        let err = mock.delete(repo.id).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DomainError::RepositoryNotEmpty {
+                    artifact_rows: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     // -- managed_by rejection -----------------------------------------------

@@ -5,7 +5,7 @@
 //! (window elapse, release, re-evaluate) actions are replayed against a
 //! real [`Artifact`], cross-checked against the declared
 //! [`quarantine_transitions::QUARANTINE_TRANSITIONS`] table (backlog 090)
-//! as the reference model for transition *legality*, and against five
+//! as the reference model for transition *legality*, and against seven
 //! invariants the table alone cannot express (it only encodes per-event
 //! source-state legality, not the release-authorization matrix, the
 //! re-evaluation eligibility formula, the scan-re-block partition, or
@@ -42,9 +42,11 @@
 //!     pairs with nothing since one authority came to own the manual
 //!     release, ADR 0007), **or** the manual `(Curator, CuratorWaiver)`
 //!     pairing from `Rejected` on an axis `is_curator_overridable`
-//!     admits. The rejection-reason axis is swept from every source
-//!     state, not only `Rejected`, which is what proves the predicate
-//!     reads the reason nowhere else. Exhaustive
+//!     admits. The rejection-reason axis — recorded on the stream as the
+//!     one rejection in force — is swept from every source state, not
+//!     only `Rejected`, which is what proves it binds the release wherever
+//!     the row stands: a held row with a rejection in force is released by
+//!     no unattended authority, and by the waive only on an axis it lifts. Exhaustive
 //!     enumeration is used here (not
 //!     `proptest` sampling) because the input space is small
 //!     (4×6×3×5×8=2880) and finite — exhaustive coverage is strictly
@@ -72,7 +74,7 @@
 //!     names `Action::ReEvaluate` and satisfies invariant #6(a)(b)(c) at
 //!     the moment it fired, **or** names
 //!     `Action::ReleaseCuratorWaiver` and satisfies ADR 0007's axis
-//!     boundary (`is_curator_overridable` of the reason in effect when the
+//!     boundary (`is_curator_overridable` of every reason in force when the
 //!     call fired). Any third path panics. The two are separate arms
 //!     because neither's preconditions may be read off the other's: the
 //!     re-judgement is unattended and carries the window and the cross-axis
@@ -100,6 +102,20 @@
 //!     divergent notion of which releases are protected — the conjunct
 //!     the declared table documents as `RejectFromScan`'s
 //!     `required_triggers` and does not itself execute.
+//! (f) **No release lands over a rejection in force that its authority
+//!     does not lift** — checked live at every release step of the walk,
+//!     from every source state. The walk folds the evidence the entity is
+//!     handed (`CondemnationsInForce`) from the events the walk itself
+//!     produced, exactly as the application layer folds it from the
+//!     stream, so a rejection a later re-evaluation moved into the hold
+//!     without lifting stays visible to the release that follows.
+//! (g) **Every authority decision reads the whole set of rejections in
+//!     force, not the latest** — see
+//!     `every_decision_reads_every_rejection_in_force_not_the_latest`: every
+//!     ordered pair of reasons through the curator's waive, the unattended
+//!     timer release over a held row and the re-judgement, each answer
+//!     asserted against the oracle over the set rather than the last
+//!     reason.
 //!
 //! ## Determinism (no wall-clock, no random-seed flake)
 //!
@@ -142,9 +158,13 @@ use hort_domain::entities::artifact::{
     is_curator_overridable, is_scan_clearable, Artifact, CurationClearance, ProvenanceClearance,
     QuarantineStatus, ReleaseAuthorization, ReleaseOrigin,
 };
+use hort_domain::entities::condemnations::CondemnationsInForce;
 use hort_domain::entities::quarantine_transitions::{self, QuarantineEvent};
 use hort_domain::entities::scan_policy::{ProvenanceMode, SeverityThreshold};
-use hort_domain::events::{PolicyViolation, RejectionReason, ReleaseReason};
+use hort_domain::events::{
+    ArtifactReEvaluated, ArtifactRejected, DomainEvent, PolicyViolation, ReEvaluationTrigger,
+    RejectionReason, ReleaseReason,
+};
 use hort_domain::policy::{derive_quarantine_anchor, AnchorEvidence, DerivedAnchor, ScanOutcome};
 use hort_domain::ports::provenance::{
     IndeterminateReason, ProvenanceRejectReason, ProvenanceVerdict, SignerIdentity,
@@ -406,20 +426,35 @@ fn event_for(action: Action) -> Option<QuarantineEvent> {
 }
 
 /// Perform the domain call `action` represents against `artifact`, trusting
-/// `aux` as the verified-facts input (mirroring the application layer).
-/// Returns whether the call returned `Ok`. Never touches `aux` — callers
-/// update it afterward based on the *real* outcome, and a replay call
-/// passes the SAME `aux` snapshot the original call saw.
-fn perform(artifact: &mut Artifact, aux: &Aux, action: Action) -> bool {
+/// `aux` as the verified-facts input and `condemnations` as the rejections
+/// in force on the stream so far (mirroring the application layer, which
+/// folds them from the paired stream). Returns the domain events the call
+/// produced — `Some` on `Ok` (possibly empty), `None` on `Err` — so the
+/// walk can fold them into the stream evidence exactly as an append would.
+/// Never touches `aux` — callers update it afterward based on the *real*
+/// outcome, and a replay call passes the SAME `aux` snapshot the original
+/// call saw.
+fn perform(
+    artifact: &mut Artifact,
+    aux: &Aux,
+    condemnations: &CondemnationsInForce,
+    action: Action,
+) -> Option<Vec<DomainEvent>> {
+    let rejected = |r: ArtifactRejected| vec![DomainEvent::ArtifactRejected(r)];
     match action {
-        Action::Ingest => artifact.quarantine(base_time()).is_ok(),
-        Action::CleanScan => artifact.record_clean_scan().is_ok(),
+        Action::Ingest => artifact
+            .quarantine(base_time())
+            .ok()
+            .map(|e| vec![DomainEvent::ArtifactQuarantined(e)]),
+        Action::CleanScan => artifact.record_clean_scan().ok().map(|()| vec![]),
         Action::RejectScan => artifact
             .reject_from_scan("scan finding".into(), aux.release_origin)
-            .is_ok(),
+            .ok()
+            .map(rejected),
         Action::RejectRetroCuration => artifact
             .reject_from_retroactive_curation(rule_id(), "curation hit".into())
-            .is_ok(),
+            .ok()
+            .map(rejected),
         Action::ScanPolicyRetro { reject } => {
             let outcome = if reject {
                 reject_violation()
@@ -428,52 +463,60 @@ fn perform(artifact: &mut Artifact, aux: &Aux, action: Action) -> bool {
             };
             artifact
                 .reject_from_scan_policy_retroactive(&outcome, "policy re-derive".into())
-                .is_ok()
+                .ok()
+                .map(|r| r.map(rejected).unwrap_or_default())
         }
         Action::BlockByCurator => artifact
             .block_by_curator(curator_id(), "curator block".into())
-            .is_ok(),
+            .ok()
+            .map(rejected),
         Action::TombstoneCorruption => artifact
             .tombstone_from_corruption(fixed_hash(), base_time())
-            .is_ok(),
+            .ok(),
         Action::FailScanIndeterminate => artifact
             .fail_scan_indeterminate("trivy".into(), "exhausted".into(), 3)
-            .is_ok(),
+            .ok()
+            .map(|e| vec![DomainEvent::ScanIndeterminate(e)]),
         Action::ProvenanceVerify => artifact
             .complete_provenance(ProvenanceVerdict::verified(fixed_signer(), None), "cosign")
-            .is_ok(),
+            .ok(),
         Action::ProvenanceReject => artifact
             .complete_provenance(
                 ProvenanceVerdict::rejected(ProvenanceRejectReason::UntrustedIdentity),
                 "cosign",
             )
-            .is_ok(),
+            .ok(),
         Action::ProvenanceNoAttestation => artifact
             .complete_provenance(ProvenanceVerdict::no_attestation(), "cosign")
-            .is_ok(),
+            .ok(),
         Action::ProvenanceIndeterminate => artifact
             .complete_provenance(
                 ProvenanceVerdict::indeterminate(IndeterminateReason::TrustRootUnusable),
                 "cosign",
             )
-            .is_ok(),
+            .ok(),
         Action::CascadeClearance => artifact
             .cascade_provenance_clearance(fixed_hash(), fixed_signer(), None, "cosign")
-            .is_ok(),
+            .ok()
+            .map(|e| vec![DomainEvent::ProvenanceVerified(e)]),
         Action::ReleaseCuratorWaiver => artifact
             .release(
                 ReleaseReason::Curator,
                 ReleaseAuthorization::CuratorWaiver,
                 aux.provenance_clearance(),
+                condemnations,
             )
-            .is_ok(),
+            .ok()
+            .map(|e| vec![DomainEvent::ArtifactReleased(e)]),
         Action::ReleasePolicyReEval => artifact
             .release(
                 ReleaseReason::PolicyReEvaluation,
                 ReleaseAuthorization::PolicyReEvaluation,
                 aux.provenance_clearance(),
+                condemnations,
             )
-            .is_ok(),
+            .ok()
+            .map(|e| vec![DomainEvent::ArtifactReleased(e)]),
         Action::ReleaseTimer { waived } => {
             let authz = if waived {
                 ReleaseAuthorization::ScanWaived
@@ -481,21 +524,51 @@ fn perform(artifact: &mut Artifact, aux: &Aux, action: Action) -> bool {
                 ReleaseAuthorization::ScanSucceeded
             };
             artifact
-                .release(ReleaseReason::Timer, authz, aux.provenance_clearance())
-                .is_ok()
+                .release(
+                    ReleaseReason::Timer,
+                    authz,
+                    aux.provenance_clearance(),
+                    condemnations,
+                )
+                .ok()
+                .map(|e| vec![DomainEvent::ArtifactReleased(e)])
         }
-        Action::ReEvaluate => artifact
-            .re_evaluate(
-                base_time(),
-                aux.provenance_clearance(),
-                aux.curation_clearance(),
-                mint_anchor(),
-            )
-            .is_ok(),
+        Action::ReEvaluate => {
+            let previous_status = artifact.quarantine_status;
+            let companion = artifact
+                .re_evaluate(
+                    base_time(),
+                    aux.provenance_clearance(),
+                    aux.curation_clearance(),
+                    mint_anchor(),
+                    condemnations,
+                )
+                .ok()?;
+            // The audit event the application appends beside the
+            // companion, in the same batch — the one the fold reads the
+            // re-judgement from.
+            Some(vec![
+                DomainEvent::ArtifactReEvaluated(ArtifactReEvaluated {
+                    artifact_id: artifact.id,
+                    policy_id: Uuid::nil(),
+                    trigger: ReEvaluationTrigger::PolicyUpdated {
+                        policy_id: Uuid::nil(),
+                    },
+                    previous_status,
+                    new_status: artifact.quarantine_status,
+                }),
+                companion,
+            ])
+        }
         Action::ElapseWindow | Action::SetCurationBlocked(_) | Action::SetProvenanceMode(_) => {
             unreachable!("pure aux actions never call perform")
         }
     }
+}
+
+/// Is a release under `action` the curator's manual one?
+fn is_manual_release(action: Action) -> bool {
+    matches!(action, Action::ReleaseCuratorWaiver)
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +582,10 @@ fn perform(artifact: &mut Artifact, aux: &Aux, action: Action) -> bool {
 fn run_walk(actions: &[Action]) {
     let mut artifact = fresh_artifact();
     let mut aux = Aux::initial();
+    // The rejections in force on the stream the walk has appended so far,
+    // folded from the events each successful call produced — the evidence
+    // the application layer hands every release and re-evaluation.
+    let mut evidence = CondemnationsInForce::from_events(std::iter::empty());
 
     for &action in actions {
         if matches!(
@@ -530,11 +607,15 @@ fn run_walk(actions: &[Action]) {
         }
 
         let before_status = artifact.quarantine_status;
-        let before_reason = artifact.rejection_reason.clone();
+        let before_evidence = evidence.clone();
         let before_aux = aux;
         let event = event_for(action).expect("domain-call action must map to a QuarantineEvent");
 
-        let ok = perform(&mut artifact, &aux, action);
+        let produced = perform(&mut artifact, &aux, &evidence, action);
+        let ok = produced.is_some();
+        for appended in produced.iter().flatten() {
+            evidence.observe(appended);
+        }
         let after_status = artifact.quarantine_status;
 
         // --- declared-table cross-check (backlog 090 reference model) ---
@@ -572,10 +653,11 @@ fn run_walk(actions: &[Action]) {
         {
             match action {
                 Action::ReEvaluate => {
+                    let in_force = before_evidence.in_force();
                     assert!(
-                        is_scan_clearable(before_reason.as_ref()),
-                        "re_evaluate released a Rejected artifact whose reason \
-                         {before_reason:?} is not scan-clearable (invariant #6(a))"
+                        !in_force.is_empty() && in_force.iter().all(|r| is_scan_clearable(Some(r))),
+                        "re_evaluate released a Rejected artifact whose rejections in \
+                         force {in_force:?} are not all scan-clearable (invariant #6(a))"
                     );
                     assert!(
                         !before_aux.window_open,
@@ -598,12 +680,14 @@ fn run_walk(actions: &[Action]) {
                     );
                 }
                 Action::ReleaseCuratorWaiver => {
+                    let in_force = before_evidence.in_force();
                     assert!(
-                        is_curator_overridable(before_reason.as_ref()),
-                        "a curator waive released a Rejected artifact whose reason \
-                         {before_reason:?} is on an axis the override does not reach \
+                        !in_force.is_empty()
+                            && in_force.iter().all(|r| is_curator_overridable(Some(r))),
+                        "a curator waive released a Rejected artifact whose rejections in \
+                         force {in_force:?} include an axis the override does not reach \
                          (ADR 0007's axis boundary — corruption, admin and a \
-                         reason-less rejection are refused)"
+                         reason-less rejection are refused, whatever landed on top)"
                     );
                 }
                 other => panic!(
@@ -640,6 +724,35 @@ fn run_walk(actions: &[Action]) {
                 before_aux.release_origin,
                 before_aux.release_origin.permits_scan_reblock()
             );
+        }
+
+        // --- invariant (f): no release, from any source state, lands over
+        //     a rejection in force that its authority does not lift ---
+        // The curator's waive lifts what `is_curator_overridable` admits;
+        // every unattended authority lifts nothing. Checked against every
+        // reason in force before the call, never the latest one alone.
+        if ok
+            && matches!(
+                action,
+                Action::ReleaseCuratorWaiver
+                    | Action::ReleasePolicyReEval
+                    | Action::ReleaseTimer { .. }
+            )
+        {
+            let in_force = before_evidence.in_force();
+            if is_manual_release(action) {
+                assert!(
+                    in_force.iter().all(|r| is_curator_overridable(Some(r))),
+                    "a curator waive from {before_status:?} released over {in_force:?}, which \
+                     holds an axis the waive does not reach"
+                );
+            } else {
+                assert!(
+                    in_force.is_empty(),
+                    "{action:?} from {before_status:?} released over {in_force:?} — an \
+                     unattended release lifts no rejection"
+                );
+            }
         }
 
         // --- update aux from the REAL outcome ---
@@ -683,7 +796,7 @@ fn run_walk(actions: &[Action]) {
         // never progress the state machine a second time.
         let mut replay = artifact.clone();
         let replay_before = replay.quarantine_status;
-        let replay_ok = perform(&mut replay, &aux, action);
+        let replay_ok = perform(&mut replay, &aux, &evidence, action).is_some();
         assert_eq!(
             replay.quarantine_status, replay_before,
             "replaying {action:?} (idempotency under event replay) moved the \
@@ -693,11 +806,20 @@ fn run_walk(actions: &[Action]) {
         );
     }
 
-    // --- invariant (a): anti-stranding liveness closer ---
-    // Drive whatever additional preconditions a real sweep/orchestrator
-    // would eventually supply, then prove the artifact is NOT permanently
-    // stuck — unless it is being held for a documented, intentional
-    // fail-closed reason (a non-scan-clearable Rejected reason).
+    // Invariant (a) is answered once, at the end, by the closer below.
+    assert_not_stranded(&mut artifact, &mut aux, &evidence);
+}
+
+/// **Invariant (a): the anti-stranding liveness closer.** Drive whatever
+/// additional preconditions a real sweep or orchestrator would eventually
+/// supply, then prove the artifact is NOT permanently stuck — unless it is
+/// being held for a documented, intentional fail-closed reason (a Rejected
+/// row whose rejections in force are not scan-clearable).
+///
+/// Taken out of [`run_walk`] so the walk reads as what it is — interpret the
+/// actions, check (c) and (d) per step — and the closer as the separate
+/// question it answers once, at the end.
+fn assert_not_stranded(artifact: &mut Artifact, aux: &mut Aux, evidence: &CondemnationsInForce) {
     match artifact.quarantine_status {
         QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
             // Eventually the signature arrives, if one was pending.
@@ -711,25 +833,53 @@ fn run_walk(actions: &[Action]) {
                 assert!(ok, "a pending provenance verify must always be acceptable");
                 aux.provenance_verified = true;
             }
+            // No walk this model generates reaches a held row with a
+            // rejection in force: every transition into the hold either
+            // starts from a row with nothing recorded, or is an accepted
+            // re-judgement that lifts what was in force in the same
+            // commit. This is the census an unattended refusal over a
+            // rejection in force rests on — such a row is legacy residue
+            // only. It is asserted on its own, and deliberately not used
+            // to excuse the release below: an oracle that derived "is this
+            // row held by design" from the fold under test could never
+            // fail for the reason this invariant exists. A future walk
+            // extension that does generate such a row is supposed to land
+            // here and make someone decide what the row should be.
+            assert!(
+                !evidence.any_in_force(),
+                "the walk reached a {:?} row with rejections in force {:?} — no \
+                 current producer writes that shape, so either the walk now models a \
+                 path that does, or a re-judgement into the hold stopped lifting what \
+                 it was entitled to lift",
+                artifact.quarantine_status,
+                evidence.in_force()
+            );
             let status_before_release = artifact.quarantine_status;
             let released = artifact
                 .release(
                     ReleaseReason::Timer,
                     ReleaseAuthorization::ScanSucceeded,
                     aux.provenance_clearance(),
+                    evidence,
                 )
                 .is_ok();
             assert!(
                 released,
-                "artifact stranded in {status_before_release:?}: a scan-succeeded timer \
-                 release with clearance {:?} was refused (anti-stranding liveness \
-                 violated, invariant (a))",
-                aux.provenance_clearance()
+                "a scan-succeeded timer release from {status_before_release:?} with \
+                 clearance {:?} was refused — the artifact would be permanently \
+                 stranded (anti-stranding liveness, invariant (a))",
+                aux.provenance_clearance(),
             );
             assert_eq!(artifact.quarantine_status, QuarantineStatus::Released);
         }
         QuarantineStatus::Rejected => {
-            let reason_snapshot = artifact.rejection_reason.clone();
+            let in_force_snapshot = evidence.in_force().to_vec();
+            let waivable = !in_force_snapshot.is_empty()
+                && in_force_snapshot
+                    .iter()
+                    .all(|r| is_curator_overridable(Some(r)));
+            let re_judgeable = !in_force_snapshot.is_empty()
+                && in_force_snapshot.iter().all(|r| is_scan_clearable(Some(r)));
 
             // The ATTENDED half, checked on a clone so the unattended
             // assertions below still see the untouched artifact. A curator
@@ -746,17 +896,16 @@ fn run_walk(actions: &[Action]) {
                         // Deliberately the worst case: an explicit
                         // override is never blocked by the provenance gate.
                         ProvenanceClearance::Pending,
+                        evidence,
                     )
                     .is_ok();
                 assert_eq!(
-                    overridden,
-                    is_curator_overridable(reason_snapshot.as_ref()),
-                    "a curator waive against a Rejected artifact (reason \
-                     {reason_snapshot:?}) returned Ok={overridden}, but ADR 0007's axis \
-                     boundary says the override reaches it = {}. A false negative strands \
-                     an artifact the curator is the authority over; a false positive \
-                     overrides an axis the curator's instrument cannot reach",
-                    is_curator_overridable(reason_snapshot.as_ref())
+                    overridden, waivable,
+                    "a curator waive against a Rejected artifact (rejections in force \
+                     {in_force_snapshot:?}) returned Ok={overridden}, but ADR 0007's axis \
+                     boundary says the override reaches all of them = {waivable}. A false \
+                     negative strands an artifact the curator is the authority over; a \
+                     false positive overrides an axis the curator's instrument cannot reach"
                 );
                 if overridden {
                     assert_eq!(attended.quarantine_status, QuarantineStatus::Released);
@@ -769,7 +918,7 @@ fn run_walk(actions: &[Action]) {
                 }
             }
 
-            if is_scan_clearable(reason_snapshot.as_ref()) {
+            if re_judgeable {
                 // Eligible for the ADR 0041 exception: drive window-elapsed +
                 // clear provenance/curation and prove it actually resolves.
                 aux.window_open = false;
@@ -798,11 +947,12 @@ fn run_walk(actions: &[Action]) {
                         aux.provenance_clearance(),
                         aux.curation_clearance(),
                         mint_anchor(),
+                        evidence,
                     )
                     .is_ok();
                 assert!(
                     resolved,
-                    "scan-clearable Rejected artifact (reason {reason_snapshot:?}) failed \
+                    "scan-clearable Rejected artifact (in force {in_force_snapshot:?}) failed \
                      to resolve via re_evaluate once window/provenance/curation all \
                      cleared — anti-stranding liveness violated for the ADR 0041 exception"
                 );
@@ -820,11 +970,12 @@ fn run_walk(actions: &[Action]) {
                         ProvenanceClearance::NotRequired,
                         aux.curation_clearance(),
                         mint_anchor(),
+                        evidence,
                     )
                     .is_ok();
                 assert!(
                     !resolved,
-                    "a non-scan-clearable Rejected artifact (reason {reason_snapshot:?}) \
+                    "a non-scan-clearable Rejected artifact (in force {in_force_snapshot:?}) \
                      unexpectedly resolved via re_evaluate — invariant #6(a) breached"
                 );
                 assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
@@ -957,9 +1108,12 @@ const ALL_QUARANTINE_STATUSES: &[QuarantineStatus] = &[
 /// a gap: it is what makes a *new* authority denied here until someone
 /// writes its row, so the sweep fails loudly rather than widening.
 ///
-/// `rejection_reason` is the reason the artifact carries, consulted only
-/// for a `Rejected` source state (where the sweep varies it) and ignored
-/// everywhere else — the release predicate reads it nowhere else.
+/// `rejection_reason` is the one rejection the artifact's stream records
+/// (`None`: no rejection at all), and so the one condemnation in force. It
+/// binds **every** source state: an axis the curator's waive does not
+/// reach refuses every release; an unattended release is refused while
+/// anything is in force; and a `Rejected` row with nothing in force is
+/// incoherent and refused.
 fn expected_release_ok(
     reason: &ReleaseReason,
     authz: ReleaseAuthorization,
@@ -976,13 +1130,22 @@ fn expected_release_ok(
     // 0007, "The axis boundary for a `Rejected` artifact"): an override of
     // a recorded verdict is a human decision taken with that verdict in
     // view, and the timer sweep and the policy pass run unattended.
+    let manual = matches!(
+        (reason, authz),
+        (ReleaseReason::Curator, ReleaseAuthorization::CuratorWaiver)
+    );
     match from {
-        QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {}
+        QuarantineStatus::Quarantined | QuarantineStatus::ScanIndeterminate => {
+            // The rejection axis binds these source states too: nothing in
+            // force for an unattended authority, nothing the waive cannot
+            // lift for the manual one.
+            match rejection_reason {
+                None => {}
+                Some(recorded) if manual && is_curator_overridable(Some(recorded)) => {}
+                Some(_) => return false,
+            }
+        }
         QuarantineStatus::Rejected => {
-            let manual = matches!(
-                (reason, authz),
-                (ReleaseReason::Curator, ReleaseAuthorization::CuratorWaiver)
-            );
             return manual && is_curator_overridable(rejection_reason);
         }
         QuarantineStatus::None | QuarantineStatus::Released => return false,
@@ -992,14 +1155,19 @@ fn expected_release_ok(
         ProvenanceClearance::NotRequired | ProvenanceClearance::Cleared
     );
     match (reason, authz) {
-        // The four scan-axis timer authorities, all carrying the same
-        // provenance AND-precondition: the scan found nothing /
-        // the verdict permitted what it found / the operator waived
-        // scanning / the operator declared the verdict non-gating.
+        // The five timer authorities, all carrying the same provenance
+        // AND-precondition: the scan found nothing / the verdict
+        // permitted what it found / the operator waived scanning / the
+        // operator declared the verdict non-gating / a policy
+        // re-evaluation re-judged the latest scan and lifted the
+        // scan-axis rejection, leaving the window to run out.
         (ReleaseReason::Timer, ReleaseAuthorization::ScanSucceeded)
         | (ReleaseReason::Timer, ReleaseAuthorization::ScanCleared)
         | (ReleaseReason::Timer, ReleaseAuthorization::ScanWaived)
-        | (ReleaseReason::Timer, ReleaseAuthorization::ScanRecorded) => provenance_clears_timer,
+        | (ReleaseReason::Timer, ReleaseAuthorization::ScanRecorded)
+        | (ReleaseReason::Timer, ReleaseAuthorization::PolicyReEvaluation) => {
+            provenance_clears_timer
+        }
         // `ReleaseReason::Admin` has no allow row: one authority owns the
         // manual release and it is the curator's. The reason stays
         // readable on historical streams (the stream is append-only,
@@ -1020,16 +1188,18 @@ fn release_predicate_exhaustive_authority_matrix() {
             for &provenance in ALL_PROVENANCE_CLEARANCES {
                 for &from in ALL_QUARANTINE_STATUSES {
                     // The rejection-reason axis is the whole
-                    // `RejectionReason` vocabulary plus `None`. It is
-                    // material only from `Rejected`; sweeping it from
-                    // every state is what proves that — the predicate
-                    // must answer identically for all eight from the
-                    // other four states.
+                    // `RejectionReason` vocabulary plus `None`, recorded
+                    // on the stream as the one condemnation in force. It
+                    // is material from EVERY source state — a held row
+                    // with a condemnation in force is not an ordinary
+                    // held row — and sweeping it from every state is what
+                    // proves the predicate reads it there.
                     for rejection_reason in &reasons {
                         cases += 1;
                         let mut artifact = fresh_artifact();
                         artifact.quarantine_status = from;
                         artifact.rejection_reason = rejection_reason.clone();
+                        let evidence = recorded(rejection_reason.as_slice());
                         let expected = expected_release_ok(
                             reason,
                             authz,
@@ -1037,7 +1207,9 @@ fn release_predicate_exhaustive_authority_matrix() {
                             from,
                             rejection_reason.as_ref(),
                         );
-                        let actual = artifact.release(*reason, authz, provenance).is_ok();
+                        let actual = artifact
+                            .release(*reason, authz, provenance, &evidence)
+                            .is_ok();
                         assert_eq!(
                             actual, expected,
                             "Artifact::release({reason:?}, {authz:?}, {provenance:?}) from \
@@ -1099,6 +1271,22 @@ fn all_rejection_reasons() -> Vec<Option<RejectionReason>> {
     std::iter::once(None)
         .chain(RejectionReason::ALL_KIND_SAMPLES.iter().cloned().map(Some))
         .collect()
+}
+
+/// The rejections in force on a stream that recorded `reasons` as
+/// `ArtifactRejected` events, in order, with nothing lifting any of them.
+fn recorded(reasons: &[RejectionReason]) -> CondemnationsInForce {
+    let events: Vec<DomainEvent> = reasons
+        .iter()
+        .map(|reason| {
+            DomainEvent::ArtifactRejected(ArtifactRejected {
+                artifact_id: Uuid::nil(),
+                rejected_by: reason.clone(),
+                reason: "fixture".into(),
+            })
+        })
+        .collect();
+    CondemnationsInForce::from_events(&events)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1164,8 +1352,13 @@ fn re_evaluate_exhaustive_adr_0041_matrix() {
 
                     let expected =
                         expected_re_evaluate(reason.as_ref(), window_open, provenance, curation);
-                    let result =
-                        artifact.re_evaluate(base_time(), provenance, curation, mint_anchor());
+                    let result = artifact.re_evaluate(
+                        base_time(),
+                        provenance,
+                        curation,
+                        mint_anchor(),
+                        &recorded(reason.as_slice()),
+                    );
 
                     match expected {
                         ReEvalOutcome::Denied => {
@@ -1247,7 +1440,14 @@ fn release_from_rejected_admits_the_manual_pairing_alone() {
                     let mut artifact = fresh_artifact();
                     artifact.quarantine_status = QuarantineStatus::Rejected;
                     artifact.rejection_reason = Some(rejection_reason.clone());
-                    let ok = artifact.release(*reason, authz, provenance).is_ok();
+                    let ok = artifact
+                        .release(
+                            *reason,
+                            authz,
+                            provenance,
+                            &recorded(std::slice::from_ref(rejection_reason)),
+                        )
+                        .is_ok();
                     assert_eq!(
                         ok, manual,
                         "release({reason:?}, {authz:?}, {provenance:?}) from \
@@ -1283,6 +1483,7 @@ fn release_from_rejected_never_reaches_a_corruption_tombstone() {
             ReleaseReason::Curator,
             ReleaseAuthorization::CuratorWaiver,
             provenance,
+            &recorded(&[RejectionReason::Corruption]),
         );
         assert!(
             result.is_err(),
@@ -1298,4 +1499,200 @@ fn release_from_rejected_never_reaches_a_corruption_tombstone() {
             "a refused override must leave the tombstone's reason in place"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant (g): every authority decision reads the whole set of rejections
+// in force, never the latest one — exhaustive over ordered pairs of
+// reasons, so each pair is checked with each member arriving last.
+// ---------------------------------------------------------------------------
+
+/// For every ordered pair of recorded rejections, the curator's waive is
+/// admitted iff **both** are on an axis it reaches, a scan re-judgement iff
+/// **both** are scan-clearable, and an unattended release from the hold
+/// never — whichever of the two arrived last. A latest-reason reading
+/// fails this for every pair whose unwaivable member arrived first, the
+/// `Corruption → Provenance` chain a disproving verification produces
+/// included; the permutation with the unwaivable reason last is not a
+/// transition the entity itself makes (no tombstone from `Rejected`), so
+/// that half exercises the fold, not a producer.
+#[test]
+fn every_decision_reads_every_rejection_in_force_not_the_latest() {
+    let reasons: Vec<RejectionReason> = RejectionReason::ALL_KIND_SAMPLES.to_vec();
+    let mut cases = 0usize;
+    for first in &reasons {
+        for second in &reasons {
+            cases += 1;
+            let pair = [first.clone(), second.clone()];
+            let evidence = recorded(&pair);
+            let waivable = pair.iter().all(|r| is_curator_overridable(Some(r)));
+            let clearable = pair.iter().all(|r| is_scan_clearable(Some(r)));
+
+            let mut rejected = fresh_artifact();
+            rejected.quarantine_status = QuarantineStatus::Rejected;
+            // The latest reason, as a caller that still hydrated it would
+            // set it — read by nothing that decides.
+            rejected.rejection_reason = Some(second.clone());
+            let waived = rejected
+                .clone()
+                .release(
+                    ReleaseReason::Curator,
+                    ReleaseAuthorization::CuratorWaiver,
+                    ProvenanceClearance::NotRequired,
+                    &evidence,
+                )
+                .is_ok();
+            assert_eq!(
+                waived, waivable,
+                "curator waive over [{first:?}, {second:?}] from Rejected"
+            );
+
+            let mut re_judged = rejected.clone();
+            re_judged.quarantine_deadline = Some(past_deadline());
+            let re_evaluated = re_judged
+                .re_evaluate(
+                    base_time(),
+                    ProvenanceClearance::NotRequired,
+                    CurationClearance::Cleared,
+                    mint_anchor(),
+                    &evidence,
+                )
+                .is_ok();
+            assert_eq!(
+                re_evaluated, clearable,
+                "re_evaluate over [{first:?}, {second:?}]"
+            );
+
+            for from in [
+                QuarantineStatus::Quarantined,
+                QuarantineStatus::ScanIndeterminate,
+            ] {
+                let mut held = fresh_artifact();
+                held.quarantine_status = from;
+                let timer = held
+                    .clone()
+                    .release(
+                        ReleaseReason::Timer,
+                        ReleaseAuthorization::ScanSucceeded,
+                        ProvenanceClearance::NotRequired,
+                        &evidence,
+                    )
+                    .is_ok();
+                assert!(
+                    !timer,
+                    "a timer release from {from:?} over [{first:?}, {second:?}] — an \
+                     unattended release lifts nothing"
+                );
+                let manual = held
+                    .release(
+                        ReleaseReason::Curator,
+                        ReleaseAuthorization::CuratorWaiver,
+                        ProvenanceClearance::NotRequired,
+                        &evidence,
+                    )
+                    .is_ok();
+                assert_eq!(
+                    manual, waivable,
+                    "curator waive from {from:?} over [{first:?}, {second:?}]"
+                );
+            }
+        }
+    }
+    assert_eq!(cases, reasons.len() * reasons.len());
+}
+
+// ---------------------------------------------------------------------------
+// Directed: a legacy corruption tombstone. The random walk only ever
+// tombstones through the current producer, which writes the companion, so
+// it never seeds the legacy shape and cannot speak to it; the walk's census
+// assertion above stays a regression check, and this sequence is the
+// evidence for the legacy one.
+// ---------------------------------------------------------------------------
+
+/// A tombstone written before the companion existed carries
+/// `ArtifactCorrupted` alone. Stripped of its companion here, then
+/// overlaid by a production disproof — the chain a disproving verification
+/// produces on a tombstoned artifact. Every decision then reads the
+/// corruption axis as in force: the curator's waive is refused (where a
+/// fold blind to the event saw only the waivable provenance reason and
+/// admitted it), a scan re-judgement is refused, the waive lifts the
+/// provenance reason and never the tombstone, and the current shape holds
+/// the axis once.
+#[test]
+fn a_legacy_corruption_tombstone_stays_in_force_under_every_later_decision() {
+    let mut artifact = fresh_artifact();
+    artifact.quarantine_status = QuarantineStatus::Quarantined;
+    artifact.quarantine_window_start = Some(base_time());
+
+    let current = artifact
+        .clone()
+        .tombstone_from_corruption(fixed_hash(), base_time())
+        .expect("a held artifact can be tombstoned");
+    assert_eq!(
+        CondemnationsInForce::from_events(&current).in_force(),
+        &[RejectionReason::Corruption],
+        "a tombstone with its companion is one condemnation, held once"
+    );
+
+    let mut stream = artifact
+        .tombstone_from_corruption(fixed_hash(), base_time())
+        .expect("a held artifact can be tombstoned");
+    stream.truncate(1);
+    assert!(matches!(stream[0], DomainEvent::ArtifactCorrupted(_)));
+    stream.extend(
+        artifact
+            .complete_provenance(
+                ProvenanceVerdict::rejected(ProvenanceRejectReason::UntrustedIdentity),
+                "cosign",
+            )
+            .expect("a verdict lands on a tombstoned artifact"),
+    );
+    assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
+
+    let evidence = CondemnationsInForce::from_events(&stream);
+    assert_eq!(
+        evidence.in_force(),
+        &[RejectionReason::Corruption, RejectionReason::Provenance]
+    );
+
+    let waive = artifact.clone().release(
+        ReleaseReason::Curator,
+        ReleaseAuthorization::CuratorWaiver,
+        ProvenanceClearance::Cleared,
+        &evidence,
+    );
+    let Err(err) = waive else {
+        panic!("a curator waive released a legacy corruption tombstone");
+    };
+    assert!(
+        err.to_string()
+            .contains("does not reach a corruption rejection in force"),
+        "{err}"
+    );
+
+    let mut re_judged = artifact.clone();
+    re_judged.quarantine_deadline = Some(past_deadline());
+    let err = re_judged
+        .re_evaluate(
+            base_time(),
+            ProvenanceClearance::Cleared,
+            CurationClearance::Cleared,
+            mint_anchor(),
+            &evidence,
+        )
+        .expect_err("a re-judgement never clears corruption");
+    assert!(err.to_string().contains("scan-clearable"), "{err}");
+    assert!(err.to_string().contains("corruption"), "{err}");
+
+    // A waive event landing anyway lifts what it reaches and nothing else.
+    let mut after_waive = evidence.clone();
+    after_waive.observe(&DomainEvent::ArtifactReleased(
+        hort_domain::events::ArtifactReleased {
+            artifact_id: artifact.id,
+            released_by: ReleaseReason::Curator,
+            released_by_user_id: Some(curator_id()),
+            justification: Some("fixture".into()),
+        },
+    ));
+    assert_eq!(after_waive.in_force(), &[RejectionReason::Corruption]);
 }

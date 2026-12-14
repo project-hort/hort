@@ -82,14 +82,25 @@
 //!
 //! # A failed delivery is not checkpointed past
 //!
-//! When `notify` reports `Failed` / `DownstreamRejected`, the pass
+//! When `notify` reports `Failed` / `DownstreamRejected` — or no
+//! registered [`EventNotifier`] supports the subscription's target, so
+//! there is nothing to hand the event to — the pass
 //! **stops at that event**: the cursor is not advanced over it, the
 //! position persisted alongside the failure is the position *before* it,
-//! and the next pass re-reads it. One transport attempt per pass, retried
-//! every [`STORE_POLL_INTERVAL`] until it succeeds or the failure budget
-//! runs out — which is what bounds the head-of-line block the retry
-//! creates, and what makes "at-least-once" a statement about deliveries
-//! rather than about attempts.
+//! and the next pass re-reads it. One transport attempt per pass, and a
+//! pass runs on every [`STORE_POLL_INTERVAL`] tick **and** on every hint
+//! for a subscribed category, until the attempt succeeds or the failure
+//! budget runs out — which is what bounds the head-of-line block the
+//! retry creates, and what makes "at-least-once" a statement about
+//! deliveries rather than about attempts.
+//!
+//! The budget is a count, not a duration: 100 failures within a sliding
+//! hour, whatever drove the passes that made them. A subscription whose
+//! events keep arriving therefore spends it at the rate of its appends,
+//! and can exhaust it within seconds of its transport going down — not
+//! after a hundred poll ticks. Past that the subscription is `Disabled`
+//! and stays so until an operator sets it back with
+//! `PATCH {"state":"Active"}`, even once the transport has recovered.
 //!
 //! Residual: an event whose transaction commits *after* a concurrent
 //! reader has already advanced this task's cursor past its
@@ -141,15 +152,15 @@ use hort_domain::entities::subscription::{
     SubscriptionTarget,
 };
 use hort_domain::events::PersistedEvent;
-use hort_domain::ports::event_notifier::{EventNotifier, NotifyOutcome};
+use hort_domain::ports::event_notifier::{EventNotifier, NotifyFailureReason, NotifyOutcome};
 use hort_domain::ports::event_store::{EventStore, SubscribeFrom};
 use hort_domain::ports::repository_repository::RepositoryRepository;
 
 use crate::dispatcher::failure_budget::FailureBudget;
 use crate::event_store_publisher::EventStorePublisher;
 use crate::metrics::{
-    emit_broadcast_lagged, emit_notify_delivery, emit_subscription_read_error,
-    notify_outcome_label, target_kind_label,
+    emit_broadcast_lagged, emit_notify_delivery, emit_notify_no_notifier,
+    emit_subscription_read_error, notify_outcome_label, target_kind_label,
 };
 use crate::rbac::RbacEvaluator;
 use crate::use_cases::event_visibility::{EventRepositoryIndex, EventVisibilityUseCase};
@@ -390,8 +401,10 @@ pub struct SubscriptionTaskDeps {
     /// would rewind a running task's cursor.
     pub delivery_shape: Arc<ArcSwap<DeliveryShape>>,
     /// First-match notifier registry — the task walks this and uses
-    /// the first `supports(target) == true` adapter. Empty registry
-    /// drops every event with a warning (degraded state, not a panic).
+    /// the first `supports(target) == true` adapter. A target no entry
+    /// supports (an empty registry included) is a delivery failure: the
+    /// event is held for the next pass, the failure is recorded and
+    /// counted against the budget, never consumed.
     pub notifiers: Vec<Arc<dyn EventNotifier>>,
     /// Per-task failure budget; constructed empty at spawn.
     pub budget: Arc<Mutex<FailureBudget>>,
@@ -725,9 +738,10 @@ async fn catch_up(
             {
                 Disposition::Consumed => {
                     // Advance only over an event this task is done with —
-                    // delivered, filtered out, or dropped for want of a
-                    // notifier. Recording the read is what stops the next
-                    // tick re-reading the page forever.
+                    // delivered, or filtered out. An event no notifier
+                    // could take is not done with: it halts below.
+                    // Recording the read is what stops the next tick
+                    // re-reading the page forever.
                     cursor.observe(event.global_position);
                 }
                 // Not consumed, so not marked: the next pass reads this
@@ -747,8 +761,9 @@ async fn catch_up(
 enum Disposition {
     /// This task is done with the event; advance the cursor over it.
     Consumed,
-    /// Delivery failed. Leave the cursor where it is and end the pass;
-    /// the next one retries this event.
+    /// Delivery failed — the transport refused it, or no notifier
+    /// supports the target. Leave the cursor where it is and end the
+    /// pass; the next one retries this event.
     Halt,
     /// The failure budget exhausted and the subscription is now disabled.
     ExitTask,
@@ -804,40 +819,69 @@ async fn process_event_for_subscription(
 
     // 3. Find a notifier that supports the target. Resolved from the
     //    live shape, so the first delivery after a target PATCH already
-    //    goes to the new target; the registry walk itself is unchanged,
-    //    and a target no adapter supports keeps its degraded-state
-    //    behaviour below.
-    let notifier = deps.notifiers.iter().find(|n| n.supports(&shape.target));
-    let Some(notifier) = notifier else {
-        tracing::warn!(
-            subscription_id = %sub_id.0,
-            "no EventNotifier supports this target_kind; dropping event"
-        );
-        return Disposition::Consumed;
-    };
-
-    // 4. Send.
-    let started = Instant::now();
-    // One-event batch — multi-event batching is a future optimisation;
-    // v1 keeps the per-event semantics simple.
-    let _ = NOTIFY_BATCH_SIZE;
-    let batch = std::slice::from_ref(event);
-    let outcome = notifier.notify(&shape.target, sub_id, batch).await;
-    let elapsed_secs = started.elapsed().as_secs_f64();
-
-    // 5. Emit metrics (cardinality-safe closed labels).
+    //    goes to the new target.
+    //
+    //    No supporting notifier is a delivery failure, not a consumption.
+    //    Consuming would advance the cursor over an event nobody received,
+    //    which is the silent, permanent loss the held cursor exists to
+    //    rule out — and it would do so with no failure row, no budget and
+    //    no metric, so nobody could tell. Failing instead holds the event
+    //    for the next pass (a notifier that appears later delivers it),
+    //    names the absent transport on the row, and lets the budget end a
+    //    block that never clears as a visibly disabled subscription. The
+    //    block is this task's alone: every subscription has its own task,
+    //    cursor and budget.
     let target_kind = target_kind_label(&shape.target);
-    let result = notify_outcome_label(&outcome);
-    emit_notify_delivery(target_kind, result, elapsed_secs);
+    let failure_reason = match deps.notifiers.iter().find(|n| n.supports(&shape.target)) {
+        Some(notifier) => {
+            // 4. Send.
+            let started = Instant::now();
+            // One-event batch — multi-event batching is a future
+            // optimisation; v1 keeps the per-event semantics simple.
+            let _ = NOTIFY_BATCH_SIZE;
+            let batch = std::slice::from_ref(event);
+            let outcome = notifier.notify(&shape.target, sub_id, batch).await;
+            let elapsed_secs = started.elapsed().as_secs_f64();
+
+            // 5. Emit metrics (cardinality-safe closed labels).
+            emit_notify_delivery(target_kind, notify_outcome_label(&outcome), elapsed_secs);
+            match outcome {
+                NotifyOutcome::Delivered => None,
+                NotifyOutcome::DownstreamRejected { reason } | NotifyOutcome::Failed { reason } => {
+                    Some(reason)
+                }
+            }
+        }
+        None => {
+            // The cause is stated at the layer that can know it: no
+            // notifier for this kind was configured on this server. A
+            // transport that is configured but unreachable is not this
+            // arm — its notifier is registered and its attempt fails.
+            // Which setting configures a transport is the composition
+            // root's to say (ADR 0008), at start-up, where it logs it.
+            tracing::warn!(
+                subscription_id = %sub_id.0,
+                target_kind,
+                "no EventNotifier for this target_kind is configured on this server (the \
+                 transport is not configured, or its configuration was refused at start-up; \
+                 see the start-up log); the event is held and the next pass retries it"
+            );
+            // Counted under its own result, never as `failed`: no
+            // transport was asked to send anything, so there is neither a
+            // failed attempt to claim nor a duration to observe.
+            emit_notify_no_notifier(target_kind);
+            Some(no_notifier_reason(target_kind))
+        }
+    };
 
     // 6. Update budget and figure out whether to record a failure row.
     let now = Instant::now();
-    let (failure_record, budget_exhausted) = match &outcome {
-        NotifyOutcome::Delivered => {
+    let (failure_record, budget_exhausted) = match failure_reason {
+        None => {
             deps.budget.lock().unwrap().record_success();
             (None, false)
         }
-        NotifyOutcome::DownstreamRejected { reason } | NotifyOutcome::Failed { reason } => {
+        Some(reason) => {
             let mut b = deps.budget.lock().unwrap();
             let exhausted = b.record_failure(now);
             let consecutive = b.count_at(now);
@@ -848,7 +892,7 @@ async fn process_event_for_subscription(
             );
             let failure = SubscriptionFailure {
                 at: Utc::now(),
-                reason: reason.clone(),
+                reason,
                 consecutive_failures: consecutive as u32,
             };
             (Some(failure), exhausted)
@@ -913,6 +957,33 @@ async fn process_event_for_subscription(
     }
 }
 
+/// The `last_failure.reason` recorded when no registered notifier
+/// supports the subscription's target.
+///
+/// It reaches an operator reading the subscription row, so it names the
+/// transport the subscription asked for — in the same `target_kind`
+/// spelling the row's own `target_kind` column and the
+/// `hort_notify_delivery_total` label use — and says that this server
+/// has no notifier for it. "This server" rather than "this build": the
+/// notifier can be missing because the build lacks the transport or
+/// because the process never registered one, and the row cannot tell the
+/// two apart. A NATS notifier is registered from configuration alone — it
+/// is missing when `HORT_NATS_URL` is unset or its configuration was
+/// refused at start-up, never because the broker was unreachable: an
+/// unreachable broker is a registered notifier whose delivery fails.
+///
+/// Carried as [`NotifyFailureReason::Other`] rather than a new variant on
+/// purpose: `last_failure.reason` is a tagged JSONB value that every
+/// release decodes on its `list_active`, and a release that predates a
+/// new tag refuses the row — so during a rolling upgrade or after a
+/// rollback the older replicas' dispatchers would stop listing
+/// subscriptions at all. `other` is a tag every release already reads.
+fn no_notifier_reason(target_kind: &str) -> NotifyFailureReason {
+    NotifyFailureReason::Other(format!(
+        "no notifier for target kind {target_kind} is available on this server"
+    ))
+}
+
 /// Compile-time check: the unused-target case in the dispatch helper is
 /// audit-only. Suppresses dead-code on `NOTIFY_BATCH_SIZE` / target
 /// imports in the absence of the future batch-fan-in optimisation.
@@ -929,6 +1000,8 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
+
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use chrono::Utc;
     use hort_domain::entities::caller::CallerPrincipal;
@@ -1066,22 +1139,27 @@ mod tests {
         }
     }
 
-    /// Notifier that doesn't `supports` anything — used to test the
-    /// empty-registry case.
-    pub(super) struct UnsupportedNotifier;
+    /// Notifier that supports webhook targets only — a registry with
+    /// this alone has nothing for a NATS JetStream subscription. Counts
+    /// `notify` calls so a test can show none reached it.
+    #[derive(Default)]
+    pub(super) struct WebhookOnlyNotifier {
+        calls: std::sync::atomic::AtomicUsize,
+    }
 
-    impl EventNotifier for UnsupportedNotifier {
+    impl EventNotifier for WebhookOnlyNotifier {
         fn notify<'a>(
             &'a self,
             _t: &'a SubscriptionTarget,
             _subscription_id: SubscriptionId,
             _e: &'a [PersistedEvent],
         ) -> BoxFuture<'a, NotifyOutcome> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { NotifyOutcome::Delivered })
         }
 
-        fn supports(&self, _t: &SubscriptionTarget) -> bool {
-            false
+        fn supports(&self, target: &SubscriptionTarget) -> bool {
+            matches!(target, SubscriptionTarget::Webhook { .. })
         }
     }
 
@@ -1633,27 +1711,121 @@ mod tests {
         assert!(matches!(row.state, SubscriptionState::Disabled { .. }));
     }
 
-    /// Empty notifier registry → task warns and drops (no panic).
-    #[tokio::test]
-    async fn task_with_no_supporting_notifier_drops_event() {
-        let owner_user_id = Uuid::new_v4();
-        let repo_id = Uuid::new_v4();
+    /// A NATS JetStream target, which [`WebhookOnlyNotifier`] does not
+    /// support — the shape of a server whose NATS notifier was never
+    /// registered (no `HORT_NATS_URL`, or a NATS configuration refused at
+    /// start-up; a broker that is down does not produce this shape).
+    fn nats_target() -> SubscriptionTarget {
+        SubscriptionTarget::NatsJetStream {
+            subject: "hort.events.secret-subject".into(),
+        }
+    }
+
+    /// A subscription targeting [`nats_target`], against a registry whose
+    /// only notifier handles webhooks.
+    fn no_notifier_fixture(
+        owner_user_id: Uuid,
+        repo_id: Uuid,
+    ) -> (
+        Subscription,
+        Arc<MockSubRepo>,
+        Arc<MockEventStore>,
+        SubscriptionTaskDeps,
+    ) {
         let rbac = Arc::new(ArcSwap::from_pointee(eval_with_repo_read(repo_id)));
         let principal = dev_principal(owner_user_id);
-        let sub = make_subscription(owner_user_id, RepositoryScope::OwnedByActor);
+        let mut sub = make_subscription(owner_user_id, RepositoryScope::OwnedByActor);
+        sub.target = nats_target();
         let sub_repo = Arc::new(MockSubRepo::new());
         sub_repo.insert(sub.clone());
         let mock_es = Arc::new(MockEventStore::new());
-        let unsupported: Arc<dyn EventNotifier> = Arc::new(UnsupportedNotifier);
-        let mut deps = make_deps(
+        let webhook_only: Arc<dyn EventNotifier> = Arc::new(WebhookOnlyNotifier::default());
+        let deps = make_deps(
             &sub,
             rbac,
-            unsupported,
+            webhook_only,
             sub_repo.clone(),
-            mock_es,
+            mock_es.clone(),
             principal,
         );
-        // Replace with empty registry to also exercise the empty branch.
+        (sub, sub_repo, mock_es, deps)
+    }
+
+    /// No notifier supports the target: the event is NOT consumed. The
+    /// pass halts, the failure is recorded at the position *before* the
+    /// event, and the reason names the transport the subscription asked
+    /// for. Consuming it here would advance the cursor over an event
+    /// nobody received — silent, permanent loss.
+    #[tokio::test]
+    async fn no_supporting_notifier_halts_and_records_a_failure_naming_the_transport() {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let (sub, sub_repo, _es, mut deps) = no_notifier_fixture(owner_user_id, repo_id);
+        let webhook_only = Arc::new(WebhookOnlyNotifier::default());
+        deps.notifiers = vec![webhook_only.clone()];
+        let event = ingested_event(repo_id, 7);
+        let disposition = process_event_for_subscription(
+            &event,
+            sub.id,
+            &deps,
+            Some(6),
+            &EventRepositoryIndex::empty(),
+        )
+        .await;
+        assert!(
+            matches!(disposition, Disposition::Halt),
+            "a target no notifier supports is a delivery failure: the pass must halt so \
+             the next one reads this event again"
+        );
+        let progress = sub_repo.progress_calls();
+        assert_eq!(progress.len(), 1, "the failure persists immediately");
+        assert_eq!(
+            progress[0].1,
+            Some(6),
+            "the position written alongside the failure is the one BEFORE the event"
+        );
+        let failure = progress[0].2.as_ref().expect("a failure is recorded");
+        assert_eq!(
+            failure.consecutive_failures, 1,
+            "it counts against the budget"
+        );
+        assert_eq!(
+            failure.reason,
+            NotifyFailureReason::Other(
+                "no notifier for target kind nats_jetstream is available on this server".into()
+            ),
+            "the reason names the transport and that this server has no notifier for it"
+        );
+        let NotifyFailureReason::Other(text) = &failure.reason else {
+            unreachable!("asserted above")
+        };
+        for leaked in ["EventNotifier", "NatsJetStream", "secret-subject", "pkg"] {
+            assert!(
+                !text.contains(leaked),
+                "the operator-facing reason must carry no internal type name and no \
+                 payload, found {leaked:?} in {text:?}"
+            );
+        }
+        assert_eq!(
+            webhook_only.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a notifier that does not support the target is never handed the event"
+        );
+        let row = sub_repo.rows.lock().unwrap().get(&sub.id).cloned().unwrap();
+        assert!(
+            matches!(row.state, SubscriptionState::Active),
+            "one failure does not disable the subscription"
+        );
+    }
+
+    /// The same holds for an empty registry: no notifier at all is the
+    /// limiting case of none that supports the target, and it must not
+    /// fall back to consuming.
+    #[tokio::test]
+    async fn an_empty_notifier_registry_halts_rather_than_consuming() {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let (sub, sub_repo, _es, mut deps) = no_notifier_fixture(owner_user_id, repo_id);
         deps.notifiers = vec![];
         let event = ingested_event(repo_id, 1);
         let disposition = process_event_for_subscription(
@@ -1664,13 +1836,301 @@ mod tests {
             &EventRepositoryIndex::empty(),
         )
         .await;
+        assert!(matches!(disposition, Disposition::Halt));
+        let progress = sub_repo.progress_calls();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(
+            progress[0].1, None,
+            "nothing was ever delivered, so the failure moves no position"
+        );
+        assert!(progress[0].2.is_some(), "the failure itself is recorded");
+    }
+
+    /// The failure budget is what ends a permanent no-notifier block. On
+    /// the exhausting failure the subscription is disabled with
+    /// `DeliveryFailureBudgetExhausted`, `SubscriptionDisabled` lands on
+    /// the owner's audit stream, and the task is told to exit.
+    #[tokio::test]
+    async fn no_supporting_notifier_exhausts_the_budget_and_disables_visibly() {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let (sub, sub_repo, mock_es, deps) = no_notifier_fixture(owner_user_id, repo_id);
+        prime_budget_to_one_short_of_exhaustion(&deps);
+        let event = ingested_event(repo_id, 3);
+        let disposition = process_event_for_subscription(
+            &event,
+            sub.id,
+            &deps,
+            Some(2),
+            &EventRepositoryIndex::empty(),
+        )
+        .await;
         assert!(
-            matches!(disposition, Disposition::Consumed),
-            "an undeliverable target is not a delivery failure — it must not wedge the pass"
+            matches!(disposition, Disposition::ExitTask),
+            "the 100th consecutive no-notifier failure exhausts the budget"
+        );
+        let row = sub_repo.rows.lock().unwrap().get(&sub.id).cloned().unwrap();
+        assert!(
+            matches!(
+                row.state,
+                SubscriptionState::Disabled {
+                    reason: DisableReason::DeliveryFailureBudgetExhausted,
+                    ..
+                }
+            ),
+            "the subscription is visibly disabled, got {:?}",
+            row.state
+        );
+        assert_eq!(
+            row.last_failure.as_ref().map(|f| f.consecutive_failures),
+            Some(100),
+            "the disabling failure is on the row"
+        );
+        let disabled: Vec<_> = mock_es
+            .appended_batches()
+            .into_iter()
+            .filter(|b| b.stream_id == StreamId::user(owner_user_id))
+            .flat_map(|b| b.events)
+            .filter_map(|e| match e.event {
+                DomainEvent::SubscriptionDisabled(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            disabled.len(),
+            1,
+            "exactly one SubscriptionDisabled on the audit stream"
+        );
+        assert_eq!(disabled[0].subscription_id, sub.id.0);
+        assert_eq!(
+            disabled[0].reason,
+            DisableReason::DeliveryFailureBudgetExhausted
+        );
+    }
+
+    /// The retry, end to end at the pass level: a pass with no notifier
+    /// leaves the cursor where it was, the next pass reads the SAME event
+    /// again, and once a supporting notifier is present every event is
+    /// delivered in order with no gap.
+    #[tokio::test]
+    async fn a_held_event_is_reread_and_delivered_once_a_notifier_appears() {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let (sub, sub_repo, mock_es, mut deps) = no_notifier_fixture(owner_user_id, repo_id);
+        mock_es.set_category(
+            StreamCategory::Artifact,
+            vec![
+                ingested_event(repo_id, 1),
+                ingested_event(repo_id, 2),
+                ingested_event(repo_id, 3),
+            ],
+        );
+        let cancel = CancellationToken::new();
+        let mut cursor = ReadCursor::new(sub.last_delivered_position);
+
+        for pass in 1..=2u32 {
+            let exit = catch_up(sub.id, &deps, &cancel, &mut cursor).await;
+            assert!(!exit, "pass {pass}: a halted pass does not end the task");
+            assert!(
+                matches!(cursor.read_from(), SubscribeFrom::Start),
+                "pass {pass}: the cursor must not move over an event no notifier took"
+            );
+        }
+        let progress = sub_repo.progress_calls();
+        assert_eq!(
+            progress.len(),
+            2,
+            "one failure per pass, each halting at event 1"
+        );
+        assert_eq!(
+            progress
+                .iter()
+                .map(|p| p.2.as_ref().unwrap().consecutive_failures)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "each retry counts against the budget"
+        );
+
+        // The transport becomes available.
+        let recording = Arc::new(RecordingNotifier::new(NotifyOutcome::Delivered));
+        deps.notifiers.push(recording.clone());
+        let exit = catch_up(sub.id, &deps, &cancel, &mut cursor).await;
+        assert!(!exit);
+        let delivered: Vec<u64> = recording
+            .calls()
+            .iter()
+            .flat_map(|(_, evs)| evs.iter().map(|e| e.global_position))
+            .collect();
+        assert_eq!(
+            delivered,
+            vec![1, 2, 3],
+            "the held event and everything behind it are delivered, in order, without a gap"
+        );
+        assert!(matches!(cursor.read_from(), SubscribeFrom::AfterGlobal(3)));
+        assert_eq!(
+            deps.budget.lock().unwrap().count_at(Instant::now()),
+            0,
+            "the first delivery resets the budget"
+        );
+    }
+
+    /// `hort_notify_delivery_total` carries the incident under its own
+    /// closed `result` value — and makes no `failed` claim, because no
+    /// delivery was attempted. No duration is observed either: there is
+    /// no transport send to time.
+    #[test]
+    fn no_supporting_notifier_is_counted_as_no_notifier_and_never_as_failed() {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        let (disposition, delivery) = delivery_metrics_of(|| {
+            let (sub, _repo, _es, deps) = no_notifier_fixture(owner_user_id, repo_id);
+            (sub.id, deps, ingested_event(repo_id, 1))
+        });
+        assert!(matches!(disposition, Disposition::Halt));
+        assert_eq!(
+            delivery.len(),
+            1,
+            "exactly one delivery metric series — the no_notifier counter, and no \
+             duration sample for a send that never happened: {delivery:?}"
+        );
+        let (name, labels, value) = &delivery[0];
+        assert_eq!(name, "hort_notify_delivery_total");
+        assert_eq!(
+            labels.get("result").map(String::as_str),
+            Some("no_notifier")
+        );
+        assert_eq!(
+            labels.get("target_kind").map(String::as_str),
+            Some("nats_jetstream")
+        );
+        assert_eq!(value, &DebugValue::Counter(1));
+        assert!(
+            !delivery
+                .iter()
+                .any(|(_, l, _)| l.get("result").map(String::as_str) == Some("failed")),
+            "no `failed` delivery claim for an event no transport was asked to send"
+        );
+    }
+
+    /// A delivery the transport accepted is counted as `delivered` and has
+    /// its duration observed — the sibling of the `no_notifier` count, and
+    /// what gives that one's "no duration sample" its meaning.
+    #[test]
+    fn a_delivered_event_is_counted_and_its_duration_observed() {
+        let (disposition, delivery) = attempted_delivery_metrics(NotifyOutcome::Delivered);
+        assert!(matches!(disposition, Disposition::Consumed));
+        assert_attempt_metrics(&delivery, "delivered");
+    }
+
+    /// A delivery the transport attempted and failed is counted as
+    /// `failed`, with its duration observed: an attempt was made, so both
+    /// halves exist — unlike `no_notifier`, where neither an attempt nor a
+    /// duration does.
+    #[test]
+    fn a_failed_delivery_is_counted_as_failed_and_its_duration_observed() {
+        let (disposition, delivery) = attempted_delivery_metrics(NotifyOutcome::Failed {
+            reason: NotifyFailureReason::ConnectTimeout,
+        });
+        assert!(matches!(disposition, Disposition::Halt));
+        assert_attempt_metrics(&delivery, "failed");
+    }
+
+    /// One emitted metric series: name, labels, value.
+    type DeliverySeries = (String, HashMap<String, String>, DebugValue);
+
+    /// Every `hort_notify_delivery*` series one
+    /// `process_event_for_subscription` emitted, as (name, labels, value),
+    /// read through a recorder local to the call. `setup` runs inside the
+    /// runtime and returns the subscription, its deps and the event.
+    fn delivery_metrics_of(
+        setup: impl FnOnce() -> (SubscriptionId, SubscriptionTaskDeps, PersistedEvent),
+    ) -> (Disposition, Vec<DeliverySeries>) {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let disposition = metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (sub_id, deps, event) = setup();
+                    process_event_for_subscription(
+                        &event,
+                        sub_id,
+                        &deps,
+                        None,
+                        &EventRepositoryIndex::empty(),
+                    )
+                    .await
+                })
+        });
+        let delivery = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, _, _, _)| k.key().name().starts_with("hort_notify_delivery"))
+            .map(|(k, _, _, v)| {
+                let labels = k
+                    .key()
+                    .labels()
+                    .map(|l| (l.key().to_string(), l.value().to_string()))
+                    .collect();
+                (k.key().name().to_string(), labels, v)
+            })
+            .collect();
+        (disposition, delivery)
+    }
+
+    /// The metrics of one event handed to a notifier that returns `outcome`
+    /// for a webhook target.
+    fn attempted_delivery_metrics(outcome: NotifyOutcome) -> (Disposition, Vec<DeliverySeries>) {
+        let owner_user_id = Uuid::new_v4();
+        let repo_id = Uuid::new_v4();
+        delivery_metrics_of(|| {
+            let rbac = Arc::new(ArcSwap::from_pointee(eval_with_repo_read(repo_id)));
+            let sub = make_subscription(owner_user_id, RepositoryScope::OwnedByActor);
+            let sub_repo = Arc::new(MockSubRepo::new());
+            sub_repo.insert(sub.clone());
+            let notifier = Arc::new(RecordingNotifier::new(outcome));
+            let deps = make_deps(
+                &sub,
+                rbac,
+                notifier,
+                sub_repo,
+                Arc::new(MockEventStore::new()),
+                dev_principal(owner_user_id),
+            );
+            (sub.id, deps, ingested_event(repo_id, 1))
+        })
+    }
+
+    /// Exactly one counter increment and one duration sample, both
+    /// labelled `result` / `target_kind = webhook`, and nothing else.
+    fn assert_attempt_metrics(delivery: &[DeliverySeries], result: &str) {
+        assert_eq!(delivery.len(), 2, "a counter and a histogram: {delivery:?}");
+        for (_, labels, _) in delivery {
+            assert_eq!(labels.get("result").map(String::as_str), Some(result));
+            assert_eq!(
+                labels.get("target_kind").map(String::as_str),
+                Some("webhook")
+            );
+        }
+        let value_of = |name: &str| {
+            delivery
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map(|(_, _, v)| v)
+                .unwrap_or_else(|| panic!("{name} not emitted: {delivery:?}"))
+        };
+        assert_eq!(
+            value_of("hort_notify_delivery_total"),
+            &DebugValue::Counter(1)
         );
         assert!(
-            sub_repo.progress_calls().is_empty(),
-            "no notifier called → no progress recorded"
+            matches!(
+                value_of("hort_notify_delivery_duration_seconds"),
+                DebugValue::Histogram(samples) if samples.len() == 1
+            ),
+            "one duration sample for the one attempt: {delivery:?}"
         );
     }
 

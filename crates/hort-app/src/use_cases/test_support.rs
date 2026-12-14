@@ -64,12 +64,13 @@ use hort_domain::ports::event_store::{
     SubscribeFrom,
 };
 use hort_domain::ports::format_handler::{
-    DependencySpec, FormatHandler, GroupMembership, MetadataStrategy, VersionDiscovery,
+    CompositeFormat, DependencySpec, DownloadMetadataRequest, DownloadResolution, FetchedMetadata,
+    FormatHandler, GroupMembership, MetadataStrategy, VersionDiscovery, VersionOrdering,
 };
 use hort_domain::ports::identity_provider::{IdentityProvider, IdpClaims, OidcValidationError};
 use hort_domain::ports::jobs_repository::{
-    ClaimReservation, CompensatingDelete, JobRow, JobsRepository, ListJobsFilter, ListJobsPage,
-    ResultWriteOutcome, ScanJob,
+    ClaimReservation, CompensatingDelete, InProcessRunRecord, JobRow, JobsRepository,
+    ListJobsFilter, ListJobsPage, ResultWriteOutcome, ScanJob,
 };
 use hort_domain::ports::kubernetes_secret_writer::{
     KubernetesSecretWriter, ManagedSecret, ManagedSecretSpec,
@@ -89,7 +90,9 @@ use hort_domain::ports::repository_upstream_mapping_repository::{
 };
 use hort_domain::ports::scan_findings_repository::{ScanFindingsRepository, ScanFindingsRow};
 use hort_domain::ports::service_account_repository::ServiceAccountRepository;
-use hort_domain::ports::stateful_upload_staging::{StagingAppend, StatefulUploadStagingPort};
+use hort_domain::ports::stateful_upload_staging::{
+    StagedUpload, StagingAppend, StagingListing, StagingOwner, StatefulUploadStagingPort,
+};
 use hort_domain::ports::storage::{CasIntegrityFailure, PutResult, StoragePort, StreamItem};
 use hort_domain::ports::upstream_proxy::{
     ArtifactFetch, BlobFetch, BlobStream, ManifestFetch, ManifestFetchOutcome,
@@ -98,9 +101,11 @@ use hort_domain::ports::upstream_proxy::{
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::ports::user_repository::UserRepository;
 use hort_domain::ports::BoxFuture;
+use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::sbom::SbomComponent;
 use hort_domain::types::{
-    ArtifactCoords, ByteRange, ContentHash, IdempotencyKey, LimitedList, Page, PageRequest,
+    ArtifactCoords, ArtifactKind, ByteRange, ContentHash, IdempotencyKey, LimitedList, Page,
+    PageRequest,
 };
 
 use crate::metrics::UpstreamFetchError;
@@ -203,10 +208,9 @@ pub struct MockArtifactRepository {
     /// FIFO of injected errors for
     /// [`find_by_name_in_repo`](ArtifactRepository::find_by_name_in_repo).
     /// Each call pops the front and returns it verbatim. Lets a test
-    /// drive a bulk-decision resolver's failure arm: a failed version
-    /// resolution must fail the call, never read as "nothing matched"
-    /// and act on an empty candidate set.
+    /// drive listing failures without substituting an empty page.
     find_by_name_in_repo_errors: Mutex<std::collections::VecDeque<DomainError>>,
+    find_live_rows_by_repo_name_and_versions_errors: Mutex<std::collections::VecDeque<DomainError>>,
     /// Per-artifact one-shot row replacement applied **after** the next
     /// [`find_by_id`](ArtifactRepository::find_by_id) of that artifact
     /// has served the current row — the artifact-row mirror of
@@ -220,7 +224,12 @@ pub struct MockArtifactRepository {
     /// Seeded via
     /// [`set_status_after_next_find_by_id`](Self::set_status_after_next_find_by_id)
     /// and [`remove_after_next_find_by_id`](Self::remove_after_next_find_by_id).
-    row_after_next_find_by_id: Mutex<HashMap<Uuid, Option<QuarantineStatus>>>,
+    ///
+    /// Keyed by artifact id to `(reads still to serve untouched,
+    /// replacement)`: the plain setters arm the very next read, and the
+    /// `_at` setters skip that many reads of the id first — for a caller
+    /// that reads one row once in a pre-flight and again at apply time.
+    row_after_next_find_by_id: Mutex<HashMap<Uuid, (usize, Option<QuarantineStatus>)>>,
     /// The same one-shot, hooked to the digest-set read
     /// ([`find_live_rows_by_repo_and_checksums`](ArtifactRepository::find_live_rows_by_repo_and_checksums))
     /// instead.
@@ -262,6 +271,36 @@ pub struct MockArtifactRepository {
     /// nothing, because the two are different facts and a fixture that
     /// can only produce the second cannot show the first is handled.
     find_by_id_errors: Mutex<std::collections::VecDeque<DomainError>>,
+    /// Per-direction state of the two ADR 0041 population reads
+    /// ([`list_rejected_for_policy`](ArtifactRepository::list_rejected_for_policy),
+    /// [`list_active_for_policy`](ArtifactRepository::list_active_for_policy)):
+    /// how many pages each has served, the call index each is armed to
+    /// fail at, and a hook run after each page is cut. See
+    /// [`Self::fail_policy_page_read_at`] and [`Self::on_policy_page_read`].
+    policy_page_reads: Mutex<PolicyPageReads>,
+}
+
+/// Which ADR 0041 population read a [`MockArtifactRepository`] hook or
+/// failure is armed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolicyPopulation {
+    /// `list_rejected_for_policy` — the loosen direction.
+    Rejected,
+    /// `list_active_for_policy` — the tighten direction.
+    Active,
+}
+
+/// A hook a test arms to act as **another writer** between two pages of a
+/// population walk: it runs after a page has been cut, with the population
+/// it was cut from, the 0-based call index, and the stored rows.
+pub type PolicyPageHook =
+    Box<dyn FnMut(PolicyPopulation, usize, &mut HashMap<Uuid, Artifact>) + Send>;
+
+#[derive(Default)]
+struct PolicyPageReads {
+    calls: HashMap<PolicyPopulation, usize>,
+    fail_at: HashMap<PolicyPopulation, (usize, DomainError)>,
+    hook: Option<PolicyPageHook>,
 }
 
 /// One recorded call to either backfill-candidacy query. See
@@ -292,11 +331,105 @@ impl MockArtifactRepository {
             find_by_path_errors: Mutex::new(std::collections::VecDeque::new()),
             find_by_path_error_at: Mutex::new(None),
             find_by_name_in_repo_errors: Mutex::new(std::collections::VecDeque::new()),
+            find_live_rows_by_repo_name_and_versions_errors: Mutex::new(
+                std::collections::VecDeque::new(),
+            ),
             row_after_next_find_by_id: Mutex::new(HashMap::new()),
             status_after_next_find_by_path: Mutex::new(HashMap::new()),
             status_after_next_checksum_read: Mutex::new(HashMap::new()),
             find_by_id_errors: Mutex::new(std::collections::VecDeque::new()),
+            policy_page_reads: Mutex::new(PolicyPageReads::default()),
         }
+    }
+
+    /// Arm the `call`-th (0-based) page read of `population` to fail with
+    /// `err`. The reads before it answer normally, so a walk can be failed
+    /// **mid-walk**, after pages it has already acted on.
+    pub fn fail_policy_page_read_at(
+        &self,
+        population: PolicyPopulation,
+        call: usize,
+        err: DomainError,
+    ) {
+        self.policy_page_reads
+            .lock()
+            .unwrap()
+            .fail_at
+            .insert(population, (call, err));
+    }
+
+    /// Arm a hook run after every population page is cut — see
+    /// [`PolicyPageHook`]. Lets a test remove or move a row the walk has
+    /// already passed, which is the case a cursor has to survive.
+    pub fn on_policy_page_read(&self, hook: PolicyPageHook) {
+        self.policy_page_reads.lock().unwrap().hook = Some(hook);
+    }
+
+    /// How many page reads `population` has been asked for.
+    pub fn policy_page_reads(&self, population: PolicyPopulation) -> usize {
+        self.policy_page_reads
+            .lock()
+            .unwrap()
+            .calls
+            .get(&population)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// One keyset page of `population` for `policy_id`, shared by both
+    /// population reads so they cannot page differently: filter by status
+    /// and the seeded per-policy repository set (every repository when none
+    /// was seeded), order by id, start strictly after `page.after_id`, take
+    /// `page.limit`. Then count the call, honour an armed failure, and run
+    /// the armed hook.
+    fn policy_population_page(
+        &self,
+        population: PolicyPopulation,
+        policy_id: Uuid,
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> DomainResult<Vec<Artifact>> {
+        use hort_domain::entities::artifact::QuarantineStatus;
+        let filter = match population {
+            PolicyPopulation::Rejected => &self.rejected_policy_filter,
+            PolicyPopulation::Active => &self.active_policy_filter,
+        }
+        .lock()
+        .unwrap()
+        .get(&policy_id)
+        .cloned();
+        let mut reads = self.policy_page_reads.lock().unwrap();
+        let call = *reads.calls.entry(population).or_insert(0);
+        reads.calls.insert(population, call + 1);
+        if reads.fail_at.get(&population).map(|(at, _)| *at) == Some(call) {
+            let (_, err) = reads.fail_at.remove(&population).expect("armed above");
+            return Err(err);
+        }
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let mut items: Vec<Artifact> = artifacts
+            .values()
+            .filter(|a| {
+                let in_status = match population {
+                    PolicyPopulation::Rejected => a.quarantine_status == QuarantineStatus::Rejected,
+                    PolicyPopulation::Active => matches!(
+                        a.quarantine_status,
+                        QuarantineStatus::Quarantined | QuarantineStatus::Released
+                    ),
+                };
+                in_status
+                    && a.deleted_at.is_none()
+                    && page.after_id.is_none_or(|after| a.id > after)
+                    && filter
+                        .as_ref()
+                        .is_none_or(|repo_ids| repo_ids.contains(&a.repository_id))
+            })
+            .map(Self::projected)
+            .collect();
+        items.sort_by_key(|a| a.id);
+        items.truncate(page.limit as usize);
+        if let Some(hook) = reads.hook.as_mut() {
+            hook(population, call, &mut artifacts);
+        }
+        Ok(items)
     }
 
     /// Arm the next
@@ -305,6 +438,14 @@ impl MockArtifactRepository {
     /// consecutive failures.
     pub fn fail_next_find_by_name_in_repo(&self, err: DomainError) {
         self.find_by_name_in_repo_errors
+            .lock()
+            .unwrap()
+            .push_back(err);
+    }
+
+    /// Arm the next exact version-set lookup to fail.
+    pub fn fail_next_find_live_rows_by_repo_name_and_versions(&self, err: DomainError) {
+        self.find_live_rows_by_repo_name_and_versions_errors
             .lock()
             .unwrap()
             .push_back(err);
@@ -325,20 +466,39 @@ impl MockArtifactRepository {
     /// read-decide-append window: the decision is made on the row as it
     /// was, and a re-read after a lost append sees the row as it now is.
     pub fn set_status_after_next_find_by_id(&self, artifact_id: Uuid, status: QuarantineStatus) {
+        self.set_status_after_find_by_id_at(artifact_id, 0, status);
+    }
+
+    /// [`Self::set_status_after_next_find_by_id`], fired after the
+    /// `find_by_id(artifact_id)` at 0-based index `n` among that id's
+    /// reads from now on — `0` is the next one.
+    pub fn set_status_after_find_by_id_at(
+        &self,
+        artifact_id: Uuid,
+        n: usize,
+        status: QuarantineStatus,
+    ) {
         self.row_after_next_find_by_id
             .lock()
             .unwrap()
-            .insert(artifact_id, Some(status));
+            .insert(artifact_id, (n, Some(status)));
     }
 
     /// After the next `find_by_id(artifact_id)` serves the current row,
     /// remove it — so a caller's own re-read answers `NotFound` rather
     /// than a state it can classify.
     pub fn remove_after_next_find_by_id(&self, artifact_id: Uuid) {
+        self.remove_after_find_by_id_at(artifact_id, 0);
+    }
+
+    /// [`Self::remove_after_next_find_by_id`], fired after the
+    /// `find_by_id(artifact_id)` at 0-based index `n` among that id's
+    /// reads from now on — `0` is the next one.
+    pub fn remove_after_find_by_id_at(&self, artifact_id: Uuid, n: usize) {
         self.row_after_next_find_by_id
             .lock()
             .unwrap()
-            .insert(artifact_id, None);
+            .insert(artifact_id, (n, None));
     }
 
     /// After the next `find_by_path` that resolves to `artifact_id`
@@ -724,7 +884,18 @@ impl ArtifactRepository for MockArtifactRepository {
             });
         // The current row has been served; apply any armed one-shot
         // replacement so a *second* read of the same id sees the change.
-        if let Some(replacement) = self.row_after_next_find_by_id.lock().unwrap().remove(&id) {
+        let fired = {
+            let mut armed = self.row_after_next_find_by_id.lock().unwrap();
+            match armed.get_mut(&id) {
+                Some((0, _)) => armed.remove(&id).map(|(_, replacement)| replacement),
+                Some((skips, _)) => {
+                    *skips -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(replacement) = fired {
             match replacement {
                 Some(status) => {
                     if let Some(row) = artifacts.get_mut(&id) {
@@ -827,6 +998,37 @@ impl ArtifactRepository for MockArtifactRepository {
         }
         drop(armed);
         drop(artifacts);
+        Box::pin(async move { Ok(rows) })
+    }
+
+    fn find_live_rows_by_repo_name_and_versions(
+        &self,
+        repository_id: Uuid,
+        normalized_name: &str,
+        versions: &[String],
+    ) -> BoxFut<'_, DomainResult<Vec<hort_domain::ports::artifact_repository::VersionMatchRow>>>
+    {
+        if let Some(err) = self
+            .find_live_rows_by_repo_name_and_versions_errors
+            .lock()
+            .unwrap()
+            .pop_front()
+        {
+            return Box::pin(async move { Err(err) });
+        }
+        let rows = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| {
+                a.repository_id == repository_id
+                    && a.name == normalized_name
+                    && a.deleted_at.is_none()
+                    && a.version.as_ref().is_some_and(|v| versions.contains(v))
+            })
+            .map(|a| (a.version.clone().unwrap(), a.id, a.quarantine_status))
+            .collect();
         Box::pin(async move { Ok(rows) })
     }
 
@@ -1071,98 +1273,30 @@ impl ArtifactRepository for MockArtifactRepository {
     fn list_rejected_for_policy(
         &self,
         policy_id: Uuid,
-    ) -> BoxFut<'_, DomainResult<LimitedList<Artifact>>> {
-        // Drives the post-exclusion-add
-        // re-evaluation pass. The mock has no policy_projections wired
-        // in (each test seeds its own `MockPolicyProjectionRepository`),
-        // so the v1 mock semantics are: "return every rejected artifact
-        // whose `repository_id` is in the
-        // [`Self::rejected_policy_filter`] map for `policy_id`, or every
-        // rejected artifact when no filter has been seeded".
-        //
-        // Tests for `PolicyUseCase::add_exclusion` re-eval pass seed via
-        // [`Self::seed_rejected_for_policy`] so a single mock can back
-        // both the per-test policy_projections wiring and this method
-        // without re-implementing the SQL shadowing rule.
-        let filter = self
-            .rejected_policy_filter
-            .lock()
-            .unwrap()
-            .get(&policy_id)
-            .cloned();
-        use hort_domain::entities::artifact::QuarantineStatus;
-        let items: Vec<Artifact> = self
-            .artifacts
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|a| {
-                a.quarantine_status == QuarantineStatus::Rejected
-                    && match &filter {
-                        Some(repo_ids) => repo_ids.contains(&a.repository_id),
-                        // No filter seeded — return all rejected
-                        // artifacts. Useful for the "zero rejected"
-                        // pass-through test.
-                        None => true,
-                    }
-            })
-            .map(Self::projected)
-            .collect();
-        let cap = hort_domain::types::LIMIT_LIST_MAX_ITEMS as usize;
-        Box::pin(async move { Ok(LimitedList::from_overfetch(items, cap)) })
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> BoxFut<'_, DomainResult<Vec<Artifact>>> {
+        // The loosen direction's population. The mock has no
+        // policy_projections wired in, so the shadowing rule is
+        // approximated by the per-policy `repository_id` set seeded via
+        // [`Self::seed_rejected_for_policy`]; with none seeded, every
+        // rejected artifact matches. A live view: a row a commit moved out
+        // of `Rejected` is gone from the next page, as in the adapter.
+        let result = self.policy_population_page(PolicyPopulation::Rejected, policy_id, page);
+        Box::pin(async move { result })
     }
 
     fn list_active_for_policy(
         &self,
         policy_id: Uuid,
-        page: PageRequest,
-    ) -> BoxFut<'_, DomainResult<Page<Artifact>>> {
-        // Drives the ADR 0041 tighten direction. Mirror the SQL adapter's
-        // semantics: `Quarantined` / `Released`, not soft-deleted, whose
-        // active scan-policy resolves to `policy_id`. The shadowing rule is
-        // approximated by the per-policy `repository_id` filter seeded via
-        // [`Self::seed_active_for_policy`]; with no filter, every active
-        // artifact matches.
-        //
-        // Returns a real [`Page`] (NOT a capped `LimitedList`) so the pass's
-        // uncapped page walk is exercised end-to-end — the >10k pagination
-        // test seeds more than `LIMIT_LIST_MAX_ITEMS` rows and asserts every
-        // one is visited. `page.offset` / `page.limit` paginate; `total`
-        // reflects the full in-scope row count.
-        use hort_domain::entities::artifact::QuarantineStatus;
-        let filter = self
-            .active_policy_filter
-            .lock()
-            .unwrap()
-            .get(&policy_id)
-            .cloned();
-        let mut items: Vec<Artifact> = self
-            .artifacts
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|a| {
-                matches!(
-                    a.quarantine_status,
-                    QuarantineStatus::Quarantined | QuarantineStatus::Released
-                ) && match &filter {
-                    Some(repo_ids) => repo_ids.contains(&a.repository_id),
-                    None => true,
-                }
-            })
-            .map(Self::projected)
-            .collect();
-        // Stable order so the offset/limit window is deterministic across
-        // pages — the adapter does not guarantee order, but a stable order
-        // keeps the mock-backed pagination walk free of skips/dupes.
-        items.sort_by_key(|a| a.id);
-        let total = items.len() as u64;
-        let items: Vec<Artifact> = items
-            .into_iter()
-            .skip(page.offset as usize)
-            .take(page.limit as usize)
-            .collect();
-        Box::pin(async move { Ok(Page { items, total }) })
+        page: hort_domain::types::IdKeysetRequest,
+    ) -> BoxFut<'_, DomainResult<Vec<Artifact>>> {
+        // The tighten direction's population, through the same keyset as
+        // the loosen read so the pass's uncapped walk is exercised end to
+        // end — the >10k pagination test seeds more than
+        // `LIMIT_LIST_MAX_ITEMS` rows and asserts every one is visited.
+        // Shadowing approximated by [`Self::seed_active_for_policy`].
+        let result = self.policy_population_page(PolicyPopulation::Active, policy_id, page);
+        Box::pin(async move { result })
     }
 
     fn package_version_status(
@@ -1968,6 +2102,12 @@ pub struct MockRepositoryRepository {
     next_find_by_id_error: Mutex<Option<DomainError>>,
     /// One-shot failure injection for `get_virtual_members`.
     next_get_virtual_members_error: Mutex<Option<DomainError>>,
+    /// Artifact rows per repository, live and soft-deleted alike — what
+    /// `count_artifact_rows` answers, and what `delete` / `delete_managed`
+    /// refuse on with `RepositoryNotEmpty`, as the adapter does. A double
+    /// that deleted a populated repository would accept a write production
+    /// refuses.
+    artifact_rows: Mutex<HashMap<Uuid, u64>>,
 }
 
 /// One entry in `MockRepositoryRepository::call_log`.
@@ -1992,7 +2132,43 @@ impl MockRepositoryRepository {
             next_save_managed_error: Mutex::new(None),
             next_find_by_id_error: Mutex::new(None),
             next_get_virtual_members_error: Mutex::new(None),
+            artifact_rows: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record that `repo_id` holds `rows` artifact rows (live or
+    /// soft-deleted — the port does not distinguish).
+    pub fn seed_artifact_rows(&self, repo_id: Uuid, rows: u64) {
+        self.artifact_rows.lock().unwrap().insert(repo_id, rows);
+    }
+
+    fn artifact_rows_of(&self, repo_id: Uuid) -> u64 {
+        self.artifact_rows
+            .lock()
+            .unwrap()
+            .get(&repo_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `Err(RepositoryNotEmpty)` when `id` still holds artifact rows —
+    /// the refusal both delete methods share with the adapter.
+    fn refuse_populated(&self, id: Uuid) -> DomainResult<()> {
+        let artifact_rows = self.artifact_rows_of(id);
+        if artifact_rows == 0 {
+            return Ok(());
+        }
+        let name = self
+            .repositories
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|r| r.key.clone())
+            .unwrap_or_default();
+        Err(DomainError::RepositoryNotEmpty {
+            name,
+            artifact_rows,
+        })
     }
 
     pub fn insert(&self, repo: Repository) {
@@ -2123,6 +2299,9 @@ impl RepositoryRepository for MockRepositoryRepository {
 
     fn delete(&self, id: Uuid) -> BoxFut<'_, DomainResult<()>> {
         self.call_log.lock().unwrap().push(MockCall::Delete(id));
+        if let Err(err) = self.refuse_populated(id) {
+            return Box::pin(async move { Err(err) });
+        }
         self.repositories.lock().unwrap().remove(&id);
         Box::pin(async { Ok(()) })
     }
@@ -2210,6 +2389,11 @@ impl RepositoryRepository for MockRepositoryRepository {
         Box::pin(async { Ok(0) })
     }
 
+    fn count_artifact_rows(&self, repo_id: Uuid) -> BoxFut<'_, DomainResult<u64>> {
+        let rows = self.artifact_rows_of(repo_id);
+        Box::pin(async move { Ok(rows) })
+    }
+
     fn save_managed(
         &self,
         repository: &Repository,
@@ -2234,6 +2418,9 @@ impl RepositoryRepository for MockRepositoryRepository {
             .lock()
             .unwrap()
             .push(MockCall::DeleteManaged(id));
+        if let Err(err) = self.refuse_populated(id) {
+            return Box::pin(async move { Err(err) });
+        }
         // Defence-in-depth check on the mock too: only delete a row
         // whose managed_by is GitOps. Otherwise NotFound (matches the
         // Postgres adapter's WHERE-clause behaviour).
@@ -3709,7 +3896,12 @@ impl MockArtifactLifecycle {
     ///   `updated_at` are merged onto whatever the mock repo currently
     ///   holds; every other column of the caller's (possibly stale)
     ///   snapshot is discarded, so a concurrently-recorded transition's
-    ///   `quarantine_window_start` survives.
+    ///   `quarantine_window_start` survives. The one exception is
+    ///   `anchor_fill`, the adapter's `save_verdict_in_tx`: on any
+    ///   status-changing write it fills an **absent** anchor and never
+    ///   replaces a present one, whatever status the write leaves —
+    ///   `Released` included, when the fast path releases in the same
+    ///   batch.
     /// - **Skip-unchanged (issue #108 H2b).** When the transition left
     ///   the status equal to `prior_status`, NOTHING is written —
     ///   `Ok(None)`. The `ProvenanceVerified` case takes this arm.
@@ -3734,6 +3926,7 @@ impl MockArtifactLifecycle {
         &self,
         verdict: &Artifact,
         prior_status: QuarantineStatus,
+        anchor_fill: Option<DateTime<Utc>>,
     ) -> DomainResult<Option<Artifact>> {
         if verdict.quarantine_status == prior_status {
             return Ok(None);
@@ -3750,6 +3943,7 @@ impl MockArtifactLifecycle {
         }
         current.quarantine_status = verdict.quarantine_status;
         current.updated_at = verdict.updated_at;
+        current.quarantine_window_start = current.quarantine_window_start.or(anchor_fill);
         Ok(Some(current))
     }
 }
@@ -3841,7 +4035,7 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
         // is recorded, so a `Conflict` leaves no stray entry behind —
         // same ordering as the failure-injection guard above, and same
         // all-or-nothing shape as the adapter's single transaction.
-        let merged = match self.merge_verdict_status(artifact, prior_status) {
+        let merged = match self.merge_verdict_status(artifact, prior_status, None) {
             Ok(m) => m,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
@@ -3952,8 +4146,11 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
         Box::pin(async move {
             require_paired_artifact_stream(artifact, &events)?;
             validate_batch_for_append(&events)?;
-            // Replicate the failure check up front (mirrors the
-            // legacy `commit_transition` path).
+            // Replicate the failure checks up front (mirrors the
+            // legacy `commit_transition` path), the content-keyed one
+            // included, so a fixture can fail one artifact's commit
+            // whichever of the two methods the code under test calls.
+            self.check_content_failure(artifact, &events, &[], &[])?;
             if let Some(err) = self.next_error.lock().unwrap().pop_front() {
                 return Err(err);
             }
@@ -4020,7 +4217,11 @@ impl ArtifactLifecyclePort for MockArtifactLifecycle {
 
         // Conditional status write resolved before ANY state is recorded
         // (same rationale as the injection guard directly above).
-        let merged = match self.merge_verdict_status(&artifact_clone, prior_status) {
+        let merged = match self.merge_verdict_status(
+            &artifact_clone,
+            prior_status,
+            artifact_clone.quarantine_window_start,
+        ) {
             Ok(m) => m,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
@@ -4383,6 +4584,84 @@ mod committed_events_are_visible_tests {
     }
 }
 
+#[cfg(test)]
+mod verdict_write_anchor_tests {
+    //! The anchor half of [`MockArtifactLifecycle`]'s verdict write.
+    //!
+    //! The adapter's `save_verdict_in_tx` assigns the anchor as
+    //! `COALESCE(stored, argument)`: it fills a row that holds none and
+    //! leaves a stored one alone, whatever the caller's snapshot says.
+    //! The fill direction is pinned at the use-case layer
+    //! (`record_scan_result_superseding_verdict_leaves_its_anchor_on_the_row`);
+    //! this module pins the other direction on the double directly,
+    //! because an app-layer verdict that leaves the status unmoved takes
+    //! the skip-unchanged arm and never reaches the anchor at all.
+
+    use super::*;
+    use hort_domain::ports::event_store::EventToAppend;
+
+    /// A status-changing scan commit whose snapshot carries a different
+    /// anchor from the stored row leaves the stored anchor in place. A
+    /// double that let the snapshot win would hand every test built on it
+    /// a re-anchored window the adapter never writes.
+    #[tokio::test]
+    async fn a_status_changing_scan_commit_keeps_the_stored_anchor_over_the_snapshot() {
+        let artifacts = Arc::new(MockArtifactRepository::new());
+        let events = Arc::new(MockEventStore::new());
+        let lifecycle = MockArtifactLifecycle::new(Arc::clone(&artifacts), events);
+
+        let stored_anchor = Utc::now() - chrono::Duration::days(2);
+        let snapshot_anchor = Utc::now() - chrono::Duration::hours(1);
+        assert_ne!(stored_anchor, snapshot_anchor, "premise: two anchors");
+
+        let mut row = sample_artifact(QuarantineStatus::ScanIndeterminate);
+        row.quarantine_window_start = Some(stored_anchor);
+        artifacts.insert(row.clone());
+
+        let mut verdict = row.clone();
+        verdict.quarantine_status = QuarantineStatus::Quarantined;
+        verdict.quarantine_window_start = Some(snapshot_anchor);
+        let batch = AppendEvents {
+            stream_id: StreamId::artifact(verdict.id),
+            expected_version: ExpectedVersion::Any,
+            events: vec![EventToAppend::new(DomainEvent::ArtifactQuarantined(
+                ArtifactQuarantined {
+                    artifact_id: verdict.id,
+                    quarantine_window_start: snapshot_anchor,
+                },
+            ))],
+            correlation_id: Uuid::new_v4(),
+            causation_id: None,
+            actor: Actor::Api(api_actor()),
+        };
+
+        lifecycle
+            .commit_scan_result_with_score(
+                &verdict,
+                batch,
+                &[],
+                Utc::now(),
+                None,
+                None,
+                QuarantineStatus::ScanIndeterminate,
+            )
+            .await
+            .expect("the commit must succeed");
+
+        let after = artifacts.get(row.id).expect("the row is still seeded");
+        assert_eq!(
+            after.quarantine_status,
+            QuarantineStatus::Quarantined,
+            "premise: the status moved, so the write was not skipped"
+        );
+        assert_eq!(
+            after.quarantine_window_start,
+            Some(stored_anchor),
+            "a stored anchor survives a verdict write whose snapshot holds another"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MockRepoSecurityScoreRepository
 // ---------------------------------------------------------------------------
@@ -4647,6 +4926,13 @@ pub struct MockStoragePort {
     /// attempt rather than recovering on the second. Used to drive the
     /// post-proxy bundle re-read failure arm.
     inject_get_error: Mutex<std::collections::HashSet<ContentHash>>,
+    /// Hashes that serve their stored content for a number of further
+    /// `get`s and are then gone: every later `get` resolves
+    /// `Err(NotFound)`. A blob that one reader read whole and a later
+    /// reader of the same record cannot — the CAS losing it in between —
+    /// so a test can make two readings of one record diverge. See
+    /// [`MockStoragePort::lose_after_reads`].
+    lose_after_reads: Mutex<HashMap<ContentHash, usize>>,
     /// Counter incremented on every `get` call — regardless of hit or
     /// miss. Tests that assert "this code path never reads CAS" (e.g.
     /// the provenance cascade re-drive gate: a cascaded constituent's
@@ -4705,6 +4991,7 @@ impl MockStoragePort {
             inject_put_error_after: Mutex::new(None),
             inject_get_truncated: Mutex::new(HashMap::new()),
             inject_get_error: Mutex::new(std::collections::HashSet::new()),
+            lose_after_reads: Mutex::new(HashMap::new()),
             inject_size_of_error: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -4776,6 +5063,14 @@ impl MockStoragePort {
     /// one-shot failure would simply recover on the second attempt.
     pub fn fail_get_persistent(&self, hash: ContentHash) {
         self.inject_get_error.lock().unwrap().insert(hash);
+    }
+
+    /// Serve `hash` for the next `reads` `get`s, then lose it: every
+    /// later `get` for it is `Err(NotFound)`, permanently. The stored
+    /// content is untouched until then, so the reads it does serve are
+    /// ordinary ones.
+    pub fn lose_after_reads(&self, hash: ContentHash, reads: usize) {
+        self.lose_after_reads.lock().unwrap().insert(hash, reads);
     }
 
     /// Return a snapshot of all stored content hashes.
@@ -4984,7 +5279,15 @@ impl StoragePort for MockStoragePort {
         // orchestrator's `fetch_bundles` loop), driving the post-proxy
         // bundle re-read failure arm. Checked first so it dominates the
         // truncation / tampered / stored-content paths.
-        if self.inject_get_error.lock().unwrap().contains(hash) {
+        let lost = match self.lose_after_reads.lock().unwrap().get_mut(hash) {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
+        if lost || self.inject_get_error.lock().unwrap().contains(hash) {
             let hash_display = hash.to_string();
             return Box::pin(async move {
                 Err(DomainError::NotFound {
@@ -5339,6 +5642,15 @@ pub fn sample_repository() -> Repository {
     }
 }
 
+/// The provenance capability set the shipped build derives — keyless and
+/// keyed cosign both verify `oci`, nothing else — for the tests of its
+/// consumers, which link neither the leaf claim crates nor the format
+/// registry. The real derivation is held to the real verifiers in
+/// `hort-worker`'s composition tests.
+pub fn provenance_capable_formats() -> Arc<std::collections::HashSet<String>> {
+    Arc::new(std::iter::once("oci".to_owned()).collect())
+}
+
 pub fn api_actor() -> ApiActor {
     ApiActor {
         user_id: Uuid::new_v4(),
@@ -5384,12 +5696,10 @@ pub fn persisted_scan_completed(
     } else {
         None
     };
-    PersistedEvent {
-        event_id: Uuid::new_v4(),
-        stream_id: StreamId::artifact(artifact_id),
+    persisted_on_artifact_stream(
+        artifact_id,
         stream_position,
-        global_position: stream_position,
-        event: DomainEvent::ScanCompleted(ScanCompleted {
+        DomainEvent::ScanCompleted(ScanCompleted {
             artifact_id,
             scanner: "trivy".into(),
             finding_count: critical,
@@ -5404,33 +5714,273 @@ pub fn persisted_scan_completed(
             findings_blob_retained: None,
             assessment: ScanAssessment::Analysed,
         }),
-        correlation_id: Uuid::new_v4(),
-        causation_id: None,
-        actor: Actor::Api(api_actor()),
-        event_version: 1,
-        stored_at: Utc::now(),
-    }
+    )
 }
 
 /// Build an `ArtifactRejected` `PersistedEvent` carrying `rejected_by`.
-/// Every `Rejected`-artifact re-evaluation caller re-hydrates the
-/// rejection reason from this event shape (ADR 0041 invariant #6(a)) via
-/// `scan_history::last_rejection_reason`.
+/// Every decision on the rejection axis — the curator's waive, the bulk
+/// waive's pre-flight, a re-evaluation's eligibility, the timer release —
+/// folds the rejections in force from this event shape via
+/// `scan_history::condemnations_in_force` / `StreamEvidence` (ADR 0041
+/// invariant #6(a), ADR 0007's axis boundary).
 pub fn persisted_artifact_rejected(
     artifact_id: Uuid,
     rejected_by: RejectionReason,
     stream_position: u64,
+) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactRejected(ArtifactRejected {
+            artifact_id,
+            rejected_by,
+            reason: "seeded rejection".into(),
+        }),
+    )
+}
+
+/// Build an `ArtifactReleased` `PersistedEvent` with origin `released_by`,
+/// attributed the way that origin's validator requires (`Curator` and
+/// `Admin` carry a user and a justification; the system origins carry
+/// neither) — so a seeded stream holds only a release a producer could
+/// have written.
+pub fn persisted_artifact_released(
+    artifact_id: Uuid,
+    released_by: hort_domain::events::ReleaseReason,
+    stream_position: u64,
+) -> PersistedEvent {
+    use hort_domain::events::{ArtifactReleased, ReleaseReason};
+    let attributed = matches!(released_by, ReleaseReason::Curator | ReleaseReason::Admin);
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactReleased(ArtifactReleased {
+            artifact_id,
+            released_by,
+            released_by_user_id: attributed.then(|| api_actor().user_id),
+            justification: attributed.then(|| "seeded release".to_string()),
+        }),
+    )
+}
+
+/// Build the `ArtifactReEvaluated` + `ArtifactQuarantined` pair a policy
+/// loosen appends when it re-judges a scan-axis rejection and returns the
+/// artifact to the hold while its window is still open — the accepted
+/// re-judgement that lifts every condemnation in force, at positions
+/// `position` and `position + 1`.
+pub fn persisted_in_window_re_judgement(artifact_id: Uuid, position: u64) -> [PersistedEvent; 2] {
+    use hort_domain::events::{ArtifactReEvaluated, ReEvaluationTrigger};
+    [
+        persisted_on_artifact_stream(
+            artifact_id,
+            position,
+            DomainEvent::ArtifactReEvaluated(ArtifactReEvaluated {
+                artifact_id,
+                policy_id: Uuid::nil(),
+                trigger: ReEvaluationTrigger::PolicyUpdated {
+                    policy_id: Uuid::nil(),
+                },
+                previous_status: QuarantineStatus::Rejected,
+                new_status: QuarantineStatus::Quarantined,
+            }),
+        ),
+        persisted_on_artifact_stream(
+            artifact_id,
+            position + 1,
+            DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+                artifact_id,
+                quarantine_window_start: Utc::now(),
+            }),
+        ),
+    ]
+}
+
+/// The rejections in force on a stream that recorded `reasons` as
+/// `ArtifactRejected` events, in order, with nothing lifting them — the
+/// evidence a decision folds from such a stream, built through the same
+/// domain fold rather than re-stated.
+pub fn condemnations_recording(
+    reasons: &[RejectionReason],
+) -> hort_domain::entities::condemnations::CondemnationsInForce {
+    let artifact_id = Uuid::nil();
+    let stream: Vec<PersistedEvent> = reasons
+        .iter()
+        .enumerate()
+        .map(|(position, reason)| {
+            persisted_artifact_rejected(artifact_id, reason.clone(), position as u64)
+        })
+        .collect();
+    hort_domain::entities::condemnations::CondemnationsInForce::from_events(
+        stream.iter().map(|e| &e.event),
+    )
+}
+
+/// Build a `PolicyEvaluated` `PersistedEvent` carrying `result` — the
+/// verdict the scan path appends beside every `ScanCompleted`, and the
+/// fact the release gate reads as that scan's verdict.
+pub fn persisted_policy_evaluated(
+    artifact_id: Uuid,
+    result: hort_domain::events::PolicyResult,
+    stream_position: u64,
+) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::PolicyEvaluated(hort_domain::events::PolicyEvaluated {
+            artifact_id,
+            policy_id: Uuid::new_v4(),
+            result,
+            violations: Vec::new(),
+        }),
+    )
+}
+
+/// Build an `ArtifactReEvaluated` `PersistedEvent` that moved the
+/// artifact from `previous_status` to `new_status` under `trigger`.
+///
+/// Both directions append one, and a fixture says which it is building
+/// by writing what its producer writes: an in-window loosen (or the
+/// provenance-misrejection repair) returns the artifact
+/// `Rejected → Quarantined`, the first half of a pair whose second half
+/// is [`persisted_artifact_requarantined`]; a retroactive tighten re-holds
+/// it `previous_status → Rejected`, ahead of the `ArtifactRejected`
+/// companion.
+pub fn persisted_artifact_re_evaluated(
+    artifact_id: Uuid,
+    trigger: hort_domain::events::ReEvaluationTrigger,
+    previous_status: QuarantineStatus,
+    new_status: QuarantineStatus,
+    stream_position: u64,
+) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactReEvaluated(hort_domain::events::ArtifactReEvaluated {
+            artifact_id,
+            policy_id: Uuid::new_v4(),
+            trigger,
+            previous_status,
+            new_status,
+        }),
+    )
+}
+
+/// Build the `ArtifactQuarantined` `PersistedEvent` a return to the hold
+/// appends beside its `ArtifactReEvaluated`. The anchor is three days
+/// old: a window already running, which is what a return to the hold
+/// preserves rather than restarts.
+pub fn persisted_artifact_requarantined(artifact_id: Uuid, stream_position: u64) -> PersistedEvent {
+    persisted_on_artifact_stream(
+        artifact_id,
+        stream_position,
+        DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+            artifact_id,
+            quarantine_window_start: Utc::now() - chrono::Duration::days(3),
+        }),
+    )
+}
+
+/// `produced` as the artifact stream it would be once appended, from
+/// position 0, each event refused exactly as the production adapter
+/// refuses it ([`DomainEvent::validate_for_storage`]) — so a stream a test
+/// seeds with [`MockEventStore::set_stream`] from it holds only events a
+/// producer could have written.
+///
+/// **Each event is its own append** here, with its own correlation id.
+/// That is the right shape for a list of independent writes and the
+/// wrong one for a producer's multi-event batch: a reader that recognises
+/// two events as one write by their shared id and adjacent positions —
+/// the provenance-misrejection repair's disproof/companion pairing — reads
+/// a producer's pair seeded through this function as **unpaired**. Seed a
+/// batch a producer returned through [`persisted_artifact_batches`].
+pub fn persisted_artifact_stream(
+    artifact_id: Uuid,
+    produced: Vec<DomainEvent>,
+) -> Vec<PersistedEvent> {
+    persisted_artifact_batches(
+        artifact_id,
+        produced.into_iter().map(|event| vec![event]).collect(),
+    )
+}
+
+/// `batches` as the artifact stream it would be once each batch was
+/// appended in order, from position 0 — each batch **one append**, laid
+/// down the way the production adapter writes an `AppendEvents`: its
+/// events at consecutive stream positions, every one of them carrying the
+/// batch's single correlation id, and each refused exactly as the adapter
+/// refuses it ([`DomainEvent::validate_for_storage`]).
+///
+/// This is the one way this file expresses "these events are one write",
+/// and it can express only what the adapter accepts: a batch is a list of
+/// individually valid events, which is all the adapter checks, and each
+/// batch mints its own id, as every production writer does per append.
+/// Hand it the `Vec<DomainEvent>` a producer returned (an entity
+/// transition's batch) and the seeded stream holds that write as the store
+/// would.
+pub fn persisted_artifact_batches(
+    artifact_id: Uuid,
+    batches: Vec<Vec<DomainEvent>>,
+) -> Vec<PersistedEvent> {
+    let mut stream = Vec::new();
+    for batch in batches {
+        let correlation_id = Uuid::new_v4();
+        for event in batch {
+            event
+                .validate_for_storage()
+                .unwrap_or_else(|e| panic!("a fixture seeded an event no producer writes: {e}"));
+            let mut persisted =
+                persisted_on_artifact_stream(artifact_id, stream.len() as u64, event);
+            persisted.correlation_id = correlation_id;
+            stream.push(persisted);
+        }
+    }
+    stream
+}
+
+/// The stream of an artifact a re-evaluation moved back into the hold
+/// **without lifting** what was in force: ingested, rejected on
+/// `beneath`, rejected again by the scanner on top, then re-judged back
+/// to `Quarantined` by a pass that read only the latest reason — the shape
+/// a re-evaluation guarded on the latest reason alone left behind. Ends at
+/// position 4, the `ArtifactQuarantined` the re-judgement appended.
+///
+/// The row such a stream belongs to is `Quarantined`, and for any
+/// `beneath` that is not scan-clearable the re-judgement is **not** an
+/// accepted one: a set holding such a reason is not re-judgeable, so both
+/// rejections stay in force.
+pub fn persisted_moved_into_hold_over(
+    artifact_id: Uuid,
+    beneath: RejectionReason,
+) -> Vec<PersistedEvent> {
+    let [re_evaluated, quarantined] = persisted_in_window_re_judgement(artifact_id, 3);
+    vec![
+        persisted_on_artifact_stream(
+            artifact_id,
+            0,
+            DomainEvent::ArtifactQuarantined(ArtifactQuarantined {
+                artifact_id,
+                quarantine_window_start: Utc::now(),
+            }),
+        ),
+        persisted_artifact_rejected(artifact_id, beneath, 1),
+        persisted_artifact_rejected(artifact_id, RejectionReason::Scanner, 2),
+        re_evaluated,
+        quarantined,
+    ]
+}
+
+/// The envelope every `persisted_*` artifact-stream builder above shares.
+fn persisted_on_artifact_stream(
+    artifact_id: Uuid,
+    stream_position: u64,
+    event: DomainEvent,
 ) -> PersistedEvent {
     PersistedEvent {
         event_id: Uuid::new_v4(),
         stream_id: StreamId::artifact(artifact_id),
         stream_position,
         global_position: stream_position,
-        event: DomainEvent::ArtifactRejected(ArtifactRejected {
-            artifact_id,
-            rejected_by,
-            reason: "seeded rejection".into(),
-        }),
+        event,
         correlation_id: Uuid::new_v4(),
         causation_id: None,
         actor: Actor::Api(api_actor()),
@@ -5504,6 +6054,102 @@ pub fn write_privileges(repo_ids: Vec<Uuid>) -> CallerPrivileges {
         is_curator: false,
         writable_repository_ids: repo_ids,
     }
+}
+
+// ---------------------------------------------------------------------------
+// LayeredComposite
+// ---------------------------------------------------------------------------
+
+/// A composite capability shaped like a layered image: a manifest-shaped
+/// row is the composition and a blob-shaped row is one of its
+/// constituents.
+///
+/// This is a test double's own answer, handed to a handler double that is
+/// meant to compose. It is not a copy of a shipped format's answer — that
+/// one is pinned by the format crate's own tests. A test that needs a row
+/// to be a constituent says so by wiring a handler that carries this
+/// capability. A handler double without it answers *neither* for every
+/// shape, exactly as a shipped format without the capability does, so a
+/// test cannot reach a constituent by naming a shape alone.
+pub struct LayeredComposite;
+
+impl CompositeFormat for LayeredComposite {
+    fn composition_kind(&self) -> ArtifactKind {
+        ArtifactKind::OciManifest
+    }
+
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool {
+        kind == ArtifactKind::OciBlob
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DottedNumericOrdering
+// ---------------------------------------------------------------------------
+
+/// Test-only [`VersionOrdering`]: dot-separated numeric components compared
+/// numerically, left to right, a missing component reading as `0`; a
+/// component that is not a number compares bytewise after every number, and
+/// a whole-string bytewise comparison breaks any remaining tie so the order
+/// is total.
+///
+/// `hort-app` cannot reach a format's real comparator — the comparators sit
+/// beside their handlers in `hort-formats`, which depends on this crate — so
+/// an application-layer test that needs *an* ordering uses this one. It is
+/// deliberately not any format's ordering: what it guarantees is exactly
+/// what the use cases depend on (`1.10.0` sorts after `1.9.0`, which a
+/// lexicographic comparison gets wrong) and nothing a format adds on top.
+/// A test pinning a format's own ordering belongs beside that comparator.
+///
+/// The format-handler doubles in this crate answer
+/// [`VersionDiscovery::version_ordering`] with `&DottedNumericOrdering`.
+pub struct DottedNumericOrdering;
+
+impl VersionOrdering for DottedNumericOrdering {
+    fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let mut left = a.split('.');
+        let mut right = b.split('.');
+        loop {
+            let ordering = match (left.next(), right.next()) {
+                (None, None) => return a.cmp(b),
+                (l, r) => dotted_component_cmp(l.unwrap_or("0"), r.unwrap_or("0")),
+            };
+            if ordering.is_ne() {
+                return ordering;
+            }
+        }
+    }
+}
+
+/// One component of [`DottedNumericOrdering`]: numbers before non-numbers,
+/// numbers numerically, non-numbers bytewise.
+fn dotted_component_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// A handler registry of participating [`StubFormatHandler`]s, one under
+/// each format the upstream dispatch lists versions for (`npm`, `pypi`,
+/// `cargo`, `maven`), each answering [`DottedNumericOrdering`].
+///
+/// For a test that must hand a use case the registry the composition root
+/// passes as `hort_formats::compiled_in_format_handlers()`, from a crate
+/// that cannot reach `hort-formats`. A format outside the four resolves no
+/// handler, and so no ordering.
+pub fn participating_stub_registry() -> HashMap<String, Arc<dyn FormatHandler>> {
+    ["npm", "pypi", "cargo", "maven"]
+        .into_iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                Arc::new(StubFormatHandler::new(key)) as Arc<dyn FormatHandler>,
+            )
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -5600,6 +6246,18 @@ pub struct StubFormatHandler {
     /// whole-artifact buffer, and observing `ReadSeek` is observing its
     /// absence. A byte count could not tell the two apart.
     wheel_payload_shapes: Arc<Mutex<Vec<WheelPayloadShape>>>,
+    /// When `Some(prefix)` the stub keeps an upstream-index cache and
+    /// answers `upstream_index_projection_key` with
+    /// `{prefix}:{mapping_id}:{package_raw_name}` — the raw name verbatim,
+    /// so a test can tell whether the caller handed the member the name
+    /// as the protocol carries it. `None` (default) is the trait default:
+    /// no cache, no key.
+    projection_key_prefix: Option<&'static str>,
+    /// When `Some(root)` the stub names the request its own protocol
+    /// answers with a package's versions, as
+    /// `GET {root}/{repository_key}/{package}` — the request a refusal
+    /// points at. `None` (default) is the trait default: it names none.
+    native_version_listing_root: Option<&'static str>,
 }
 
 /// Which [`PayloadAccess`](hort_domain::types::PayloadAccess) variant a
@@ -5678,7 +6336,23 @@ impl StubFormatHandler {
             provenance_constituent: false,
             dependency_document_suffixes: Some(Vec::new()),
             wheel_payload_shapes: Arc::new(Mutex::new(Vec::new())),
+            projection_key_prefix: None,
+            native_version_listing_root: None,
         }
+    }
+
+    /// Make this stub name the request its own protocol answers with a
+    /// package's versions, `GET {root}/{repository_key}/{package}`.
+    pub fn with_native_version_listing(mut self, root: &'static str) -> Self {
+        self.native_version_listing_root = Some(root);
+        self
+    }
+
+    /// Make this stub a format with an upstream-index cache, keyed
+    /// `{prefix}:{mapping_id}:{package_raw_name}`.
+    pub fn with_projection_key_prefix(mut self, prefix: &'static str) -> Self {
+        self.projection_key_prefix = Some(prefix);
+        self
     }
 
     /// Handle onto the recorded payload shapes, cloneable before the
@@ -5792,6 +6466,18 @@ impl FormatHandler for StubFormatHandler {
             }
         }
         name.to_string()
+    }
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        self.projection_key_prefix
+            .map(|prefix| format!("{prefix}:{mapping_id}:{package_raw_name}"))
+    }
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        self.native_version_listing_root
+            .map(|root| format!("GET {root}/{repository_key}/{package}"))
     }
     fn collision_key(&self, name: &str) -> Option<String> {
         // Spec 075 — opt into the cargo-style fold only when flagged.
@@ -5913,28 +6599,29 @@ impl VersionDiscovery for StubFormatHandler {
     fn resolve_range_max(&self, _range: &str, _available: &[&str]) -> DomainResult<Option<String>> {
         Ok(None)
     }
-    fn download_config_path(&self) -> Option<String> {
-        None
+    fn download_metadata_requests(&self, _coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        Vec::new()
     }
-    fn compose_download_url_from_config(
+    fn download_legs(
         &self,
-        _body: &mut dyn std::io::Read,
-        _package: &str,
-        _version: &str,
-        _cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
-        Err(DomainError::Validation(
-            "StubFormatHandler composes no download URL".into(),
-        ))
-    }
-    fn resolve_download_url_from_metadata(
-        &self,
-        _body: &mut dyn std::io::Read,
         _coords: &ArtifactCoords,
-    ) -> DomainResult<String> {
+        _documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
         Err(DomainError::Validation(
-            "StubFormatHandler resolves no download URL".into(),
+            "StubFormatHandler resolves no download leg".into(),
         ))
+    }
+    fn parse_probed_checksum(
+        &self,
+        _algorithm: HashAlgorithm,
+        _body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        Err(DomainError::Validation(
+            "StubFormatHandler resolves no download leg".into(),
+        ))
+    }
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &DottedNumericOrdering
     }
 }
 
@@ -6594,10 +7281,13 @@ impl MockConstituentStatusReader {
             if ranked.iter().any(|(_, _, held, _)| held == hash) {
                 continue;
             }
-            let strongest = self
-                .artifacts
-                .live_statuses_in_repo(repository_id, hash)
+            let statuses = self.artifacts.live_statuses_in_repo(repository_id, hash);
+            let has_verdict = statuses
+                .iter()
+                .any(|status| status.carries_content_verdict());
+            let strongest = statuses
                 .into_iter()
+                .filter(|status| !has_verdict || status.carries_content_verdict())
                 .filter_map(|status| {
                     // `position` in the derived set is the rank; a status
                     // the predicate does not call terminal is not in it,
@@ -6990,14 +7680,21 @@ impl ArtifactGroupLifecyclePort for MockArtifactGroupLifecyclePort {
 // ---------------------------------------------------------------------------
 
 /// In-memory mock for [`StatefulUploadStagingPort`]. Writes land at the
-/// caller's asserted offset in a `Vec<u8>` per session id; `stream_read`
-/// returns an `AsyncRead` wrapping a cursor over the bytes; `delete` is
-/// idempotent. Matches the real `FilesystemStatefulUploadStaging`'s
-/// semantics — including the gap refusal, the unaccounted-tail
-/// truncation and the `truncated` over-budget signal — without touching
-/// disk.
+/// caller's asserted offset in a `Vec<u8>` per `(owner, session id)`;
+/// `stream_read` returns an `AsyncRead` wrapping a cursor over the bytes;
+/// `delete` is idempotent; `list` reports each entry's owner and the
+/// time of its last write. Matches the real
+/// `FilesystemStatefulUploadStaging`'s semantics — including the gap
+/// refusal, the unaccounted-tail truncation, the `truncated` over-budget
+/// signal and owner separation — without touching disk.
 pub struct MockStatefulUploadStagingPort {
-    chunks: Mutex<HashMap<Uuid, Vec<u8>>>,
+    chunks: Mutex<HashMap<(StagingOwner, Uuid), StagedBytes>>,
+}
+
+/// One mock staging entry: its bytes and when they were last written.
+struct StagedBytes {
+    bytes: Vec<u8>,
+    last_written_at: DateTime<Utc>,
 }
 
 impl MockStatefulUploadStagingPort {
@@ -7013,17 +7710,46 @@ impl MockStatefulUploadStagingPort {
         self.chunks.lock().unwrap().len()
     }
 
-    /// Total staged bytes for `session_id`, or `None` if no chunk was
-    /// ever appended under that id. Used by tests that need to assert
-    /// the finalize path drained the correct payload.
+    /// Total staged bytes for `session_id` under any owner, or `None` if
+    /// no chunk was ever appended under that id. Used by tests that need
+    /// to assert the finalize path drained the correct payload.
     pub fn bytes_for(&self, session_id: Uuid) -> Option<Vec<u8>> {
-        self.chunks.lock().unwrap().get(&session_id).cloned()
+        self.chunks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((_, id), _)| *id == session_id)
+            .map(|(_, staged)| staged.bytes.clone())
+    }
+
+    /// The owners holding an entry for `session_id`. Used by tests that
+    /// assert a writer records the owner its liveness answer speaks for.
+    pub fn owners_of(&self, session_id: Uuid) -> Vec<StagingOwner> {
+        let mut owners: Vec<StagingOwner> = self
+            .chunks
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(_, id)| *id == session_id)
+            .map(|(owner, _)| *owner)
+            .collect();
+        owners.sort_by_key(|owner| owner.as_str());
+        owners
+    }
+
+    /// Move every entry's last write `by` into the past: what a listing
+    /// reads once that much time has gone by since the writes.
+    pub fn backdate_all(&self, by: chrono::Duration) {
+        for entry in self.chunks.lock().unwrap().values_mut() {
+            entry.last_written_at -= by;
+        }
     }
 }
 
 impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
     fn append_at(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
         offset: u64,
         limit: u64,
@@ -7047,8 +7773,13 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
             }
 
             let mut chunks = self.chunks.lock().unwrap();
-            let entry = chunks.entry(session_id).or_default();
-            let current = entry.len() as u64;
+            let entry = chunks
+                .entry((owner, session_id))
+                .or_insert_with(|| StagedBytes {
+                    bytes: Vec::new(),
+                    last_written_at: Utc::now(),
+                });
+            let current = entry.bytes.len() as u64;
             // Position-checked write, same three cases as the filesystem
             // adapter: refuse a gap, drop an unaccounted tail, then write.
             if current < offset {
@@ -7057,10 +7788,11 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
                      staging holds {current} bytes"
                 )));
             }
-            entry.truncate(offset as usize);
-            entry.extend_from_slice(&buf);
+            entry.bytes.truncate(offset as usize);
+            entry.bytes.extend_from_slice(&buf);
+            entry.last_written_at = Utc::now();
             Ok(StagingAppend {
-                total: entry.len() as u64,
+                total: entry.bytes.len() as u64,
                 truncated,
             })
         })
@@ -7068,14 +7800,15 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
 
     fn stream_read(
         &self,
+        owner: StagingOwner,
         session_id: Uuid,
     ) -> BoxFuture<'_, DomainResult<Box<dyn AsyncRead + Send + Unpin>>> {
         let result = self
             .chunks
             .lock()
             .unwrap()
-            .get(&session_id)
-            .cloned()
+            .get(&(owner, session_id))
+            .map(|staged| staged.bytes.clone())
             .ok_or_else(|| DomainError::NotFound {
                 entity: "stateful_upload_staging",
                 id: session_id.to_string(),
@@ -7086,24 +7819,28 @@ impl StatefulUploadStagingPort for MockStatefulUploadStagingPort {
         })
     }
 
-    fn delete(&self, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
+    fn delete(&self, owner: StagingOwner, session_id: Uuid) -> BoxFuture<'_, DomainResult<()>> {
         // Idempotent — missing files are `Ok(())` per the port contract.
-        self.chunks.lock().unwrap().remove(&session_id);
+        self.chunks.lock().unwrap().remove(&(owner, session_id));
         Box::pin(async move { Ok(()) })
     }
 
-    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<Vec<Uuid>>> {
+    fn list(&self, max: usize) -> BoxFuture<'_, DomainResult<StagingListing>> {
         // Bounded enumeration — match the filesystem adapter's contract:
-        // cap at `max`, ordering unspecified.
-        let ids: Vec<Uuid> = self
+        // cap at `max`; every entry this mock holds records its owner.
+        let entries: Vec<StagedUpload> = self
             .chunks
             .lock()
             .unwrap()
-            .keys()
-            .copied()
+            .iter()
             .take(max)
+            .map(|((owner, id), staged)| StagedUpload {
+                owner: Some(owner.as_str().to_owned()),
+                session_id: *id,
+                last_written_at: Some(staged.last_written_at),
+            })
             .collect();
-        Box::pin(async move { Ok(ids) })
+        Box::pin(async move { Ok(StagingListing::Present(entries)) })
     }
 }
 
@@ -7815,6 +8552,11 @@ pub struct MockUpstreamProxy {
     /// only observation that distinguishes "the cache entry is gone"
     /// from "something else served the same bytes".
     metadata_calls: AtomicUsize,
+    /// Every `fetch_metadata` call as `(mapping.upstream_url, path)`, in
+    /// call order. The fixtures are keyed by the mapping's `path_prefix`,
+    /// which a consumer that swaps the host leaves alone, so this is the
+    /// only observation of *which* host a metadata document was asked of.
+    metadata_fetch_log: Mutex<Vec<(String, String)>>,
     /// Artifact-fetch fixtures keyed by (path_prefix, path). The
     /// stored body is wrapped in a single-chunk BlobStream on read.
     artifacts: Mutex<HashMap<(String, String), MockArtifactEntry>>,
@@ -7873,6 +8615,11 @@ pub struct MockUpstreamProxy {
     /// [`Self::next_manifest_yields_no_cache_handle`], which drives the
     /// "there is no handle at all" arm.
     next_manifest_unreadable_cache_handle: Mutex<bool>,
+    /// The `fetch_metadata` counterparts of the two manifest flags above:
+    /// one-shot, the next metadata fetch answers with no cache handle, or
+    /// with a handle whose path nothing is at.
+    next_metadata_no_cache_handle: Mutex<bool>,
+    next_metadata_unreadable_cache_handle: Mutex<bool>,
 }
 
 impl MockUpstreamProxy {
@@ -7888,6 +8635,7 @@ impl MockUpstreamProxy {
             metadata: Mutex::new(HashMap::new()),
             next_metadata_error: Mutex::new(None),
             metadata_calls: AtomicUsize::new(0),
+            metadata_fetch_log: Mutex::new(Vec::new()),
             artifacts: Mutex::new(HashMap::new()),
             next_artifact_error: Mutex::new(None),
             artifact_calls: AtomicUsize::new(0),
@@ -7897,6 +8645,8 @@ impl MockUpstreamProxy {
             next_referrers_error: Mutex::new(None),
             next_manifest_no_cache_handle: Mutex::new(false),
             next_manifest_unreadable_cache_handle: Mutex::new(false),
+            next_metadata_no_cache_handle: Mutex::new(false),
+            next_metadata_unreadable_cache_handle: Mutex::new(false),
         }
     }
 
@@ -7922,6 +8672,12 @@ impl MockUpstreamProxy {
     /// answering from one of its own caches.
     pub fn metadata_calls(&self) -> usize {
         self.metadata_calls.load(Ordering::SeqCst)
+    }
+
+    /// Every `fetch_metadata` call so far as `(mapping.upstream_url,
+    /// path)`, in call order — which host each document was asked of.
+    pub fn metadata_fetch_log(&self) -> Vec<(String, String)> {
+        self.metadata_fetch_log.lock().unwrap().clone()
     }
 
     /// Seed an artifact-stream fixture keyed by `(path_prefix, path)`.
@@ -8136,6 +8892,20 @@ impl MockUpstreamProxy {
     pub fn next_manifest_yields_unreadable_cache_handle(&self) {
         *self.next_manifest_unreadable_cache_handle.lock().unwrap() = true;
     }
+
+    /// Arm the next `fetch_metadata` call to answer with no cache handle —
+    /// a fetch that succeeded and left nothing to read. One-shot.
+    pub fn next_metadata_yields_no_cache_handle(&self) {
+        *self.next_metadata_no_cache_handle.lock().unwrap() = true;
+    }
+
+    /// Arm the next `fetch_metadata` call to answer with a cache handle
+    /// whose path does not exist, so a consumer opening the path itself
+    /// hits its "cached body unreadable" arm. The seeded fixture must still
+    /// exist: only the read fails. One-shot.
+    pub fn next_metadata_yields_unreadable_cache_handle(&self) {
+        *self.next_metadata_unreadable_cache_handle.lock().unwrap() = true;
+    }
 }
 
 impl Default for MockUpstreamProxy {
@@ -8283,12 +9053,27 @@ impl UpstreamProxy for MockUpstreamProxy {
         // `metadata_body_bytes` against the outcome get the same bytes
         // back and the tempfile is cleaned up after.
         self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        self.metadata_fetch_log
+            .lock()
+            .unwrap()
+            .push((mapping.upstream_url.clone(), path.clone()));
         let injected = self.next_metadata_error.lock().unwrap().take();
+        let no_cache_handle =
+            std::mem::take(&mut *self.next_metadata_no_cache_handle.lock().unwrap());
+        let unreadable_cache_handle =
+            std::mem::take(&mut *self.next_metadata_unreadable_cache_handle.lock().unwrap());
         let key = (mapping.path_prefix, path);
         let entry = self.metadata.lock().unwrap().get(&key).cloned();
         Box::pin(async move {
             if let Some(err) = injected {
                 return Err(err);
+            }
+            if no_cache_handle {
+                return Ok(MetadataFetchOutcome {
+                    cache_handle: None,
+                    bytes_read: 0,
+                    last_modified: None,
+                });
             }
             let body = entry.ok_or_else(|| {
                 DomainError::Invariant(format!("upstream:not_found:mock metadata {key:?}"))
@@ -8296,6 +9081,10 @@ impl UpstreamProxy for MockUpstreamProxy {
             let bytes_read = body.len() as u64;
             let cache_handle =
                 crate::project::cache_handle_from_bytes(&body, format!("mock-metadata:{key:?}"))?;
+            if unreadable_cache_handle {
+                // A real, well-formed path that nothing is at.
+                crate::project::remove_cached_body(&cache_handle).await;
+            }
             Ok(MetadataFetchOutcome {
                 cache_handle: Some(cache_handle),
                 bytes_read,
@@ -8399,8 +9188,8 @@ impl UpstreamProxy for MockUpstreamProxy {
 /// via [`Self::insert_versions`]; `list_versions` returns the seeded
 /// `Vec<String>` on a hit or the seeded [`UpstreamFetchError`] on a
 /// configured error. Any call with an unseeded key collapses to
-/// [`UpstreamFetchError::UnsupportedFormat`] — that matches the production
-/// dispatch table's "format not in {npm, pypi, cargo}" path.
+/// [`UpstreamFetchError::UnsupportedFormat`] — what the production adapter
+/// answers for a format whose handler declares no version discovery.
 ///
 /// Mirrors the shape of every other test-support mock in this module:
 /// state is held in `Mutex<HashMap<_, _>>`, the `new()`/`Default` impls
@@ -8992,6 +9781,11 @@ pub struct MockJobsRepository {
     /// in order — so a test can assert the observation asks about every
     /// class rather than only the reserved ones.
     band_sample_calls: Mutex<Vec<Vec<hort_domain::ports::jobs_repository::PriorityBand>>>,
+    /// Terminal rows written by `record_in_process_run`, in order.
+    in_process_runs: Mutex<Vec<InProcessRunRecord>>,
+    /// When `Some`, the next `record_in_process_run` returns this error
+    /// after recording the row it was asked to write (one-shot).
+    in_process_run_error: Mutex<Option<DomainError>>,
 }
 
 /// Recorded call to `enqueue_scan` — used by the manual-rescan use case
@@ -9046,6 +9840,8 @@ impl Default for MockJobsRepository {
             band_samples: Mutex::new(Vec::new()),
             band_samples_error: Mutex::new(None),
             band_sample_calls: Mutex::new(Vec::new()),
+            in_process_runs: Mutex::new(Vec::new()),
+            in_process_run_error: Mutex::new(None),
         }
     }
 }
@@ -9053,6 +9849,17 @@ impl Default for MockJobsRepository {
 impl MockJobsRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The terminal rows `record_in_process_run` was asked to write.
+    pub fn in_process_runs(&self) -> Vec<InProcessRunRecord> {
+        self.in_process_runs.lock().unwrap().clone()
+    }
+
+    /// Configure `record_in_process_run` to return an error on the next
+    /// call (one-shot).
+    pub fn fail_next_in_process_run(&self, err: DomainError) {
+        *self.in_process_run_error.lock().unwrap() = Some(err);
     }
 
     /// Seed rows returned by `list_jobs`.
@@ -9620,6 +10427,18 @@ impl JobsRepository for MockJobsRepository {
     fn get_job<'a>(&'a self, job_id: Uuid) -> BoxFuture<'a, DomainResult<Option<JobRow>>> {
         let row = self.get_rows.lock().unwrap().get(&job_id).cloned();
         Box::pin(async move { Ok(row) })
+    }
+
+    fn record_in_process_run<'a>(
+        &'a self,
+        record: &'a InProcessRunRecord,
+    ) -> BoxFuture<'a, DomainResult<()>> {
+        self.in_process_runs.lock().unwrap().push(record.clone());
+        let result = match self.in_process_run_error.lock().unwrap().take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        Box::pin(async move { result })
     }
 
     fn claim_pending_by_kinds<'a>(
@@ -10358,6 +11177,37 @@ mod tests {
 
     use tokio::io::AsyncReadExt;
 
+    /// The rejection-axis fixtures seed streams directly, which no
+    /// validation reaches — so every event they build is checked here
+    /// against the adapter's own refusal, `validate_for_storage`. A
+    /// fixture building an event no producer can write would let a
+    /// decision over it prove a behaviour production cannot show.
+    #[test]
+    fn the_rejection_axis_fixtures_seed_only_events_a_producer_can_write() {
+        use hort_domain::events::ReleaseReason;
+        let id = Uuid::new_v4();
+        let mut seeded: Vec<PersistedEvent> = Vec::new();
+        for reason in RejectionReason::ALL_KIND_SAMPLES.iter().cloned() {
+            seeded.push(persisted_artifact_rejected(id, reason.clone(), 0));
+            seeded.extend(persisted_moved_into_hold_over(id, reason));
+        }
+        for released_by in [
+            ReleaseReason::Curator,
+            ReleaseReason::Admin,
+            ReleaseReason::Timer,
+            ReleaseReason::PolicyReEvaluation,
+        ] {
+            seeded.push(persisted_artifact_released(id, released_by, 0));
+        }
+        seeded.extend(persisted_in_window_re_judgement(id, 0));
+        for persisted in &seeded {
+            persisted
+                .event
+                .validate_for_storage()
+                .unwrap_or_else(|e| panic!("{:?} is not writable: {e}", persisted.event));
+        }
+    }
+
     const VALID_SHA256_A: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const VALID_SHA256_B: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
     const VALID_SHA256_C: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
@@ -10407,11 +11257,12 @@ mod tests {
         );
     }
 
-    /// The other seven members are inert rather than `unimplemented!`,
-    /// so a test that reaches one through the ingest stub gets an empty
-    /// answer instead of a panic. Exercised here because nothing else
-    /// does: the walk, the tick and the leaf-ingest each have their own
-    /// purpose-built doubles.
+    /// The other members are inert rather than `unimplemented!`, so a
+    /// test that reaches one through the ingest stub gets an empty answer
+    /// instead of a panic — except the ordering, which has no empty
+    /// answer and is [`DottedNumericOrdering`]. Exercised here because
+    /// nothing else does: the walk, the tick and the leaf-ingest each
+    /// have their own purpose-built doubles.
     #[test]
     fn stub_format_handler_version_discovery_group_is_otherwise_inert() {
         let stub = StubFormatHandler::new("pypi");
@@ -10431,28 +11282,71 @@ mod tests {
             .resolve_range_max(">=1", &["1.0.0"])
             .expect("inert, not failing")
             .is_none());
-        assert!(vd.download_config_path().is_none());
+        let coords = ArtifactCoords {
+            name: "pkg".into(),
+            name_as_published: "pkg".into(),
+            version: Some("1.0.0".into()),
+            path: String::new(),
+            format: RepositoryFormat::Pypi,
+            metadata: serde_json::Value::Null,
+        };
+        assert!(vd.download_metadata_requests(&coords).is_empty());
+        // The stub asks for nothing, so it is handed nothing: every document
+        // read is refused, and the refusal it answers is its own.
+        struct NothingFetched;
+        impl FetchedMetadata for NothingFetched {
+            fn with_document(
+                &self,
+                index: usize,
+                _op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+            ) -> DomainResult<()> {
+                Err(DomainError::Validation(format!(
+                    "document {index} was not fetched"
+                )))
+            }
+        }
+        assert!(NothingFetched.with_document(0, &mut |_| Ok(())).is_err());
+        let refusal = vd
+            .download_legs(&coords, &NothingFetched)
+            .expect_err("resolves no download leg");
+        assert!(
+            refusal.to_string().contains("StubFormatHandler"),
+            "{refusal}"
+        );
         assert!(vd
-            .compose_download_url_from_config(
-                &mut std::io::Cursor::new(b"{}".to_vec()),
-                "pkg",
-                "1.0.0",
-                None,
+            .parse_probed_checksum(
+                HashAlgorithm::Sha256,
+                &mut std::io::Cursor::new(b"ignored".to_vec()),
             )
             .is_err());
-        assert!(vd
-            .resolve_download_url_from_metadata(
-                &mut std::io::Cursor::new(b"{}".to_vec()),
-                &ArtifactCoords {
-                    name: "pkg".into(),
-                    name_as_published: "pkg".into(),
-                    version: Some("1.0.0".into()),
-                    path: "pkg/1.0.0/pkg-1.0.0.tar.gz".into(),
-                    format: RepositoryFormat::Pypi,
-                    metadata: serde_json::Value::Null,
-                },
-            )
-            .is_err());
+        assert_eq!(
+            vd.version_ordering().compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater,
+        );
+    }
+
+    /// The application-layer ordering double is total and numeric where
+    /// it matters: every branch of the component comparison, the
+    /// missing-component padding, and the bytewise tie-break.
+    #[test]
+    fn dotted_numeric_ordering_is_numeric_per_component_and_total() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let o = DottedNumericOrdering;
+        // Numeric, not lexicographic.
+        assert_eq!(o.compare("1.10.0", "1.9.0"), Greater);
+        assert_eq!(o.compare("1.9.0", "1.10.0"), Less);
+        assert_eq!(o.compare("2.0.0", "2.0.0"), Equal);
+        // A missing component reads as `0`; the bytewise tie-break keeps
+        // the order total, so two distinct strings never compare equal.
+        assert_eq!(o.compare("1.0", "1.0.1"), Less);
+        assert_eq!(o.compare("1.0", "1.0.0"), Less);
+        assert_eq!(o.compare("1.0.0", "1.0"), Greater);
+        // Numbers sort before non-numbers; non-numbers bytewise.
+        assert_eq!(o.compare("1.0.0", "1.0.rc1"), Less);
+        assert_eq!(o.compare("1.0.rc1", "1.0.0"), Greater);
+        assert_eq!(o.compare("1.0.alpha", "1.0.beta"), Less);
+        // No version is a prerelease to it — the trait default.
+        assert!(!o.is_prerelease("1.0.0-rc.1"));
     }
 
     /// The lifecycle mock refuses a pair whose batch is not the
@@ -10572,6 +11466,8 @@ mod tests {
         assert_eq!(mock.entry_count(), 1);
     }
 
+    const MOCK_OWNER: StagingOwner = StagingOwner::new("oci");
+
     #[tokio::test]
     async fn mock_staging_stream_read_returns_appended_bytes() {
         let staging = MockStatefulUploadStagingPort::new();
@@ -10581,12 +11477,18 @@ mod tests {
         // onto the first.
         let first: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"hello ".to_vec()));
-        staging.append_at(session_id, 0, 6, first).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 6, first)
+            .await
+            .unwrap();
         let second: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"world".to_vec()));
-        staging.append_at(session_id, 6, 5, second).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 6, 5, second)
+            .await
+            .unwrap();
 
-        let mut reader = staging.stream_read(session_id).await.unwrap();
+        let mut reader = staging.stream_read(MOCK_OWNER, session_id).await.unwrap();
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"hello world");
@@ -10597,7 +11499,7 @@ mod tests {
         // discard the success half of the `Result` to keep the panic
         // message formatter happy.
         let missing = staging
-            .stream_read(Uuid::new_v4())
+            .stream_read(MOCK_OWNER, Uuid::new_v4())
             .await
             .err()
             .expect("stream_read on unknown id must fail");
@@ -10614,15 +11516,47 @@ mod tests {
         let staging = MockStatefulUploadStagingPort::new();
         // Deleting a never-created id is OK — the port contract says
         // finalize and GC may race against each other.
-        staging.delete(Uuid::new_v4()).await.unwrap();
+        staging.delete(MOCK_OWNER, Uuid::new_v4()).await.unwrap();
 
         let session_id = Uuid::new_v4();
         let payload: Box<dyn AsyncRead + Send + Unpin> =
             Box::new(std::io::Cursor::new(b"payload".to_vec()));
-        staging.append_at(session_id, 0, 7, payload).await.unwrap();
-        staging.delete(session_id).await.unwrap();
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 7, payload)
+            .await
+            .unwrap();
+        staging.delete(MOCK_OWNER, session_id).await.unwrap();
         // Second delete of the same id must also be OK.
-        staging.delete(session_id).await.unwrap();
+        staging.delete(MOCK_OWNER, session_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mock_staging_separates_owners_and_lists_them() {
+        const OTHER: StagingOwner = StagingOwner::new("lfs");
+        let staging = MockStatefulUploadStagingPort::new();
+        let session_id = Uuid::new_v4();
+        let a: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(b"a".to_vec()));
+        staging
+            .append_at(MOCK_OWNER, session_id, 0, 1, a)
+            .await
+            .unwrap();
+        let b: Box<dyn AsyncRead + Send + Unpin> = Box::new(std::io::Cursor::new(b"b".to_vec()));
+        staging.append_at(OTHER, session_id, 0, 1, b).await.unwrap();
+
+        assert_eq!(staging.owners_of(session_id), vec![OTHER, MOCK_OWNER]);
+        assert_eq!(staging.session_count(), 2);
+
+        let StagingListing::Present(entries) = staging.list(10).await.unwrap() else {
+            panic!("the mock's staging area is always present");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.session_id == session_id && e.last_written_at.is_some()));
+
+        staging.delete(OTHER, session_id).await.unwrap();
+        assert_eq!(staging.owners_of(session_id), vec![MOCK_OWNER]);
+        assert_eq!(staging.bytes_for(session_id), Some(b"a".to_vec()));
     }
 
     // ------------------------------------------------------------------
@@ -11546,10 +12480,12 @@ mod tests {
         ));
         reads.push((
             "list_rejected_for_policy",
-            repo.list_rejected_for_policy(policy_id)
-                .await
-                .unwrap()
-                .items,
+            repo.list_rejected_for_policy(
+                policy_id,
+                hort_domain::types::IdKeysetRequest::new(None, 10),
+            )
+            .await
+            .unwrap(),
         ));
         reads.push((
             "find_oci_image_manifests_without_kind",
@@ -11592,10 +12528,12 @@ mod tests {
             assert_eq!(row.rejection_reason, None, "list_active_for_repo");
         }
         for row in repo
-            .list_active_for_policy(policy_id, page())
+            .list_active_for_policy(
+                policy_id,
+                hort_domain::types::IdKeysetRequest::new(None, 10),
+            )
             .await
             .unwrap()
-            .items
         {
             assert_eq!(row.rejection_reason, None, "list_active_for_policy");
         }

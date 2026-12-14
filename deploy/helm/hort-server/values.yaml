@@ -50,6 +50,7 @@ image:
 # -------------------- Replicas --------------------
 # replicaCount > 1 forces:
 #   - storage.backend == "s3" (RWO PVC cannot multi-attach)
+#   - stateful-upload staging follows that shared object store
 #   - ephemeralStore.backend == "redis" (multi-node requires shared ephemeral state)
 # `values.schema.json` blocks the inconsistent middle states.
 replicaCount: 1
@@ -698,15 +699,9 @@ storage:
     sseKmsKeyArn: ""
     # Kubernetes Secret with keys AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.
     existingSecret: ""
-# Stateful-upload staging dir — not a user-tunable value. The deployment
-# hard-wires HORT_STATEFUL_UPLOAD_STAGING_DIR to
-# /var/lib/hort-server/staging/stateful-upload for EVERY backend. The
-# binary's S3-backend default is the fixed /var/lib/hort/... path, which
-# sits on the read-only rootfs (no emptyDir) → under
-# readOnlyRootFilesystem:true, chunked uploads (OCI docker push, Git LFS)
-# silently fail. The chart routes staging through the already-mounted
-# writable `staging` emptyDir for all backends (no new volume); the env
-# always wins over the binary default.
+# Stateful-upload staging follows the configured storage backend. The
+# deployment sets a writable filesystem path for single-replica installs;
+# S3 installs stage chunks in the shared object store instead.
 
 # -------------------- Scheduled tasks --------------------
 # ALL periodic/scheduled tasks now live under the single `scheduledTasks.*`
@@ -1104,7 +1099,8 @@ extraCaBundle:
 # `hort-worker` is a separate Deployment from the server. It claims jobs
 # from the shared `jobs` table and dispatches each row to the
 # `TaskHandler` registered for its `kind` (scan, cron-rescan-tick,
-# advisory-watch-tick, staging-sweep, noop).
+# advisory-watch-tick, noop, and more). `staging-sweep` is not among them:
+# hort-server runs it in-process, on the replica holding the staged bytes.
 #
 # Default `enabled: true`. Quarantine is the default ingest posture; the
 # fail-closed release predicate requires either a `ScanCompleted` event
@@ -2113,14 +2109,16 @@ scheduledTasks:
     # frequent heartbeat checks (e.g. "*/15 * * * *" for every 15 minutes).
     schedule: "0 0 * * *"
 
-  # Staging sweep: expire and purge staging-area uploads that have been
-  # pending beyond HORT_STAGING_MAX_AGE_SECS. Replaces the in-process
-  # sweep scheduler that hort-server ran previously.
+  # Staging sweep: reclaim staged upload bytes whose session has ended
+  # and whose last write is older than the staging window
+  # (HORT_STAGING_MAX_AGE_SECS; defaults to, and may not be shorter than,
+  # HORT_OCI_SESSION_MAX_AGE_SECS). The invocation runs the sweep inside
+  # hort-server on the replica it reaches, over that replica's staging
+  # directory; with several replicas, one replica per tick.
   stagingSweep:
     executionPath: admin-task
     enabled: false
-    # Every 15 minutes — matches the binary's default
-    # HORT_STAGING_SWEEP_INTERVAL_SECS = 900.
+    # Every 15 minutes.
     schedule: "*/15 * * * *"
 
   # -- Scan task templates (rescan + advisory watch) ---------------------

@@ -1617,7 +1617,7 @@
       "id": 55,
       "type": "timeseries",
       "title": "Scan terminal outcomes",
-      "description": "hort_scan_terminal_total \u2014 completed / indeterminate / rejected.",
+      "description": "hort_scan_terminal_total \u2014 completed / not_applicable / indeterminate / rejected scan decisions.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1878,8 +1878,8 @@
     {
       "id": 60,
       "type": "timeseries",
-      "title": "Lifecycle event rates",
-      "description": "State transitions/s: hort_quarantine_triggered_total, hort_quarantine_released_total, hort_scan_terminal_total{rejected|indeterminate}. (Event rates \u2014 Hort externalises live state COUNTS; see the note below for the exact-inventory option.)",
+      "title": "Lifecycle and scan decision rates",
+      "description": "Quarantine transition rates and scan decision rates. The scan rejected and indeterminate series count decisions, including re-decisions on terminal artifacts; they are not state-transition counts. See the note below for the exact-inventory option.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

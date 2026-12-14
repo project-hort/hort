@@ -88,6 +88,7 @@ use hort_app::use_cases::repository_access::{RbacAccess, RepositoryAccessUseCase
 use hort_app::use_cases::repository_use_case::RepositoryUseCase;
 use hort_app::use_cases::security_score_use_case::SecurityScoreUseCase;
 use hort_app::use_cases::self_service_prefetch_use_case::SelfServicePrefetchUseCase;
+use hort_app::use_cases::staging_sweep::StagingSweepUseCase;
 use hort_app::use_cases::subscription_use_case::{SubscriptionUseCase, SubscriptionUseCaseConfig};
 use hort_app::use_cases::task_use_case::TaskUseCase;
 use hort_app::use_cases::virtual_resolution::VirtualResolutionUseCase;
@@ -122,9 +123,7 @@ use hort_domain::ports::secret_port::SecretPort;
 use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_index_cache_invalidator::UpstreamIndexCacheInvalidator;
-use hort_domain::ports::upstream_proxy::{
-    UpstreamProxy, UpstreamProxyByFormat, READ_PATH_PROXY_FORMATS,
-};
+use hort_domain::ports::upstream_proxy::{UpstreamProxy, UpstreamProxyByFormat};
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::ports::user_repository::UserRepository;
 
@@ -200,7 +199,7 @@ pub struct NotificationRuntime {
 /// The `oci_token_signing_key_pem` /
 /// `oci_token_signing_key_prev_pem` fields keep this struct `Clone`
 /// rather than `Copy` (`Option<String>` is not `Copy`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NativeTokenConfig {
     /// `HORT_NATIVE_TOKENS_ENABLED` — when `false` (default), the PAT
     /// surface is OFF: no cache, no validator, no listener; the auth
@@ -254,7 +253,7 @@ pub struct NativeTokenConfig {
 /// [`EventStorePublisher::new`] (broadcasts on every successful
 /// `append`) and [`EventStorePublisher::without_broadcast`] (pure
 /// pass-through).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NotifyConfig {
     /// `HORT_NOTIFICATIONS_ENABLED` — when `false`, the publisher is built
     /// without a broadcast sender. The dispatcher does not start
@@ -277,10 +276,81 @@ pub struct NotifyConfig {
     /// set to `1` at boot. Threaded into `SubscriptionUseCaseConfig`.
     pub allow_nonroutable_webhook_targets: bool,
     /// `HORT_NATS_URL`. When `Some(_)` AND
-    /// `enabled = true`, composition opens an async-nats client and
-    /// registers a `NatsNotifier` with the dispatcher. When `None`,
-    /// the NATS adapter is not constructed.
+    /// `enabled = true`, composition prepares the NATS transport and
+    /// registers a `NatsNotifier` with the dispatcher; the client itself
+    /// opens on the first delivery. When `None`, the NATS adapter is not
+    /// constructed.
     pub nats_url: Option<String>,
+}
+
+// Hand-written rather than derived: the signing keys arrive here from
+// `Config`, whose own `Debug` already prints them as `<redacted>`, and a
+// derived impl on this copy would print the PEM bodies verbatim. Never log
+// key material; surface only the structural shape (configured / not). The
+// exhaustive destructure makes a new field a compile error here, so it is
+// classified as secret or not when it is added.
+impl std::fmt::Debug for NativeTokenConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            enabled,
+            allow_pat_over_http,
+            cache_size,
+            lockout_threshold,
+            lockout_window_secs,
+            lockout_duration_secs,
+            allow_admin_tokens,
+            allow_unbounded_svc_tokens,
+            oci_token_signing_key_pem,
+            oci_token_signing_key_prev_pem,
+        } = self;
+        f.debug_struct("NativeTokenConfig")
+            .field("enabled", enabled)
+            .field("allow_pat_over_http", allow_pat_over_http)
+            .field("cache_size", cache_size)
+            .field("lockout_threshold", lockout_threshold)
+            .field("lockout_window_secs", lockout_window_secs)
+            .field("lockout_duration_secs", lockout_duration_secs)
+            .field("allow_admin_tokens", allow_admin_tokens)
+            .field("allow_unbounded_svc_tokens", allow_unbounded_svc_tokens)
+            .field(
+                "oci_token_signing_key_pem",
+                &oci_token_signing_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "oci_token_signing_key_prev_pem",
+                &oci_token_signing_key_prev_pem
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+// Hand-written rather than derived: `nats_url` may carry credentials in its
+// userinfo, and arrives here from `Config`, whose own `Debug` already prints
+// it as `<redacted>`; a derived impl on this copy would print the password
+// verbatim. The exhaustive destructure makes a new field a compile error
+// here, so it is classified as secret or not when it is added.
+impl std::fmt::Debug for NotifyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            enabled,
+            channel_capacity,
+            allow_plaintext_webhooks,
+            allow_nonroutable_webhook_targets,
+            nats_url,
+        } = self;
+        f.debug_struct("NotifyConfig")
+            .field("enabled", enabled)
+            .field("channel_capacity", channel_capacity)
+            .field("allow_plaintext_webhooks", allow_plaintext_webhooks)
+            .field(
+                "allow_nonroutable_webhook_targets",
+                allow_nonroutable_webhook_targets,
+            )
+            .field("nats_url", &nats_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Boot-time signal for the `HORT_BEARER_ALLOW_OVER_HTTP` operator
@@ -391,14 +461,32 @@ const STAGING_SWEEP_OVERDUE_METRIC: &str = "hort_staging_sweep_overdue";
 /// Boot-time liveness signal for the
 /// `staging-sweep` task.
 ///
-/// `hort-server` is scheduler-free (ADR 0028):
-/// `staging-sweep` runs as a worker `TaskHandler` whose k8s
-/// CronJob is `cronJobs.enabled:false` by default. A deployment that
-/// upgrades without enabling the CronJob (the documented-safe default)
-/// or runs non-k8s gets **no staging sweep at all** — orphaned
+/// `hort-server` is scheduler-free (ADR 0028): `staging-sweep` executes
+/// in the server process — the replica that receives
+/// `POST /api/v1/admin/tasks/staging-sweep`, because staging bytes live
+/// on that replica's own volume — but nothing inside the server decides
+/// *when*. The k8s CronJob that sends the invocation is
+/// `cronJobs.enabled:false` by default. A deployment that upgrades
+/// without enabling the CronJob (the documented-safe default) or runs
+/// non-k8s gets **no staging sweep at all** — orphaned
 /// `stateful_upload_staging` entries accumulate unbounded until ingest
 /// fails on a full filesystem, and nothing alerts. An attacker
 /// triggering many incomplete uploads accelerates it.
+///
+/// Each in-process run writes one terminal `jobs` row, and only a
+/// **completed** run moves `last_completed_at_by_kind`: a sweep that ran
+/// blind (its staging area missing) records a failed row and leaves the
+/// gauge heading for overdue rather than reading as a clean tick. With
+/// several replicas the gauge is fleet-wide — one replica's completed
+/// sweep satisfies it — so it alarms on "nobody is sweeping", not on
+/// "this replica has not been swept".
+///
+/// **What `0` does not assert.** That the sweep reclaimed anything, that
+/// it could reclaim anything, that what it deleted was safe to delete, or
+/// that every replica was reached: a punctual sweep that deletes nothing,
+/// or everything, reads exactly like a healthy one here. Whether a run
+/// was able to see and judge its entries is in that run's `result_summary`
+/// (`candidate_count` and the per-disposition counts), not in this gauge.
 ///
 /// The pure overdue/healthy decision lives in
 /// [`hort_domain::policy::evaluate_staging_sweep_liveness`] (zero-I/O,
@@ -415,8 +503,8 @@ const STAGING_SWEEP_OVERDUE_METRIC: &str = "hort_staging_sweep_overdue";
 /// is set once at boot and scraped continuously; Prometheus alerts on
 /// `max_over_time(hort_staging_sweep_overdue[…]) > 0`, the same
 /// alarm shape the other boot-emitted
-/// signals use. A minimal in-process sweep is
-/// considered-and-declined for the same reason.
+/// signals use. The sweep itself runs in-process, but only when
+/// invoked from outside, so the process still schedules nothing.
 ///
 /// The gauge is emitted on **both** paths (`0.0` when healthy) so a
 /// fresh scrape always sees the series — absence vs `0.0` is ambiguous
@@ -1566,6 +1654,58 @@ fn build_event_publisher(
     }
 }
 
+/// The two durations the staging sweep is built from, threaded in from
+/// `Config` by `cli::serve`.
+#[derive(Debug, Clone, Copy)]
+pub struct StagingSweepTiming {
+    /// `HORT_OCI_SESSION_MAX_AGE_SECS` — the same value `cli::serve`
+    /// hands the OCI routes as `OciHttpConfig::session_max_age_secs`, so
+    /// the lifetime the sweep is told about is the one the upload
+    /// handlers apply.
+    pub oci_session_max_age: std::time::Duration,
+    /// `HORT_STAGING_MAX_AGE_SECS`, or `None` to default to the longest
+    /// session lifetime.
+    pub window: Option<std::time::Duration>,
+}
+
+/// Build the in-process staging sweep over the staging port and the
+/// durable ephemeral store this process's upload handlers use.
+///
+/// Both arguments must be the very instances the context is assembled
+/// from: the sweep lists what `staging` holds, and `OciStagingOwner`
+/// answers liveness from the session records in `ephemeral_durable`.
+/// Handed another store, every live session would read as ended.
+///
+/// # Errors
+///
+/// A staging window shorter than the OCI session lifetime (or any other
+/// configuration the sweep refuses) is a boot refusal naming both
+/// variables — an inverted pair would make the bytes of a live upload old
+/// enough to reclaim.
+fn build_staging_sweep(
+    staging: Arc<dyn StatefulUploadStagingPort>,
+    ephemeral_durable: Arc<dyn EphemeralStore>,
+    timing: StagingSweepTiming,
+) -> DomainResult<StagingSweepUseCase> {
+    let oci = Arc::new(hort_http_oci::staging_owner::OciStagingOwner::new(
+        ephemeral_durable,
+        timing.oci_session_max_age,
+    ));
+    StagingSweepUseCase::new(staging, vec![oci], timing.window).map_err(|err| {
+        let message = format!(
+            "refusing to boot: {err} (HORT_STAGING_MAX_AGE_SECS={}, \
+             HORT_OCI_SESSION_MAX_AGE_SECS={}; the staging window must be at least the \
+             session lifetime, and defaults to it when unset)",
+            timing
+                .window
+                .map_or_else(|| "unset".to_owned(), |w| w.as_secs().to_string()),
+            timing.oci_session_max_age.as_secs(),
+        );
+        tracing::error!("{message}");
+        hort_domain::error::DomainError::Validation(message)
+    })
+}
+
 /// Format-agnostic stateful-upload staging
 /// (filesystem) boot-time fail-loud gate. "Wired unconditionally; an
 /// unhealthy adapter does NOT block startup — handlers surface
@@ -2341,30 +2481,10 @@ async fn build_notification_runtime(
         Vec::with_capacity(2);
     notifiers.push(webhook_notifier);
 
-    if let Some(nats_url) = notify_config.nats_url.as_deref() {
-        // Thread the process-wide
-        // `HORT_EXTRA_CA_BUNDLE` into the NATS TLS leg the same way
-        // every other TLS surface (upstream-http/webhook/S3/OIDC)
-        // already receives it (ADR 0010). `None` keeps the plain-
-        // connect behaviour byte-for-byte.
-        match hort_notifier_nats::NatsNotifier::connect(nats_url, extra_trust_anchors).await {
-            Ok(nats) => {
-                tracing::info!("NATS JetStream notifier wired");
-                notifiers.push(Arc::new(nats));
-            }
-            Err(e) => {
-                // Continue without NATS — webhook-only deployments still
-                // work; subscriptions targeting NATS will fail delivery
-                // until the URL is reachable, but that is a per-
-                // subscription failure not a global boot failure.
-                tracing::error!(
-                    error = %e,
-                    "failed to connect to NATS at HORT_NATS_URL; notifications to NATS \
-                     targets will fail until reachable"
-                );
-            }
-        }
-    }
+    notifiers.extend(nats_notifier(
+        notify_config.nats_url.as_deref(),
+        extra_trust_anchors,
+    ));
 
     // Spawn the `subscription_changes` LISTEN task. Returns the
     // listener handle (consumed by the dispatcher) and the task's
@@ -2392,6 +2512,50 @@ async fn build_notification_runtime(
         dispatcher,
         change_listener_handle,
     })
+}
+
+/// The NATS notifier for `HORT_NATS_URL`, registered from configuration
+/// alone — `None` when the variable is unset, or when its configuration
+/// cannot produce a client.
+///
+/// Synchronous on purpose: `NatsTransport::prepare` opens nothing, so
+/// registration depends on the configuration and never on the broker. The
+/// connection opens on the first delivery that needs it, and a broker that
+/// is down then is a failed delivery the dispatcher retries — not a
+/// missing notifier.
+///
+/// Threads the process-wide `HORT_EXTRA_CA_BUNDLE` into the NATS TLS leg
+/// the same way every other TLS surface (upstream-http / webhook / S3 /
+/// OIDC) already receives it (ADR 0010).
+fn nats_notifier(
+    nats_url: Option<&str>,
+    extra_trust_anchors: Option<&ExtraTrustAnchors>,
+) -> Option<Arc<dyn hort_domain::ports::event_notifier::EventNotifier>> {
+    let nats_url = nats_url?;
+    match hort_notifier_nats::NatsTransport::prepare(nats_url, extra_trust_anchors) {
+        Ok(transport) => {
+            tracing::info!(
+                "NATS JetStream notifier registered from HORT_NATS_URL; the connection opens on \
+                 the first delivery to a NATS target"
+            );
+            Some(Arc::new(hort_notifier_nats::NatsNotifier::new(transport)))
+        }
+        Err(e) => {
+            // A configuration that cannot produce a client at all — the URL
+            // itself was already refused in `config.rs`, so what is left is
+            // a trust store that will not build. No retry fixes it.
+            // Webhook-only deployments still work; every NATS subscription's
+            // delivery fails for want of a notifier, and this line is what
+            // names the cause.
+            tracing::error!(
+                error = %e,
+                "NATS JetStream notifier not registered: the NATS configuration cannot build a \
+                 client ({e}); deliveries to NATS targets fail until it is corrected and the \
+                 server restarted"
+            );
+            None
+        }
+    }
 }
 
 /// Trust-config mode label for the startup log
@@ -2448,6 +2612,153 @@ fn log_ephemeral_store_wired(backend_label: &str, url_hashes: Option<&(String, S
     }
 }
 
+/// Which stateful-upload staging adapter [`build_stateful_upload_staging`]
+/// built.
+///
+/// It is returned beside the port it describes and is the only thing the
+/// boot line reads to report the choice, so the reported adapter is the
+/// constructed one rather than a second reading of the configuration.
+///
+/// The directory lives on the `Filesystem` variant because it is a fact
+/// about that adapter alone: under the object-store adapter nothing reads
+/// or writes it, and printing it there points an operator diagnosing a
+/// cross-replica upload failure at a pod-local path the deployment does
+/// not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagingAdapter {
+    /// The object-store adapter, sharing the CAS backend's handle.
+    ObjectStore,
+    /// The filesystem adapter, rooted at `dir`.
+    Filesystem { dir: std::path::PathBuf },
+}
+
+impl StagingAdapter {
+    /// The boot line's `staging_backend` value.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ObjectStore => "object_store",
+            Self::Filesystem { .. } => "filesystem",
+        }
+    }
+
+    /// The staging root, present only when the filesystem adapter was built.
+    fn filesystem_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::ObjectStore => None,
+            Self::Filesystem { dir } => Some(dir),
+        }
+    }
+}
+
+/// Build the stateful-upload staging port, and say which adapter it is.
+///
+/// Staging follows the CAS backend: `object_store_staging` is `Some` exactly
+/// when [`crate::storage::build_with_mirror`] built an object store, and the
+/// handle is the one CAS and the metadata mirror share. Otherwise the
+/// filesystem adapter is built at `stateful_upload_staging_dir` and must pass
+/// its writable-root boot check — a check that has nothing to inspect, and so
+/// does not run, under the object-store adapter.
+async fn build_stateful_upload_staging(
+    object_store_staging: Option<Arc<dyn StatefulUploadStagingPort>>,
+    stateful_upload_staging_dir: &std::path::Path,
+) -> DomainResult<(Arc<dyn StatefulUploadStagingPort>, StagingAdapter)> {
+    match object_store_staging {
+        Some(staging) => Ok((staging, StagingAdapter::ObjectStore)),
+        None => {
+            let dir = stateful_upload_staging_dir.to_path_buf();
+            let adapter = FilesystemStatefulUploadStaging::new(dir.clone());
+            verify_stateful_upload_staging_or_fail(&adapter, &dir).await?;
+            Ok((Arc::new(adapter), StagingAdapter::Filesystem { dir }))
+        }
+    }
+}
+
+/// The values the `AppContext built` boot line reports.
+///
+/// The line is emitted from [`log_app_context_built`] rather than inline so
+/// what it reports is observable without driving the whole composition.
+#[derive(Clone, Copy)]
+struct AppContextBootLine<'a> {
+    include_repository_label: bool,
+    metadata_caps_configured: usize,
+    metadata_blob_max_bytes: usize,
+    public_base_url: Option<&'a url::Url>,
+    auth_enabled: bool,
+    trust_mode: &'static str,
+    trusted_proxy_cidr_count: usize,
+    /// The backend `StorageConfig` names — the value that decides the
+    /// staging adapter, so an operator reads the cause beside the effect.
+    storage_backend: hort_app::storage_backend::EffectiveStorageBackend,
+    staging: &'a StagingAdapter,
+    ephemeral_store_backend: &'static str,
+}
+
+/// The single `AppContext built` boot line.
+///
+/// `storage_backend` and `staging_backend` are reported from values, after
+/// the pattern of `ephemeral_store_backend`; the remaining `<system>=wired`
+/// tokens in the message are literals and report nothing about which
+/// adapter was built. `stateful_upload_staging_dir` is omitted unless the
+/// filesystem staging adapter was built — the field is absent, not given a
+/// placeholder, because under the object-store adapter there is no staging
+/// directory at all rather than one left unset.
+fn log_app_context_built(line: AppContextBootLine<'_>) {
+    let AppContextBootLine {
+        include_repository_label,
+        metadata_caps_configured,
+        metadata_blob_max_bytes,
+        public_base_url,
+        auth_enabled,
+        trust_mode,
+        trusted_proxy_cidr_count,
+        storage_backend,
+        staging,
+        ephemeral_store_backend,
+    } = line;
+    tracing::info!(
+        include_repository_label,
+        metadata_caps_configured,
+        metadata_blob_max_bytes,
+        public_base_url = public_base_url.map(url::Url::as_str).unwrap_or("<unset>"),
+        auth_enabled,
+        trust_mode,
+        trusted_proxy_cidr_count,
+        storage_backend = storage_backend.as_spec_str(),
+        staging_backend = staging.label(),
+        stateful_upload_staging_dir = staging
+            .filesystem_dir()
+            .map(|dir| tracing::field::display(dir.display())),
+        ephemeral_store_backend,
+        "AppContext built: event_store=PgEventStore, \
+         ingest=wired, quarantine=wired, promotion=wired, \
+         artifact_metadata=wired, metrics=wired, url_resolver=wired, \
+         trust=wired, auth=wired, ref_registry=wired, ref_lifecycle=wired, \
+         ref_use_case=wired, artifact_groups=wired, \
+         artifact_group_lifecycle=wired, artifact_group_use_case=wired, \
+         content_references=wired, \
+         ephemeral_evictable=wired, ephemeral_durable=wired"
+    );
+}
+
+/// The formats this composition root builds a read-path upstream-proxy
+/// instance for: one per inbound crate [`crate::http`] mounts whose read
+/// path looks its instance up, each carrying its own `format` metric label.
+///
+/// This is the composition root's own statement about what it wires. The
+/// statement that a format *must* be present belongs to the party that
+/// looks it up: each mounted crate asserts its entry while its routes are
+/// built, and the upstream-metadata adapter while it is constructed
+/// (`UpstreamProxyByFormat::assert_wired`). A format mounted without an
+/// entry here therefore fails boot, naming the format, rather than its
+/// first proxied request.
+pub(crate) const WIRED_READ_PATH_PROXY_FORMATS: [RepositoryFormat; 5] = [
+    RepositoryFormat::Oci,
+    RepositoryFormat::Npm,
+    RepositoryFormat::Pypi,
+    RepositoryFormat::Maven,
+    RepositoryFormat::Cargo,
+];
+
 /// Wire all adapters and use cases together.
 ///
 /// Async and fallible because `PgEventStore::new()` verifies the
@@ -2481,12 +2792,17 @@ pub async fn build_app_context(
     // Raw upstream-metadata mirror (ADR 0026), built by the caller
     // (`cli::serve`) from the SAME `StorageConfig` the CAS `storage` above
     // was built from (`storage::build_with_mirror`, which shares one S3
-    // backend between the two adapters). Threaded in as a
+    // backend among the three storage ports). Threaded in as a
     // parameter rather than reconstructed here because composition owns the
     // parse and `build_app_context` only receives the type-erased
     // `Arc<dyn StoragePort>`, not the backend config (mirrors the `storage`
     // wiring — the parse is not duplicated).
     metadata_mirror: Arc<dyn MetadataMirrorStore>,
+    object_store_staging: Option<Arc<dyn StatefulUploadStagingPort>>,
+    // The storage backend the same `StorageConfig` names. Reported on the
+    // boot line beside the staging adapter it decided; never consulted to
+    // choose that adapter, which follows `object_store_staging` alone.
+    storage_backend: hort_app::storage_backend::EffectiveStorageBackend,
     metrics_handle: PrometheusHandle,
     include_repository_label: bool,
     // Sibling toggle for the per-SA label on
@@ -2638,6 +2954,10 @@ pub async fn build_app_context(
     // runs an apply itself. Parked on `AppContext` behind an `ArcSwap`
     // for the admin apply-status endpoint (ADR 0058).
     gitops_apply_status: Option<GitopsApplyStatus>,
+    // The staging sweep's window and the OCI session lifetime it is
+    // checked against (`HORT_STAGING_MAX_AGE_SECS`,
+    // `HORT_OCI_SESSION_MAX_AGE_SECS`). An inverted pair refuses boot.
+    staging_sweep_timing: StagingSweepTiming,
 ) -> DomainResult<BuildAppContextOutput> {
     // See `build_event_publisher` for the publisher/lifecycle-adapter
     // split rationale (why lifecycle appends do NOT broadcast).
@@ -2669,21 +2989,10 @@ pub async fn build_app_context(
     let artifact_group_lifecycle: Arc<dyn ArtifactGroupLifecyclePort> =
         Arc::new(PgArtifactGroupLifecycle::new(event_store.clone()));
 
-    // Format-agnostic stateful-upload staging
-    // (filesystem). Upload session state lives in the EphemeralStore
-    // below; only the chunk payloads land on
-    // the filesystem under `stateful_upload_staging_dir`. See
-    // `verify_stateful_upload_staging_or_fail` for the boot-time
-    // fail-loud gate rationale.
-    let stateful_upload_staging_adapter =
-        FilesystemStatefulUploadStaging::new(stateful_upload_staging_dir.clone());
-    verify_stateful_upload_staging_or_fail(
-        &stateful_upload_staging_adapter,
-        &stateful_upload_staging_dir,
-    )
-    .await?;
-    let stateful_upload_staging: Arc<dyn StatefulUploadStagingPort> =
-        Arc::new(stateful_upload_staging_adapter);
+    // Staging follows the CAS backend — see `build_stateful_upload_staging`,
+    // whose `StagingAdapter` is what the boot line below reports.
+    let (stateful_upload_staging, staging_adapter) =
+        build_stateful_upload_staging(object_store_staging, &stateful_upload_staging_dir).await?;
 
     // Construct two `EphemeralStore` slots,
     // one per operational class (evictable / durable). The Memory
@@ -2709,6 +3018,17 @@ pub async fn build_app_context(
     let ephemeral_evictable = ephemeral_stores.evictable;
     let ephemeral_durable = ephemeral_stores.durable;
     let ephemeral_url_hashes = ephemeral_stores.url_hashes;
+
+    // The staging sweep runs in this process, over the staging port and
+    // the session store the upload handlers below are handed — the same
+    // two `Arc`s, which is what makes what it lists the bytes they wrote
+    // and what it asks the records they keep. Built here, before anything
+    // else consumes either, so a refused window stops boot early.
+    let staging_sweep = Arc::new(build_staging_sweep(
+        stateful_upload_staging.clone(),
+        ephemeral_durable.clone(),
+        staging_sweep_timing,
+    )?);
 
     // Pull-through deduplication service. Built
     // ONCE here and threaded onto `AppContext.pull_dedup`; format crates
@@ -2742,14 +3062,17 @@ pub async fn build_app_context(
     // QuarantineUseCase, ApplyConfigUseCase) via their
     // `with_upstream_index_cache_invalidator` builder methods. Holds
     // `repo_repo` (for `RepositoryFormat`), `repository_upstream_mappings`
-    // (for `list_for_repository`), and `ephemeral_evictable` (all three
+    // (for `list_for_repository`), `ephemeral_evictable` (all three
     // target keyspaces — `npm_packument_proj:` / `pypi_simple_proj:` /
-    // `cargo_index_proj:` — are classified `Evictable`).
+    // `cargo_index_proj:` — are classified `Evictable`) and the handler
+    // registry, whose `upstream_index_projection_key` names the row the
+    // inbound crates write.
     let upstream_index_cache_invalidator: Arc<dyn UpstreamIndexCacheInvalidator> =
         Arc::new(AppUpstreamIndexCacheInvalidator::new(
             repo_repo.clone(),
             repository_upstream_mappings.clone(),
             ephemeral_evictable.clone(),
+            hort_formats::compiled_in_format_handlers(),
         ));
 
     // Upstream resolver. Built with an empty
@@ -2841,7 +3164,7 @@ pub async fn build_app_context(
     let shared_upstream_client = hort_adapters_upstream_http::HttpUpstreamProxy::build_client(
         &upstream_proxy_config(&RepositoryFormat::Oci.to_string()),
     )?;
-    let upstream_proxy = UpstreamProxyByFormat::new(READ_PATH_PROXY_FORMATS.map(|format| {
+    let upstream_proxy = UpstreamProxyByFormat::new(WIRED_READ_PATH_PROXY_FORMATS.map(|format| {
         let proxy: Arc<dyn UpstreamProxy> =
             Arc::new(hort_adapters_upstream_http::HttpUpstreamProxy::with_client(
                 shared_upstream_client.clone(),
@@ -2970,6 +3293,11 @@ pub async fn build_app_context(
         // match; `jobs_repo` performs the actual `kind='scan'` insert.
         policy_projections.clone(),
         jobs_repo.clone(),
+        // The formats some verifier compiled into this build verifies, joined
+        // from the verifiers' leaf claims over the format registry — the set
+        // apply's row 7 reads, so the push path never enqueues a
+        // `provenance-verify` the linter would have refused a policy for.
+        Arc::new(crate::format_capabilities::provenance_capable_formats()),
     ));
     let ref_use_case = Arc::new(RefUseCase::new(
         ref_registry.clone(),
@@ -3256,11 +3584,16 @@ pub async fn build_app_context(
     // because the ingest-time scan auto-enqueue needs
     // it earlier than this admin-task site.
     let task_rbac = rbac_swap_from_auth(&auth);
-    let task_use_case = Arc::new(TaskUseCase::new(
-        jobs_repo.clone(),
-        event_publisher.clone(),
-        task_rbac,
-    ));
+    //
+    // `staging-sweep` is a member of `IN_PROCESS_TASK_KINDS` and this is
+    // its only registration, so the two refusals `with_in_process_task`
+    // has (a queued kind, a second executor) cannot occur here; both are
+    // pinned by `TaskUseCase`'s own tests.
+    let task_use_case = Arc::new(
+        TaskUseCase::new(jobs_repo.clone(), event_publisher.clone(), task_rbac)
+            .with_in_process_task(staging_sweep)
+            .expect("staging-sweep is an in-process kind registered exactly once"),
+    );
 
     // `ManualRescanUseCase` for the
     // `POST /api/v1/artifacts/:id/rescan` endpoint. Shares the same
@@ -3340,6 +3673,14 @@ pub async fn build_app_context(
     // the `Arc` mirrors the rest of the use-case surface.
     let prefetch_use_case = Arc::new(PrefetchUseCase::new());
 
+    // The one handler registry the upstream-metadata adapter, discovery
+    // and self-service prefetch are built over. Which formats list
+    // versions is derived from what these handlers declare, and the three
+    // must derive it from the same registry: a format the use cases admit
+    // and the adapter turns away would answer a misleading upstream error
+    // instead of the refusal.
+    let version_listing_handlers = hort_formats::compiled_in_format_handlers();
+
     // `UpstreamMetadataAdapter`
     // implementing `UpstreamMetadataPort`. The four `Arc`s passed here
     // are the SAME shared instances threaded into `AppContextParts`
@@ -3353,6 +3694,7 @@ pub async fn build_app_context(
             ephemeral_evictable.clone(),
             upstream_proxy.clone(),
             pull_dedup.clone(),
+            version_listing_handlers.clone(),
         ));
 
     // `DiscoveryUseCase` backing
@@ -3368,6 +3710,7 @@ pub async fn build_app_context(
         upstream_metadata.clone(),
         discovery_rbac.clone(),
         policy_projections.clone(),
+        version_listing_handlers.clone(),
     ));
 
     // `SelfServicePrefetchUseCase`
@@ -3384,6 +3727,11 @@ pub async fn build_app_context(
         jobs_repo.clone(),
         discovery_rbac.clone(),
         virtual_resolution_use_case.clone(),
+        // "Pick latest" orders upstream versions with the comparator the
+        // repository format's handler answers — the same compiled-in
+        // handlers the worker hands the scheduled prefetch tick, so the
+        // two prefetch surfaces order a format's versions alike.
+        version_listing_handlers,
     ));
 
     // `EffectivePermissionsUseCase` backing
@@ -3751,28 +4099,18 @@ pub async fn build_app_context(
         "pull_dedup wired"
     );
 
-    tracing::info!(
+    log_app_context_built(AppContextBootLine {
         include_repository_label,
-        metadata_caps_configured = metadata_caps.len(),
+        metadata_caps_configured: metadata_caps.len(),
         metadata_blob_max_bytes,
-        public_base_url = public_base_url
-            .as_ref()
-            .map(url::Url::as_str)
-            .unwrap_or("<unset>"),
+        public_base_url: public_base_url.as_ref(),
         auth_enabled,
         trust_mode,
-        trusted_proxy_cidr_count = trust_config.trusted_proxy_cidrs.len(),
-        stateful_upload_staging_dir = %stateful_upload_staging_dir.display(),
-        ephemeral_store_backend = ephemeral_backend_label,
-        "AppContext built: event_store=PgEventStore, storage=wired, \
-         ingest=wired, quarantine=wired, promotion=wired, \
-         artifact_metadata=wired, metrics=wired, url_resolver=wired, \
-         trust=wired, auth=wired, ref_registry=wired, ref_lifecycle=wired, \
-         ref_use_case=wired, artifact_groups=wired, \
-         artifact_group_lifecycle=wired, artifact_group_use_case=wired, \
-         stateful_upload_staging=wired, content_references=wired, \
-         ephemeral_evictable=wired, ephemeral_durable=wired"
-    );
+        trusted_proxy_cidr_count: trust_config.trusted_proxy_cidrs.len(),
+        storage_backend,
+        staging: &staging_adapter,
+        ephemeral_store_backend: ephemeral_backend_label,
+    });
 
     // The data ports are `pub(crate)` on
     // `AppContext` (ADR 0008). Composition uses the `AppContextParts` builder
@@ -3961,6 +4299,187 @@ mod tests {
     use super::*;
     use crate::config::ConfigError;
     use hort_config::ExtraCaParseError;
+
+    // ----------------------------------------------------------------
+    // NATS notifier registration: configuration alone, no broker.
+    // ----------------------------------------------------------------
+
+    fn nats_target() -> hort_domain::entities::subscription::SubscriptionTarget {
+        hort_domain::entities::subscription::SubscriptionTarget::NatsJetStream {
+            subject: "hort.events".to_owned(),
+        }
+    }
+
+    /// A preparable URL registers a notifier for NATS targets — and opens
+    /// nothing doing so: the listener the URL names accepts no connection,
+    /// not during registration and not on a task it might have spawned.
+    #[tokio::test]
+    async fn a_preparable_nats_url_registers_a_notifier_without_connecting() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("read assigned port").port();
+        let url = format!("nats://hort:s3cret@127.0.0.1:{port}");
+
+        let notifier = nats_notifier(Some(&url), None).expect("a preparable URL registers");
+        assert!(notifier.supports(&nats_target()));
+
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept()).await;
+        assert!(
+            accepted.is_err(),
+            "registration must not connect to the broker, got a connection: {accepted:?}"
+        );
+    }
+
+    /// A URL `prepare` refuses registers nothing — the start-up log names
+    /// the cause, and NATS deliveries fail for want of a notifier.
+    #[test]
+    fn an_unpreparable_nats_url_registers_no_notifier() {
+        assert!(nats_notifier(Some("nats://@broker:4222"), None).is_none());
+    }
+
+    /// No `HORT_NATS_URL`, no NATS notifier.
+    #[test]
+    fn no_nats_url_registers_no_notifier() {
+        assert!(nats_notifier(None, None).is_none());
+    }
+
+    // ----------------------------------------------------------------
+    // Secret redaction in composition's config copies.
+    // ----------------------------------------------------------------
+
+    /// The NATS URL's password never reaches `Debug`; the placeholder and
+    /// the non-secret fields do.
+    #[test]
+    fn notify_config_debug_redacts_the_nats_url_credentials() {
+        let cfg = NotifyConfig {
+            enabled: true,
+            channel_capacity: 4321,
+            allow_plaintext_webhooks: false,
+            allow_nonroutable_webhook_targets: false,
+            nats_url: Some("nats://hort:s3cret-nats-pw@nats.internal:4222".to_owned()),
+        };
+        let repr = format!("{cfg:?}");
+        assert!(!repr.contains("s3cret-nats-pw"), "password leaked: {repr}");
+        assert!(!repr.contains("nats.internal"), "URL leaked: {repr}");
+        assert!(
+            repr.contains(r#"nats_url: Some("<redacted>")"#),
+            "placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains("channel_capacity: 4321"),
+            "non-secret field missing: {repr}"
+        );
+
+        let absent = NotifyConfig {
+            nats_url: None,
+            ..cfg
+        };
+        assert!(format!("{absent:?}").contains("nats_url: None"));
+    }
+
+    /// Neither signing-key PEM body reaches `Debug`; the placeholders and
+    /// the non-secret fields do.
+    #[test]
+    fn native_token_config_debug_redacts_both_signing_keys() {
+        let cfg = NativeTokenConfig {
+            enabled: true,
+            allow_pat_over_http: false,
+            cache_size: 9876,
+            lockout_threshold: 5,
+            lockout_window_secs: 60,
+            lockout_duration_secs: 300,
+            allow_admin_tokens: false,
+            allow_unbounded_svc_tokens: false,
+            oci_token_signing_key_pem: Some(
+                "-----BEGIN PRIVATE KEY-----\nACTIVEKEYBODYxyz\n-----END PRIVATE KEY-----\n"
+                    .to_owned(),
+            ),
+            oci_token_signing_key_prev_pem: Some(
+                "-----BEGIN PUBLIC KEY-----\nPREVKEYBODYxyz\n-----END PUBLIC KEY-----\n".to_owned(),
+            ),
+        };
+        let repr = format!("{cfg:?}");
+        for secret in ["ACTIVEKEYBODYxyz", "PREVKEYBODYxyz", "BEGIN"] {
+            assert!(!repr.contains(secret), "{secret} leaked: {repr}");
+        }
+        assert!(
+            repr.contains(r#"oci_token_signing_key_pem: Some("<redacted>")"#),
+            "active placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains(r#"oci_token_signing_key_prev_pem: Some("<redacted>")"#),
+            "previous placeholder missing: {repr}"
+        );
+        assert!(
+            repr.contains("cache_size: 9876"),
+            "non-secret field missing: {repr}"
+        );
+
+        let absent = NativeTokenConfig {
+            oci_token_signing_key_pem: None,
+            oci_token_signing_key_prev_pem: None,
+            ..cfg
+        };
+        let repr = format!("{absent:?}");
+        assert!(repr.contains("oci_token_signing_key_pem: None"));
+        assert!(repr.contains("oci_token_signing_key_prev_pem: None"));
+    }
+
+    // ----------------------------------------------------------------
+    // Staging sweep wiring.
+    // ----------------------------------------------------------------
+
+    fn staging_sweep_with(
+        timing: StagingSweepTiming,
+    ) -> (DomainResult<StagingSweepUseCase>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(dir.path().to_path_buf()),
+        );
+        let sessions: Arc<dyn EphemeralStore> = Arc::new(InMemoryEphemeralStore::new());
+        (build_staging_sweep(staging, sessions, timing), dir)
+    }
+
+    /// An inverted window refuses boot, and the refusal names both
+    /// variables an operator has to change, with their values.
+    #[tokio::test]
+    async fn a_staging_window_shorter_than_the_oci_session_lifetime_refuses_boot() {
+        let (built, _dir) = staging_sweep_with(StagingSweepTiming {
+            oci_session_max_age: std::time::Duration::from_secs(3600),
+            window: Some(std::time::Duration::from_secs(600)),
+        });
+        let Err(hort_domain::error::DomainError::Validation(message)) = built else {
+            panic!("an inverted window must be refused");
+        };
+        assert!(
+            message.contains("HORT_STAGING_MAX_AGE_SECS=600"),
+            "{message}"
+        );
+        assert!(
+            message.contains("HORT_OCI_SESSION_MAX_AGE_SECS=3600"),
+            "{message}"
+        );
+        assert!(
+            message.contains("shorter than the oci upload-session lifetime"),
+            "{message}"
+        );
+    }
+
+    /// Unset, the window is the OCI session lifetime; longer is accepted
+    /// as given; equal is the boundary and accepted.
+    #[tokio::test]
+    async fn the_staging_window_defaults_to_the_oci_session_lifetime_and_may_exceed_it() {
+        let hour = std::time::Duration::from_secs(3600);
+        for (window, expected) in [(None, hour), (Some(hour), hour), (Some(hour * 3), hour * 3)] {
+            let (built, _dir) = staging_sweep_with(StagingSweepTiming {
+                oci_session_max_age: hour,
+                window,
+            });
+            assert_eq!(built.expect("a valid window builds").window(), expected);
+        }
+    }
 
     // ----------------------------------------------------------------
     // `resolve_redis_url` + per-class store
@@ -6305,6 +6824,255 @@ mod tests {
             "the operator surface the absent override would be written on must stay \
              named: {}",
             info.message
+        );
+    }
+
+    // -- stateful-upload staging: the adapter built, and the boot line --------
+    //
+    // Two seams. `build_stateful_upload_staging` returns the port together
+    // with the `StagingAdapter` naming it; `log_app_context_built` turns that
+    // value into the boot line. The tests drive each seam and then chain
+    // them, so what the line says is tied to what was constructed without a
+    // composition drive or a database. The behaviour half — which adapter
+    // follows which `StorageConfig` — is `storage::tests::
+    // staging_port_follows_storage_backend`, and stays there.
+
+    use hort_app::storage_backend::EffectiveStorageBackend;
+    use hort_domain::ports::stateful_upload_staging::StagingOwner;
+
+    /// The path the chart renders for `HORT_STATEFUL_UPLOAD_STAGING_DIR`; the
+    /// value an S3 deployment's configuration still carries, unused.
+    const CHART_STAGING_DIR: &str = "/var/lib/hort-server/staging/stateful-upload";
+
+    /// A handed-in object-store handle is the port, named `object_store`,
+    /// and no filesystem adapter is built beside it: the configured
+    /// directory is not created, because its writable-root boot check —
+    /// the only thing that would create it — has no adapter to inspect.
+    #[tokio::test]
+    async fn an_object_store_handle_is_the_staging_port_and_is_named_object_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handed: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(tmp.path().join("object-store-stand-in")),
+        );
+        let configured_dir = tmp.path().join("configured-filesystem-staging");
+
+        let (port, adapter) = build_stateful_upload_staging(Some(handed.clone()), &configured_dir)
+            .await
+            .expect("a handed-in staging port needs no boot check");
+
+        assert!(
+            Arc::ptr_eq(&port, &handed),
+            "the object-store handle must be the staging port itself"
+        );
+        assert_eq!(adapter, StagingAdapter::ObjectStore);
+        assert_eq!(adapter.label(), "object_store");
+        assert_eq!(adapter.filesystem_dir(), None);
+        assert!(
+            !configured_dir.exists(),
+            "no filesystem staging adapter may be built under an object store"
+        );
+    }
+
+    /// With no object-store handle the filesystem adapter is built at the
+    /// configured directory and named `filesystem`, carrying that directory.
+    /// The port is shown to be that adapter by what it writes: a staged
+    /// chunk lands under the directory the label reports.
+    #[tokio::test]
+    async fn no_object_store_handle_builds_filesystem_staging_at_the_configured_dir() {
+        const OWNER: StagingOwner = StagingOwner::new("oci");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("staging");
+
+        let (port, adapter) = build_stateful_upload_staging(None, &dir)
+            .await
+            .expect("a writable tempdir passes the boot check");
+
+        assert_eq!(adapter, StagingAdapter::Filesystem { dir: dir.clone() });
+        assert_eq!(adapter.label(), "filesystem");
+        assert_eq!(adapter.filesystem_dir(), Some(dir.as_path()));
+
+        let empty = std::fs::read_dir(&dir)
+            .expect("boot check created the root")
+            .count();
+        assert_eq!(empty, 0, "the boot check's probe file must be gone");
+        port.append_at(OWNER, uuid::Uuid::new_v4(), 0, 2, Box::new(&b"ok"[..]))
+            .await
+            .expect("staged write");
+        assert_ne!(
+            std::fs::read_dir(&dir).expect("staging root").count(),
+            0,
+            "the returned port must write under the directory the label reports"
+        );
+    }
+
+    /// The filesystem adapter's writable-root boot check stays inside the
+    /// seam: a root that cannot be created refuses to build staging at all,
+    /// rather than yielding a port the boot line would then report.
+    #[tokio::test]
+    async fn an_uncreatable_filesystem_staging_root_refuses_to_build() {
+        let dir = std::path::PathBuf::from("/dev/null/hort-staging-root-cannot-exist");
+        let refused = build_stateful_upload_staging(None, &dir).await;
+        assert!(
+            refused.is_err(),
+            "an unwritable staging root must refuse boot"
+        );
+    }
+
+    /// Emit the boot line for `storage_backend` and `staging`, with every
+    /// other value held fixed, and return the one `AppContext built` event.
+    fn capture_app_context_built(
+        storage_backend: EffectiveStorageBackend,
+        staging: &StagingAdapter,
+    ) -> CapturedEvent {
+        let events = capture_events(|| {
+            log_app_context_built(AppContextBootLine {
+                include_repository_label: false,
+                metadata_caps_configured: 0,
+                metadata_blob_max_bytes: 1024,
+                public_base_url: None,
+                auth_enabled: true,
+                trust_mode: "public_url_pinned",
+                trusted_proxy_cidr_count: 0,
+                storage_backend,
+                staging,
+                ephemeral_store_backend: "redis",
+            });
+        });
+        let mut built: Vec<CapturedEvent> = events
+            .into_iter()
+            .filter(|e| e.message.starts_with("AppContext built:"))
+            .collect();
+        assert_eq!(built.len(), 1, "exactly one boot line: {built:?}");
+        built.remove(0)
+    }
+
+    /// The two deployments the line has to tell apart. Every assertion is a
+    /// field lookup, and each value is asserted under both backends, so a
+    /// token that merely appears — the same text under S3 as under
+    /// filesystem, which is what `stateful_upload_staging=wired` was —
+    /// fails here.
+    #[test]
+    fn the_boot_line_names_the_staging_adapter_and_the_backend_that_chose_it() {
+        let fs_dir = std::path::PathBuf::from(CHART_STAGING_DIR);
+        let s3 =
+            capture_app_context_built(EffectiveStorageBackend::S3, &StagingAdapter::ObjectStore);
+        let fs = capture_app_context_built(
+            EffectiveStorageBackend::Filesystem,
+            &StagingAdapter::Filesystem { dir: fs_dir },
+        );
+
+        assert_eq!(s3.field("storage_backend"), Some("s3"), "{s3:?}");
+        assert_eq!(fs.field("storage_backend"), Some("filesystem"), "{fs:?}");
+        assert_eq!(s3.field("staging_backend"), Some("object_store"), "{s3:?}");
+        assert_eq!(fs.field("staging_backend"), Some("filesystem"), "{fs:?}");
+
+        assert_eq!(
+            s3.field("stateful_upload_staging_dir"),
+            None,
+            "no filesystem staging path under the object-store adapter: {s3:?}"
+        );
+        assert_eq!(
+            fs.field("stateful_upload_staging_dir"),
+            Some(CHART_STAGING_DIR),
+            "{fs:?}"
+        );
+        // Nor anywhere else on the line: the path must not survive by moving.
+        assert!(
+            s3.fields
+                .iter()
+                .all(|(_, v)| !v.contains(CHART_STAGING_DIR))
+                && !s3.message.contains(CHART_STAGING_DIR),
+            "{s3:?}"
+        );
+
+        // The rest of the line is unchanged between the two.
+        assert_eq!(s3.level, tracing::Level::INFO);
+        assert_eq!(s3.message, fs.message);
+        assert_eq!(s3.field("ephemeral_store_backend"), Some("redis"));
+        assert_eq!(s3.field("public_base_url"), Some("<unset>"));
+    }
+
+    /// The staging fields report the adapter handed in, never the storage
+    /// backend beside it. Crossed on purpose: a `storage_backend` paired
+    /// with the other backend's adapter — which the dispatch in `storage.rs`
+    /// never produces — is the only input that tells "named from the
+    /// construction" from "named from the config", because on every real
+    /// deployment the two agree.
+    #[test]
+    fn the_staging_fields_follow_the_adapter_not_the_storage_backend() {
+        let dir = std::path::PathBuf::from(CHART_STAGING_DIR);
+        let crossed_fs = capture_app_context_built(
+            EffectiveStorageBackend::S3,
+            &StagingAdapter::Filesystem { dir },
+        );
+        assert_eq!(crossed_fs.field("storage_backend"), Some("s3"));
+        assert_eq!(crossed_fs.field("staging_backend"), Some("filesystem"));
+        assert_eq!(
+            crossed_fs.field("stateful_upload_staging_dir"),
+            Some(CHART_STAGING_DIR)
+        );
+
+        let crossed_os = capture_app_context_built(
+            EffectiveStorageBackend::Filesystem,
+            &StagingAdapter::ObjectStore,
+        );
+        assert_eq!(crossed_os.field("storage_backend"), Some("filesystem"));
+        assert_eq!(crossed_os.field("staging_backend"), Some("object_store"));
+        assert_eq!(crossed_os.field("stateful_upload_staging_dir"), None);
+    }
+
+    /// Both seams chained: the line reports what the construction returned.
+    /// The construction seam reads no configuration, so the label it hands
+    /// the log seam can only come from the branch it took.
+    #[tokio::test]
+    async fn the_boot_line_reports_what_the_staging_construction_built() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("staging");
+        let dir_str = dir.to_str().expect("utf-8 tempdir").to_owned();
+
+        let handed: Arc<dyn StatefulUploadStagingPort> = Arc::new(
+            FilesystemStatefulUploadStaging::new(tmp.path().join("object-store-stand-in")),
+        );
+        let (_, object_store) = build_stateful_upload_staging(Some(handed), &dir)
+            .await
+            .expect("object-store staging");
+        let line = capture_app_context_built(EffectiveStorageBackend::S3, &object_store);
+        assert_eq!(line.field("staging_backend"), Some("object_store"));
+        assert_eq!(line.field("stateful_upload_staging_dir"), None);
+
+        let (_, filesystem) = build_stateful_upload_staging(None, &dir)
+            .await
+            .expect("filesystem staging");
+        let line = capture_app_context_built(EffectiveStorageBackend::Filesystem, &filesystem);
+        assert_eq!(line.field("staging_backend"), Some("filesystem"));
+        assert_eq!(
+            line.field("stateful_upload_staging_dir"),
+            Some(dir_str.as_str())
+        );
+    }
+
+    /// The message keeps its other seventeen `<system>=wired` literals and
+    /// `event_store=PgEventStore`, and no longer carries the two the
+    /// structured fields replace — which read the same under either backend.
+    #[test]
+    fn the_boot_line_message_drops_only_the_two_literals_the_fields_replace() {
+        let line =
+            capture_app_context_built(EffectiveStorageBackend::S3, &StagingAdapter::ObjectStore);
+        let tokens: Vec<&str> = line
+            .message
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| t.contains('='))
+            .collect();
+        assert!(!tokens.contains(&"storage=wired"), "{tokens:?}");
+        assert!(
+            !tokens.contains(&"stateful_upload_staging=wired"),
+            "{tokens:?}"
+        );
+        assert!(tokens.contains(&"event_store=PgEventStore"), "{tokens:?}");
+        assert_eq!(
+            tokens.iter().filter(|t| t.ends_with("=wired")).count(),
+            17,
+            "{tokens:?}"
         );
     }
 }

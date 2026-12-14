@@ -7,7 +7,7 @@
 # Trivy and osv-scanner CLIs are baked into the image (see docker/Dockerfile.worker).
 
 [Unit]
-Description=hort-worker (scan / advisory / staging-sweep dispatcher)
+Description=hort-worker (scan / advisory / task dispatcher)
 After=postgres.service hort-migrate.service
 Requires=postgres.service hort-migrate.service
 

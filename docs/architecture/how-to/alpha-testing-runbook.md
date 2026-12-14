@@ -801,8 +801,10 @@ hort-cli curation exclude-finding --policy "$POLICY_ID" --cve "$CVE_ID" \
 user_id on the envelope; rejected artifacts whose *only* blocking finding is
 the excluded CVE transition `Rejected → Quarantined` (window still future) or
 `Rejected → Released` (window elapsed), emitting `ArtifactReleased { authority:
-PolicyReEvaluation }`. The server log shows
-`exclusion-added re-evaluation pass complete, count_reset_released: N`.
+PolicyReEvaluation }`. The worker log shows
+`policy re-evaluation pass finished` with `walks_complete = true` and
+`reset_released = N`, and the
+`policy-reevaluation` job's `result_summary` carries the same count.
 
 `unexclude-finding` is **asymmetric by design**: it appends `ExclusionRemoved`
 and drops the exclusion projection, so the CVE blocks **future** evaluations

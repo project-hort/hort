@@ -108,7 +108,7 @@ async fn apply(pool: &PgPool, config_dir: &Path) -> Result<(), GitopsBootError> 
     let storage_cfg = StorageConfig::Filesystem {
         root: storage_root.path().to_path_buf(),
     };
-    let (storage, _mirror) =
+    let hort_server::storage::StoragePorts { storage, .. } =
         hort_server::storage::build_with_mirror(&storage_cfg, None).expect("filesystem storage");
     apply_config_from_dir(
         pool,

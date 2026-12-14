@@ -1,7 +1,7 @@
 # 0007 — Fail-closed quarantine release predicate
 
 - **Status:** Accepted
-- **Enforced by:** the background sweep releases an artifact only when `quarantine_until <= now()` **AND** the application layer can supply a recognised release authority; the predicate accepts exactly six `(reason, authority)` pairs (five as originally decided, plus `ScanRecorded` — 2026-08-21 — and `ScanCleared` — 2026-10-11, minus `AdminOverride`, folded into the single manual authority — 2026-10-11) and denies every other. The predicate is implemented in `Artifact::release` (`crates/hort-domain/src/entities/artifact.rs`) with exhaustive per-authority tests; the architect anti-pattern *scanner clean → immediate release* is a review hard-block.
+- **Enforced by:** the background sweep releases an artifact only when `quarantine_until <= now()` **AND** the application layer can supply a recognised release authority; the predicate accepts exactly seven `(reason, authority)` pairs over six authorities (five pairs as originally decided, plus `ScanRecorded` — 2026-08-21 — and `ScanCleared` — 2026-10-11, minus `AdminOverride`, folded into the single manual authority — 2026-10-11, plus `(Timer, PolicyReEvaluation)` — 2026-12-10, a second pairing for an existing authority) and denies every other. The predicate is implemented in `Artifact::release` (`crates/hort-domain/src/entities/artifact.rs`) with exhaustive per-authority tests; the architect anti-pattern *scanner clean → immediate release* is a review hard-block.
 - **Supersedes:** —
 
 ## Context
@@ -20,7 +20,7 @@ The background sweep transitions an artifact to `released` only when `quarantine
 2. `ScanWaived` — the resolved `ScanPolicy` declares `scan_backends: []`.
 3. ~~`AdminOverride` — explicit admin release.~~ Retired by the one-authority amendment below (2026-10-11): the manual release is item 4, in every state it reaches. `ReleaseReason::Admin` stays readable on historical streams — the stream is append-only (ADR 0002).
 4. `CuratorWaiver` — **the** manual release: a curator decided this artifact's case and recorded a justification. One authority for the whole manual surface, with a source-state rule in place of the second permission tier it used to share the surface with (one-authority amendment below — it reverses this item's former `Quarantined`-only bound).
-5. `PolicyReEvaluation` — post-exclusion policy re-evaluation.
+5. `PolicyReEvaluation` — post-exclusion policy re-evaluation. Pairs with `ReleaseReason::PolicyReEvaluation` and, since the 2026-12-10 amendment below, also with `ReleaseReason::Timer`: a timer release — the sweep's, or the scan path's inline fast path on an unchanged verdict — completes a re-judgement that returned the artifact to the hold while its window was still open. Still one authority; the predicate gains a pairing row, not an authority.
 6. `ScanRecorded` — the artifact was scanned and the resolved `ScanPolicy` declares `enforcement: record` (added by the 2026-08-21 amendment below; not part of the original five).
 7. `ScanCleared` — the artifact was scanned, its findings exist, and the policy verdict recorded beside the scan did **not** block. Distinct from `ScanSucceeded`, which asserts an empty finding list, and from `ScanRecorded`, which asserts the operator declared a *blocking* verdict non-gating (added by the 2026-10-11 amendment below; not part of the original five).
 
@@ -46,7 +46,7 @@ A `ScanRunOutcome::Failed` that exhausts `HORT_SCANNER_MAX_ATTEMPTS` is a scanne
 
   **Amended (issue #115, 2026-08-05) — "failed **or no job row at all**".** The rescue path above keyed on a *failed* job row, which silently excluded a second, worse stranding shape: an artifact quarantined with **no `kind='scan'` job ever enqueued**. Such a row is invisible to `select_eligible` (which requires `released`/`NULL`) *and* to the original `select_stranded` (whose `JOIN LATERAL` on the most-recent scan job produces no join row at all when none exists) — so it stays `quarantined` and 503s indefinitely, and with no manual per-artifact rescan surface in the product there is no operator recovery. The concrete producer was the seed-import cutover path (`register_by_hash_inner`'s `quarantine_anchor_override` branch), which stamped the backdated anchor without enqueueing the scan; that inflow is now closed at the source (the branch enqueues scan + provenance atomically with the quarantine transition, the same `commit_transition_with_enqueues` shape `ingest_inner` uses). For the rows already stranded in deployed environments, `select_stranded` is widened to a `LEFT JOIN LATERAL` with predicate `(last_job.status = 'failed' OR last_job.status IS NULL)`.
 
-  The widening carries a **scan-policy guard**, and it is load-bearing: candidacy additionally requires the artifact's resolved policy (repo-scoped-else-global-else-`DefaultPolicy`, the same resolution `select_eligible` uses) to actually scan — `COALESCE(cardinality(scan_backends), <default-len>) > 0`. A job-less quarantined artifact under a `scan_backends: []` (ScanWaived) policy is **not** stranded: it releases via the existing `ScanWaived` authority, and enqueueing a scan for it would contradict the operator's own explicit opt-out. Terminal states (`rejected`, `scan_indeterminate`) and `is_deleted` remain never selected, exactly as before. No new release authority is added — this only restores the *scan* that the existing authorities already required.
+  The widening carries a **scan-policy guard**, and it is load-bearing: candidacy additionally requires the artifact's resolved policy (repo-scoped-else-global-else-`DefaultPolicy`, the same resolution `select_eligible` uses) to actually scan — `COALESCE(cardinality(scan_backends), <default-len>) > 0`. A job-less quarantined artifact under a `scan_backends: []` (ScanWaived) policy is **not** stranded: it releases via the existing `ScanWaived` authority, and enqueueing a scan for it would contradict the operator's own explicit opt-out. Terminal states (`rejected`, `scan_indeterminate`) and `is_deleted` remain never selected, exactly as before. *(Stale for `scan_indeterminate` on both sweeps: the rescan selects it since the 2026-11-07 amendment below, and the release sweep selects it in a scan-waived scope since the 2026-12-09 amendment below.)* No new release authority is added — this only restores the *scan* that the existing authorities already required.
 - **any other status** (`None` — the permissive default, no window to fall back into; or an already-terminal status) → terminal **`scan_indeterminate`**, exactly as before this amendment. A best-effort artifact-load failure resolves to `None` here and therefore also fails to `scan_indeterminate` (safe direction).
 
 **The self-healing promise is about the release axis, not about retention (amended 2026-11-09; issue #288 — *wording pending maintainer approval*).** "Re-scanned once the scanner recovers, self-healing without operator intervention" describes what *ends the hold*, and that is unchanged: only a scan, or one of the enumerated authorities, releases the artifact. It is not a promise that the artifact's row and bytes persist until that happens. An independently authorised retention policy — one whose `heldStates` names `quarantined` or `scan_indeterminate`, and whose predicate carries a positive age bound on every successful branch, measured from the artifact's **entry into that state** — may dispose of the artifact after that span has run in the state. The hold is still indefinite in the sense that matters here: nothing times out into `released`, nothing times out into `rejected`, and an artifact a scanner can still reach is still healed by reaching it.
@@ -164,7 +164,7 @@ Authority 1 ("a successful `ScanCompleted`") presumes there is something for a s
 
 **Clarification (no authority added, none changed):** the fail-closed rule governs an *expected* surface that could not be assessed. For an artifact with no surface, the recorded assessment is **"not applicable"** — a completed assessment with nothing to assess. It satisfies authority 1 exactly as a clean verdict does, and the **time gate alone** governs the release; the observation window is not shortened, skipped or otherwise weakened. The trail stays honest: `ScanCompleted.assessment` distinguishes `analysed` from `not_applicable`, so a reader can never mistake "nothing to assess" for "examined and clean", and the terminal-decision counter `hort_scan_terminal_total{result="not_applicable"}` keeps the two apart in monitoring.
 
-The **code-level definition** of "nothing for this artifact to be held for" is `NotAnalysable::gates_release` (`crates/hort-domain/src/ports/scanner.rs`) answering `false`, and that is the single place the split is decided. `NotAnalysable::NotApplicable` answers so unconditionally — it is the absence of a surface. **Widened 2026-11-01 to conform to [ADR 0064](0064-a-filesystem-finding-is-about-the-composed-filesystem.md) D2, and made unconditional by that ADR's 2026-11-10 amendment — two siblings answer so conditionally on the artifact's *kind*, and they are the only ones:** `UnsupportedContainer` (a container this adapter has no decoder for) and `NoAnalyzerMatched` (a materialised target no analyzer claimed) never hold an **OCI blob**, because an OCI blob is a composition constituent and neither statement is about the composition that runs — where an image binds the layer, that composition decodes it and owns its filesystem verdict (ADR 0064 D2); where nothing binds it, a package finding read out of it is a statement about a tree nothing runs (ADR 0064 D6). This is the same "this surface is assessed elsewhere" reasoning the rootfs-empty clarification below now rests on. Neither says anything about the layer's bytes, and D2 governs the **absence** of an assessment exactly as it governs a finding. The predicate therefore takes the artifact's kind alongside the reason and nothing else, reducing to `!kind.is_composition_constituent()` for these two; **no eighth authority is added**, and the release predicate above is untouched. Its siblings `UnusableArchive` (an archive the adapter refused to unpack — a statement about the bytes) and `IncompleteComposition` (the composition's own assessment is absent, so there is nothing above the constituent to inherit the obligation) are an expected surface left unassessed and keep the fail-closed `scan_indeterminate` hold unchanged — a single one of them among the abstentions holds the artifact even when every other backend abstained as not-applicable. Advisory enrichment that produced a finding while every backend abstained also keeps the hold: something did have an opinion, so "nothing to assess" would be a false statement.
+The **code-level definition** of "nothing for this artifact to be held for" is `NotAnalysable::gates_release` (`crates/hort-domain/src/ports/scanner.rs`) answering `false`, and that is the single place the split is decided. `NotAnalysable::NotApplicable` answers so unconditionally — it is the absence of a surface. **Widened 2026-11-01 to conform to [ADR 0064](0064-a-filesystem-finding-is-about-the-composed-filesystem.md) D2, and made unconditional by that ADR's 2026-11-10 amendment — two siblings answer so conditionally on the row's composition *role*, and they are the only ones:** `UnsupportedContainer` (a container this adapter has no decoder for) and `NoAnalyzerMatched` (a materialised target no analyzer claimed) never hold an **OCI blob**, because an OCI blob is a composition constituent and neither statement is about the composition that runs — where an image binds the layer, that composition decodes it and owns its filesystem verdict (ADR 0064 D2); where nothing binds it, a package finding read out of it is a statement about a tree nothing runs (ADR 0064 D6). This is the same "this surface is assessed elsewhere" reasoning the rootfs-empty clarification below now rests on. Neither says anything about the layer's bytes, and D2 governs the **absence** of an assessment exactly as it governs a finding. The predicate therefore takes the row's **composition role** alongside the reason and nothing else, reducing to `!role.is_constituent()` for these two — the role being the answer of the row's own format's composite capability ([0064](0064-a-filesystem-finding-is-about-the-composed-filesystem.md)'s 2026-12-05 amendment), never a property of its kind: a row whose format has no composition has no constituents, so on it this arm always holds; **no eighth authority is added**, and the release predicate above is untouched. Its siblings `UnusableArchive` (an archive the adapter refused to unpack — a statement about the bytes) and `IncompleteComposition` (the composition's own assessment is absent, so there is nothing above the constituent to inherit the obligation) are an expected surface left unassessed and keep the fail-closed `scan_indeterminate` hold unchanged — a single one of them among the abstentions holds the artifact even when every other backend abstained as not-applicable. Advisory enrichment that produced a finding while every backend abstained also keeps the hold: something did have an opinion, so "nothing to assess" would be a false statement.
 
 Consequence for future work: a new `NotAnalysable` variant has to state which side of `gates_release` it falls on (the match is exhaustive, so it cannot inherit an answer), and "not applicable" must never be widened into a way to *skip* a scan an operator asked for — `scan_backends: []` is the sanctioned waiver (authority 2) and stays the only one.
 
@@ -441,7 +441,7 @@ is **not** the graver state. This amendment extends the same property to it.
 *Context* are unchanged. The artifact returns to a **hold**, never to
 `released`: release still requires one of the enumerated authorities, and a
 `ScanCompleted` on the stream is what authority 1 reads. No authority is
-added and no release path changes. What changes is that the stricter of two
+added and no release path changes *(the second half no longer holds — the 2026-12-09 amendment below gives the timer release a `scan_indeterminate` candidate in a scan-waived scope; point 1 still describes what an arriving verdict does)*. What changes is that the stricter of two
 restrictive outcomes stops being the one an *absence* produces — ADR 0065
 D2 and D4, both of which name this ADR as a source.
 
@@ -459,9 +459,266 @@ Re-assessment stays bounded by the scan job's existing attempt budget and
 backoff: a deterministic abstention answers the same way every time and must
 not become a hot loop.
 
+### A waived scope releases its undecided holds (issue #480, amended 2026-12-09 — *wording pending maintainer approval*)
+
+The 2026-11-07 amendment made `scan_indeterminate` a hold whose exit is a
+verdict, reached through the stranded rescan. A scope whose resolved
+`ScanPolicy` declares `scan_backends: []` has no such exit by design: the
+rescan's policy guard correctly refuses to ask a scanner about a scope the
+operator declared unscanned, and the release sweep did not select the state
+at all. Such an artifact had only the curator's manual release.
+
+**Decision.** The release sweep's candidate selection admits a
+`scan_indeterminate` artifact **in a scan-waived scope only** — the resolved
+policy (repository-scoped non-archived, else Global non-archived, else
+`DefaultPolicy`, which scans and is never a waiver) has an empty backend
+list — once its window has elapsed. The `quarantined` arm of the selection
+is unchanged in every respect. No transition-table row, no authority and no
+predicate changes: `Release` from `ScanIndeterminate` already admits the
+timer pairing with every scan-axis authority, an indeterminate-only stream
+already folds to *unobserved* so the ladder already mints `ScanWaived` for
+it, and `release_expired` already releases such an artifact when handed it.
+The selection was the whole gap.
+
+**Why the waiver scoping is load-bearing — correctness, not cost.** The fold
+ignores `ScanIndeterminate`, so a stream of `ScanCompleted(0)`,
+`PolicyEvaluated(Pass)`, `ScanIndeterminate` reads as clearing, and the
+ladder would release such an artifact on `ScanSucceeded` under a *scanning*
+policy too — on a verdict older than the abstention that caused the hold.
+The same is true of a clearing stream under a waiver; the difference is the
+next clause. A scanning scope still **owes** the artifact a verdict, so acting
+on a superseded one pre-empts an answer that is coming. Under a waiver no
+newer verdict is obtainable, and the ladder honours what is known in both
+directions: a clearing verdict releases, a blocking verdict under `reject`
+and a superseded scan are skipped.
+
+**The deadline falls back to `created_at`, not to no wait.** A stored NULL
+`quarantine_window_start` is not evidence that no window is owed:
+`fail_scan_indeterminate` is valid from `None` and writes no anchor, so the
+row can carry none while its own stream records a window. The selection tests
+`COALESCE(quarantine_window_start, created_at)` against the resolved duration.
+That is the anchor the domain derives for this population
+(`derive_for_re_entry` seeds it from the artifact's creation, and every
+further input only moves it earlier), so the fallback never releases sooner
+than the derived anchor would; under a zero window it is no wait at all.
+
+**Footnote (2026-12-11) — the fallback is not specific to this status, and
+the write now persists the anchor; the decision is unchanged.** Two sentences
+above reported the code as it stood on their own date, per this ADR's
+amendment convention, and a later unit falsified both:
+
+- The anchor a non-blocking verdict stamps when it returns a
+  `scan_indeterminate` artifact to `Quarantined` (`supersede_absent_verdict`)
+  **is** now persisted. The column-scoped verdict write fills an absent
+  anchor — `quarantine_window_start = COALESCE(quarantine_window_start, $n)`,
+  monotone, so it can replace nothing and the scoping the write exists for is
+  untouched. A row written by this path therefore no longer stays NULL.
+- Consequently the population that *is* NULL is historical: rows written
+  before that fill, and rows the provenance-misrejection repair left with an
+  event anchor and no row write. To give them an exit, the **`quarantined`**
+  arm takes the same `COALESCE(quarantine_window_start, created_at)` deadline
+  as the waived arm above. The fallback is now a property of the selection on
+  both held statuses rather than a clause of the `scan_indeterminate` arm,
+  and the conservativeness argument above carries over unchanged — it is the
+  same expression over the same derivation.
+
+The ordering key stays the **stored** anchor, so an anchor-less row sorts
+last among never-attempted rows and then rotates on its `release_attempt_at`
+stamp; the anti-starvation contract is unchanged.
+
+**A declared departure.** Release selection was by computed deadline and
+never by current policy. The `scan_indeterminate` arm reads policy; it is the
+only place selection does, and the correctness argument above is what
+licenses it.
+
+**Accepted and not closed here.** Two shapes are selected and still obtain no
+authority. (1) A blocking verdict in a waived scope: `ScanWaived` requires an
+unobserved stream, so a `scan_indeterminate` artifact whose stream carries a
+blocking `ScanCompleted` is skipped under `reject` (it releases on
+`ScanRecorded` under `record`), as is one whose scan a later rejection
+superseded. (2) A parent-gated blob under `Required` provenance:
+`cascade_provenance_clearance` is forbidden from `ScanIndeterminate`, so such
+a constituent is selected every rotation, counted `held_parent_gated`, and not
+released. Neither is decidable from a column, so neither is closed by a
+stream read in candidate selection.
+
+**What this amendment makes stale.** The *Terminal states … remain never
+selected* sentence in the issue #115 amendment; the *no release path changes*
+half of the 2026-11-07 amendment's fail-closed paragraph (its point 1 — what an
+arriving verdict does — is unchanged); and the first *Consequences* bullet's
+*in both cases the timer cannot release it*. Each is annotated where it
+stands.
+
+### A re-judgement the timer completes: `(Timer, PolicyReEvaluation)` (issue #484, amended 2026-12-10 — *wording pending maintainer approval*)
+
+ADR 0041's loosen direction returns a now-passing scan-rejected artifact to
+`quarantined` rather than `released` when its observation window has not yet
+elapsed — *"it removes the scan block, not the time hold"* (*Consequences*,
+below). It left the release to this sweep, and the sweep could not make it.
+The stream then reads `ScanCompleted`, `PolicyEvaluated(Fail)`,
+`ArtifactRejected(Scanner)`, `ArtifactReEvaluated`, `ArtifactQuarantined`;
+the standing fold read "a rejection later than the latest scan" as
+*superseded*, which mints no authority under any policy shape, and nothing
+recovered the artifact on its own — no scan is enqueued at re-quarantine,
+and the loosen walk reads `rejected` rows only. It was held, forever, for a
+verdict no one would ever re-derive.
+
+**Decision.** The predicate accepts a **seventh** `(reason, authority)` pair
+over the **same six** authorities: `(Timer, PolicyReEvaluation)`, carrying the
+same provenance AND-precondition as every other timer row. No authority, no
+event, no field and no migration is added: the licensing evidence is already
+on the stream, and only its interpretation changes. The authority is the one
+ADR 0041 already names for the un-reject direction (item 5 above). The timer
+is candidacy; the re-judgement is the authority.
+
+**When the application layer may construct it.** The premise the token
+states is *a policy re-evaluation re-derived the verdict over the stored
+findings of the artifact's latest scan, found it no longer holds the artifact,
+and returned the artifact from a scan-axis rejection*. The fold checks the
+part of it the stream can show — not `new_status`, and not that the
+re-derived verdict no longer holds the artifact, which the event does not
+carry: an `ArtifactReEvaluated` with a verdict-re-deriving trigger and
+`previous_status = rejected` lies later on the stream than the latest
+`ScanCompleted`, every condemnation in force when it was appended was
+scan-clearable, and no `ArtifactRejected` is later than it. Concretely,
+`latest_scan_standing` gains a fifth answer, *re-judged*, for an
+`ArtifactReEvaluated` after the latest scan where:
+
+1. its trigger re-derives a scan verdict
+   (`ReEvaluationTrigger::re_derives_scan_verdict`, exhaustive and
+   wildcard-free — the provenance-misrejection repair appends the identical
+   event pair and judged nothing);
+2. it returned the artifact from `rejected`; and
+3. at least one condemnation is **in force**, and **every** condemnation in
+   force is scan-clearable (`is_scan_clearable`). A condemnation is in force
+   from the `ArtifactRejected` that recorded it until an event lifts it on its
+   own axis, and a later `ScanCompleted` does not end it — a rescan of a
+   rejected artifact withholds its `ArtifactRejected`, so a condemnation older
+   than the latest scan can be the one in force. Two events lift: a curator's
+   waive (`ArtifactReleased { released_by: Curator }`) lifts what
+   `is_curator_overridable` lets it lift and nothing else, and an accepted
+   re-judgement lifts what it reversed — decided on the set as it stood just
+   before it, so a refused one lifts nothing. No other release origin, and no
+   refused `ArtifactReEvaluated`, lifts anything.
+
+The third leg confines the clearance to the scan axis **without trusting the
+producer** of the event, and it is decided from the events rather than from
+any producer's read of them. That distinction is load-bearing: a tighten pass
+that pairs a stale row can re-hold an artifact a curator has already blocked,
+appending a scan-axis `ArtifactRejected` on top of the block (issue #491), and
+an in-window loosen that reverses *that* rejection has read only the most
+recent one. The curator's block is still in force, so the re-judgement does
+not count and the artifact is held. A curation, provenance, corruption or
+admin condemnation **recorded as an `ArtifactRejected`** is never lifted by a
+re-judgement, whatever an `ArtifactReEvaluated` claims and whatever was
+appended after it. The pass consults the same fold before it re-judges at all:
+its eligibility check (`CondemnationsInForce::check_re_judgement`, asked by the
+application's derivation and again by `Artifact::re_evaluate`) admits a
+re-judgement — to the hold or straight to a release — only over a set leg 3
+would accept, so the pass's direct release arm cannot release over a
+condemnation the fold holds in force, and a re-judgement the fold would not
+count is never committed.
+
+That is the whole of what the fold holds: it reads condemnations from
+`ArtifactRejected` events and, on one axis only, from `ArtifactCorrupted`.
+Every current producer of a transition into `rejected` appends an
+`ArtifactRejected` — the corruption tombstone and a disproving provenance
+verification included — so on a current stream the second source adds nothing:
+the corruption axis is pushed once, whichever of the two events the fold reads
+first. It exists for the tombstones written before the tombstone gained its
+companion, which carry `ArtifactCorrupted` alone, and it is confined to
+corruption because the two axes differ in what their event proves. Corruption
+is a measured fact about the stored bytes — one production transition emits it,
+and its terminal effect never depended on configuration — so the event alone
+establishes that a terminal condemnation was taken. A legacy
+`ProvenanceRejected` establishes no such thing: it can record an **unsigned**,
+point-in-time finding whose terminal effect depended on the mode and window in
+force when it was written, so reconstructing a condemnation from it could
+condemn an artifact that was legitimately only held. (A **positive** disproof —
+a signature present and wrong — is terminal on every shape, immediately, even
+mid-window; ADR 0039 D1 is explicit that it is the unsigned finding that is
+time-dependent. Every positive disproof the current producer writes carries its
+`ArtifactRejected{Provenance}` companion in the same append.) So a provenance
+condemnation never recorded as an `ArtifactRejected` stays invisible to the
+fold: a legacy stream carrying a `ProvenanceRejected` with no companion
+rejection, under a later scan-axis `ArtifactRejected`, holds only the scan-axis
+one in force, and an in-window loosen reversing it answers *re-judged* over a
+provenance disproof. Such a stream is outside what the fold can hold. A
+`rejected` status with nothing on the rejection axis at all puts nothing in
+force, so leg 3 fails and the artifact is held.
+
+**The hold lasts until the block is lifted, not until the next scan
+evidence.** Only the *re-judged* answer consults the condemnations in force:
+*clears* and *holds* are read off the latest scan's own verdict, and a later
+`ScanCompleted` replaces whatever the previous one established. So on the
+stream issue #491 describes — a scan-axis rejection on top of a curator's
+block, reversed by an in-window loosen — a later scan that appends new
+evidence still moves the standing to *clears*, which mints a clearing
+authority, or to *holds*, on which under `enforcement: record` the ladder
+answers `ScanRecorded`. Neither releases the artifact. Every release decides
+through the same fold as well (`CondemnationsInForce::check_release`, read by
+`Artifact::release` from every source state): an unattended release — the
+sweep's or the scan path's inline one, whatever authority the ladder answered
+— is refused while anything is in force, and a curator's waive is refused
+while anything it does not reach is. A held row with a condemnation in force
+therefore stays held until a curator's waive lifts it, and for good where the
+condemnation is one the waive does not reach. The sweep counts such a
+candidate as `held_rejection_in_force` rather than as a scan or provenance
+backlog, and logs each one at `info` with the exit it has. The producer
+defect that writes that stream is tracked as #491; this hold no longer
+depends on closing it.
+
+The release ladder answers *re-judged* with `PolicyReEvaluation` under every
+policy shape, ahead of the `enforcement: record` arm and the waiver. Two paths
+ask it: the release sweep, and the scan path's inline fast path, which on an
+unchanged verdict asks the same ladder of the prior stream's standing — so a
+re-judged artifact whose window has elapsed by its next rescan is released
+inline on the same pairing.
+
+**Why not a clearing authority — two designs that looked right and were not.**
+*Dropping the supersession* when the re-evaluation appears leaves the scan's
+recorded verdict at `Fail`, which holds, so it mints nothing either. *Reading
+the re-evaluation as a passing verdict* and minting `ScanCleared` is wrong on
+three counts: the provenance-misrejection repair commits the same event pair
+and consulted no policy; `ScanCleared` asserts a real non-blocking
+`PolicyEvaluated` beside the latest scan, which this stream does not carry; and
+the loosen also un-rejects when a policy moves `reject → record`, where the
+re-derived verdict still **blocks** and is merely no longer enforced. Both
+would also have released a curator-rejected artifact whose stream carried such
+an event. `PolicyReEvaluation` claims no verdict value, which is why it is
+honest in all three cases.
+
+**What it does not relax.** A later `ArtifactRejected` on any axis still
+supersedes, and a later `ScanCompleted` replaces the re-judgement with that
+scan's own verdict. A never-scanned artifact cannot hold the token — a
+re-judgement re-derives *a scan's* verdict, so with no `ScanCompleted` the
+standing is *unobserved* (quarantine invariant 2). From `rejected` the
+pairing stays refused by the existing source-state conjunct: an unattended
+authority never overrides a recorded rejection, and `rejected`'s unattended
+exit is still `re_evaluate`. The provenance AND-precondition holds a
+`Required`-mode `Pending` candidate; the curation-rule conjunct was applied by
+the re-evaluation that returned the artifact to the hold, and a retroactive
+curation rule landing after it appends an `ArtifactRejected`, which
+supersedes. A curator's manual block is not a curation rule — that conjunct
+does not see it — and is held instead by the third leg above: it stays in
+force until a curator's waive lifts it, and holds the artifact until the next
+scan evidence, as bounded above.
+
+**Reach from `scan_indeterminate`.** The 2026-12-09 amendment above admits a
+`scan_indeterminate` candidate in a scan-waived scope, `Release` from that
+state admits every timer pairing, and the fold ignores `ScanIndeterminate` —
+so a re-judged artifact whose later rescan abstained releases on this pairing
+in a waived scope and is not selected in a scanning one. That is exactly the
+reach every clearing authority already has from that state, confined by the
+same candidacy predicate: parity, not a new hazard.
+
+**What this amendment makes stale.** The Decision's *"exactly six
+authorities"* remains true — the count is of authorities, and none is added.
+The *Enforced by* line counted pairs, and is corrected in place.
+
 ## Consequences
 
-- A missing or failed scan **fails closed**: the artifact does not leak out when its timer expires. A never-scanned (`None`-status) or already-terminal artifact lands in `scan_indeterminate`; an artifact still `quarantined` when its scan exhausts retries stays `quarantined` and is auto-rescanned once the scanner recovers (issue #6, above) — in both cases the timer cannot release it.
+- A missing or failed scan **fails closed**: the artifact does not leak out when its timer expires. A never-scanned (`None`-status) or already-terminal artifact lands in `scan_indeterminate`; an artifact still `quarantined` when its scan exhausts retries stays `quarantined` and is auto-rescanned once the scanner recovers (issue #6, above) — in both cases the timer cannot release it **on the strength of the missing scan**. Where the resolved policy waives scanning, the timer releases a `scan_indeterminate` artifact on the `ScanWaived` authority (or on the standing verdict its stream already carries) once its window has elapsed — the 2026-12-09 amendment; the waiver is the authority there, not the timer.
 - **A held artifact is not thereby undeletable** (2026-11-09; issue #288 — *wording pending maintainer approval*). `quarantined`, `rejected` and `scan_indeterminate` remain GC-protected by default and against every policy that does not say otherwise. A retention policy may opt a state in (`spec.heldStates`), and then only with a positive age bound on **every** successful branch of its predicate, re-anchored to the artifact's entry into that state; the purge checks the authority the resulting `ArtifactExpired` carries and never the artifact's bare status. Nothing here adds a release authority, shortens an observation window, or makes a held artifact deliverable: the only new outcome is disposal, which is what retention has always been for.
 - Adding any new release path means adding an authority to the enumerated predicate, with its own guard — there is no "fall through to released".
 - The `scan_backends: []` waiver is an explicit, audited authority, not an accidental gap.

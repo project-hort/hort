@@ -38,7 +38,9 @@ fn handle() -> metrics_exporter_prometheus::PrometheusHandle {
 }
 
 fn router(ctx: Arc<AppContext>) -> Router {
-    Router::new().nest("/maven", maven_routes()).with_state(ctx)
+    Router::new()
+        .nest("/maven", maven_routes(&ctx.upstream_proxy))
+        .with_state(ctx)
 }
 
 fn insert_repo(mocks: &MockPorts, key: &str, format: RepositoryFormat) -> Repository {
@@ -2682,29 +2684,8 @@ mod proxy_pull_through {
                 repo.id,
                 &format!("{REL}.sha512"),
             );
-            let bytes = ctx
-                .ephemeral_evictable
-                .get(dedup_key.serialised_for_test())
-                .await
-                .expect("the negative-cache read must succeed")
-                .unwrap_or_else(|| {
-                    panic!("{label}: the sidecar miss must leave a negative-cache record")
-                });
-            let record: serde_json::Value =
-                serde_json::from_slice(&bytes).expect("the stored record is JSON");
-            assert_eq!(record["kind"], "failed", "{label}: got {record}");
-            assert_eq!(
-                record["upstream_kind"], "not_found",
-                "{label}: got {record}"
-            );
-            let expires_at = record["expires_at"]
-                .as_u64()
-                .unwrap_or_else(|| panic!("{label}: no expires_at in {record}"));
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock is after the epoch")
-                .as_secs();
-            let window = expires_at.saturating_sub(now);
+            let window =
+                hort_http_core::test_support::not_found_window_secs(&mocks, &dedup_key).await;
             assert!(
                 window.abs_diff(expected_secs) <= 5,
                 "{label}: the served window must be ~{expected_secs}s, got {window}s"
@@ -3009,6 +2990,40 @@ mod virtual_repo {
         );
     }
 
+    /// Every format this crate declares it serves virtually is served
+    /// through a virtual: the declaration is what gitops apply admits a
+    /// `type: virtual` repository against, so a format in it that the
+    /// crate did not serve would be accepted and answered 404. `gradle` is
+    /// the case no other test here reaches.
+    #[tokio::test]
+    async fn every_declared_virtual_format_is_served_through_a_virtual() {
+        assert_eq!(
+            VIRTUAL_SERVE_FORMATS,
+            [RepositoryFormat::Maven, RepositoryFormat::Gradle]
+        );
+        for format in VIRTUAL_SERVE_FORMATS {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let member = insert_repo(&mocks, "member", format.clone());
+            insert_file(
+                &mocks,
+                member.id,
+                "com.example:foo",
+                "1.0",
+                "com/example/foo/1.0/foo-1.0.jar",
+                b"JARBYTES",
+                QuarantineStatus::Released,
+            );
+            let mut virt = insert_virtual_repo(&mocks, "virt", &[&member]);
+            virt.format = format.clone();
+            mocks.repositories.insert(virt);
+            let router = router(ctx);
+
+            let (st, body) = get(&router, "/maven/virt/com/example/foo/1.0/foo-1.0.jar").await;
+            assert_eq!(st, StatusCode::OK, "{format}");
+            assert_eq!(body, b"JARBYTES", "{format}");
+        }
+    }
+
     /// A virtual file download routes through the owning member's full
     /// per-member serve path (CAS bytes returned).
     #[tokio::test]
@@ -3103,16 +3118,21 @@ mod virtual_repo {
 /// per-format upstream-proxy instance every on-miss fetch from this
 /// crate goes through, and therefore the `format` label on
 /// `hort_upstream_fetch_*` and `hort_upstream_insecure_total`. The mock
-/// context maps every served format to one proxy, so a wrong constant
+/// context maps every format it serves to one proxy, so a wrong constant
 /// here is invisible to the handler tests — this assertion is what
 /// catches it.
 #[test]
 fn upstream_proxy_format_is_this_crates_served_format() {
     assert_eq!(UPSTREAM_PROXY_FORMAT, RepositoryFormat::Maven);
     assert_eq!(UPSTREAM_PROXY_FORMAT.to_string(), "maven");
-    assert!(
-        hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS
-            .contains(&UPSTREAM_PROXY_FORMAT),
-        "composition only builds instances for READ_PATH_PROXY_FORMATS"
-    );
+}
+
+/// The route tree refuses to be built over a registry that has no
+/// instance for maven, and says which format is missing. Through the
+/// default-limit builder, so both public constructors are shown to reach
+/// the assertion.
+#[test]
+#[should_panic(expected = "read path for format maven built with no upstream proxy wired")]
+fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
+    let _ = maven_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
 }

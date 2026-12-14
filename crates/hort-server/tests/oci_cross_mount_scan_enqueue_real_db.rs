@@ -243,6 +243,7 @@ async fn ctx_with_real_ingest(pool: &PgPool) -> (Arc<AppContext>, MockPorts) {
         mocks.content_references.clone(),
         mocks.policy_projections.clone(),
         mocks.jobs.clone(),
+        Arc::new(hort_server::format_capabilities::provenance_capable_formats()),
     ));
 
     let ctx = with_ingest_use_case(&base, ingest);

@@ -22,8 +22,10 @@ root/project index, tarball/wheel download, and PEP 658 `.metadata`.
 
 ## Key types
 
-- `pypi_routes()` / `pypi_routes_with_publish_limit(limit)` — route table
-  builders.
+- `pypi_routes(upstream_proxy)` / `pypi_routes_with_publish_limit(upstream_proxy,
+  limit)` — route table builders. Both assert PyPI's upstream-proxy
+  instance is in the registry they are handed, so a composition that
+  mounts PyPI without it fails at boot.
 - `simple_index` (public) — same cross-crate-visibility rationale as the
   other format crates' index caches, consumed by `hort-formats-upstream`.
 - `metadata_endpoint` (crate-private) — PEP 658/491 `.metadata` support.

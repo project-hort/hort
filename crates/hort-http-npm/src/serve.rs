@@ -95,7 +95,6 @@ use axum::response::Response;
 use hort_app::error::AppError;
 use hort_app::use_cases::index_filters::{IndexModeFilter, NonServableStatusFilter};
 use hort_app::use_cases::index_serve::{BuildContext, IndexFilter, VersionEntry};
-use hort_app::use_cases::index_serve_filter::NpmSemverOrdering;
 use hort_app::use_cases::repository_access::AccessLevel;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::{IndexMode, Repository, RepositoryType};
@@ -104,6 +103,7 @@ use hort_formats::npm::index::{
     intersect_dist_tags, resolve_served_latest, version_entry_json, HeldReason, HeldVersion,
     NpmIndexBuilder,
 };
+use hort_formats::npm::NpmSemverOrdering;
 use hort_http_core::context::AppContext;
 use hort_http_core::error::ApiError;
 use hort_http_core::middleware::trust::RequestTrust;

@@ -226,7 +226,7 @@ impl TaskHandler for ScanTaskHandler {
                     scanner,
                     findings,
                     assessment,
-                    kind: _,
+                    role: _,
                     sbom: _,
                 } => {
                     // `assessment` rides the summary so the jobs row
@@ -240,7 +240,7 @@ impl TaskHandler for ScanTaskHandler {
                         "assessment": assessment.as_str(),
                     })
                 }
-                ScanRunOutcome::SkippedNoBackends { kind: _ } => {
+                ScanRunOutcome::SkippedNoBackends { role: _ } => {
                     serde_json::json!({ "skipped": "no_backends" })
                 }
                 ScanRunOutcome::NothingAnalysable { scanner, reason } => {

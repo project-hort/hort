@@ -1,8 +1,11 @@
 use bytes::Bytes;
 
+use crate::entities::artifact::Artifact;
+use crate::entities::repository::RepositoryFormat;
 use crate::error::{DomainError, DomainResult};
-use crate::types::checksum::UpstreamPublishedChecksum;
-use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, Sbom};
+use crate::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
+use crate::types::payload_layout::LayoutRule;
+use crate::types::{ArtifactCoords, ArtifactKind, PayloadAccess, PayloadLayout, Sbom};
 
 /// How a format handler wants ingest to persist its payload metadata.
 ///
@@ -77,32 +80,61 @@ impl MetadataStrategy {
 // The https rule for a metadata-supplied download URL
 // ---------------------------------------------------------------------------
 
-/// Which upstream-metadata field a download URL was recovered from — the
-/// context [`require_https_metadata_url`] needs in order to say what it
-/// refused.
+/// What [`require_https_metadata_url`] calls the URL it refused: the
+/// format's own clause, rendered into `upstream {clause}: {url}`.
 ///
-/// A closed set rather than two `&str` parameters: the refusal wording is
-/// part of the contract the wire mapping and the operator-facing logs read,
-/// and a caller that could pass any string could spell it differently at
-/// each site. That divergence is the whole failure this rule exists to end.
+/// # Whose wording this is
+///
+/// The clause names a field of one format's metadata document — npm's
+/// `dist.tarball`, PyPI's `urls[].url` — so it is a statement about that
+/// format, and the format states it (ADR 0069 D2). The domain holds the
+/// **verdict** (the scheme test in [`require_https_metadata_url`]) and the
+/// **shape** of the refusal; it holds no format's noun. A format that
+/// recovers a download URL from its metadata adds one constant of this type
+/// in its own crate and edits nothing here (ADR 0069 D3).
+///
+/// # What keeps the wording from drifting
+///
+/// The refusal wording is what operators search the logs for. It does not
+/// reach the wire: the per-format 502 mappings key off the error *type*
+/// and send a fixed body, so the clause travels in the `Validation`
+/// message, its `Display`, and the `warn!` that carries it. A clause each
+/// call site spelled for itself could read differently at each site, and
+/// two sites of one format disagreeing is exactly the drift a single rule
+/// exists to end. What prevents that is **where the value is defined**,
+/// not this type: each format defines its clause **once**, as a `pub const`
+/// of this type beside its metadata parser (npm's is
+/// `hort_formats::npm::NPM_TARBALL_URL_SUBJECT`), and every call site either
+/// names that constant or forwards the one a [`DownloadLeg`] declares.
+///
+/// The type cannot carry that guarantee by itself, and does not claim to.
+/// A `&'static str` is any literal, written anywhere, and a formatted
+/// string can be leaked into one; Rust has no way to make "constructed only
+/// from the format's constant" a property of a type. So it is held by
+/// `crates/hort-app/tests/https_rule_is_single_sourced.rs`, which pins
+/// every production construction of this type to one `pub const` per
+/// format and every call site to the constant it names, and by review. What
+/// the type does buy is that a clause built per call takes a deliberate
+/// leak rather than a `format!` — it holds no `String` and no
+/// `impl Display` — and that no bare string stands where a subject belongs:
+/// every construction spells `MetadataUrlSubject::new`, which is the token
+/// the guard counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataUrlSubject {
-    /// PyPI's per-version JSON manifest `urls[].url`.
-    PypiFileUrl,
-    /// npm's packument `versions[<version>].dist.tarball`.
-    NpmTarballUrl,
-}
+pub struct MetadataUrlSubject(&'static str);
 
 impl MetadataUrlSubject {
-    /// The refusal clause, rendered into
-    /// `upstream {clause}: {url}`. Each arm reproduces verbatim the
-    /// message its format's call sites produced before they shared one
-    /// rule, so no log search or wire assertion changes.
+    /// A subject whose refusals read `upstream {refusal_clause}: {url}`.
+    /// `const`, so a format defines its clause as a `pub const` and every
+    /// site names that constant.
+    #[must_use]
+    pub const fn new(refusal_clause: &'static str) -> Self {
+        Self(refusal_clause)
+    }
+
+    /// The clause, as the format defined it. Private: the rule below is its
+    /// only reader, so the rendering has one shape.
     fn refusal_clause(self) -> &'static str {
-        match self {
-            Self::PypiFileUrl => "PyPI returned non-https URL",
-            Self::NpmTarballUrl => "npm returned non-https tarball URL",
-        }
+        self.0
     }
 }
 
@@ -125,7 +157,9 @@ impl MetadataUrlSubject {
 /// with no request behind them (`hort-app`). ADR 0008 forbids `hort-app`
 /// depending on an `hort-http-*` crate, so a format crate cannot host it;
 /// the rule is a pure, I/O-free predicate over a string, so the domain
-/// layer — which every one of those three already depends on — can.
+/// layer — which every one of those three already depends on — can. The
+/// wording of a refusal is the one part that is not the domain's, and it
+/// arrives as the caller's [`MetadataUrlSubject`].
 ///
 /// All five copies of this check that lived at call sites are gone, and
 /// `crates/hort-app/tests/https_rule_is_single_sourced.rs` is what keeps
@@ -205,31 +239,70 @@ pub fn split_metadata_files_per_version(total: usize) -> (usize, usize) {
     (admitted, total - admitted)
 }
 
+/// How a format orders its own version strings: semver for npm and Cargo,
+/// PEP 440 for PyPI, Maven's `ComparableVersion` for Maven.
+///
+/// **Ordering only**, not range satisfaction. Picking "the newest served
+/// version" and planning a prefetch newest-first need a comparator and
+/// nothing more; satisfying a declared range is
+/// [`VersionDiscovery::resolve_range_max`], a separate member with its own
+/// grammar.
+///
+/// The trait is here and the implementations are not: each format's
+/// comparator lives beside its handler, which hands it out through
+/// [`VersionDiscovery::version_ordering`]. A comparator is the format's own
+/// grammar, so the format is the component that can be wrong about it.
+pub trait VersionOrdering {
+    /// Compare two version strings. Returns `Ordering::Less` if `a < b`,
+    /// `Equal` if `a == b`, `Greater` if `a > b`. Inputs are unvalidated
+    /// (whatever the upstream document supplied) — implementations
+    /// should *never* panic on malformed input. A consistent ordering
+    /// over the full string domain is the contract; semantic
+    /// reasonableness for well-formed versions is the goal.
+    fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering;
+
+    /// True iff `version` is a pre-release under this format's version
+    /// scheme (e.g. npm/semver `1.2.3-rc.1`; build metadata alone,
+    /// `1.2.3+build.5`, is NOT a pre-release). Used to keep a
+    /// pre-release from winning a served-set "latest" resolution while
+    /// any release is present.
+    ///
+    /// Default `false`: a format without pre-release semantics (or
+    /// whose ordering hasn't opted in) treats every version as a
+    /// release, so `latest` resolution is unaffected — the safe
+    /// default is "no filtering", matching pre-existing behavior for
+    /// every ordering except the one that overrides this.
+    fn is_prerelease(&self, version: &str) -> bool {
+        let _ = version;
+        false
+    }
+}
+
 /// Discovering a format's upstream-published versions and resolving their
-/// download URLs — the **VersionDiscovery** capability group (ADR 0005).
+/// download legs — the **VersionDiscovery** capability group (ADR 0005).
 ///
 /// A format that cannot do this does not implement the trait at all;
 /// absence (via [`FormatHandler::version_discovery`] returning `None`) is
 /// the declaration, not a defaulted no-op. See ADR 0005's `VersionDiscovery`
-/// realisation note (issue #58) for the extraction history — eight methods
+/// realisation note for the extraction history — eight methods
 /// that used to live directly on [`FormatHandler`] as defaulted no-ops,
 /// indistinguishable from "not yet implemented."
 ///
 /// **No default method bodies.** Every method here is required for any
 /// format that implements the trait at all — the group either fully
 /// participates or is fully absent. A participating format that does not
-/// need a particular member (e.g. npm has no `download_config_path`
-/// concept) writes the same inert value the old trait-level default used
-/// to supply (`None` / `Vec::new()` / `Ok(None)`, per method) directly in
-/// its own impl; see each format's `impl VersionDiscovery for
-/// …FormatHandler` block for exactly which members it participates in.
+/// need a particular member (e.g. cargo's sparse index negotiates no
+/// `upstream_metadata_accept` content type) writes the inert answer
+/// directly in its own impl (`None` / `Vec::new()` / `Ok(None)`, per
+/// method); see each format's `impl VersionDiscovery for …FormatHandler`
+/// block for exactly which members it participates in.
 ///
 /// Members and their semantics are unchanged from their pre-extraction
 /// `FormatHandler` doc comments (reproduced below); only the "default"
 /// framing changes, since there is no longer a trait-level default to
 /// inherit.
 ///
-/// One member is newer than the extraction:
+/// Two members are newer than the extraction:
 /// [`path_carries_dependency_specs`](VersionDiscovery::path_carries_dependency_specs)
 /// was added here, beside the extractor it gates, and the no-default
 /// rule above is why it is here rather than on [`FormatHandler`]. On
@@ -240,6 +313,23 @@ pub fn split_metadata_files_per_version(total: usize) -> (usize, usize) {
 /// "no" silently un-warms a format that does participate. Here the
 /// group's four implementors each answer in their own body and the
 /// compiler reaches every one of them.
+/// [`version_ordering`](VersionDiscovery::version_ordering) followed for
+/// the same reason: a participant that could not order the versions it
+/// discovers would be one whose accepted prefetch policy plans nothing.
+///
+/// The prefetch download leg is three members —
+/// [`download_metadata_requests`](VersionDiscovery::download_metadata_requests),
+/// [`download_legs`](VersionDiscovery::download_legs) and
+/// [`parse_probed_checksum`](VersionDiscovery::parse_probed_checksum) —
+/// and none of them has an inert answer either: a participant that
+/// "resolves no download legs" is one whose prefetch does nothing while
+/// reporting completion, and an empty request list is Maven's deliberate
+/// answer, which a default would make indistinguishable from an unwritten
+/// one. They replace three of the extracted eight —
+/// `download_config_path`, `compose_download_url_from_config` and
+/// `resolve_download_url_from_metadata` — each of which spoke for one
+/// format's way of naming its download URL, behind a per-format branch in
+/// the caller that decided which of them to call.
 pub trait VersionDiscovery: Send + Sync {
     /// Extract the set of upstream-published version identifiers from a
     /// just-fetched upstream metadata body.
@@ -281,6 +371,28 @@ pub trait VersionDiscovery: Send + Sync {
     /// prevents a stray override from "discovering versions" via an inert
     /// path while the hot-path serve-site is still a no-op.
     fn extract_upstream_versions(&self, body: &mut dyn std::io::Read) -> DomainResult<Vec<String>>;
+
+    /// The comparator this format orders its versions with — the versions
+    /// [`extract_upstream_versions`](Self::extract_upstream_versions)
+    /// discovers, and the ones a repository holds.
+    ///
+    /// **No default, and no `Option`.** Declaring this group is what makes
+    /// gitops apply accept `prefetchPolicy.triggers: [scheduled]` for the
+    /// format, and the scheduled tick and the self-service endpoint cannot
+    /// plan a single version without a comparator. A participant that
+    /// answered "no ordering" would be a policy accepted at apply and
+    /// inert at runtime (ADR 0015), so the answer is required wherever the
+    /// group is implemented.
+    ///
+    /// A repository declared with an alias resolves its protocol's handler
+    /// ([`FormatHandler::alias_formats`]), so its versions are ordered by
+    /// that handler's answer here: a `gradle` repository's by Maven's.
+    ///
+    /// Borrowed from `&self` rather than `'static`, so a handler may hold
+    /// a configured ordering instead of a unit struct. `Send + Sync`
+    /// because callers hold the reference across `.await` points inside a
+    /// `Send` future.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync);
 
     /// Return the format-native
     /// path for fetching the version-AGNOSTIC metadata-index document
@@ -481,78 +593,251 @@ pub trait VersionDiscovery: Send + Sync {
     /// not "unparseable input" (which is the silent-`None` path).
     fn resolve_range_max(&self, range: &str, available: &[&str]) -> DomainResult<Option<String>>;
 
-    /// The path, relative to the upstream index host, of the registry
-    /// configuration document this format must fetch to learn its download
-    /// URL. `Some(path)` tells the prefetch orchestrator to fetch that
-    /// document and hand its body to
-    /// [`compose_download_url_from_config`](Self::compose_download_url_from_config);
-    /// `None` means the format's download URL comes from the
-    /// already-fetched upstream metadata via
-    /// [`resolve_download_url_from_metadata`](Self::resolve_download_url_from_metadata)
-    /// instead (npm) or from a per-distribution fan-out the orchestrator
-    /// special-cases (pypi).
+    /// The upstream documents needed to resolve `coords`' download legs, in
+    /// fetch order — the first half of the prefetch download leg.
     ///
-    /// cargo returns `Some("/config.json")` — the sparse-registry index
-    /// config (<https://doc.rust-lang.org/cargo/reference/registry-index.html#index-configuration>),
-    /// whose `dl` field is the authoritative download-URL template. npm and
-    /// pypi's own impls return `None` (the same inert value the old
-    /// trait-level default used to supply).
-    fn download_config_path(&self) -> Option<String>;
+    /// Resolution needs upstream fetches and the handler may not perform
+    /// them: the mapping, the index-host override, the cache handle and
+    /// ADR 0026's streaming are the application layer's. So the member is
+    /// **declare-then-read**: this method says which documents to fetch,
+    /// the caller fetches every one of them, and
+    /// [`download_legs`](Self::download_legs) turns them into legs.
+    ///
+    /// Every path is known from the coordinate alone — no document's path
+    /// depends on another's content, which is what lets this be one
+    /// declaration instead of a resolver loop. An **empty vector is a
+    /// complete answer**: Maven composes its legs from the coordinate and
+    /// needs no document. That is also why this member has no default: an
+    /// empty answer a participant wrote and one it inherited would be
+    /// indistinguishable.
+    ///
+    /// `coords` carries the package, the concrete version and the
+    /// repository's declared format; its `path` is empty, because what is
+    /// being resolved is a version, not one of its files.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest>;
 
-    /// Compose the absolute download URL for `(package, version)` from a
-    /// separately-fetched registry configuration document — cargo's
-    /// `config.json` (`dl` field), as identified by
-    /// [`download_config_path`](Self::download_config_path).
+    /// Turn the fetched documents into this version's download legs.
     ///
-    /// `body` is a streaming reader over the config document, mirroring the
-    /// other `FormatHandler`/`VersionDiscovery` body methods (ADR 0026 — the
-    /// body never lands in a buffer at the port boundary). The config
-    /// document is tiny and fixed (`{"dl":…,"api":…}`), so the impl reads
-    /// it under a small bounded cap (defence-in-depth above the fetch-time
-    /// storage backstop); a body over the cap is rejected as `Validation`.
+    /// `documents` serves the bodies of
+    /// [`download_metadata_requests`](Self::download_metadata_requests)'
+    /// answer in request order, re-openable: a body may be read more than
+    /// once (npm reads its packument twice) and no body is ever buffered
+    /// whole to make a second read possible.
     ///
-    /// `cksum_hex` is the verified upstream checksum hex (consumed by the
-    /// `{sha256-checksum}` `dl` placeholder for registries that template on
-    /// it; `None` leaves the placeholder unsubstituted so the upstream
-    /// request 404s naturally rather than routing to a wrong URL).
+    /// **Three verdicts, and the handler is the one that tells them apart.**
     ///
-    /// cargo parses the body and substitutes the spec's five `dl`
-    /// placeholders (or appends the spec-default `/{crate}/{version}/download`
-    /// suffix when the template has none).
+    /// - [`DownloadResolution::Legs`] — every leg the documents name. The
+    ///   caller, not the handler, bounds how many it fetches
+    ///   ([`MAX_METADATA_FILES_PER_VERSION`]), so the handler returns them
+    ///   all. A leg the document names but the handler cannot compose is an
+    ///   `Err` in its own slot, failing that leg alone.
+    /// - [`DownloadResolution::NoLegs`] — an upstream condition: the
+    ///   documents do not name anything this version can be fetched from
+    ///   (cargo's `config.json` carried no `dl`, the packument has no such
+    ///   version). The caller completes the item and records the
+    ///   short-circuit.
+    /// - `Err` — the handler refuses the coordinate it was handed. It had
+    ///   every byte it asked for and still cannot compose a leg, so a
+    ///   retry would refuse it again: the caller fails the item without
+    ///   retry. Maven's malformed `groupId:artifactId` is the case.
     ///
-    /// A format that returns `None` from `download_config_path` (or does not
-    /// implement `VersionDiscovery` at all) must never reach this method.
-    fn compose_download_url_from_config(
+    /// An `Err` returned by [`FetchedMetadata::with_document`] means the
+    /// caller could not deliver a document; the handler passes it through
+    /// and the caller, which knows it failed to deliver, does not read it
+    /// as a refusal.
+    ///
+    /// The legs carry paths and filenames, never [`ArtifactCoords`]: the
+    /// caller stamps the repository's declared format on what it ingests,
+    /// which is what lets an alias repository's prefetch be admitted.
+    fn download_legs(
         &self,
-        body: &mut dyn std::io::Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String>;
-
-    /// Resolve the authoritative absolute download URL for `coords.version`
-    /// from the already-fetched upstream metadata body — npm's packument
-    /// `versions[version].dist.tarball`, the publisher-asserted tarball
-    /// origin (NOT a conventional path the registry happens to serve).
-    ///
-    /// `body` is a streaming reader over the same metadata document the
-    /// orchestrator fetched for
-    /// [`parse_upstream_checksum`](FormatHandler::parse_upstream_checksum), so the
-    /// npm arm resolves the URL and the checksum from one fetch. The parse
-    /// is memory-bounded the same way `parse_upstream_checksum` is (it
-    /// captures only the target version's `dist.tarball`, never the whole
-    /// packument). The resolved URL must be `https://` — a non-`https`
-    /// origin is rejected as `Validation` so no downgrade target is ever
-    /// promoted to a fetch URL.
-    ///
-    /// A format that resolves its download URL another way (cargo via
-    /// config, pypi via per-distribution fan-out), or does not implement
-    /// `VersionDiscovery` at all, must never reach this method.
-    fn resolve_download_url_from_metadata(
-        &self,
-        body: &mut dyn std::io::Read,
         coords: &ArtifactCoords,
-    ) -> DomainResult<String>;
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution>;
+
+    /// Parse one probed checksum-sidecar body for `algorithm`.
+    ///
+    /// Called only for a [`ChecksumSource::Probe`] candidate this handler
+    /// returned, so a handler that never probes never has it called — and
+    /// answers that it does not probe rather than inheriting an answer.
+    /// `Err` falls through to the next candidate.
+    ///
+    /// **Streaming contract (ADR 0026).** `body` is a streaming reader over
+    /// the fetched sidecar.
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn std::io::Read,
+    ) -> DomainResult<UpstreamPublishedChecksum>;
+}
+
+// ---------------------------------------------------------------------------
+// The prefetch download leg
+// ---------------------------------------------------------------------------
+
+/// Which upstream host serves a metadata document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataHost {
+    /// The repository's upstream mapping.
+    Base,
+    /// The repository's `index_upstream_url` when set, else
+    /// [`Base`](Self::Base). Only a protocol that separates its index host
+    /// from its download host asks for this; that separation is a protocol
+    /// fact, which is why the handler states it.
+    IndexOverride,
+}
+
+/// A metadata document needed to resolve a version's download legs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadMetadataRequest {
+    /// Path relative to [`host`](Self::host).
+    pub path: String,
+    pub host: MetadataHost,
+}
+
+/// Where a leg's bytes are fetched from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadRef {
+    /// An absolute URL recovered from an upstream document. The caller
+    /// applies the scheme rule the reference declares — at one place, so a
+    /// new format cannot forget it.
+    AbsoluteUrl {
+        url: String,
+        /// Which scheme rule governs this reference. Carried by the leg
+        /// because a call site in the application layer cannot name a
+        /// format crate's refusal wording (ADR 0008).
+        scheme: UrlSchemeRule,
+    },
+    /// A path relative to the repository's upstream mapping, composed by
+    /// the handler. Not a URL, so no scheme rule reaches it.
+    MappedPath(String),
+}
+
+/// Which scheme rule governs a [`DownloadRef::AbsoluteUrl`].
+///
+/// Two arms rather than an `Option<MetadataUrlSubject>`, because the
+/// absence of the https rule must be *stated* rather than defaulted: a
+/// `None` is what the consumer of the rule with no request behind it did
+/// when it carried no copy of the rule at all, which is the gap
+/// `https_rule_is_single_sourced` exists to keep closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSchemeRule {
+    /// [`require_https_metadata_url`] governs this reference, reporting
+    /// under `subject`.
+    Https(MetadataUrlSubject),
+    /// The https rule does not reach this reference, and the handler says
+    /// why. A format choosing this arm is choosing a plaintext-tolerant
+    /// download reference — an operator contract, so a decision rather than
+    /// an implementation detail, and the written reason is what puts it in
+    /// front of a reviewer.
+    ///
+    /// It declares what the protocol tolerates and grants nothing. Whether
+    /// a plaintext URL is actually fetched is the operator's decision, and
+    /// only the repository's upstream mapping carries it
+    /// (`RepositoryUpstreamMapping::transport_consent`); without it the
+    /// request is refused like any other plaintext request. `reason` is
+    /// documentation for the reviewer, never a credential a consumer reads.
+    PlaintextTolerated { reason: &'static str },
+}
+
+/// How the caller obtains the checksum the ingest verifies against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChecksumSource {
+    /// Recovered by the handler from a document it already asked for.
+    Published(UpstreamPublishedChecksum),
+    /// Fetch each candidate in order (against the repository's upstream
+    /// mapping) and take the first body
+    /// [`VersionDiscovery::parse_probed_checksum`] accepts. Every candidate
+    /// is optional: absent, untransportable or malformed falls through to
+    /// the next, and exhausting the list fails this leg alone.
+    Probe(Vec<ChecksumCandidate>),
+}
+
+/// One checksum sidecar a [`ChecksumSource::Probe`] may try.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumCandidate {
+    /// Path relative to the repository's upstream mapping.
+    pub path: String,
+    pub algorithm: HashAlgorithm,
+}
+
+/// One artifact to fetch and ingest for a version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadLeg {
+    /// The artifact's logical path inside the repository, composed by the
+    /// handler — so path composition and its validation stay with the
+    /// format.
+    pub logical_path: String,
+    /// The per-leg filename, when the format names one per leg (PyPI's
+    /// distributions); `None` when the version's artifact is named by the
+    /// path alone.
+    pub filename: Option<String>,
+    pub reference: DownloadRef,
+    pub checksum: ChecksumSource,
+    /// When true, the legs after this one are attempted only if this one
+    /// ingested. Maven's jar follows its POM; for a format whose legs are
+    /// independent — or that resolves one leg — this is `false`.
+    pub gates_the_remaining_legs: bool,
+}
+
+/// The outcome of resolving one version's download legs.
+#[derive(Debug)]
+pub enum DownloadResolution {
+    /// Every leg the documents name, in fetch order. A slot holding `Err`
+    /// is a leg the document names that the handler could not compose —
+    /// a PyPI distribution whose `urls[]` entry carries no SHA-256 digest:
+    /// the caller fails that leg alone, as it does a fetch that failed,
+    /// and the rest of the cohort proceeds. An `Err` slot gates nothing.
+    Legs(Vec<DomainResult<DownloadLeg>>),
+    /// Upstream says this version has nothing to fetch. The caller
+    /// completes the item as a short-circuit and logs `reason`.
+    NoLegs { reason: String },
+}
+
+/// The already-fetched metadata documents
+/// [`VersionDiscovery::download_legs`] reads, in request order.
+///
+/// Implemented by the application layer, which holds the fetched bodies:
+/// each read opens a fresh stream over the same bytes, so a second read
+/// re-reads rather than buffers (ADR 0026). The port exists because
+/// *opening* a fetched body is I/O, which the domain does not do.
+pub trait FetchedMetadata {
+    /// Run `op` over a fresh stream of document `index`.
+    ///
+    /// `Err` is either the caller failing to deliver the document (no such
+    /// index, an unreadable body) or `op`'s own `Err`, passed through.
+    fn with_document(
+        &self,
+        index: usize,
+        op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+    ) -> DomainResult<()>;
+}
+
+/// Read fetched document `index` once with `read`, returning what `read`
+/// returned — the `FnOnce` shape a handler wants, over the `FnMut` the
+/// object-safe [`FetchedMetadata::with_document`] takes.
+///
+/// The outer `Err` is the delivery failure; `read`'s own result is the
+/// inner value, so a handler can tell an upstream condition it parsed from
+/// a document it was never handed.
+pub fn read_fetched_document<T>(
+    documents: &dyn FetchedMetadata,
+    index: usize,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> DomainResult<T> {
+    let mut read = Some(read);
+    let mut out = None;
+    documents.with_document(index, &mut |body| {
+        if let Some(read) = read.take() {
+            out = Some(read(body));
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| {
+        DomainError::Invariant(format!(
+            "fetched metadata document {index} was reported read but never opened"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +1003,171 @@ pub trait PayloadSbom: Send + Sync {
     ) -> DomainResult<PayloadSbomExtraction>;
 }
 
+/// Composing stored rows into one unit of assessment — the **composite**
+/// capability (ADR 0064, amended 2026-12-05).
+///
+/// A format that has it is one whose artifacts are composed before they are
+/// assessed: some of its rows are steps in building a composition, and the
+/// composition, not any one of them, is what a filesystem verdict is about.
+/// OCI is the only such format today — a layer blob is a constituent and the
+/// image manifest is the composition.
+///
+/// # Both answers, or neither
+///
+/// The trait has two members and neither has a default, because a format
+/// that answers one of them must answer the other. A constituent's filesystem
+/// findings do not condemn it: the obligation moves to the composition
+/// (ADR 0064 D2, D4). A constituent with no composition to move to is a row
+/// whose filesystem findings never condemn anything and whose unassessed
+/// surface never holds anything — the obligation would not move, it would
+/// disappear. Requiring the composition beside the constituent question is
+/// what makes that unreachable: no implementation can make a row a
+/// constituent without also naming the row its obligation goes to.
+///
+/// The two answers are combined in exactly one place,
+/// [`CompositionRole::of`](crate::types::CompositionRole::of), which asks the
+/// composition first. An implementation answers questions about its own
+/// shapes; it never hands back a role.
+///
+/// # What this stage does not carry
+///
+/// Only the role. Assembling a composition, ordering its constituents and
+/// deciding whether it is complete stay where they live for OCI and are
+/// reached through its implementation: extracting them into this trait from a
+/// single implementor would fit the interface to that implementor's accidents
+/// (ADR 0005's realisation lesson, recorded in ADR 0064's amendment).
+pub trait CompositeFormat: Send + Sync {
+    /// The shape of the row that **is** a composition: assessed as one unit,
+    /// and the row the composite verdict is carried on (ADR 0064 D4).
+    ///
+    /// Required, and a value rather than a predicate, so that a format with
+    /// the capability always has a composition for its constituents'
+    /// obligation to move to. It must be a shape this format's own
+    /// [`FormatHandler::scan_kind`] produces for a real row — a composition
+    /// no row has is no composition — which `hort-formats`' scan-kind
+    /// classification tests pin for every registered implementor.
+    fn composition_kind(&self) -> ArtifactKind;
+
+    /// Whether a row of shape `kind` is a **constituent** of a composition —
+    /// one step in building it, whose filesystem is assessed only as part of
+    /// the whole (ADR 0064 D1).
+    ///
+    /// Never consulted for [`Self::composition_kind`]: the composition is not
+    /// a constituent of itself, whatever this answers for it.
+    fn is_constituent_kind(&self, kind: ArtifactKind) -> bool;
+}
+
+/// Declaring how this format's stored bytes are put on disk for a content
+/// scanner — the **payload materialisation** capability.
+///
+/// A scanner that reads a payload selects its analyzers by file name and
+/// directory layout, so the bytes have to land under a name, or as a tree,
+/// that the ecosystem's tooling recognises: a Java archive keeps its
+/// extension, a POM is the project file `pom.xml`, an npm package is
+/// planted where an installed package lives. That knowledge is the
+/// format's, and a format states it here as a [`PayloadLayout`] — a shape
+/// and the classes of evidence the bytes are read for (see
+/// [`crate::types::payload_layout`]).
+///
+/// # Declarative, never executing
+///
+/// The answer is a value. Nothing here reads the payload, opens an
+/// archive or names a location on disk: the scanner adapter owns all
+/// three — the bounded extraction route, the workspace root every
+/// relative path is joined onto, and the refusal when something does not
+/// fit. A format that executed its own plan would put filesystem writes in
+/// the crate that parses untrusted bytes and open a second extraction path
+/// beside the bounded one; one that named a destination would hand a
+/// traversal surface to repository data.
+///
+/// # Keyed by the row's shape, and stated with no row in hand
+///
+/// The input is an [`ArtifactKind`] — for a row being scanned, the one this
+/// format's own [`FormatHandler::scan_kind`] gave it. The shape is the one
+/// key the format's capabilities answer by — the composition role
+/// ([`CompositeFormat`]) is read off the same value — so a row's layout and
+/// its role cannot be answered for two different shapes.
+///
+/// The answer is a [`LayoutRule`], not a layout: everything about how rows
+/// of that shape are laid out, with each name it carries (a file name, a
+/// package directory) still to be read off a row. That is what lets one
+/// declaration answer two readers. The scan run resolves the rule for the
+/// row it is scanning ([`payload_layout_of`]); the questions asked **per
+/// format**, with no row at all — which shapes this format's rows can have
+/// ([`RowShape::range_of`](crate::types::RowShape::range_of)), and so which
+/// scanner backends can read any of them — read the rule's name-free key.
+/// Both read this one method, so what a scanner is claimed to cover and
+/// what it is handed are the same statement.
+///
+/// # What a declaration claims
+///
+/// A format that implements this claims that at least one of its shapes
+/// has a layout a payload-reading backend can execute, and that claim is
+/// what puts the format in such a backend's coverage. It stands on
+/// evidence, not on the declaration: a test that materialises a
+/// known-vulnerable fixture of the format **through this implementation**
+/// and gets a finding back. For a backend in this workspace that test lives
+/// with the backend's adapter — Trivy's in
+/// `hort-adapters-scanner-trivy/tests/materialisation_evidence.rs`, which
+/// takes each layout from the registered handler rather than writing it
+/// down a second time — and a contributed format adds its case there.
+pub trait PayloadMaterialisation: Send + Sync {
+    /// How every row of shape `kind` is materialised, with the names the
+    /// layout carries still to be read off the row; `None` when that shape
+    /// carries nothing a scanner reads (a descriptor document, a sidecar, a
+    /// row the format does not classify).
+    ///
+    /// A shape this format never gives a row has no layout here: answering
+    /// one would put a scanner's coverage of this format on rows it never
+    /// stores.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule>;
+}
+
+/// The layout rule `handler` states for rows of shape `kind` — the single
+/// place a layout is read off a format, with or without a row in hand.
+///
+/// `None` both when the format declares no [`PayloadMaterialisation`] and
+/// when it declares one that gives this shape no layout: either way nothing
+/// about such a row is a scanner's to read.
+#[must_use]
+pub fn layout_rule_of(handler: &dyn FormatHandler, kind: ArtifactKind) -> Option<LayoutRule> {
+    handler
+        .payload_materialisation()
+        .and_then(|materialisation| materialisation.layout(kind))
+}
+
+/// The layout `artifact`'s bytes are materialised as, per `handler` — the
+/// single place a row's layout is resolved.
+///
+/// `kind` is what `handler`'s own [`FormatHandler::scan_kind`] said about
+/// the row. `None` exactly when [`layout_rule_of`] is: nothing about these
+/// bytes is a scanner's to read, and a consumer handed `None` reports that
+/// rather than an empty finding list.
+#[must_use]
+pub fn payload_layout_of(
+    handler: &dyn FormatHandler,
+    kind: ArtifactKind,
+    artifact: &Artifact,
+) -> Option<PayloadLayout> {
+    layout_rule_of(handler, kind).map(|rule| rule.resolve(artifact))
+}
+
+/// The repository format whose protocol `handler` speaks: its own
+/// [`FormatHandler::format_key`], as a [`RepositoryFormat`].
+///
+/// A handler looked up by a repository's declared format may have been
+/// registered under that format as an alias
+/// ([`FormatHandler::alias_formats`]): a `gradle` repository resolves the
+/// Maven handler. A decision the protocol owns — how its versions order,
+/// how one version is fetched — is therefore keyed by this, while the
+/// repository's declared format stays what is stamped on what the
+/// repository stores.
+#[must_use]
+pub fn protocol_format(handler: &dyn FormatHandler) -> RepositoryFormat {
+    let Ok(format) = handler.format_key().parse();
+    format
+}
+
 /// Outbound port for format-specific artifact parsing.
 ///
 /// Synchronous and stateless — a pure strategy pattern, not an I/O port.
@@ -729,6 +1179,28 @@ pub trait PayloadSbom: Send + Sync {
 pub trait FormatHandler: Send + Sync {
     /// Format key (e.g., `"pypi"`, `"npm"`, `"maven"`).
     fn format_key(&self) -> &str;
+
+    /// The repository formats, other than [`Self::format_key`]'s own,
+    /// whose clients speak this handler's protocol — so a repository
+    /// declared with one of them is served by this handler. Default: none.
+    ///
+    /// The handler registry registers the handler under each of these
+    /// keys as well as under its own, as the same `Arc`. A lookup by a
+    /// repository's declared format therefore resolves an alias exactly
+    /// as it resolves the format itself, with no canonicalisation step a
+    /// caller could forget, and every set derived from the registry names
+    /// the alias wherever it names the handler's own key. The relation
+    /// lives here and nowhere else.
+    ///
+    /// **A protocol fact, not a grouping.** List a format only when its
+    /// clients use this handler's wire protocol unchanged. Two formats
+    /// that share a family name but not a protocol are not aliases: the
+    /// handler would then parse, classify and scan another protocol's
+    /// bytes as its own. Two handlers listing one key is a registry
+    /// collision, refused where the registry is built.
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[]
+    }
 
     /// Parse a download request path into artifact coordinates.
     fn parse_download_path(&self, path: &str) -> DomainResult<ArtifactCoords>;
@@ -968,7 +1440,7 @@ pub trait FormatHandler: Send + Sync {
     ///
     /// A `true` answer grants **no release authority whatsoever** — it
     /// only suppresses a terminal self-rejection.
-    fn is_provenance_constituent(&self, artifact: &crate::entities::artifact::Artifact) -> bool {
+    fn is_provenance_constituent(&self, artifact: &Artifact) -> bool {
         let _ = artifact;
         false
     }
@@ -988,6 +1460,50 @@ pub trait FormatHandler: Send + Sync {
     /// Default `None`. See ADR 0006 (mandatory upstream verification).
     fn upstream_checksum_metadata_path(&self, coords: &ArtifactCoords) -> Option<String> {
         let _ = coords;
+        None
+    }
+
+    /// The evictable-store key of the cached **projection** of this
+    /// format's upstream index document for `(mapping_id,
+    /// package_raw_name)`, or `None` when the format keeps no such cache.
+    ///
+    /// One function, called by both parties that must agree on the key:
+    /// the inbound crate that writes the row and the upstream-index cache
+    /// invalidator that evicts it after an `ArtifactRejected`. The
+    /// invalidator lives in `hort-app`, which cannot depend on a format
+    /// crate, so the key can only be shared through this trait. A writer
+    /// that spelled the key itself would leave a rejected artifact still
+    /// advertised by the cached index until its TTL.
+    ///
+    /// `package_raw_name` is the name as the protocol carries it, before
+    /// any normalisation; the member applies the format's own
+    /// normalisation, so the writer and the evictor cannot normalise
+    /// differently.
+    ///
+    /// What the key addresses, and what it deliberately does not:
+    /// - It is the small **projection** row, never the raw body. The raw
+    ///   body lives in the `MetadataMirrorStore` (overwrite-on-refresh,
+    ///   lifecycle on the retention pipeline), so it is not a key an
+    ///   evictor owns.
+    /// - It is per package. Per-mapping rows (cargo's
+    ///   `cargo_index_config:`) are not returned: evicting one on every
+    ///   rejection would force a re-read of the whole upstream config.
+    /// - It is one row per package, not one per wire representation: a
+    ///   format that serves several representations of one index and
+    ///   projects them to the same value (PyPI's HTML and JSON Simple
+    ///   API) returns the single shared key.
+    ///
+    /// Default `None`, which is the truthful answer for every format with
+    /// no upstream-index cache (OCI, Maven, Helm, RPM, Debian, NuGet): it
+    /// owns no key, so there is nothing for an invalidator to evict. A
+    /// format that does cache a projection must override this and build
+    /// its writer's key through it.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        let _ = (mapping_id, package_raw_name);
         None
     }
 
@@ -1062,16 +1578,41 @@ pub trait FormatHandler: Send + Sync {
         None
     }
 
-    /// What this artifact's stored bytes **are**, so a content scanner
-    /// can materialise them the way its analyzers expect.
+    /// The request this format's own protocol answers with a package's
+    /// published versions — or with what stands for them, as OCI's tags
+    /// do — for a format whose handler declares no
+    /// [`version_discovery`](Self::version_discovery).
     ///
-    /// A scanner like Trivy selects analyzers by file name, extension and
-    /// directory layout and does not open archives in filesystem mode, so
-    /// an adapter handed only a content hash has no way to write the
-    /// bytes down under a name any analyzer will look at. The knowledge
-    /// of what the bytes are belongs to the format, so it is answered
-    /// here and travels to the adapter on
-    /// [`ScanTarget`](crate::ports::scanner::ScanTarget).
+    /// Read by one consumer: the refusal discovery and self-service
+    /// prefetch give a format that lists no versions through them. Both
+    /// derive that refusal from `version_discovery()` being `None`, and
+    /// name this request so the refusal says what to ask instead. An empty
+    /// listing in its place reads exactly like "this package has no
+    /// versions", which is the answer the refusal exists not to give.
+    ///
+    /// `repository_key` and `package` are the caller's, as the refusal
+    /// received them; `package` is a placeholder when the refusal answers a
+    /// batch rather than one package.
+    ///
+    /// Default `None`: the format names no such request, and the refusal
+    /// names the format alone. A format that declares
+    /// [`VersionDiscovery`] is never asked.
+    fn native_version_listing(&self, repository_key: &str, package: &str) -> Option<String> {
+        let _ = (repository_key, package);
+        None
+    }
+
+    /// What **shape** this artifact's stored row has — the key this
+    /// format's capabilities answer by.
+    ///
+    /// Two of them read it: the composition role
+    /// ([`CompositeFormat`], through
+    /// [`CompositionRole::of`](crate::types::CompositionRole::of)) and the
+    /// payload layout ([`PayloadMaterialisation`], through
+    /// [`payload_layout_of`]). The shape names neither answer itself; it is
+    /// the one value both are taken for, so a row's role and the
+    /// materialisation its scan is given cannot be answered for two
+    /// different readings of the row.
     ///
     /// Answer from what the handler already knows about its own layout —
     /// a Maven path's extension, an OCI row's path prefix, the one
@@ -1081,12 +1622,58 @@ pub trait FormatHandler: Send + Sync {
     ///
     /// Default [`ArtifactKind::Other`] — the honest answer for a format
     /// whose payload is opaque. It does **not** mean "scan it
-    /// generically": there is no generic materialisation, so a scanner
-    /// handed `Other` reports that it had nothing to analyse rather than
-    /// an empty (clean-looking) finding list.
-    fn scan_kind(&self, artifact: &crate::entities::artifact::Artifact) -> ArtifactKind {
+    /// generically": `Other` has a layout only where the format declares
+    /// one for it — no compiled-in format does — so a scanner handed such a
+    /// row is handed none and reports that it had nothing to analyse
+    /// rather than an empty (clean-looking) finding list.
+    fn scan_kind(&self, artifact: &Artifact) -> ArtifactKind {
         let _ = artifact;
         ArtifactKind::Other
+    }
+
+    /// `Some` iff this format has the [`CompositeFormat`] capability — its
+    /// artifacts are composed before they are assessed. Default `None`.
+    ///
+    /// The same accessor shape as [`version_discovery`](Self::version_discovery),
+    /// and for the reason recorded there: the accessor makes the declaration
+    /// and the implementation the same fact, so `None` is not a default that
+    /// lies, it is the honest answer. Here it carries more than a
+    /// participation flag would. A row's composition role is reachable only
+    /// through this accessor
+    /// ([`CompositionRole::of`](crate::types::CompositionRole::of)), so
+    /// `None` means **no composition roles at all** — not a format that
+    /// declared *neither*, but one with nothing to declare — and a filesystem
+    /// finding on any of its rows decides that row.
+    ///
+    /// There is deliberately no boolean beside this accessor and no role a
+    /// format can return on its own: a role declared apart from the
+    /// capability is how a format would make a row a constituent with no
+    /// composition for its obligation to move to (see [`CompositeFormat`]).
+    ///
+    /// OCI returns `Some(self)`. Every other format inherits this default.
+    /// `hort-formats/tests/composite_format_participation.rs` pins the
+    /// participating set against an exhaustive `RepositoryFormat` match, so
+    /// "only OCI today" is measured rather than remembered.
+    fn composite_format(&self) -> Option<&dyn CompositeFormat> {
+        None
+    }
+
+    /// `Some` iff this format declares the [`PayloadMaterialisation`]
+    /// capability — how its rows' bytes are put on disk for a scanner that
+    /// reads the payload. Default `None`.
+    ///
+    /// The accessor shape of [`version_discovery`](Self::version_discovery),
+    /// for the reason recorded there: the declaration and the
+    /// implementation are one fact, so `None` cannot claim a
+    /// materialisation the format does not have. `None` is the honest
+    /// answer for a format whose bytes no scanner can be shown: none of
+    /// its rows has a layout ([`payload_layout_of`]), and a payload-reading
+    /// backend has nothing of it to analyse.
+    ///
+    /// cargo, maven, npm, oci and pypi return `Some(self)`, each with its
+    /// implementation beside its handler.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+        None
     }
 
     /// Extract a deterministic SBOM from the ingested payload.
@@ -1350,7 +1937,6 @@ pub struct GroupMembership {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::repository::RepositoryFormat;
     use crate::events::MAX_EVENT_JSON_BYTES;
     use crate::types::ArtifactCoords;
 
@@ -1428,15 +2014,18 @@ mod tests {
 
     // -- require_https_metadata_url -----------------------------------------
 
-    /// An `https://` URL passes for every subject. The rule is about the
+    /// A subject the domain's own tests report under. Deliberately no
+    /// format's clause: those are the formats' to define and to pin, and a
+    /// domain test re-typing one would be a copy agreeing with itself.
+    const TEST_SUBJECT: MetadataUrlSubject =
+        MetadataUrlSubject::new("test upstream returned non-https URL");
+
+    /// An `https://` URL passes whatever the subject. The rule is about the
     /// scheme and nothing else — host, port, path and query are the
-    /// upstream's business.
+    /// upstream's business, and the subject only names a refusal.
     #[test]
-    fn https_metadata_url_is_accepted_for_every_subject() {
-        for subject in [
-            MetadataUrlSubject::PypiFileUrl,
-            MetadataUrlSubject::NpmTarballUrl,
-        ] {
+    fn https_metadata_url_is_accepted_whatever_the_subject() {
+        for subject in [TEST_SUBJECT, MetadataUrlSubject::new("")] {
             assert!(require_https_metadata_url(
                 "https://files.pythonhosted.org/packages/ab/x-1.0.tar.gz",
                 subject
@@ -1446,37 +2035,19 @@ mod tests {
         }
     }
 
-    /// The two refusal messages are reproduced verbatim from the call
-    /// sites that each used to spell their own copy of this check. They
-    /// are what operators grep for and what the per-format wire mappings
-    /// carry into a 502 `cause`, so they are part of the contract — not
-    /// incidental wording.
+    /// A refusal is a `Validation` rendered as `upstream {clause}: {url}`,
+    /// with the caller's clause reproduced byte for byte — the domain adds
+    /// the frame and nothing else, so the wording a format pins in its own
+    /// tests is the wording an operator searches for.
     #[test]
-    fn non_https_metadata_url_is_refused_with_the_format_s_own_wording() {
-        let err = require_https_metadata_url(
-            "http://insecure/x-1.0.tar.gz",
-            MetadataUrlSubject::PypiFileUrl,
-        )
-        .unwrap_err();
+    fn a_refusal_renders_the_caller_s_clause_verbatim() {
+        let err =
+            require_https_metadata_url("http://insecure/x-1.0.tar.gz", TEST_SUBJECT).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
         assert_eq!(
             err.to_string(),
             DomainError::Validation(
-                "upstream PyPI returned non-https URL: http://insecure/x-1.0.tar.gz".to_string()
-            )
-            .to_string()
-        );
-
-        let err = require_https_metadata_url(
-            "http://insecure/x/-/x-1.0.0.tgz",
-            MetadataUrlSubject::NpmTarballUrl,
-        )
-        .unwrap_err();
-        assert!(matches!(err, DomainError::Validation(_)));
-        assert_eq!(
-            err.to_string(),
-            DomainError::Validation(
-                "upstream npm returned non-https tarball URL: http://insecure/x/-/x-1.0.0.tgz"
+                "upstream test upstream returned non-https URL: http://insecure/x-1.0.tar.gz"
                     .to_string()
             )
             .to_string()
@@ -1500,27 +2071,30 @@ mod tests {
             " https://files.example/x-1.0.tar.gz",
         ] {
             assert!(
-                require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl).is_err(),
+                require_https_metadata_url(url, TEST_SUBJECT).is_err(),
                 "{url:?} must be refused"
             );
         }
     }
 
-    /// The subject enum is a closed set with distinct renderings, so a
-    /// future third format cannot silently inherit another's wording.
+    /// A subject is its clause: two subjects are equal exactly when their
+    /// clauses are, which is what lets a [`DownloadLeg`] carrying one be
+    /// compared in a test. `const`, so a format's clause is a `pub const`.
     #[test]
-    fn metadata_url_subjects_render_distinctly() {
-        assert_ne!(
-            MetadataUrlSubject::PypiFileUrl.refusal_clause(),
-            MetadataUrlSubject::NpmTarballUrl.refusal_clause()
+    fn a_subject_is_its_clause() {
+        const OTHER: MetadataUrlSubject = MetadataUrlSubject::new("other returned non-https URL");
+        assert_eq!(
+            TEST_SUBJECT.refusal_clause(),
+            "test upstream returned non-https URL"
         );
-        assert_ne!(
-            MetadataUrlSubject::PypiFileUrl,
-            MetadataUrlSubject::NpmTarballUrl
+        assert_ne!(TEST_SUBJECT, OTHER);
+        assert_eq!(
+            TEST_SUBJECT,
+            MetadataUrlSubject::new("test upstream returned non-https URL")
         );
-        let copied = MetadataUrlSubject::NpmTarballUrl;
-        assert_eq!(copied, MetadataUrlSubject::NpmTarballUrl);
-        let _ = format!("{copied:?}");
+        let copied = OTHER;
+        assert_eq!(copied, OTHER);
+        assert!(format!("{copied:?}").contains("other returned non-https URL"));
     }
 
     // -- split_metadata_files_per_version -----------------------------------
@@ -1564,6 +2138,87 @@ mod tests {
         );
     }
 
+    // -- the prefetch download leg's document port -------------------------
+
+    /// A `FetchedMetadata` over in-memory bodies, recording how often `op`
+    /// was entered so a test can tell "read once" from "never opened".
+    struct InMemoryDocuments {
+        bodies: Vec<&'static [u8]>,
+        /// How many times to call `op` per `with_document` — `1` is an
+        /// honest implementation; `0` and `2` are the two ways one can lie.
+        calls_per_read: usize,
+    }
+
+    impl FetchedMetadata for InMemoryDocuments {
+        fn with_document(
+            &self,
+            index: usize,
+            op: &mut dyn FnMut(&mut dyn std::io::Read) -> DomainResult<()>,
+        ) -> DomainResult<()> {
+            let body = self
+                .bodies
+                .get(index)
+                .ok_or_else(|| DomainError::Validation(format!("no fetched document {index}")))?;
+            for _ in 0..self.calls_per_read {
+                op(&mut std::io::Cursor::new(*body))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn read_all(body: &mut dyn std::io::Read) -> String {
+        let mut s = String::new();
+        body.read_to_string(&mut s).expect("in-memory read");
+        s
+    }
+
+    #[test]
+    fn read_fetched_document_returns_what_the_read_returned() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"first", b"second"],
+            calls_per_read: 1,
+        };
+        assert_eq!(read_fetched_document(&docs, 1, read_all).unwrap(), "second");
+        // Re-openable: the same document reads again, whole.
+        assert_eq!(read_fetched_document(&docs, 0, read_all).unwrap(), "first");
+        assert_eq!(read_fetched_document(&docs, 0, read_all).unwrap(), "first");
+    }
+
+    #[test]
+    fn read_fetched_document_surfaces_a_delivery_failure_as_the_outer_err() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"only"],
+            calls_per_read: 1,
+        };
+        let err = read_fetched_document(&docs, 3, read_all).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn read_fetched_document_refuses_a_port_that_never_opened_the_document() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"body"],
+            calls_per_read: 0,
+        };
+        let err = read_fetched_document(&docs, 0, read_all).unwrap_err();
+        assert!(matches!(err, DomainError::Invariant(_)), "{err:?}");
+    }
+
+    #[test]
+    fn read_fetched_document_runs_the_read_once_however_often_op_is_entered() {
+        let docs = InMemoryDocuments {
+            bodies: vec![b"body"],
+            calls_per_read: 2,
+        };
+        let mut runs = 0;
+        let out = read_fetched_document(&docs, 0, |body| {
+            runs += 1;
+            read_all(body)
+        })
+        .unwrap();
+        assert_eq!((out.as_str(), runs), ("body", 1));
+    }
+
     /// Compile-time assertion that `FormatHandler` is dyn-compatible.
     #[test]
     fn port_is_dyn_compatible() {
@@ -1602,6 +2257,49 @@ mod tests {
         assert_eq!(DefaultsOnlyHandler.metadata_expected_max_bytes(), 64 * 1024);
     }
 
+    /// A handler's protocol is its own key, whatever repository format it
+    /// was looked up under; a key no variant names stays an `Other`. The
+    /// shipped handlers' keys are asserted against their variants in
+    /// `hort-formats`, beside the handlers.
+    #[test]
+    fn protocol_format_is_the_handler_s_own_key() {
+        assert_eq!(
+            protocol_format(&DefaultsOnlyHandler),
+            RepositoryFormat::Other("defaults".into())
+        );
+    }
+
+    /// A handler that names no alias is registered under its own key and
+    /// nothing else. A non-empty default would hand every format a second
+    /// repository format it never claimed to speak.
+    #[test]
+    fn default_alias_formats_is_empty() {
+        assert!(DefaultsOnlyHandler.alias_formats().is_empty());
+    }
+
+    /// A handler that keeps no upstream-index cache owns no projection
+    /// key. Anything but `None` would make the invalidator evict rows for
+    /// a format that never wrote one.
+    #[test]
+    fn default_upstream_index_projection_key_is_none() {
+        assert_eq!(
+            DefaultsOnlyHandler.upstream_index_projection_key(uuid::Uuid::nil(), "any"),
+            None
+        );
+    }
+
+    /// A handler that names no request of its own protocol for a
+    /// package's versions leaves the refusal naming the format alone. Any
+    /// other default would point every such refusal at a request some
+    /// other format's protocol answers.
+    #[test]
+    fn default_native_version_listing_is_none() {
+        assert_eq!(
+            DefaultsOnlyHandler.native_version_listing("repo", "pkg"),
+            None
+        );
+    }
+
     /// A handler that has not thought about containment inherits "my
     /// payload carries what my BOM lists" — the answer under which every
     /// finding keeps the release authority it has today. Flipping this
@@ -1613,36 +2311,164 @@ mod tests {
         assert!(DefaultsOnlyHandler.payload_contains_components());
     }
 
-    /// Build an artifact row good enough to classify. Only `path` and
-    /// `content_type` carry any signal for `scan_kind`; the rest exists
-    /// to satisfy the struct.
-    fn scan_kind_artifact(path: &str) -> crate::entities::artifact::Artifact {
-        use crate::entities::artifact::{Artifact, QuarantineStatus};
-        Artifact {
-            id: uuid::Uuid::nil(),
-            repository_id: uuid::Uuid::nil(),
-            name: "x".into(),
-            name_as_published: "x".into(),
-            version: Some("1.0.0".into()),
-            path: path.into(),
-            size_bytes: 1,
-            sha256_checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                .parse()
-                .unwrap(),
-            sha1_checksum: None,
-            md5_checksum: None,
-            content_type: "application/octet-stream".into(),
-            quarantine_status: QuarantineStatus::None,
-            rejection_reason: None,
-            quarantine_window_start: None,
-            quarantine_deadline: None,
-            provenance_hold_indefinite: false,
-            deleted_at: None,
-            upstream_published_at: None,
-            uploaded_by: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+    use crate::types::composition_role::doubles::artifact_at as scan_kind_artifact;
+
+    /// A format that declares no materialisation gives no row a layout,
+    /// whatever shape the row has: a scanner that reads the payload has
+    /// nothing of this format to read, and is told so rather than handed a
+    /// guess.
+    #[test]
+    fn a_format_without_the_capability_gives_no_row_a_layout() {
+        assert!(DefaultsOnlyHandler.payload_materialisation().is_none());
+        let row = scan_kind_artifact("whatever/1.0.0/thing.jar");
+        for kind in ArtifactKind::ALL {
+            assert_eq!(
+                payload_layout_of(&DefaultsOnlyHandler, kind, &row),
+                None,
+                "{kind}"
+            );
         }
+    }
+
+    /// A format with the capability is asked for the shape its own
+    /// classification gave the row, and its answer — a layout, or none for
+    /// a shape that carries nothing to read — is what the resolver returns.
+    #[test]
+    fn the_layout_resolver_returns_the_formats_answer_for_the_rows_shape() {
+        use crate::types::{
+            EvidenceClass, EvidenceClasses, LayoutKey, LayoutRule, PathSegment, PayloadShape,
+            ShapeKey, ShapeRule,
+        };
+
+        fn named_after(artifact: &Artifact) -> PathSegment {
+            PathSegment::new(&artifact.name).expect("a contained name")
+        }
+
+        struct NamesItsLeaf;
+        impl FormatHandler for NamesItsLeaf {
+            fn format_key(&self) -> &str {
+                "names-its-leaf"
+            }
+            fn parse_download_path(&self, path: &str) -> DomainResult<ArtifactCoords> {
+                DefaultsOnlyHandler.parse_download_path(path)
+            }
+            fn normalize_name(&self, name: &str) -> String {
+                name.to_owned()
+            }
+            fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
+                Some(self)
+            }
+        }
+        impl PayloadMaterialisation for NamesItsLeaf {
+            fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+                (kind == ArtifactKind::MavenPom).then(|| {
+                    LayoutRule::new(
+                        ShapeRule::SingleFile { leaf: named_after },
+                        EvidenceClasses::only(EvidenceClass::Declaration),
+                    )
+                })
+            }
+        }
+
+        assert_eq!(NamesItsLeaf.format_key(), "names-its-leaf");
+        assert_eq!(NamesItsLeaf.normalize_name("n"), "n");
+        assert!(NamesItsLeaf.parse_download_path("p").is_ok());
+
+        let row = scan_kind_artifact("a/1.0.0/a-1.0.0.pom");
+        let layout =
+            payload_layout_of(&NamesItsLeaf, ArtifactKind::MavenPom, &row).expect("a layout");
+        assert_eq!(
+            layout.shape(),
+            &PayloadShape::SingleFile {
+                leaf: PathSegment::literal("x")
+            },
+            "the leaf comes from the row the format was handed"
+        );
+        assert_eq!(
+            layout_rule_of(&NamesItsLeaf, ArtifactKind::MavenPom).map(|rule| rule.key()),
+            Some(LayoutKey {
+                shape: ShapeKey::SingleFile,
+                evidence: EvidenceClasses::only(EvidenceClass::Declaration),
+            }),
+            "and the same declaration answers with no row at all"
+        );
+        assert_eq!(
+            payload_layout_of(&NamesItsLeaf, ArtifactKind::Other, &row),
+            None,
+            "a shape the format gives no layout has none"
+        );
+        assert!(layout_rule_of(&NamesItsLeaf, ArtifactKind::Other).is_none());
+        assert!(layout_rule_of(&DefaultsOnlyHandler, ArtifactKind::MavenPom).is_none());
+    }
+
+    /// **A rule's key is what any row resolved under it is**, for every
+    /// arm and whatever the row is called — the property that lets the
+    /// per-format coverage question read the key while the scan run reads
+    /// the resolved layout, without the two being able to disagree.
+    #[test]
+    fn a_layout_rules_key_is_the_key_of_every_layout_it_resolves_to() {
+        use crate::types::{
+            ArchiveContainer, EvidenceClass, EvidenceClasses, LayoutKey, LayoutRule, PathSegment,
+            PayloadShape, Placement, PlacementRule, RelativePath, ShapeRule,
+        };
+
+        fn leaf(artifact: &Artifact) -> PathSegment {
+            PathSegment::new(&artifact.name).unwrap_or(PathSegment::literal("unnamed"))
+        }
+        fn directory(artifact: &Artifact) -> RelativePath {
+            RelativePath::new(vec![PathSegment::literal("under"), leaf(artifact)]).expect("two")
+        }
+
+        let installed = EvidenceClasses::only(EvidenceClass::Installed);
+        let rules = [
+            LayoutRule::new(ShapeRule::SingleFile { leaf }, installed),
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::GzipTar,
+                    placement: PlacementRule::AtRoot,
+                },
+                installed,
+            ),
+            LayoutRule::new(
+                ShapeRule::Tree {
+                    container: ArchiveContainer::Zip,
+                    placement: PlacementRule::Under(directory),
+                },
+                EvidenceClasses::only(EvidenceClass::Declaration),
+            ),
+            LayoutRule::new(ShapeRule::Opaque, installed),
+        ];
+        let mut named = scan_kind_artifact("a/1.0.0/a-1.0.0.jar");
+        named.name = "a".into();
+        let mut unnamable = scan_kind_artifact("b/1.0.0/b-1.0.0.jar");
+        unnamable.name = "../b".into();
+        for rule in rules {
+            for row in [&named, &unnamable] {
+                assert_eq!(LayoutKey::of(&rule.resolve(row)), rule.key(), "{rule:?}");
+            }
+        }
+
+        // And each name is the row's own, read through the arm that needs it.
+        assert_eq!(
+            rules[0].resolve(&named).shape(),
+            &PayloadShape::SingleFile {
+                leaf: PathSegment::literal("a")
+            }
+        );
+        assert_eq!(
+            rules[2].resolve(&unnamable).shape(),
+            &PayloadShape::Tree {
+                container: ArchiveContainer::Zip,
+                placement: Placement::Under(
+                    RelativePath::new(vec![
+                        PathSegment::literal("under"),
+                        PathSegment::literal("unnamed"),
+                    ])
+                    .expect("two")
+                ),
+            }
+        );
+        assert_eq!(rules[3].resolve(&named).evidence(), installed);
     }
 
     /// A handler that does not classify its payload inherits `Other` —
@@ -1737,7 +2563,7 @@ mod tests {
     /// enforce, for every format at once.
     #[test]
     fn default_is_provenance_constituent_is_false() {
-        let artifact = crate::entities::artifact::Artifact {
+        let artifact = Artifact {
             id: uuid::Uuid::nil(),
             repository_id: uuid::Uuid::nil(),
             name: "pkg".into(),
@@ -2074,6 +2900,41 @@ mod tests {
         // returning `Some` here would silently opt every non-
         // participating handler into the whole capability group.
         assert!(DefaultsOnlyHandler.version_discovery().is_none());
+    }
+
+    /// An ordering that does not override `is_prerelease` treats every
+    /// version as a release: the default withholds nothing from a
+    /// served-set "latest".
+    #[test]
+    fn version_ordering_default_is_prerelease_is_false() {
+        struct NoOverrideOrdering;
+        impl VersionOrdering for NoOverrideOrdering {
+            fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+                a.cmp(b)
+            }
+        }
+        assert!(!NoOverrideOrdering.is_prerelease("1.2.3-rc.1"));
+        assert_eq!(
+            NoOverrideOrdering.compare("a", "b"),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    /// A handler that does not compose inherits `None`, and with it no
+    /// composition role for any row: every shape it could report resolves
+    /// to `Neither`, so a filesystem finding on any of its rows decides that
+    /// row. `Some` as a default would hand every format a composition it
+    /// cannot assess.
+    #[test]
+    fn default_composite_format_is_none_and_leaves_no_role() {
+        use crate::types::CompositionRole;
+        assert!(DefaultsOnlyHandler.composite_format().is_none());
+        for kind in ArtifactKind::ALL {
+            assert_eq!(
+                CompositionRole::of(&DefaultsOnlyHandler, kind),
+                CompositionRole::Neither
+            );
+        }
     }
 
     #[test]

@@ -50,14 +50,15 @@ use hort_domain::ports::jobs_repository::{JobsRepository, ScanJob};
 use hort_domain::ports::policy_projection_repository::PolicyProjectionRepository;
 use hort_domain::ports::repository_repository::RepositoryRepository;
 use hort_domain::ports::scanner::{
-    EvidenceBasis, NoAnalyzerCause, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
+    EvidenceBasis, NotAnalysable, ScanAnalysis, ScanTarget, ScanUnit, ScannerPort,
     SCAN_REPORT_TOO_LARGE_MARKER,
 };
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_proxy::UpstreamProxy;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::types::{
-    severity_label, ArtifactCoords, ArtifactKind, ComponentRelation, Finding, PayloadAccess, Sbom,
+    severity_label, ArtifactCoords, ComponentRelation, CompositionRole, Finding, PayloadAccess,
+    Sbom,
 };
 
 use crate::error::AppResult;
@@ -75,7 +76,7 @@ use crate::metrics::{
 // those waits are spent against has its default in the same module, for
 // the same reason.
 use crate::retry_backoff::{compute_backoff, DEFAULT_MAX_ATTEMPTS};
-use crate::scanning::any_scan_backend_applies_to;
+use crate::scanning::{ScanCoverage, ScanPairing};
 use crate::use_cases::artifact_use_case::load_full_metadata;
 use crate::use_cases::composite_scan::{
     CompositeDisposition, CompositeScan, CompositeVerdict, ShadowObservationSink,
@@ -84,7 +85,7 @@ use crate::use_cases::composite_scan::{
 use crate::use_cases::layer_role_resolution::resolve_layer_role;
 use crate::use_cases::policy_resolution::resolve_active_policy_for_repo;
 use crate::use_cases::quarantine_use_case::QuarantineUseCase;
-use crate::use_cases::scan_kind_resolution::scan_kind_of;
+use crate::use_cases::scan_kind_resolution::{composition_role_of, scan_shape_of};
 
 /// True when a scanner backend's error
 /// is the distinguishable "report exceeded cap" failure (the adapter
@@ -212,18 +213,19 @@ pub enum ScanRunOutcome {
         /// case (no backend produced output) is impossible: we land on
         /// `Failed` instead.
         scanner: String,
-        /// What this artifact's own format handler said its bytes are,
-        /// resolved once by the run that produced `findings`.
+        /// The part this artifact plays in a composition, as its own
+        /// format's composite capability answered it — resolved once by
+        /// the run that produced `findings`.
         ///
         /// Carried on the outcome rather than re-resolved by
         /// `record_outcome`, because it is an input to the verdict
         /// `QuarantineUseCase::record_scan_result` computes over those
         /// same findings (ADR 0064 D2, via
         /// `Finding::may_condemn_artifact`). A second resolution would be
-        /// a second answer about one run: the scanner materialised the
-        /// payload under this kind, and a verdict taken under a different
-        /// one would be judging a different artifact.
-        kind: ArtifactKind,
+        /// a second answer about one run: the run gated its abstentions
+        /// under this role, and a verdict taken under a different one
+        /// would be judging a different artifact.
+        role: CompositionRole,
         /// Deduplicated findings in scanner-emit order.
         findings: Vec<Finding>,
         /// Whether a package surface was examined, or there was none to
@@ -246,15 +248,15 @@ pub enum ScanRunOutcome {
     /// Policy declared no scan backends — emit a clean
     /// `ScanCompleted(0)` and complete the job.
     ///
-    /// Carries the artifact's `kind` for [`Self::Completed`]'s reason:
+    /// Carries the artifact's `role` for [`Self::Completed`]'s reason:
     /// this arm records a scan result too, so it reaches the verdict
-    /// function, and the kind is one of that function's inputs. There is
+    /// function, and the role is one of that function's inputs. There is
     /// nothing in a waived scan for it to decide — the finding list is
     /// empty — but supplying a placeholder here would put a
     /// release-authority input in the orchestrator's gift rather than the
     /// handler's, which is exactly what the next arm to grow a finding
     /// list would inherit.
-    SkippedNoBackends { kind: ArtifactKind },
+    SkippedNoBackends { role: CompositionRole },
     /// Every configured backend ran without error and **none of them
     /// produced a verdict**: each reported it had nothing to analyse
     /// (`ScanAnalysis::NothingAnalysable`), and at least one of those
@@ -534,11 +536,23 @@ pub struct ScanOrchestrationUseCase {
     upstream_resolver: Arc<dyn UpstreamResolver>,
     /// The membership projection the layer-role resolver reads a blob's
     /// nominating manifests out of (ADR 0064 D6). Reached only for a row
-    /// whose kind is a composition constituent — every other scan costs
+    /// whose role is a composition constituent — every other scan costs
     /// no lookup — and read-only: nothing on this path writes an edge.
     content_references: Arc<dyn ContentReferenceIndex>,
     scanners: HashMap<String, Arc<dyn ScannerPort>>,
     handlers: HashMap<String, Arc<dyn FormatHandler>>,
+    /// The scanner capability map each configured backend is paired with a
+    /// row's format through, before an invocation is spent — the same map
+    /// the apply path validates a policy against.
+    ///
+    /// Joined over **every** backend the build compiles in, not over
+    /// [`Self::scanners`]: that map holds only the backends this worker's
+    /// operator enabled and whose health probe passed, and coverage is a
+    /// property of the build. Joined over the enabled subset, a policy
+    /// naming `osv` for an OCI repository on a worker running Trivy alone
+    /// would read as "nobody covers this format" rather than "the wrong
+    /// backend", and release a manifest the inert pairing holds.
+    scan_coverage: Arc<ScanCoverage>,
     quarantine: Arc<QuarantineUseCase>,
     /// Where the composite path's shadow assessment leaves its durable
     /// evidence (ADR 0064 D6). A sink and not the projection's
@@ -564,6 +578,7 @@ impl ScanOrchestrationUseCase {
         content_references: Arc<dyn ContentReferenceIndex>,
         scanners: HashMap<String, Arc<dyn ScannerPort>>,
         handlers: HashMap<String, Arc<dyn FormatHandler>>,
+        scan_coverage: Arc<ScanCoverage>,
         quarantine: Arc<QuarantineUseCase>,
         observations: Arc<ShadowObservationSink>,
         config: ScanOrchestrationConfig,
@@ -581,6 +596,7 @@ impl ScanOrchestrationUseCase {
             content_references,
             scanners,
             handlers,
+            scan_coverage,
             quarantine,
             observations,
             config,
@@ -623,32 +639,37 @@ impl ScanOrchestrationUseCase {
         // Step 1: load the artifact.
         let artifact = self.artifacts.find_by_id(job.artifact_id).await?;
 
-        // Two things only the artifact's own format handler can answer,
-        // both off this registry under this one key — and resolved HERE,
-        // before any arm can return, because `kind` is an input to the
-        // verdict every arm that records one reaches: an
+        // Three things only the artifact's own format handler can
+        // answer, all off this registry under this one key — and `role`
+        // resolved HERE, before any arm can return, because it is an
+        // input to the verdict every arm that records one reaches: an
         // operator-waived scan (`SkippedNoBackends`) records a result
         // too, and a default supplied for it would be a release-authority
         // decision taken by this function rather than by the artifact's
         // handler.
         //
-        // `kind` goes through `scan_kind_of` rather than this `handler`
-        // binding, which costs a second `HashMap` read and buys the thing
-        // that matters: the policy re-evaluation paths resolve the kind
-        // through the same helper, so a verdict re-taken over an
-        // artifact's stored findings cannot read a different role for the
-        // row than this run read.
+        // `kind` and `layout` — the shape the handler gives the row and the
+        // payload layout its format declares for that shape, so an adapter
+        // can materialise the bytes the way its analyzers expect: a
+        // content scanner selects analyzers by file name and directory
+        // layout, and a bare content hash cannot answer "under what
+        // name?". `(Other, None)` when no handler is registered for the
+        // format — the honest "no materialisation applies" answer.
         //
-        // `kind` — what the bytes are, so an adapter can materialise them
-        // the way its analyzers expect: a content scanner selects
-        // analyzers by file name and directory layout, and a bare content
-        // hash cannot answer "under what name?". It is also the role half
-        // of ADR 0064 D2's line, which `Finding::may_condemn_artifact`
-        // spends at the verdict. `Other` when no handler is registered
-        // for the format — the honest "no materialisation applies"
-        // answer, and a non-constituent, so every finding keeps its
-        // authority rather than a guess letting an unexamined artifact
-        // look clean.
+        // `role` — the part the row plays in a composition, as its
+        // format's composite capability answers it for that shape: the
+        // role half of ADR 0064 D2's line, which
+        // `Finding::may_condemn_artifact` spends at the verdict and
+        // `NotAnalysable::gates_release` spends on every abstention. A
+        // format without the capability — and a format with no handler at
+        // all — answers *neither* for every row, so every finding keeps
+        // its authority rather than a guess letting an unexamined artifact
+        // look clean. It goes through `composition_role_of` rather than
+        // this `handler` binding, which costs a second `HashMap` read and
+        // buys the thing that matters: the policy re-evaluation paths
+        // resolve the role through the same helper, so a verdict re-taken
+        // over an artifact's stored findings cannot read a different role
+        // for the row than this run read.
         //
         // `payload_contains_components` — whether the payload carries the
         // code of the components its BOM lists, which is what decides
@@ -657,7 +678,8 @@ impl ScanOrchestrationUseCase {
         // trait's fail-closed default applies: no evidence was gathered
         // that would take authority away from a finding.
         let handler = self.handlers.get(&job.format);
-        let kind = scan_kind_of(&self.handlers, &job.format, &artifact);
+        let (kind, layout) = scan_shape_of(&self.handlers, &job.format, &artifact);
+        let role = composition_role_of(&self.handlers, &job.format, &artifact);
 
         // Step 2: resolve active policy and derive backends.
         // Backend selection lives on the policy
@@ -681,7 +703,7 @@ impl ScanOrchestrationUseCase {
                     artifact_id = %artifact.id,
                     "scan skipped — policy declares empty scanBackends list",
                 );
-                return Ok(ScanRunOutcome::SkippedNoBackends { kind });
+                return Ok(ScanRunOutcome::SkippedNoBackends { role });
             }
             None => DefaultPolicy::block_on_critical_default_backends(),
         };
@@ -696,18 +718,18 @@ impl ScanOrchestrationUseCase {
                 artifact_id = %artifact.id,
                 "scan skipped — resolved backend list is empty",
             );
-            return Ok(ScanRunOutcome::SkippedNoBackends { kind });
+            return Ok(ScanRunOutcome::SkippedNoBackends { role });
         }
 
-        // Whether an abstention holds this artifact is `kind`'s question
-        // alone (ADR 0064 D2): an OCI layer's filesystem is assessed as
+        // Whether an abstention holds this artifact is `role`'s question
+        // alone (ADR 0064 D2): a constituent's filesystem is assessed as
         // part of the composition that binds it, so an absence of *that*
         // assessment — "I have no decoder for this container" — is the
-        // composition's business and not the layer's. The derivation
+        // composition's business and not the constituent's. The derivation
         // lives in `NotAnalysable::gates_release`; the finding side asks
         // the same question of the same input in
         // `Finding::may_condemn_artifact`, which the consumer reaches
-        // through `evaluate_scan_result` with the `kind` resolved above —
+        // through `evaluate_scan_result` with the `role` resolved above —
         // so an absent assessment and a finding over the same surface
         // cannot disagree about whether this row is a constituent.
         //
@@ -763,11 +785,11 @@ impl ScanOrchestrationUseCase {
         // materialised as a rootfs, correct for a layer and a
         // coincidence otherwise.
         //
-        // Resolved here, beside `kind`, because deciding *what* a scan is
+        // Resolved here, beside `role`, because deciding *what* a scan is
         // of is the application layer's (ADR 0064 D1's division: the
         // decision here, the mechanism in the adapter) and because the
         // answer needs the catalog and the manifests' own bytes, which no
-        // scanner adapter may reach. `kind` is what scopes it: a
+        // scanner adapter may reach. `role` is what scopes it: a
         // non-constituent row costs no lookup at all.
         //
         // The one outcome that changes behaviour is a resolved negative.
@@ -781,7 +803,7 @@ impl ScanOrchestrationUseCase {
             &*self.artifacts,
             &*self.storage,
             &artifact,
-            kind,
+            role,
         )
         .await;
 
@@ -790,6 +812,7 @@ impl ScanOrchestrationUseCase {
             format: &job.format,
             coords: &subject.coords,
             kind,
+            layout: layout.as_ref(),
             layer_role,
         };
 
@@ -833,6 +856,17 @@ impl ScanOrchestrationUseCase {
             // surface", losing the one fact an operator needs: the
             // *pairing* is wrong.
             //
+            // Both questions are asked per **format**, of the map the
+            // apply path validates a policy against (`ScanCoverage`); the
+            // row's own shape is the backend's to answer, in `scan`, and
+            // its row claim (`ScannerPort::produces_verdict_for`) is not
+            // asked here. A supplied-BOM backend covers "the formats whose
+            // handler exposes a BOM", a fact no row shape carries. Asked
+            // per shape, a covered format's unlaid-out rows (a checksum
+            // sidecar, a module descriptor) would read as "this backend
+            // cannot, another can" and hold, while they are released as
+            // not applicable.
+            //
             // The abstention arm follows the same two-flavour split the
             // apply-time linter rejects on. Another backend covers this
             // format ⇒ the policy simply names the wrong one, an
@@ -840,8 +874,9 @@ impl ScanOrchestrationUseCase {
             // fail-closed (ADR 0007). Nobody covers it ⇒ there is no
             // surface any scanner could assess, so a hold would have
             // nothing to wait on.
-            if !scanner.applies_to(&job.format) {
-                if any_scan_backend_applies_to(&job.format) {
+            let pairing = self.scan_coverage.pairing(backend, &job.format);
+            if let Some(abstention) = pairing.abstention() {
+                if pairing == ScanPairing::Inert {
                     tracing::warn!(
                         artifact_id = %artifact.id,
                         scanner = backend,
@@ -851,10 +886,6 @@ impl ScanOrchestrationUseCase {
                          apply-time validation; the surface remains unassessed",
                     );
                     emit_scan_failure(ScanFailureResult::InertPairing, backend);
-                    abstentions.push((
-                        backend.clone(),
-                        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
-                    ));
                 } else {
                     tracing::debug!(
                         artifact_id = %artifact.id,
@@ -864,8 +895,8 @@ impl ScanOrchestrationUseCase {
                         "capability map: no compiled-in backend analyses this format — nothing \
                          to assess, so no scanner is invoked",
                     );
-                    abstentions.push((backend.clone(), NotAnalysable::NotApplicable));
                 }
+                abstentions.push((backend.clone(), abstention));
                 continue;
             }
             let started = Instant::now();
@@ -959,7 +990,7 @@ impl ScanOrchestrationUseCase {
                     // asks nothing of anyone, so it is `debug!`: warning
                     // once per blob would bury the actionable half.
                     // Per-artifact detail stays on the span either way.
-                    if why.gates_release(kind) {
+                    if why.gates_release(role) {
                         tracing::warn!(
                             artifact_id = %artifact.id,
                             scanner = backend,
@@ -1035,12 +1066,14 @@ impl ScanOrchestrationUseCase {
         // and the row would be comparing two verdicts reached under
         // different rules.
         //
-        // Resolved only for the one row shape the composite path acts
-        // on. Every other artifact in every other format reaches this
-        // line, and a round trip for a row that is never written is a
-        // round trip per scan.
+        // Resolved only for the one role the composite path acts on — the
+        // composition, which `CompositeScan::run` dispatches on too, so
+        // the two cannot disagree about which rows are assessed. Every
+        // other artifact in every other format reaches this line, and a
+        // round trip for a row that is never written is a round trip per
+        // scan.
         let composite_exclusions: Option<Vec<ExclusionProjection>> =
-            if kind == ArtifactKind::OciManifest {
+            if role == CompositionRole::Composition {
                 self.exclusions_for_composite_observation(policy.as_ref())
                     .await
             } else {
@@ -1055,6 +1088,7 @@ impl ScanOrchestrationUseCase {
             format: &job.format,
             coords: &subject.coords,
             kind,
+            role,
             backends: &backends,
             sbom: extraction.sbom(),
             observations: &self.observations,
@@ -1258,7 +1292,7 @@ impl ScanOrchestrationUseCase {
             // artifact, so "nothing to assess" would be a false
             // statement and would drop a real finding — that case keeps
             // the fail-closed hold.
-            if accumulated.is_empty() && !abstentions.iter().any(|(_, why)| why.gates_release(kind))
+            if accumulated.is_empty() && !abstentions.iter().any(|(_, why)| why.gates_release(role))
             {
                 tracing::info!(
                     artifact_id = %artifact.id,
@@ -1275,7 +1309,7 @@ impl ScanOrchestrationUseCase {
                 );
                 return Ok(ScanRunOutcome::Completed {
                     scanner: backends.join(","),
-                    kind,
+                    role,
                     findings: Vec::new(),
                     assessment: ScanAssessment::NotApplicable,
                     sbom: extraction.into_sbom(),
@@ -1330,7 +1364,7 @@ impl ScanOrchestrationUseCase {
         // format handler over the payload.
         Ok(ScanRunOutcome::Completed {
             scanner: scanner_label,
-            kind,
+            role,
             findings: merged,
             assessment: ScanAssessment::Analysed,
             sbom: extraction.into_sbom(),
@@ -1427,7 +1461,7 @@ impl ScanOrchestrationUseCase {
         outcome: ScanRunOutcome,
     ) -> AppResult<ScanRowDisposition> {
         match outcome {
-            ScanRunOutcome::SkippedNoBackends { kind } => {
+            ScanRunOutcome::SkippedNoBackends { role } => {
                 // Emit a clean ScanCompleted via the consumer. The
                 // reject path is a no-op for zero findings; the
                 // delta path is a no-op when both prior and current
@@ -1447,7 +1481,7 @@ impl ScanOrchestrationUseCase {
                         "(none)".to_string(),
                         Vec::new(),
                         ScanAssessment::Analysed,
-                        kind,
+                        role,
                         None,
                     )
                     .await?;
@@ -1458,29 +1492,14 @@ impl ScanOrchestrationUseCase {
             }
             ScanRunOutcome::Completed {
                 scanner,
-                kind,
+                role,
                 findings,
                 assessment,
                 sbom,
             } => {
-                // Classify the artifact-terminal
-                // decision BEFORE the consumer moves `findings`: a
-                // non-empty finding set rejects the artifact; an empty
-                // one is a clean completion, unless there was nothing to
-                // assess in the first place — which is a completed
-                // assessment of its own and gets its own label rather
-                // than borrowing `completed`'s claim of an examination.
-                // (The consumer owns the actual reject transition; this
-                // only labels the terminal-outcome counter — one metric,
-                // one layer.)
-                let terminal = match (findings.is_empty(), assessment.is_not_applicable()) {
-                    (true, true) => ScanTerminalResult::NotApplicable,
-                    (true, false) => ScanTerminalResult::Completed,
-                    // `NotApplicable` with findings is rejected by
-                    // `ScanCompleted::validate` before it can commit;
-                    // the verdict still governs the label.
-                    (false, _) => ScanTerminalResult::Rejected,
-                };
+                // The consumer resolves policy and returns whether this scan's
+                // verdict rejects. Findings alone cannot answer that question.
+                let not_applicable = assessment.is_not_applicable();
                 // Pass the full findings vec to the consumer; it owns
                 // the per-scan path (CAS write + scan_findings projection
                 // + atomic event batch + last_scan_at).
@@ -1491,16 +1510,24 @@ impl ScanOrchestrationUseCase {
                 // `None` (handler returned no SBOM, or no handler
                 // registered) signals "skip the projection write,
                 // existing rows preserved" per the design contract.
-                self.quarantine
+                let verdict_rejects = self
+                    .quarantine
                     .record_scan_result(
                         job.artifact_id,
                         scanner,
                         findings,
                         assessment,
-                        kind,
+                        role,
                         sbom.as_ref(),
                     )
                     .await?;
+                let terminal = if verdict_rejects {
+                    ScanTerminalResult::Rejected
+                } else if not_applicable {
+                    ScanTerminalResult::NotApplicable
+                } else {
+                    ScanTerminalResult::Completed
+                };
                 emit_scan_jobs(ScanJobsResult::Completed);
                 emit_scan_terminal(terminal);
                 Ok(ScanRowDisposition::Completed)
@@ -2076,7 +2103,7 @@ impl ScanOrchestrationUseCase {
 /// This pass writes **one** fact and no longer touches the other. A
 /// finding's [`FindingStatement`] is the producer's own half of
 /// ADR 0064 D2's line and arrives already stated; *whose* filesystem the
-/// claim is about is the row's [`ArtifactKind`], which
+/// claim is about is the row's [`CompositionRole`], which
 /// [`Finding::may_condemn_artifact`] composes where it decides rather
 /// than anything storing the two already joined (ADR 0040 — see that
 /// predicate). So there is nothing for this pass to place, and the

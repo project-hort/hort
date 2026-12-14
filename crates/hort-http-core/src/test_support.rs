@@ -90,6 +90,7 @@ use hort_app::use_cases::user_use_case::UserUseCase;
 // PEP 658 `.metadata` read-path use case.
 use hort_app::use_cases::wheel_metadata_use_case::WheelMetadataUseCase;
 
+use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::entities::subscription::{
     SsrfBlockReason, Subscription, SubscriptionFailure, SubscriptionId, SubscriptionState,
 };
@@ -875,6 +876,47 @@ pub async fn read_mirror(mocks: &MockPorts, key: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Seconds from now that the `NotFound` negative-cache record a pull-through
+/// leg left under `key` expires, **read back out of the evictable store**
+/// rather than inferred from the mapping the test seeded.
+///
+/// This is how a test shows a leg honours an upstream mapping's
+/// `notFoundCacheSeconds`: a leg that dropped the override still writes a
+/// record, and that record carries the deployment default instead. Panics
+/// when there is no record, or when it is anything other than a `NotFound`
+/// failure, so a test reading a window cannot be satisfied by the wrong
+/// outcome.
+///
+/// The record is read where `key` keeps a miss — on a digest-keyed leg that
+/// is the key's own request, not the election key every request for the
+/// digest shares — so a leg whose key was built for another request than
+/// the one it fetched finds nothing here.
+pub async fn not_found_window_secs(mocks: &MockPorts, key: &hort_app::pull_dedup::DedupKey) -> u64 {
+    use hort_domain::ports::ephemeral_store::EphemeralStore;
+    let stored = mocks
+        .ephemeral_evictable
+        .get(key.miss_key_for_test())
+        .await
+        .expect("the negative-cache read must succeed");
+    assert!(
+        stored.is_some(),
+        "a miss must leave a negative-cache record under {key:?}"
+    );
+    let bytes = stored.expect("presence asserted above");
+    let record: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("the stored record is JSON");
+    assert_eq!(record["kind"], "failed", "got {record}");
+    assert_eq!(record["upstream_kind"], "not_found", "got {record}");
+    let expires_at = record["expires_at"].as_u64();
+    assert!(expires_at.is_some(), "no numeric expires_at in {record}");
+    let expires_at = expires_at.expect("presence asserted above");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock is after the epoch")
+        .as_secs();
+    expires_at.saturating_sub(now)
+}
+
 impl MetadataMirrorStore for MockMetadataMirror {
     fn put(
         &self,
@@ -1376,6 +1418,24 @@ pub fn build_mock_ctx(handle: PrometheusHandle) -> (Arc<AppContext>, MockPorts) 
     build_mock_ctx_with_label_flag(handle, true)
 }
 
+/// The formats [`build_mock_ctx`]'s one mock upstream proxy answers for:
+/// every inbound crate whose handler tests build their context here and
+/// mount a read path that looks its instance up through
+/// [`UpstreamProxyByFormat::for_format`].
+///
+/// The harness states what it serves, as the production composition root
+/// does for its own registry. Each of those crates asserts its own entry
+/// while its routes are built ([`UpstreamProxyByFormat::assert_wired`]), so
+/// a crate missing here fails its first test that builds a router, naming
+/// its format — not a request deep inside some handler test.
+const MOCK_UPSTREAM_PROXY_FORMATS: [RepositoryFormat; 5] = [
+    RepositoryFormat::Oci,
+    RepositoryFormat::Npm,
+    RepositoryFormat::Pypi,
+    RepositoryFormat::Maven,
+    RepositoryFormat::Cargo,
+];
+
 /// Variant of [`build_mock_ctx`] that threads `include_repository_label`
 /// through every use-case constructor so pypi/cargo/npm emission tests
 /// can exercise both the real-label and `_all`-sentinel branches.
@@ -1521,6 +1581,7 @@ pub fn build_mock_ctx_with_label_flag(
         content_references.clone(),
         policy_projections.clone(),
         jobs.clone(),
+        hort_app::use_cases::test_support::provenance_capable_formats(),
     ));
     let user_use_case = Arc::new(UserUseCase::new(users.clone()));
     // `ApiTokenUseCase` for the native
@@ -1895,10 +1956,15 @@ pub fn build_mock_ctx_with_label_flag(
     // tests that exercise the token-kind / permission-denied gates
     // either flip `AuthContext::Disabled → Enabled` via `with_auth` and
     // supply grants, or pre-seed the underlying repositories.
+    //
+    // Both are built over one handler registry, as in production, so the
+    // formats discovery admits are the formats self-service prefetch
+    // admits.
     let upstream_metadata = Arc::new(MockUpstreamMetadataPort::new());
     let discovery_rbac = Arc::new(arc_swap::ArcSwap::from_pointee(
         hort_app::rbac::RbacEvaluator::new(Vec::new()),
     ));
+    let format_handlers = hort_app::use_cases::test_support::participating_stub_registry();
     let discovery_use_case = Arc::new(DiscoveryUseCase::new(
         repositories.clone(),
         artifacts.clone(),
@@ -1906,6 +1972,7 @@ pub fn build_mock_ctx_with_label_flag(
         upstream_metadata.clone(),
         discovery_rbac.clone(),
         policy_projections.clone(),
+        format_handlers.clone(),
     ));
     let virtual_resolution_use_case = Arc::new(VirtualResolutionUseCase::new(
         repositories.clone(),
@@ -1920,6 +1987,7 @@ pub fn build_mock_ctx_with_label_flag(
         jobs.clone(),
         discovery_rbac.clone(),
         virtual_resolution_use_case.clone(),
+        format_handlers,
     ));
 
     let mut ctx_inner = AppContext {
@@ -2022,10 +2090,13 @@ pub fn build_mock_ctx_with_label_flag(
         content_references: content_references.clone(),
         repository_upstream_mappings: repository_upstream_mappings.clone(),
         upstream_resolver: upstream_resolver.clone(),
-        // Every served read-path format resolves to the SAME mock, so
+        // Every format the harness serves resolves to the SAME mock, so
         // a per-format handler test seeds `mocks.upstream_proxy` once
         // and reads it back through its crate's own format key.
-        upstream_proxy: UpstreamProxyByFormat::uniform(&upstream_proxy_port),
+        upstream_proxy: UpstreamProxyByFormat::uniform(
+            MOCK_UPSTREAM_PROXY_FORMATS,
+            &upstream_proxy_port,
+        ),
         policy_projections: policy_projections.clone(),
         curation_rules: curation_rules.clone(),
         metrics_handle: handle,
@@ -2425,6 +2496,19 @@ fn rebuild(base: &Arc<AppContext>, mutate: impl FnOnce(&mut AppContext)) -> Arc<
 /// versa) without re-wiring every port.
 pub fn with_auth(base: &Arc<AppContext>, new_auth: AuthContext) -> Arc<AppContext> {
     rebuild(base, |ctx| ctx.auth = new_auth)
+}
+
+/// Replace the upstream-proxy registry on an existing context.
+///
+/// Used by the tests that prove a read path refuses to be built over a
+/// registry lacking its own format: the harness's registry answers for
+/// every format it serves, so the refusal is only reachable with one
+/// swapped in.
+pub fn with_upstream_proxy(
+    base: &Arc<AppContext>,
+    registry: UpstreamProxyByFormat,
+) -> Arc<AppContext> {
+    rebuild(base, |ctx| ctx.upstream_proxy = registry)
 }
 
 /// Replace the wired [`ApiTokenUseCase`] on an
@@ -2909,6 +2993,7 @@ pub fn with_storage(
             // assertion) keeps pointing at the live mocks.
             ctx.policy_projections.clone(),
             ctx.jobs.clone(),
+            hort_app::use_cases::test_support::provenance_capable_formats(),
         ));
     })
 }

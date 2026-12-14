@@ -19,8 +19,10 @@ GET, and scoped/unscoped publish PUT.
 
 ## Key types
 
-- `npm_routes()` / `npm_routes_with_publish_limit(limit)` — route table
-  builders.
+- `npm_routes(upstream_proxy)` / `npm_routes_with_publish_limit(upstream_proxy,
+  limit)` — route table builders. Both assert npm's upstream-proxy instance
+  is in the registry they are handed, so a composition that mounts npm
+  without it fails at boot.
 - `packument` (public) — same cross-crate-visibility rationale as
   `hort-http-cargo::index_cache`: `hort-formats-upstream`'s composition seam
   calls its `fetch_raw_with_cache`.

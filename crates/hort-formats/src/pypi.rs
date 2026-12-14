@@ -5,12 +5,16 @@ use bytes::Bytes;
 use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::ports::format_handler::{
-    require_https_metadata_url, DependencySpec, FormatHandler, MetadataUrlSubject, PayloadSbom,
-    PayloadSbomExtraction, SbomResolution, VersionDiscovery,
+    read_fetched_document, require_https_metadata_url, ChecksumSource, DependencySpec, DownloadLeg,
+    DownloadMetadataRequest, DownloadRef, DownloadResolution, FetchedMetadata, FormatHandler,
+    MetadataHost, MetadataUrlSubject, PayloadMaterialisation, PayloadSbom, PayloadSbomExtraction,
+    SbomResolution, UrlSchemeRule, VersionDiscovery, VersionOrdering,
 };
+use hort_domain::ports::upstream_proxy::CountingReader;
 use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 use hort_domain::types::{
-    ArtifactCoords, ArtifactKind, Ecosystem, PayloadAccess, Sbom, SbomComponent,
+    ArchiveContainer, ArtifactCoords, ArtifactKind, Ecosystem, EvidenceClass, EvidenceClasses,
+    LayoutRule, PayloadAccess, PlacementRule, Sbom, SbomComponent, ShapeRule,
 };
 
 use crate::range_resolvers::resolve_pep440_range_max;
@@ -64,12 +68,29 @@ pub mod index;
 // Projects the PEP 691 simple-index `files[]` array; the production
 // consumer uses `files[]`, not the `releases{}` map shape.
 pub mod projection;
+// PyPI's version ordering (PEP 440).
+mod version_ordering;
+
+pub use version_ordering::Pep440Ordering;
 
 /// PyPI format handler (PEP 503 compliant).
 ///
 /// Compiled-in Rust struct behind the `FormatHandler` trait boundary.
 /// See explanation/format-handlers.md + ADR 0005.
 pub struct PyPiFormatHandler;
+
+/// What PyPI calls a per-version JSON `urls[].url` it refuses under
+/// [`require_https_metadata_url`] — PyPI's one definition of that wording.
+/// Every PyPI call site of the rule names this constant (this module's
+/// `urls[]` parser, `hort-http-pypi`'s pull-through), and the prefetch path
+/// forwards it from the download leg, so all of them refuse in the same
+/// words.
+///
+/// The text is what operators search the logs for, so it is pinned
+/// verbatim by this module's tests; changing it is an operator-visible
+/// change, not a tidy-up.
+pub const PYPI_FILE_URL_SUBJECT: MetadataUrlSubject =
+    MetadataUrlSubject::new("PyPI returned non-https URL");
 
 /// Maximum length of a PEP 503 normalised project name in bytes. PEP 503
 /// itself does not impose a hard cap; PEP 426 metadata sets practical
@@ -719,6 +740,14 @@ impl FormatHandler for PyPiFormatHandler {
         "pypi"
     }
 
+    /// Poetry resolves and publishes through PyPI's Simple API and upload
+    /// endpoint. Conda is not listed: conda speaks `repodata.json` and its
+    /// own package containers, a different protocol under a different
+    /// handler (see `RepositoryFormat::Conda`).
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &[RepositoryFormat::Poetry]
+    }
+
     /// A PyPI file's own name states its distribution format: `.whl` is
     /// the PEP 427 zip carrying `*.dist-info/METADATA`, and a `.tar.gz`
     /// is the sdist carrying `PKG-INFO`. Those are the two containers a
@@ -769,6 +798,13 @@ impl FormatHandler for PyPiFormatHandler {
     /// `{"source": "pypi_upstream_pull", "upstream_url": …}` — no longer
     /// scans as though it declared nothing. See the impl block below.
     fn payload_sbom(&self) -> Option<&dyn PayloadSbom> {
+        Some(self)
+    }
+
+    /// `Some(self)` — a wheel and a gzip sdist each have a layout a
+    /// content scanner reads; see the [`PayloadMaterialisation`] impl
+    /// below.
+    fn payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation> {
         Some(self)
     }
 
@@ -859,14 +895,25 @@ impl FormatHandler for PyPiFormatHandler {
         Some(format!("/pypi/{normalized}/{version}/json"))
     }
 
+    /// `pypi_simple_proj:{mapping_id}:{pep_503_name}`; `hort-http-pypi`
+    /// writes the row. Both Simple API serve arms project to the same
+    /// `PypiSimpleIndexProjection`, so there is one key, not one per arm.
+    ///
+    /// Poetry resolves to this handler through `alias_formats`, so its
+    /// repositories share the key. Conda has no handler and so no key.
+    fn upstream_index_projection_key(
+        &self,
+        mapping_id: uuid::Uuid,
+        package_raw_name: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "pypi_simple_proj:{mapping_id}:{}",
+            pep_503_normalize(package_raw_name)
+        ))
+    }
+
     /// `Some(self)` — pypi implements [`VersionDiscovery`]. See that impl
-    /// block below for `extract_upstream_versions` /
-    /// `upstream_metadata_path` / `upstream_metadata_accept` /
-    /// `extract_dependency_specs` / `resolve_range_max` (pypi does not
-    /// implement `download_config_path` / `compose_download_url_from_config`
-    /// / `resolve_download_url_from_metadata` — its own `VersionDiscovery`
-    /// impl returns the same inert values those methods used to inherit as
-    /// `FormatHandler` defaults).
+    /// block below for which members it participates in.
     fn version_discovery(&self) -> Option<&dyn VersionDiscovery> {
         Some(self)
     }
@@ -922,29 +969,12 @@ impl FormatHandler for PyPiFormatHandler {
             DomainError::Validation("upstream PyPI response has no urls array".to_string())
         })?;
 
-        let entry = urls
-            .iter()
-            .find(|u| u.get("filename").and_then(|v| v.as_str()) == Some(filename))
-            .ok_or_else(|| {
-                let version = coords.version.as_deref().unwrap_or("?");
-                DomainError::Validation(format!(
-                    "upstream PyPI does not publish file {filename} for {}@{version}",
-                    coords.name
-                ))
-            })?;
-
-        let sha256 = entry
-            .get("digests")
-            .and_then(|v| v.get("sha256"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                DomainError::Validation(format!(
-                    "upstream PyPI does not publish a SHA-256 digest for {filename}; \
-                     SHA-1/MD5 fallback is not accepted"
-                ))
-            })?;
-
-        UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, sha256.to_lowercase())
+        select_published_sha256(
+            urls.iter()
+                .map(|u| (value_str(u.get("filename")), sha256_of(u))),
+            filename,
+            coords,
+        )
     }
 
     /// Normalize a package name per PEP 503 §4:
@@ -1078,6 +1108,60 @@ impl FormatHandler for PyPiFormatHandler {
 // ---------------------------------------------------------------------------
 // PayloadSbom — the dependency declaration is in the artifact
 // ---------------------------------------------------------------------------
+
+/// How a PyPI row's bytes are laid out for a content scanner, over the
+/// shapes [`FormatHandler::scan_kind`] above gives those rows.
+impl PayloadMaterialisation for PyPiFormatHandler {
+    /// Both distributions unpack as they are named, at the root:
+    ///
+    /// - **A wheel** is a ZIP whose `*.dist-info/METADATA` is exactly what
+    ///   an installer copies into `site-packages` — **installed** package
+    ///   metadata, which an analyzer reads where installed packages are
+    ///   read. Its evidence is [`EvidenceClass::Installed`].
+    /// - **A gzip sdist** is a *source* distribution, read for both
+    ///   classes. Where the build left one, its `*.egg-info/` is built
+    ///   package metadata read as installed metadata is
+    ///   ([`EvidenceClass::Installed`]); and the project's own pre-build
+    ///   declarations — `requirements*.txt`, `uv.lock`, `poetry.lock` —
+    ///   ship beside the source and are read only where declarations are
+    ///   ([`EvidenceClass::Declaration`]). Neither class covers the
+    ///   other: a setuptools sdist's egg metadata yields what a reading
+    ///   of its declarations does not, and a flit-core or hatchling one,
+    ///   which writes no egg metadata at all, yields findings only from
+    ///   its declarations. Declaring one class would leave the other's
+    ///   findings unreachable.
+    ///
+    /// The long-tail sdist containers (`.zip`, `.tar.bz2`, `.egg`) are not
+    /// given these shapes by `scan_kind`, so they have no layout.
+    ///
+    /// Exhaustive with no wildcard arm. A layout answered `None` by
+    /// default is a row no scanner reads, and the abstention that follows
+    /// does not hold it — so a new shape has to say here, where its format
+    /// decides, whether it has one.
+    fn layout(&self, kind: ArtifactKind) -> Option<LayoutRule> {
+        let tree = |container| ShapeRule::Tree {
+            container,
+            placement: PlacementRule::AtRoot,
+        };
+        match kind {
+            ArtifactKind::PyWheel => Some(LayoutRule::new(
+                tree(ArchiveContainer::Zip),
+                EvidenceClasses::only(EvidenceClass::Installed),
+            )),
+            ArtifactKind::PySdist => Some(LayoutRule::new(
+                tree(ArchiveContainer::GzipTar),
+                EvidenceClasses::only(EvidenceClass::Installed).with(EvidenceClass::Declaration),
+            )),
+            ArtifactKind::MavenJar
+            | ArtifactKind::MavenPom
+            | ArtifactKind::NpmTarball
+            | ArtifactKind::CargoCrate
+            | ArtifactKind::OciBlob
+            | ArtifactKind::OciManifest
+            | ArtifactKind::Other => None,
+        }
+    }
+}
 
 /// PyPI's [`PayloadSbom`] participation: the BOM's components come from
 /// the distribution's **own** dependency declaration — `Requires-Dist`
@@ -1969,18 +2053,15 @@ fn parse_metadata_version(raw: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// pypi's [`VersionDiscovery`] participation — 5 of 8 members
-/// (`extract_upstream_versions`, `upstream_metadata_path`,
-/// `upstream_metadata_accept`, `extract_dependency_specs`,
-/// `resolve_range_max`). `download_config_path` /
-/// `compose_download_url_from_config` / `resolve_download_url_from_metadata`
-/// are not implemented — pypi resolves its download URL via a
-/// per-distribution fan-out the prefetch orchestrator special-cases, not
-/// via a config document or the upstream metadata body — so these return
-/// the same inert values the `FormatHandler` trait-level defaults used to
-/// supply before the VersionDiscovery extraction (issue #58). Preserved
-/// exactly, not filled in.
+/// pypi's [`VersionDiscovery`] participation — every member. The download
+/// leg fans out over the per-version JSON's `urls[]`: one leg per
+/// distribution (sdist + N wheels), each with its own published SHA-256.
 impl VersionDiscovery for PyPiFormatHandler {
+    /// [`Pep440Ordering`] — PEP 440 precedence.
+    fn version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync) {
+        &Pep440Ordering
+    }
+
     /// Extract the upstream-published version-string set from a PyPI
     /// simple-index body (PEP 503 HTML *or* PEP 691 JSON; the format is
     /// sniffed from the leading bytes).
@@ -2268,44 +2349,290 @@ impl VersionDiscovery for PyPiFormatHandler {
         Ok(resolve_pep440_range_max(range, available))
     }
 
-    /// pypi has no separate download-config document. Same fail-safe
-    /// value the `FormatHandler` trait-level default used to supply; a
-    /// format that returns `None` from `download_config_path` must never
-    /// reach `compose_download_url_from_config`.
-    fn download_config_path(&self) -> Option<String> {
-        None
+    /// The per-version JSON (`/pypi/{n}/{version}/json`), from the
+    /// repository's own upstream: its `urls[]` enumerates every
+    /// distribution of the version — the sdist and each wheel — with each
+    /// one's URL and digests.
+    fn download_metadata_requests(&self, coords: &ArtifactCoords) -> Vec<DownloadMetadataRequest> {
+        self.upstream_checksum_metadata_path(coords)
+            .into_iter()
+            .map(|path| DownloadMetadataRequest {
+                path,
+                host: MetadataHost::Base,
+            })
+            .collect()
     }
 
-    /// Unreachable for pypi — see
-    /// [`download_config_path`](Self::download_config_path). Same
-    /// fail-safe `Validation` error the `FormatHandler` trait-level
-    /// default used to supply.
-    fn compose_download_url_from_config(
+    /// One leg per `urls[]` entry carrying a string `filename` and `url`,
+    /// in document order; an entry missing either is not a distribution
+    /// and yields no leg.
+    ///
+    /// The document is walked **once**, streaming: each entry is reduced
+    /// to its filename, URL and `digests.sha256` as it is read, so the
+    /// body is never held whole. A document that is not JSON, or carries
+    /// no `urls` array, is an upstream condition —
+    /// [`DownloadResolution::NoLegs`].
+    ///
+    /// Each leg's checksum follows exactly the rule
+    /// [`parse_upstream_checksum`](FormatHandler::parse_upstream_checksum)
+    /// applies to the same document: the **first** `urls[]` entry whose
+    /// filename is the leg's basename supplies `digests.sha256`, no
+    /// SHA-1/MD5 fallback, and a document over the 128 KiB
+    /// [`PYPI_VERSION_JSON_MAX_BYTES`] cap verifies no distribution. A
+    /// leg whose path or checksum cannot be built is an `Err` slot, so
+    /// one bad distribution fails alone and the rest of the version
+    /// still ingests.
+    fn download_legs(
         &self,
-        body: &mut dyn Read,
-        package: &str,
-        version: &str,
-        cksum_hex: Option<&str>,
-    ) -> DomainResult<String> {
-        let _ = (body, package, version, cksum_hex);
-        Err(DomainError::Validation(
-            "compose_download_url_from_config not supported for pypi".into(),
-        ))
-    }
-
-    /// pypi resolves its download URL via a per-distribution fan-out the
-    /// prefetch orchestrator special-cases, not from the upstream
-    /// metadata body directly. Same fail-safe `Validation` error the
-    /// `FormatHandler` trait-level default used to supply.
-    fn resolve_download_url_from_metadata(
-        &self,
-        body: &mut dyn Read,
         coords: &ArtifactCoords,
-    ) -> DomainResult<String> {
-        let _ = (body, coords);
+        documents: &dyn FetchedMetadata,
+    ) -> DomainResult<DownloadResolution> {
+        if coords.version.is_none() {
+            return Err(DomainError::Validation(
+                "a PyPI download leg needs a version".to_string(),
+            ));
+        }
+        let walk = match read_fetched_document(documents, 0, walk_version_json)? {
+            Ok(walk) => walk,
+            Err(e) => {
+                return Ok(DownloadResolution::NoLegs {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        let Some(files) = walk.files else {
+            return Ok(DownloadResolution::NoLegs {
+                reason: "upstream PyPI response has no urls array".to_string(),
+            });
+        };
+        let legs = files
+            .iter()
+            .filter_map(|file| Some((file.filename.as_deref()?, file.url.as_deref()?)))
+            .map(|(filename, url)| {
+                let logical_path =
+                    self.build_artifact_logical_path(&coords.name, "", Some(filename))?;
+                let basename = logical_path.rsplit('/').next().unwrap_or("");
+                if basename.is_empty() {
+                    return Err(DomainError::Validation(
+                        "upstream PyPI parser requires a non-empty path basename in coords"
+                            .to_string(),
+                    ));
+                }
+                if walk.body_bytes > PYPI_VERSION_JSON_MAX_BYTES {
+                    let max = PYPI_VERSION_JSON_MAX_BYTES;
+                    // The per-request parser reads at most `max + 1` bytes
+                    // before refusing, so that is the length it reports.
+                    return Err(DomainError::Validation(format!(
+                        "upstream metadata body is {} bytes; pypi version-json max is {max}",
+                        max + 1
+                    )));
+                }
+                let checksum = select_published_sha256(
+                    files
+                        .iter()
+                        .map(|f| (f.filename.as_deref(), f.sha256.as_deref())),
+                    basename,
+                    coords,
+                )?;
+                Ok(DownloadLeg {
+                    logical_path: logical_path.clone(),
+                    filename: Some(filename.to_string()),
+                    reference: DownloadRef::AbsoluteUrl {
+                        url: url.to_string(),
+                        scheme: UrlSchemeRule::Https(PYPI_FILE_URL_SUBJECT),
+                    },
+                    checksum: ChecksumSource::Published(checksum),
+                    gates_the_remaining_legs: false,
+                })
+            })
+            .collect();
+        Ok(DownloadResolution::Legs(legs))
+    }
+
+    /// PyPI never probes: each distribution's checksum is its `urls[]`
+    /// entry's `digests.sha256`, handed over as
+    /// [`ChecksumSource::Published`].
+    fn parse_probed_checksum(
+        &self,
+        algorithm: HashAlgorithm,
+        body: &mut dyn Read,
+    ) -> DomainResult<UpstreamPublishedChecksum> {
+        let _ = (algorithm, body);
         Err(DomainError::Validation(
-            "resolve_download_url_from_metadata not supported for pypi".into(),
+            "PyPI publishes its checksums in the per-version JSON and probes no sidecar"
+                .to_string(),
         ))
+    }
+}
+
+/// A JSON value's string content, `None` for anything that is not a
+/// string — the per-version JSON's field reads are string-only.
+fn value_str(value: Option<&serde_json::Value>) -> Option<&str> {
+    value.and_then(serde_json::Value::as_str)
+}
+
+/// A `urls[]` entry's `digests.sha256`, when it is a string.
+fn sha256_of(entry: &serde_json::Value) -> Option<&str> {
+    value_str(entry.get("digests").and_then(|d| d.get("sha256")))
+}
+
+/// The SHA-256 a per-version JSON publishes for `filename`: the **first**
+/// `urls[]` entry with that filename supplies it, and an entry without a
+/// SHA-256 is refused rather than falling back to SHA-1/MD5.
+///
+/// `entries` is each `urls[]` entry as `(filename, digests.sha256)`. Both
+/// readers of the document — the per-request
+/// [`PyPiFormatHandler::parse_upstream_checksum`] and the prefetch walk in
+/// [`PyPiFormatHandler::download_legs`] — select through this one rule, so
+/// a distribution verifies against the same digest on either path.
+fn select_published_sha256<'a>(
+    entries: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+    filename: &str,
+    coords: &ArtifactCoords,
+) -> DomainResult<UpstreamPublishedChecksum> {
+    let (_, sha256) = entries
+        .into_iter()
+        .find(|(name, _)| *name == Some(filename))
+        .ok_or_else(|| {
+            let version = coords.version.as_deref().unwrap_or("?");
+            DomainError::Validation(format!(
+                "upstream PyPI does not publish file {filename} for {}@{version}",
+                coords.name
+            ))
+        })?;
+    let sha256 = sha256.ok_or_else(|| {
+        DomainError::Validation(format!(
+            "upstream PyPI does not publish a SHA-256 digest for {filename}; \
+             SHA-1/MD5 fallback is not accepted"
+        ))
+    })?;
+    UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, sha256.to_lowercase())
+}
+
+/// One `urls[]` entry, reduced to the fields a download leg reads.
+struct VersionJsonFile {
+    filename: Option<String>,
+    url: Option<String>,
+    sha256: Option<String>,
+}
+
+/// A per-version JSON document, walked once.
+struct VersionJsonWalk {
+    /// The `urls` array's entries; `None` when the document has no `urls`
+    /// array. A repeated `urls` key resolves as `serde_json::Value` does —
+    /// the last one wins — so this walk and the per-request parser agree
+    /// on which array the document carries.
+    files: Option<Vec<VersionJsonFile>>,
+    /// The whole document's length, for the
+    /// [`PYPI_VERSION_JSON_MAX_BYTES`] verdict.
+    body_bytes: u64,
+}
+
+/// Walk a per-version JSON document once, holding one `urls[]` entry at a
+/// time rather than the document.
+///
+/// serde_json's default recursion limit stays on: it bounds the parse-tree
+/// depth of any one entry.
+fn walk_version_json(body: &mut dyn Read) -> DomainResult<VersionJsonWalk> {
+    let reader = CountingReader::new(body);
+    let counter = reader.counter();
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let top = serde::Deserializer::deserialize_map(&mut de, VersionJsonTopVisitor)
+        .and_then(|files| de.end().map(|()| files))
+        .map_err(|e| {
+            DomainError::Validation(format!("upstream PyPI response is not valid JSON: {e}"))
+        })?;
+    Ok(VersionJsonWalk {
+        files: top,
+        body_bytes: counter.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// The document object: keeps the last `urls` value, skips every other
+/// key without materialising it.
+struct VersionJsonTopVisitor;
+
+impl<'de> serde::de::Visitor<'de> for VersionJsonTopVisitor {
+    type Value = Option<Vec<VersionJsonFile>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a PyPI per-version JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut files = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "urls" {
+                files = map.next_value::<VersionJsonUrls>()?.0;
+            } else {
+                let _: serde::de::IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// A `urls` value: its entries when it is an array, `None` for any other
+/// JSON value — the same answer `Value::as_array` gives.
+struct VersionJsonUrls(Option<Vec<VersionJsonFile>>);
+
+impl<'de> serde::Deserialize<'de> for VersionJsonUrls {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(VersionJsonUrlsVisitor)
+    }
+}
+
+struct VersionJsonUrlsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for VersionJsonUrlsVisitor {
+    type Value = VersionJsonUrls;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut files = Vec::new();
+        while let Some(entry) = seq.next_element::<serde_json::Value>()? {
+            files.push(VersionJsonFile {
+                filename: value_str(entry.get("filename")).map(str::to_string),
+                url: value_str(entry.get("url")).map(str::to_string),
+                sha256: sha256_of(&entry).map(str::to_string),
+            });
+        }
+        Ok(VersionJsonUrls(Some(files)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(VersionJsonUrls(None))
     }
 }
 
@@ -2852,7 +3179,7 @@ pub fn extract_upstream_file_url(
         ))
     })?;
 
-    require_https_metadata_url(url, MetadataUrlSubject::PypiFileUrl)?;
+    require_https_metadata_url(url, PYPI_FILE_URL_SUBJECT)?;
 
     Ok(url.to_string())
 }
@@ -2860,9 +3187,31 @@ pub fn extract_upstream_file_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::legs_of;
+    use hort_domain::ports::format_handler::payload_layout_of;
+    use hort_domain::types::{PayloadLayout, PayloadShape, Placement};
 
     fn handler() -> PyPiFormatHandler {
         PyPiFormatHandler
+    }
+
+    /// The ordering the handler answers is PEP 440's: a post-release
+    /// sorts above the release it post-dates.
+    #[test]
+    fn version_discovery_orders_versions_by_pep_440() {
+        let h = handler();
+        let ordering = h
+            .version_discovery()
+            .expect("pypi participates")
+            .version_ordering();
+        assert_eq!(
+            ordering.compare("1.0.post1", "1.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            ordering.compare("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
     }
 
     // -- the version the distribution filename carries ---------------------
@@ -3759,6 +4108,47 @@ mod tests {
         }
     }
 
+    /// The simple-index projection key, byte for byte: one row per
+    /// package, named by the PEP 503 normalised form, whatever spelling the
+    /// request or the rejected artifact used.
+    #[test]
+    fn upstream_index_projection_key_is_one_pep_503_row_per_package() {
+        let id = uuid::Uuid::parse_str("0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69").unwrap();
+        let h = PyPiFormatHandler;
+        for raw in [
+            "Some.Package",
+            "some_package",
+            "SOME-PACKAGE",
+            "some--package",
+        ] {
+            assert_eq!(
+                h.upstream_index_projection_key(id, raw).as_deref(),
+                Some("pypi_simple_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:some-package"),
+                "{raw}"
+            );
+        }
+        // A trailing separator run is dropped, not kept as a dangling `-`.
+        assert_eq!(
+            h.upstream_index_projection_key(id, "foo-_.").as_deref(),
+            Some("pypi_simple_proj:0b9f1c52-6d1e-4a39-8a55-3f1d2c4b5a69:foo")
+        );
+    }
+
+    /// The key is built from the very function the handler's
+    /// `normalize_name` exposes, so a change to PEP 503 handling moves the
+    /// writer, the evictor and the artifact name together.
+    #[test]
+    fn upstream_index_projection_key_follows_normalize_name() {
+        let id = uuid::Uuid::nil();
+        let h = PyPiFormatHandler;
+        for raw in ["Foo", "a.b_c-d", "x___y", "Z"] {
+            assert_eq!(
+                h.upstream_index_projection_key(id, raw),
+                Some(format!("pypi_simple_proj:{id}:{}", h.normalize_name(raw)))
+            );
+        }
+    }
+
     #[test]
     fn upstream_checksum_metadata_path_happy_path() {
         let coords = coords_for("requests", Some("2.31.0"), "requests-2.31.0.tar.gz");
@@ -4176,18 +4566,24 @@ mod tests {
         );
     }
 
+    /// Distinct from the file-fixture test: confirm `http://` specifically
+    /// hits the non-https branch (regression guard against accidentally
+    /// accepting http via a typo like `http`) — and is refused in PyPI's
+    /// own words. The full message is pinned rather than a fragment of it:
+    /// [`PYPI_FILE_URL_SUBJECT`] is what operators search the logs for, and
+    /// it reads exactly as it did when each call site spelled it.
     #[test]
     fn extract_upstream_file_url_http_scheme_explicitly_rejected() {
-        // Distinct from the file-fixture test: confirm http:// specifically
-        // hits the non-https branch (regression guard against accidentally
-        // accepting http via a typo like `http`).
         let body =
             br#"{"urls":[{"filename":"x-1.0.tar.gz","url":"http://example.com/x-1.0.tar.gz"}]}"#;
         let err = extract_upstream_file_url(body, "x-1.0.tar.gz", PYPI_TEST_MAX).unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
-        assert!(
-            err.to_string().contains("non-https"),
-            "unexpected message: {err}"
+        assert_eq!(
+            err.to_string(),
+            DomainError::Validation(
+                "upstream PyPI returned non-https URL: http://example.com/x-1.0.tar.gz".to_string()
+            )
+            .to_string()
         );
     }
 
@@ -4259,6 +4655,255 @@ mod tests {
             .parse_upstream_checksum(&mut Cursor::new(&body), &coords)
             .expect("at-cap body must parse");
         assert_eq!(cs.algorithm(), HashAlgorithm::Sha256);
+    }
+
+    // -- download legs -------------------------------------------------------
+
+    fn pypi_legs(
+        version: Option<&str>,
+        documents: Vec<Vec<u8>>,
+    ) -> DomainResult<DownloadResolution> {
+        let coords = crate::test_support::download_leg_coords("x", version, RepositoryFormat::Pypi);
+        handler().download_legs(&coords, &crate::test_support::InMemoryDocuments(documents))
+    }
+
+    /// Every leg's checksum is what the per-request parser answers for the
+    /// same document and the same file — the two readers select through one
+    /// rule, so an `Ok` leg and an `Ok` parse agree and an `Err` leg is an
+    /// `Err` parse.
+    fn assert_legs_agree_with_the_per_request_parser(body: &[u8]) {
+        let legs = legs_of(pypi_legs(Some("1.0"), vec![body.to_vec()]));
+        assert!(
+            !legs.is_empty(),
+            "the agreement check needs at least one leg"
+        );
+        for leg in legs {
+            let Ok(leg) = leg else { continue };
+            let coords = ArtifactCoords {
+                path: leg.logical_path.clone(),
+                ..crate::test_support::download_leg_coords("x", Some("1.0"), RepositoryFormat::Pypi)
+            };
+            let parsed = handler()
+                .parse_upstream_checksum(&mut Cursor::new(body), &coords)
+                .unwrap();
+            assert_eq!(leg.checksum, ChecksumSource::Published(parsed), "{leg:?}");
+        }
+    }
+
+    #[test]
+    fn download_metadata_requests_ask_the_repository_upstream_for_the_version_json() {
+        let coords = crate::test_support::download_leg_coords(
+            "My_Package",
+            Some("1.0.0"),
+            RepositoryFormat::Pypi,
+        );
+        assert_eq!(
+            handler().download_metadata_requests(&coords),
+            vec![DownloadMetadataRequest {
+                path: "/pypi/my-package/1.0.0/json".to_string(),
+                host: MetadataHost::Base,
+            }]
+        );
+    }
+
+    #[test]
+    fn download_legs_are_one_per_distribution_in_document_order() {
+        let body = include_bytes!("../tests/fixtures/pypi/requests_2.31.0.json").to_vec();
+        let coords = crate::test_support::download_leg_coords(
+            "requests",
+            Some("2.31.0"),
+            RepositoryFormat::Pypi,
+        );
+        let resolution = handler()
+            .download_legs(&coords, &crate::test_support::InMemoryDocuments(vec![body]))
+            .unwrap();
+        let legs = legs_of(Ok(resolution));
+        let leg = |filename: &str, url: &str, sha256: &str| DownloadLeg {
+            logical_path: format!("simple/requests/{filename}"),
+            filename: Some(filename.to_string()),
+            reference: DownloadRef::AbsoluteUrl {
+                url: url.to_string(),
+                scheme: UrlSchemeRule::Https(PYPI_FILE_URL_SUBJECT),
+            },
+            checksum: ChecksumSource::Published(
+                UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, sha256.to_string()).unwrap(),
+            ),
+            gates_the_remaining_legs: false,
+        };
+        assert_eq!(
+            legs.into_iter().collect::<DomainResult<Vec<_>>>().unwrap(),
+            vec![
+                leg(
+                    "requests-2.31.0-py3-none-any.whl",
+                    "https://files.pythonhosted.org/packages/70/8e/0e2d847013cb52cd35b38c009bb167a1a26b2ce6cd6965bf26b47bc0bf44/requests-2.31.0-py3-none-any.whl",
+                    REQUESTS_WHEEL_SHA256,
+                ),
+                leg(
+                    "requests-2.31.0.tar.gz",
+                    "https://files.pythonhosted.org/packages/9d/be/10918a2eac4ae9f02f6cfe6414b7a155ccd8f7f9d4380d62fd5b955065c3/requests-2.31.0.tar.gz",
+                    REQUESTS_SDIST_SHA256,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn download_legs_skip_entries_that_name_no_distribution_and_fail_a_bad_one_alone() {
+        let upper = "A".repeat(64);
+        let body = format!(
+            r#"{{"urls":[
+                {{"filename":"x-1.0.tar.gz","url":"https://e.example/x-1.0.tar.gz","digests":{{"md5":"00"}}}},
+                {{"url":"https://e.example/unnamed"}},
+                {{"filename":"x-1.0-no-url.whl"}},
+                {{"filename":7,"url":"https://e.example/7"}},
+                5,
+                "entry",
+                {{"filename":"x-1.0-py3-none-any.whl","url":"https://e.example/x.whl","digests":{{"sha256":"{upper}"}}}}
+            ]}}"#
+        );
+        let legs = legs_of(pypi_legs(Some("1.0"), vec![body.clone().into_bytes()]));
+        assert_eq!(legs.len(), 2, "{legs:?}");
+        let err = legs[0].as_ref().unwrap_err();
+        assert!(
+            err.to_string().contains("does not publish a SHA-256"),
+            "{err:?}"
+        );
+        let ok = legs[1].as_ref().unwrap();
+        assert_eq!(ok.filename.as_deref(), Some("x-1.0-py3-none-any.whl"));
+        assert_eq!(
+            ok.checksum,
+            ChecksumSource::Published(
+                UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, "a".repeat(64)).unwrap()
+            )
+        );
+        assert_legs_agree_with_the_per_request_parser(body.as_bytes());
+    }
+
+    #[test]
+    fn download_legs_take_a_repeated_filename_digest_from_its_first_entry() {
+        let (first, second) = ("1".repeat(64), "2".repeat(64));
+        let body = format!(
+            r#"{{"urls":[
+                {{"filename":"x-1.0.tar.gz","url":"https://e.example/a","digests":{{"sha256":"{first}"}}}},
+                {{"filename":"x-1.0.tar.gz","url":"https://e.example/b","digests":{{"sha256":"{second}"}}}}
+            ]}}"#
+        );
+        let legs = legs_of(pypi_legs(Some("1.0"), vec![body.clone().into_bytes()]));
+        let checksums: Vec<_> = legs
+            .iter()
+            .map(|leg| leg.as_ref().unwrap().checksum.clone())
+            .collect();
+        let expected = ChecksumSource::Published(
+            UpstreamPublishedChecksum::new(HashAlgorithm::Sha256, first).unwrap(),
+        );
+        assert_eq!(checksums, vec![expected.clone(), expected]);
+        assert_legs_agree_with_the_per_request_parser(body.as_bytes());
+    }
+
+    #[test]
+    fn download_legs_refuse_a_filename_with_no_basename() {
+        let body = br#"{"urls":[{"filename":"dir/","url":"https://e.example/d","digests":{"sha256":"00"}}]}"#;
+        let legs = legs_of(pypi_legs(Some("1.0"), vec![body.to_vec()]));
+        let err = legs[0].as_ref().unwrap_err();
+        assert!(
+            err.to_string().contains("non-empty path basename"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn download_legs_verify_no_distribution_of_an_over_cap_document() {
+        let max = PYPI_VERSION_JSON_MAX_BYTES as usize;
+        let legs = legs_of(pypi_legs(
+            Some("1.0"),
+            vec![pypi_padded_body("x-1.0.tar.gz", max + 1)],
+        ));
+        let err = legs[0].as_ref().unwrap_err();
+        let per_request = handler()
+            .parse_upstream_checksum(
+                &mut Cursor::new(pypi_padded_body("x-1.0.tar.gz", max + 1)),
+                &coords_for("x", Some("1.0"), "x-1.0.tar.gz"),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), per_request.to_string());
+
+        let at_cap = pypi_padded_body("x-1.0.tar.gz", max);
+        assert!(legs_of(pypi_legs(Some("1.0"), vec![at_cap.clone()]))[0].is_ok());
+        assert_legs_agree_with_the_per_request_parser(&at_cap);
+    }
+
+    #[test]
+    fn download_legs_read_the_last_urls_key_as_a_json_value_would() {
+        let named = r#"[{"filename":"x-1.0.tar.gz","url":"https://e.example/x","digests":{"sha256":"00"}}]"#;
+        let later_array = format!(r#"{{"urls":"x","info":{{"k":[1,2]}},"urls":{named}}}"#);
+        assert_eq!(
+            legs_of(pypi_legs(Some("1.0"), vec![later_array.into_bytes()])).len(),
+            1
+        );
+        let later_null = format!(r#"{{"urls":{named},"urls":null}}"#);
+        assert!(matches!(
+            pypi_legs(Some("1.0"), vec![later_null.into_bytes()]).unwrap(),
+            DownloadResolution::NoLegs { .. }
+        ));
+    }
+
+    #[test]
+    fn download_legs_are_none_for_a_document_without_a_urls_array() {
+        let malformed = include_bytes!("../tests/fixtures/pypi/malformed.txt");
+        let not_arrays = ["true", "-1", "1", "1.5", r#""s""#, "null", r#"{"a":[1]}"#]
+            .map(|urls| format!(r#"{{"urls":{urls}}}"#).into_bytes());
+        let bodies = not_arrays.into_iter().chain([
+            br#"{"info":{}}"#.to_vec(),
+            b"[]".to_vec(),
+            br#"{"urls":[]} trailing"#.to_vec(),
+            malformed.to_vec(),
+        ]);
+        for body in bodies {
+            let resolution = pypi_legs(Some("1.0"), vec![body.clone()]).unwrap();
+            assert!(
+                matches!(resolution, DownloadResolution::NoLegs { .. }),
+                "{}: got {resolution:?}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    }
+
+    /// The `urls` reader answers every value JSON has, so serde_json never
+    /// asks it what it expected; a value outside JSON's data model is
+    /// refused naming it.
+    #[test]
+    fn a_urls_value_outside_the_json_data_model_is_refused() {
+        let bytes = serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(b"urls");
+        let err = <VersionJsonUrls as serde::Deserialize>::deserialize(bytes)
+            .err()
+            .expect("bytes are not a JSON value");
+        assert!(err.to_string().contains("any JSON value"), "{err}");
+    }
+
+    #[test]
+    fn download_legs_are_empty_for_an_empty_urls_array() {
+        let body = include_bytes!("../tests/fixtures/pypi/empty_urls.json").to_vec();
+        assert!(legs_of(pypi_legs(Some("1.0"), vec![body])).is_empty());
+    }
+
+    #[test]
+    fn download_legs_refuse_coords_without_a_version() {
+        let err = pypi_legs(None, vec![]).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn download_legs_pass_a_delivery_failure_through() {
+        let err = pypi_legs(Some("1.0"), vec![]).unwrap_err();
+        assert!(err.to_string().contains("not delivered"), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_probed_checksum_is_refused_because_pypi_never_probes() {
+        let err = handler()
+            .parse_probed_checksum(HashAlgorithm::Sha256, &mut &b"00"[..])
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "got {err:?}");
     }
 
     #[test]
@@ -7105,6 +7750,69 @@ Long description body.\n" as &[u8];
                 h.scan_kind(&crate::test_support::artifact_row_at(path)),
                 *expected,
                 "{path}"
+            );
+        }
+    }
+
+    // -- payload materialisation ---------------------------------------
+
+    #[test]
+    fn a_wheel_is_a_zip_tree_read_as_installed_metadata() {
+        let row = crate::test_support::artifact_row_at("simple/p/p-1.0-py3-none-any.whl");
+        assert_eq!(
+            payload_layout_of(&PyPiFormatHandler, ArtifactKind::PyWheel, &row),
+            Some(PayloadLayout::new(
+                PayloadShape::Tree {
+                    container: ArchiveContainer::Zip,
+                    placement: Placement::AtRoot,
+                },
+                EvidenceClasses::only(EvidenceClass::Installed)
+            ))
+        );
+        assert!(PyPiFormatHandler.payload_materialisation().is_some());
+    }
+
+    /// **A gzip sdist declares both classes.** It is a source distribution:
+    /// the egg metadata a setuptools build leaves is read as installed
+    /// metadata, and the declarations every build ships beside the source
+    /// are read only as declarations. Either class alone leaves the other's
+    /// findings unreachable — a flit-core sdist carries no egg metadata at
+    /// all, and a setuptools one's egg metadata yields what its
+    /// declarations do not.
+    #[test]
+    fn a_gzip_sdist_is_read_for_its_declarations_and_its_built_metadata() {
+        let row = crate::test_support::artifact_row_at("simple/p/p-1.0.tar.gz");
+        let layout = payload_layout_of(&PyPiFormatHandler, ArtifactKind::PySdist, &row)
+            .expect("a gzip sdist has a layout");
+        assert_eq!(
+            layout.shape(),
+            &PayloadShape::Tree {
+                container: ArchiveContainer::GzipTar,
+                placement: Placement::AtRoot,
+            }
+        );
+        assert_eq!(
+            layout.evidence(),
+            EvidenceClasses::only(EvidenceClass::Declaration).with(EvidenceClass::Installed)
+        );
+    }
+
+    #[test]
+    fn no_other_shape_has_a_pypi_layout() {
+        let row = crate::test_support::artifact_row_at("simple/legacy/legacy-1.0.zip");
+        for kind in [
+            ArtifactKind::MavenJar,
+            ArtifactKind::MavenPom,
+            ArtifactKind::NpmTarball,
+            ArtifactKind::CargoCrate,
+            ArtifactKind::OciBlob,
+            ArtifactKind::OciManifest,
+            ArtifactKind::Other,
+        ] {
+            assert_eq!(
+                payload_layout_of(&PyPiFormatHandler, kind, &row),
+                None,
+                "{kind}"
             );
         }
     }

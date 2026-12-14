@@ -426,7 +426,6 @@ impl DesiredState {
         push_retention_policy_scope_reference_errors(self, &declared_repos, &mut errors);
         push_upstream_mapping_reference_errors(self, &declared_repos, &mut errors);
         push_upstream_mapping_identity_duplicates(&self.upstream_mappings, &mut errors);
-        push_upstream_mapping_format_compatibility_errors(self, &mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -1285,9 +1284,10 @@ pub fn validate_exclusion_scope_not_implemented(state: &DesiredState) -> Vec<Val
 /// differs from the virtual repository's own.
 ///
 /// Nothing compares the two. Cross-spec validation requires each member
-/// to be declared and non-virtual; the per-spec virtual-shape validator
-/// checks only the virtual's *own* format against
-/// `VIRTUAL_SERVE_SUPPORTED_FORMATS`; and at serve time
+/// to be declared and non-virtual;
+/// [`validate_virtual_repository_requires_virtual_serve`] checks only the
+/// virtual's *own* format against the set the serving crates declare; and
+/// at serve time
 /// `VirtualResolutionUseCase::resolve_members` re-checks Read
 /// visibility and repository type, not format. So a `pypi` hosted
 /// repository can be a member of an `npm` virtual, and — because a
@@ -1368,6 +1368,355 @@ pub fn validate_virtual_member_formats_not_enforced(state: &DesiredState) -> Vec
                 ),
             });
         }
+    }
+    errors
+}
+
+/// Apply-time linter rejecting a `type: virtual` repository on a format
+/// no inbound crate of this build serves virtually.
+///
+/// A virtual repository is served by the inbound HTTP crate that serves
+/// its format: that crate's read handlers branch on
+/// `RepositoryType::Virtual` into member resolution (ADR 0031). On a
+/// format no such crate serves, `virtualMembers` is accepted, persisted as
+/// membership edges and served by nothing — the ADR 0015 inert-field
+/// block, of which `virtualMembers` was the canonical instance.
+///
+/// `virtual_serve_capable_formats` holds the format names some mounted
+/// inbound crate declares it serves virtually, unioned by the composition
+/// root. This function reads only that set and holds no format list of
+/// its own, so a crate that starts (or stops) serving a format virtually
+/// changes this rejection with no edit here. The set is keyed by the
+/// canonical `RepositoryFormat` rendering, which is the name an alias such
+/// as `gradle` is declared under as well — a set of protocol names would
+/// refuse a `gradle` virtual the Maven crate serves.
+///
+/// The declared `format` is compared after
+/// [`RepositoryFormat::from_str`](hort_domain::entities::repository::RepositoryFormat)
+/// normalisation, the way every runtime format lookup reads it, so `NPM`
+/// is `npm`. An unknown format is not special-cased: row 0's format rule
+/// rejects it, and both the apply and `validate-config` stop at row 0
+/// before this row runs.
+///
+/// The rejection renders the set, so an operator reads what this build
+/// serves rather than a sentence kept in step with it by hand.
+///
+/// **Fail-closed.** No escape hatch. Pure function of `DesiredState` plus
+/// the capability set; one error per offending repository.
+pub fn validate_virtual_repository_requires_virtual_serve(
+    state: &DesiredState,
+    virtual_serve_capable_formats: &std::collections::HashSet<String>,
+) -> Vec<ValidationError> {
+    use hort_domain::entities::repository::{RepositoryFormat, RepositoryType};
+
+    let mut errors = Vec::new();
+    for env in &state.repositories {
+        if !matches!(
+            RepositoryType::from_str(&env.spec.repo_type),
+            Ok(RepositoryType::Virtual)
+        ) {
+            continue;
+        }
+        let Ok(format) = RepositoryFormat::from_str(&env.spec.format);
+        if virtual_serve_capable_formats.contains(&format.to_string()) {
+            continue;
+        }
+        errors.push(ValidationError::Invalid {
+            kind: Kind::ArtifactRepository,
+            name: env.metadata.name.clone(),
+            detail: format!(
+                "type=virtual is not serve-supported for format `{format}` — no inbound \
+                 crate this build mounts serves a `{format}` virtual repository, so \
+                 `virtualMembers` would be accepted but never served (ADR 0015 \
+                 inert-field). {supported} See ADR 0031 and \
+                 docs/architecture/how-to/declare-gitops-config.md",
+                format = env.spec.format,
+                supported = render_virtual_serve_formats(virtual_serve_capable_formats),
+            ),
+        });
+    }
+    errors
+}
+
+/// The sentence naming every format this build serves virtually, sorted
+/// so the message is the same on every apply.
+fn render_virtual_serve_formats(formats: &std::collections::HashSet<String>) -> String {
+    match listed_formats(formats) {
+        Some(listed) => format!("Formats this build serves virtually: {listed}."),
+        None => "This build serves no format virtually.".to_string(),
+    }
+}
+
+/// `formats` sorted and back-quoted for a rejection message, so the
+/// message is the same on every apply — or `None` for the empty set, which
+/// each row words for itself rather than rendering an empty list.
+fn listed_formats(formats: &std::collections::HashSet<String>) -> Option<String> {
+    let mut sorted: Vec<&str> = formats.iter().map(String::as_str).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_unstable();
+    let listed: Vec<String> = sorted.iter().map(|f| format!("`{f}`")).collect();
+    Some(listed.join(", "))
+}
+
+/// A repository's declared `format` rendered the way every runtime lookup
+/// keys on it: [`RepositoryFormat::from_str`](hort_domain::entities::repository::RepositoryFormat)
+/// normalisation and back, so `Cargo` is `cargo` and a deprecated spelling
+/// is its current name. The format registry is keyed by exactly this
+/// rendering, so it is what a set of registry keys is asked about.
+fn registry_key_of(declared_format: &str) -> String {
+    let Ok(format) = declared_format.parse::<hort_domain::entities::repository::RepositoryFormat>();
+    format.to_string()
+}
+
+/// Apply-time linter rejecting a `proxy.indexUpstreamUrl` on a repository
+/// whose format no fetch reads it for.
+///
+/// The override exists for a registry that hosts its index apart from its
+/// downloads, and only the protocol that does so reads it: the cargo
+/// serving crate's pull-through asks the override for `config.json` and
+/// the sparse-index entry, and the prefetch download leg asks it for the
+/// documents the cargo handler addresses to the index host. On any other
+/// format the field is persisted and never read — the ADR 0015
+/// inert-field block.
+///
+/// `index_upstream_url_formats` holds the format registry keys that
+/// resolve the protocol the cargo serving crate declares it reads the
+/// field for, assembled by the composition root. This function reads only
+/// that set and names no format of its own, so a protocol that starts (or
+/// stops) reading the field changes this rejection with no edit here.
+///
+/// The declared `format` is compared after
+/// [`RepositoryFormat::from_str`](hort_domain::entities::repository::RepositoryFormat)
+/// normalisation, the rendering the prefetch leg looks its handler up by,
+/// so `Cargo` is `cargo` — an alias of the protocol is a registry key of
+/// its own and is in the set exactly when it resolves that protocol's
+/// handler. An unknown format is not special-cased: row 0's format rule
+/// rejects it, and both the apply and `validate-config` stop at row 0
+/// before this row runs. Neither is the repository type: row 0 already
+/// refuses the field on anything but a proxy.
+///
+/// The rejection renders the set, so an operator reads what this build
+/// reads the field for rather than a sentence kept in step with it by hand.
+///
+/// **Fail-closed.** No escape hatch. Pure function of `DesiredState` plus
+/// the set; one error per offending repository.
+pub fn validate_index_upstream_url_requires_consumer(
+    state: &DesiredState,
+    index_upstream_url_formats: &std::collections::HashSet<String>,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for env in &state.repositories {
+        let declares_override = env
+            .spec
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.index_upstream_url.is_some());
+        if !declares_override
+            || index_upstream_url_formats.contains(&registry_key_of(&env.spec.format))
+        {
+            continue;
+        }
+        let supported = match listed_formats(index_upstream_url_formats) {
+            Some(listed) => format!("Formats whose pull-through reads it: {listed}."),
+            None => "No format this build serves reads it.".to_string(),
+        };
+        errors.push(ValidationError::Invalid {
+            kind: Kind::ArtifactRepository,
+            name: env.metadata.name.clone(),
+            detail: format!(
+                "proxy.indexUpstreamUrl is read by no fetch for format `{format}` — the \
+                 override would be persisted and never used (ADR 0015 inert-field). \
+                 {supported} Remove the field, or declare the repository with a format \
+                 that reads it.",
+                format = env.spec.format,
+            ),
+        });
+    }
+    errors
+}
+
+/// Apply-time linter rejecting a plaintext (`http://`)
+/// `proxy.indexUpstreamUrl` that the repository's catch-all
+/// `UpstreamMapping` cannot carry: one that does not carry
+/// `insecureUpstreamUrl: true`, or one that carries TLS material.
+///
+/// A plaintext `upstreamUrl` needs the mapping's opt-in, refused per
+/// envelope by `validate_upstream_mapping` and re-checked by the value
+/// object's constructor. The index override is the same question asked of
+/// a second URL: the pull-through and the prefetch download leg fetch the
+/// index documents through the catch-all mapping (`pathPrefix: ""`, the
+/// one both resolve) re-pointed at the override, so the override travels
+/// with that mapping's credential and TLS posture. Accepting a plaintext
+/// override without the opt-in would send the mapping's credential to the
+/// override host in the clear — and the index it answers with is where the
+/// cargo checksum the ingest verifies against is read from.
+///
+/// The TLS posture is the second half of the same question. TLS material
+/// (`caBundleRef`, the mTLS pair, `pinnedCertSha256`) requires an `https`
+/// upstream and the opt-in does not lift that, because a pin is never
+/// presented and a CA bundle or client certificate never used on a
+/// connection with no TLS handshake. A catch-all carrying any of it
+/// therefore cannot be re-pointed at a plaintext override at all, opted in
+/// or not, and the refusal says so rather than naming the opt-in the
+/// operator may already have set.
+///
+/// The per-envelope shape check (`http` or `https` with a host) stays in
+/// `validate_index_upstream_url`; this row needs the mapping envelope, which
+/// no single `ArtifactRepository` envelope carries. The runtime derives the
+/// override through `RepositoryUpstreamMapping::with_upstream_url`, which
+/// re-runs the whole constructor, and this row refuses at apply both of the
+/// constructor's rules that turn on the override's scheme — so a
+/// configuration it accepts is one whose re-pointed mapping the runtime
+/// constructs. The one refusal it leaves to the first pull is a URL the
+/// shape check's prefix test admits and a URL parser does not (an
+/// out-of-range port, say), which is no transport question and is not this
+/// row's.
+///
+/// The scheme is matched case-sensitively, as the shape check matches it:
+/// any other spelling of `http://` is not an http(s) URL to that check and
+/// is already refused there. A repository with no catch-all mapping is
+/// refused too — there is no mapping to carry the opt-in, and a mapping
+/// added later is judged when it arrives.
+///
+/// **Fail-closed.** The opt-in on the catch-all mapping is the only switch
+/// (ADR 0010: no second knob). Not retired by a future implementation: a
+/// plaintext index is a credential-leak surface under any implementation.
+/// Pure function of `DesiredState`; one error per offending repository.
+pub fn validate_index_upstream_url_plaintext_requires_opt_in(
+    state: &DesiredState,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for env in &state.repositories {
+        let Some(index) = env
+            .spec
+            .proxy
+            .as_ref()
+            .and_then(|p| p.index_upstream_url.as_deref())
+        else {
+            continue;
+        };
+        if !index.starts_with("http://") {
+            continue;
+        }
+        let catch_all = state
+            .upstream_mappings
+            .iter()
+            .find(|m| m.spec.repository == env.metadata.name && m.spec.path_prefix.is_empty());
+        // TLS material is judged first: the opt-in cannot lift it, so it is
+        // the refusal whose remedy works whatever the opt-in says.
+        let detail = match catch_all {
+            Some(m) if !m.spec.tls_material_fields().is_empty() => format!(
+                "proxy.indexUpstreamUrl `{index}` is plaintext (http://), and its catch-all \
+                 UpstreamMapping `{}` (pathPrefix: \"\"), through which the index is fetched, \
+                 carries TLS material ({}). TLS material cannot describe a plaintext \
+                 upstream — a pinned certificate is never presented and a CA bundle or \
+                 client certificate never used on a connection with no TLS handshake — so \
+                 the mapping cannot be re-pointed at this override, and \
+                 insecureUpstreamUrl does not lift that. Switch proxy.indexUpstreamUrl to \
+                 https://.",
+                m.metadata.name,
+                m.spec.tls_material_fields().join(", "),
+            ),
+            Some(m) if m.spec.insecure_upstream_url => continue,
+            Some(m) => plaintext_index_without_opt_in(
+                index,
+                &format!(
+                    "its catch-all UpstreamMapping `{}` (pathPrefix: \"\"), through which the \
+                     index is fetched, does not carry insecureUpstreamUrl: true",
+                    m.metadata.name
+                ),
+            ),
+            None => plaintext_index_without_opt_in(
+                index,
+                "no catch-all UpstreamMapping (pathPrefix: \"\") is declared for it to carry \
+                 insecureUpstreamUrl: true",
+            ),
+        };
+        errors.push(ValidationError::Invalid {
+            kind: Kind::ArtifactRepository,
+            name: env.metadata.name.clone(),
+            detail,
+        });
+    }
+    errors
+}
+
+/// Row 22's refusal of a plaintext index override no mapping consented
+/// to, with `missing` saying which consent is absent.
+fn plaintext_index_without_opt_in(index: &str, missing: &str) -> String {
+    format!(
+        "proxy.indexUpstreamUrl `{index}` is plaintext (http://), and {missing}. \
+         Plaintext upstream is a credential-leak surface: the override is fetched \
+         with that mapping's credential. Set insecureUpstreamUrl: true on the \
+         mapping to acknowledge it, or switch proxy.indexUpstreamUrl to https://."
+    )
+}
+
+/// Apply-time linter rejecting an `UpstreamMapping.upstreamNamePrefix` on
+/// a mapping whose repository's format no fetch splices it into.
+///
+/// The proxy adapter splices the prefix into exactly one URL grammar, the
+/// registry API's `<base>/v2/<prefix>/<name>/...`, and only the fetches of
+/// the protocol that speaks it compose through that grammar. Every other
+/// format's fetches take a path their caller composed and the adapter
+/// splices nothing into it, so on such a repository the field is persisted
+/// and never sent — the ADR 0015 inert-field block. An operator who needs a
+/// path segment on one of those formats can include it in `upstreamUrl`,
+/// because their paths pin no fixed root.
+///
+/// `upstream_name_prefix_formats` holds the format registry keys that
+/// resolve the protocol the proxy adapter declares it splices the prefix
+/// for, assembled by the composition root. This function reads only that
+/// set and names no format of its own.
+///
+/// The repository's declared `format` is compared after
+/// [`RepositoryFormat::from_str`](hort_domain::entities::repository::RepositoryFormat)
+/// normalisation, the rendering every runtime lookup keys on, so `OCI` is
+/// `oci`. A mapping whose `spec.repository` resolves to no declared
+/// repository is skipped: row 0 reports it as `DanglingReference`, and a
+/// second error for the same root cause would only add noise.
+///
+/// The rejection renders the set. **Fail-closed.** No escape hatch. Pure
+/// function of `DesiredState` plus the set; one error per offending
+/// mapping.
+pub fn validate_upstream_name_prefix_requires_consumer(
+    state: &DesiredState,
+    upstream_name_prefix_formats: &std::collections::HashSet<String>,
+) -> Vec<ValidationError> {
+    let formats_by_repo: HashMap<&str, &str> = state
+        .repositories
+        .iter()
+        .map(|e| (e.metadata.name.as_str(), e.spec.format.as_str()))
+        .collect();
+    let mut errors = Vec::new();
+    for env in &state.upstream_mappings {
+        if env.spec.upstream_name_prefix.is_none() {
+            continue;
+        }
+        let Some(&format) = formats_by_repo.get(env.spec.repository.as_str()) else {
+            continue;
+        };
+        if upstream_name_prefix_formats.contains(&registry_key_of(format)) {
+            continue;
+        }
+        let supported = match listed_formats(upstream_name_prefix_formats) {
+            Some(listed) => format!("Formats whose fetches carry it: {listed}."),
+            None => "No format this build serves carries it.".to_string(),
+        };
+        errors.push(ValidationError::Invalid {
+            kind: Kind::UpstreamMapping,
+            name: env.metadata.name.clone(),
+            detail: format!(
+                "spec.upstreamNamePrefix is spliced into no fetch for repository `{repo}` \
+                 of format `{format}` — the prefix would be persisted and never sent \
+                 (ADR 0015 inert-field). {supported} Remove the field (a path segment \
+                 this format needs can go in `upstreamUrl`), or map a repository of a \
+                 format that carries it.",
+                repo = env.spec.repository,
+            ),
+        });
     }
     errors
 }
@@ -1707,91 +2056,6 @@ fn push_upstream_mapping_reference_errors(
                 target_kind: Kind::ArtifactRepository,
                 missing_name: repo.clone(),
             });
-        }
-    }
-}
-
-/// Two `UpstreamMapping` fields are **format-effective**: only one
-/// format's adapter consumes each, so a mapping declaring one against a
-/// repository of any other format would be persisted and then decide
-/// nothing. Both are rejected at gitops validate time rather than
-/// silently stored ([ADR 0015](../../docs/adr/0015-apply-time-linter-inert-fields-and-naming.md)).
-///
-/// - `spec.upstreamNamePrefix` — **OCI only**. The other format
-///   adapters don't splice it into outbound URL composition, and an
-///   operator can get the same shape by including the prefix in
-///   `upstreamUrl` because their format-native paths pin no fixed root.
-/// - `spec.notFoundCacheSeconds` — **Maven only**, today. The value is
-///   read by the *caller* that already resolved the mapping and handed
-///   to `PullDedup`'s coalesce entry points, and only the Maven
-///   pull-through legs pass it; every other format's legs pass `None`.
-///   So on a non-Maven repository the field would be an inert risk
-///   knob: the operator declares a 1-hour negative cache and gets the
-///   deployment's 30 s. Wiring another format is a call-site change
-///   with no schema or validator work, and **this rejection is deleted
-///   for that format in the same change** — keeping it past the
-///   condition that justified it would refuse a configuration that
-///   works.
-///
-/// The check runs *after* `push_upstream_mapping_reference_errors`, so
-/// a mapping whose `spec.repository` doesn't resolve to a declared
-/// `ArtifactRepository` is already reported as `DanglingReference` —
-/// this pass treats an unresolved reference as "skip, the dangling-
-/// reference error is the operator's actionable fix" rather than
-/// emitting two errors for the same root cause.
-fn push_upstream_mapping_format_compatibility_errors(
-    state: &DesiredState,
-    errors: &mut Vec<ValidationError>,
-) {
-    /// `(field name, the one format whose adapter consumes it, what to
-    /// do instead)`, with the per-envelope predicate that says whether
-    /// this envelope declares the field at all.
-    type FormatEffectiveField = (&'static str, &'static str, &'static str);
-    const NAME_PREFIX: FormatEffectiveField = (
-        "spec.upstreamNamePrefix",
-        "oci",
-        "Either remove the field (no other format adapter consumes it) \
-         or change the repository's format to `oci`.",
-    );
-    const NOT_FOUND_TTL: FormatEffectiveField = (
-        "spec.notFoundCacheSeconds",
-        "maven",
-        "Remove the field — the pull-through legs of the other formats \
-         pass the deployment-wide HORT_PULL_DEDUP_TTL_NOT_FOUND_SECS, so \
-         a value here would be stored and never read.",
-    );
-
-    let repos_by_name: HashMap<&str, &str> = state
-        .repositories
-        .iter()
-        .map(|e| (e.metadata.name.as_str(), e.spec.format.as_str()))
-        .collect();
-
-    for env in &state.upstream_mappings {
-        let declared: [(FormatEffectiveField, bool); 2] = [
-            (NAME_PREFIX, env.spec.upstream_name_prefix.is_some()),
-            (NOT_FOUND_TTL, env.spec.not_found_cache_seconds.is_some()),
-        ];
-        if !declared.iter().any(|(_, set)| *set) {
-            continue;
-        }
-        let Some(&format) = repos_by_name.get(env.spec.repository.as_str()) else {
-            // Dangling reference — already reported by
-            // `push_upstream_mapping_reference_errors`. Skip.
-            continue;
-        };
-        for ((field, effective_format, remedy), set) in declared {
-            if set && format != effective_format {
-                errors.push(ValidationError::Invalid {
-                    kind: Kind::UpstreamMapping,
-                    name: env.metadata.name.clone(),
-                    detail: format!(
-                        "{field} is {effective_format}-effective only; repository \
-                         `{}` has format `{format}`. {remedy}",
-                        env.spec.repository
-                    ),
-                });
-            }
         }
     }
 }
@@ -3649,14 +3913,6 @@ spec:
         );
     }
 
-    // -- Cross-format reject for upstreamNamePrefix --------------------
-    //
-    // The field is OCI-effective only. A non-OCI repository (npm,
-    // PyPI, Cargo, Maven, etc.) declaring `upstreamNamePrefix: ...` is
-    // an operator error — those format adapters don't consume the
-    // field, so silently persisting it would diverge gitops state from
-    // runtime behaviour.
-
     fn repo_yaml_with_format(name: &str, format: &str, repo_type: &str) -> Vec<u8> {
         let proxy_line = if repo_type == "proxy" {
             "  proxy: { upstreamUrl: https://example.com }\n"
@@ -3741,68 +3997,430 @@ metadata:
         .into_bytes()
     }
 
-    #[test]
-    fn validate_rejects_upstream_name_prefix_on_non_oci_repository() {
-        // npm repo + the field set → must reject with both
-        // upstreamNamePrefix and the actual format named in the error.
-        let files = vec![
+    // -- Field effectivity: indexUpstreamUrl and upstreamNamePrefix -----
+    //
+    // Both rows are handed the format registry keys whose consumer reads
+    // the field. The sets below are test inputs, not knowledge this crate
+    // holds; handing a row a set the build would never derive is how a
+    // test shows the row names no format of its own.
+
+    fn proxy_repo_yaml_with_index(name: &str, format: &str) -> Vec<u8> {
+        format!(
+            "apiVersion: project-hort.de/v1
+kind: ArtifactRepository
+metadata:
+  name: {name}
+spec:
+  name: {name}
+  format: {format}
+  type: proxy
+  storage: {{ backend: filesystem, path: /data/{name} }}
+  proxy:
+    upstreamUrl: https://example.com
+    indexUpstreamUrl: https://index.example.com
+  isPublic: true
+  replicationPriority: immediate
+"
+        )
+        .into_bytes()
+    }
+
+    fn index_override_state(name: &str, format: &str) -> DesiredState {
+        DesiredState::parse_files(vec![(
+            p("repo.yaml"),
+            proxy_repo_yaml_with_index(name, format),
+        )])
+        .unwrap()
+    }
+
+    fn name_prefix_state(repo_format: &str, prefix: Option<&str>) -> DesiredState {
+        DesiredState::parse_files(vec![
             (
                 p("repo.yaml"),
-                repo_yaml_with_format("npm-mirror", "npm", "proxy"),
+                repo_yaml_with_format("mirror", repo_format, "proxy"),
             ),
             (
                 p("mapping.yaml"),
-                um_yaml_with_prefix("npm-um", "npm-mirror", Some("docker.io")),
+                um_yaml_with_prefix("mirror-um", "mirror", prefix),
             ),
-        ];
-        let state = DesiredState::parse_files(files).unwrap();
-        let err = state.validate().expect_err("npm + field must be rejected");
-        let msgs: Vec<String> = err.0.iter().map(ToString::to_string).collect();
-        let combined = msgs.join("\n");
+        ])
+        .unwrap()
+    }
+
+    /// The ADR 0015 guarantee for `indexUpstreamUrl`: an override on a
+    /// format no fetch reads it for is refused at apply, not stored
+    /// inert. The message names the field, the declared format and the
+    /// set the row was handed.
+    #[test]
+    fn index_upstream_url_on_a_format_no_fetch_reads_it_for_is_rejected() {
+        let state = index_override_state("npm-mirror", "npm");
+        // Row 0 no longer judges the format, so the rejection is this
+        // row's and nothing else's.
+        state.validate().expect("row 0 must not judge the format");
+
+        let errors = validate_index_upstream_url_requires_consumer(&state, &capable(&["cargo"]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            combined.contains("upstreamNamePrefix"),
-            "error must name the offending field; got `{combined}`"
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                    if name == "npm-mirror"
+            ),
+            "{errors:?}"
         );
+        let detail = errors[0].to_string();
+        assert!(detail.contains("proxy.indexUpstreamUrl"), "{detail}");
+        assert!(detail.contains("format `npm`"), "{detail}");
+        assert!(detail.contains("ADR 0015"), "{detail}");
         assert!(
-            combined.contains("npm"),
-            "error must name the actual repository format; got `{combined}`"
+            detail.contains("Formats whose pull-through reads it: `cargo`."),
+            "the message must render the set it was handed: {detail}"
+        );
+    }
+
+    /// The declared format is compared the way the consumers look it up —
+    /// `RepositoryFormat::from_str` and back — so a case variant of a
+    /// member is accepted rather than refused on spelling.
+    #[test]
+    fn index_upstream_url_on_a_reading_format_is_accepted_whatever_its_case() {
+        for format in ["cargo", "Cargo", "CARGO"] {
+            let state = index_override_state("crates-mirror", format);
+            let errors =
+                validate_index_upstream_url_requires_consumer(&state, &capable(&["cargo"]));
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
+    }
+
+    /// The row holds no format of its own: handed a set that names `npm`
+    /// and not `cargo`, it accepts the npm override and refuses the cargo
+    /// one.
+    #[test]
+    fn index_upstream_url_row_decides_from_the_set_alone() {
+        let readers = capable(&["npm"]);
+        let npm = index_override_state("npm-mirror", "npm");
+        assert!(validate_index_upstream_url_requires_consumer(&npm, &readers).is_empty());
+        let cargo = index_override_state("crates-mirror", "cargo");
+        let errors = validate_index_upstream_url_requires_consumer(&cargo, &readers);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].to_string().contains("`npm`"), "{}", errors[0]);
+    }
+
+    /// A deprecated spelling is its current name to every runtime lookup,
+    /// so it is the current name to the row: the set is asked about
+    /// `conda`, never about `conda_native`.
+    #[test]
+    fn a_deprecated_spelling_is_asked_about_under_its_current_name() {
+        let state = index_override_state("conda-mirror", "conda_native");
+        assert!(
+            validate_index_upstream_url_requires_consumer(&state, &capable(&["conda"])).is_empty()
+        );
+        assert_eq!(
+            validate_index_upstream_url_requires_consumer(&state, &capable(&["conda_native"]))
+                .len(),
+            1,
+            "the set holds registry keys, and no registry key is a deprecated spelling"
         );
     }
 
     #[test]
-    fn validate_accepts_upstream_name_prefix_on_oci_repository() {
-        let files = vec![
-            (
-                p("repo.yaml"),
-                repo_yaml_with_format("oci-mirror", "oci", "proxy"),
-            ),
-            (
-                p("mapping.yaml"),
-                um_yaml_with_prefix("oci-um", "oci-mirror", Some("docker.io")),
-            ),
-        ];
-        let state = DesiredState::parse_files(files).unwrap();
-        state.validate().expect("oci + field must validate clean");
+    fn index_upstream_url_row_ignores_repositories_without_the_override() {
+        let state = DesiredState::parse_files(vec![(
+            p("repo.yaml"),
+            repo_yaml_with_format("npm-mirror", "npm", "proxy"),
+        )])
+        .unwrap();
+        assert!(validate_index_upstream_url_requires_consumer(&state, &capable(&[])).is_empty());
+    }
+
+    // -- a plaintext index override needs the catch-all mapping's opt-in --
+
+    /// A cargo proxy repository whose `indexUpstreamUrl` is `index`, plus
+    /// one mapping per `(pathPrefix, insecureUpstreamUrl)` pair.
+    fn plaintext_index_state(index: &str, mappings: &[(&str, bool)]) -> DesiredState {
+        let mappings: Vec<(&str, bool, &str)> = mappings
+            .iter()
+            .map(|&(prefix, insecure)| (prefix, insecure, ""))
+            .collect();
+        plaintext_index_state_with_tls(index, &mappings)
+    }
+
+    /// [`plaintext_index_state`] with a spec tail per mapping — the TLS
+    /// material it declares, as YAML lines under `spec:`.
+    fn plaintext_index_state_with_tls(
+        index: &str,
+        mappings: &[(&str, bool, &str)],
+    ) -> DesiredState {
+        let repo = format!(
+            "apiVersion: project-hort.de/v1
+kind: ArtifactRepository
+metadata:
+  name: crates-mirror
+spec:
+  name: crates-mirror
+  format: cargo
+  type: proxy
+  storage: {{ backend: filesystem }}
+  proxy:
+    upstreamUrl: https://example.com
+    indexUpstreamUrl: {index}
+  isPublic: true
+  replicationPriority: immediate
+"
+        );
+        let mut files = vec![(p("repo.yaml"), repo.into_bytes())];
+        for (i, (prefix, insecure, tls)) in mappings.iter().enumerate() {
+            let mapping = format!(
+                "apiVersion: project-hort.de/v1
+kind: UpstreamMapping
+metadata:
+  name: crates-mirror-um-{i}
+spec:
+  repository: crates-mirror
+  pathPrefix: '{prefix}'
+  upstreamUrl: https://crates.example.com
+  insecureUpstreamUrl: {insecure}
+  auth:
+    type: anonymous
+{tls}"
+            );
+            files.push((p(&format!("mapping-{i}.yaml")), mapping.into_bytes()));
+        }
+        DesiredState::parse_files(files).unwrap()
     }
 
     #[test]
-    fn validate_accepts_non_oci_repository_without_upstream_name_prefix() {
-        // npm repo + the field absent → must accept (back-compat with
-        // existing non-OCI mappings).
-        let files = vec![
-            (
-                p("repo.yaml"),
-                repo_yaml_with_format("npm-mirror", "npm", "proxy"),
-            ),
-            (
-                p("mapping.yaml"),
-                um_yaml_with_prefix("npm-um", "npm-mirror", None),
-            ),
-        ];
-        let state = DesiredState::parse_files(files).unwrap();
+    fn a_plaintext_index_override_without_the_opt_in_is_rejected_naming_both_fields() {
+        let state = plaintext_index_state("http://index.internal", &[("", false)]);
+        // Row 0 checks the override's shape only; the opt-in is this row's.
         state
             .validate()
-            .expect("npm + no field must validate clean (back-compat)");
+            .expect("row 0 accepts an http(s) URL with a host");
+
+        let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                    if name == "crates-mirror"
+            ),
+            "{errors:?}"
+        );
+        let detail = errors[0].to_string();
+        assert!(detail.contains("proxy.indexUpstreamUrl"), "{detail}");
+        assert!(detail.contains("insecureUpstreamUrl: true"), "{detail}");
+        assert!(detail.contains("`crates-mirror-um-0`"), "{detail}");
+    }
+
+    #[test]
+    fn a_plaintext_index_override_under_the_opt_in_is_accepted() {
+        let state = plaintext_index_state("http://index.internal", &[("", true)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+    }
+
+    /// Only the catch-all mapping fetches the index, so an opt-in on a
+    /// prefixed mapping of the same repository is not the opt-in that
+    /// counts — and no mapping at all is refused, not waved through.
+    #[test]
+    fn only_the_catch_all_mapping_s_opt_in_covers_the_override() {
+        for mappings in [&[("crates/", true)][..], &[][..]] {
+            let state = plaintext_index_state("http://index.internal", mappings);
+            let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+            assert_eq!(errors.len(), 1, "{mappings:?}: {errors:?}");
+        }
+        let state = plaintext_index_state("http://index.internal", &[]);
+        let detail = validate_index_upstream_url_plaintext_requires_opt_in(&state)[0].to_string();
+        assert!(detail.contains("no catch-all UpstreamMapping"), "{detail}");
+    }
+
+    /// TLS material on the catch-all requires `https`, and the opt-in
+    /// does not lift that: the runtime's re-pointed mapping
+    /// (`with_upstream_url`) refuses a plaintext override for it on every
+    /// pull, so apply refuses it too — opted in or not — and the message
+    /// names that conflict instead of the opt-in the operator may already
+    /// have set. Row 0 accepts every one of these bundles: the catch-all's
+    /// own upstream is `https`, so its TLS material is legitimate there.
+    #[test]
+    fn a_plaintext_index_override_through_a_catch_all_carrying_tls_material_is_rejected() {
+        let pin = "a".repeat(64);
+        let pin_block = format!("  pinnedCertSha256: {pin}\n");
+        let blocks: [(&str, &str); 3] = [
+            (
+                "  mtlsCertRef:\n    source: env_var\n    location: CLIENT_CERT\n  \
+                 mtlsKeyRef:\n    source: env_var\n    location: CLIENT_KEY\n",
+                "mtlsCertRef, mtlsKeyRef",
+            ),
+            (
+                "  caBundleRef:\n    source: env_var\n    location: CA_PEM\n",
+                "caBundleRef",
+            ),
+            (&pin_block, "pinnedCertSha256"),
+        ];
+        for insecure in [true, false] {
+            for (tls, fields) in blocks {
+                let state =
+                    plaintext_index_state_with_tls("http://index.internal", &[("", insecure, tls)]);
+                state
+                    .validate()
+                    .expect("row 0 accepts TLS material on an https catch-all");
+
+                let errors = validate_index_upstream_url_plaintext_requires_opt_in(&state);
+                assert_eq!(errors.len(), 1, "insecure={insecure} {fields}: {errors:?}");
+                assert!(
+                    matches!(
+                        &errors[0],
+                        ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                            if name == "crates-mirror"
+                    ),
+                    "{errors:?}"
+                );
+                let detail = errors[0].to_string();
+                assert!(detail.contains("proxy.indexUpstreamUrl"), "{detail}");
+                assert!(detail.contains("`crates-mirror-um-0`"), "{detail}");
+                assert!(
+                    detail.contains(&format!("carries TLS material ({fields})")),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("insecureUpstreamUrl does not lift that"),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("Set insecureUpstreamUrl: true"),
+                    "the opt-in is not this refusal's remedy: {detail}"
+                );
+            }
+        }
+    }
+
+    /// The TLS half judges only the catch-all, as the opt-in half does: a
+    /// prefixed mapping's TLS material is not on the index's path, and an
+    /// `https` override needs no plaintext-capable mapping at all.
+    #[test]
+    fn tls_material_off_the_index_path_does_not_refuse_the_override() {
+        let ca = "  caBundleRef:\n    source: env_var\n    location: CA_PEM\n";
+        let state = plaintext_index_state_with_tls(
+            "http://index.internal",
+            &[("", true, ""), ("crates/", false, ca)],
+        );
+        assert!(
+            validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty(),
+            "only the catch-all carries the override"
+        );
+        let state = plaintext_index_state_with_tls("https://index.example.com", &[("", false, ca)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+    }
+
+    #[test]
+    fn an_https_index_override_needs_no_opt_in() {
+        let state = plaintext_index_state("https://index.example.com", &[("", false)]);
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+        let state = index_override_state("crates-mirror", "cargo");
+        assert!(validate_index_upstream_url_plaintext_requires_opt_in(&state).is_empty());
+    }
+
+    #[test]
+    fn index_upstream_url_row_words_an_empty_set_without_a_list() {
+        let state = index_override_state("crates-mirror", "cargo");
+        let errors = validate_index_upstream_url_requires_consumer(&state, &capable(&[]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("No format this build serves reads it."),
+            "{}",
+            errors[0]
+        );
+    }
+
+    /// The ADR 0015 guarantee for `upstreamNamePrefix`: a prefix on a
+    /// mapping whose repository's format no fetch splices it into is
+    /// refused at apply, not stored inert.
+    #[test]
+    fn upstream_name_prefix_on_a_format_no_fetch_splices_it_into_is_rejected() {
+        let state = name_prefix_state("npm", Some("docker.io"));
+        state.validate().expect("row 0 must not judge the format");
+
+        let errors =
+            validate_upstream_name_prefix_requires_consumer(&state, &capable(&["oci", "zz"]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::UpstreamMapping, name, .. }
+                    if name == "mirror-um"
+            ),
+            "{errors:?}"
+        );
+        let detail = errors[0].to_string();
+        assert!(detail.contains("spec.upstreamNamePrefix"), "{detail}");
+        assert!(detail.contains("repository `mirror`"), "{detail}");
+        assert!(detail.contains("format `npm`"), "{detail}");
+        assert!(detail.contains("ADR 0015"), "{detail}");
+        assert!(
+            detail.contains("Formats whose fetches carry it: `oci`, `zz`."),
+            "the message must render the set it was handed, sorted: {detail}"
+        );
+    }
+
+    #[test]
+    fn upstream_name_prefix_on_a_splicing_format_is_accepted_whatever_its_case() {
+        for format in ["oci", "OCI"] {
+            let state = name_prefix_state(format, Some("docker.io"));
+            state.validate().expect("must validate clean");
+            let errors =
+                validate_upstream_name_prefix_requires_consumer(&state, &capable(&["oci"]));
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_name_prefix_row_decides_from_the_set_alone() {
+        let carriers = capable(&["npm"]);
+        let npm = name_prefix_state("npm", Some("docker.io"));
+        assert!(validate_upstream_name_prefix_requires_consumer(&npm, &carriers).is_empty());
+        let oci = name_prefix_state("oci", Some("docker.io"));
+        assert_eq!(
+            validate_upstream_name_prefix_requires_consumer(&oci, &carriers).len(),
+            1
+        );
+    }
+
+    /// Back-compat half: a mapping without the field is refused for no
+    /// format, even by a build that splices it into nothing.
+    #[test]
+    fn upstream_name_prefix_row_ignores_mappings_without_the_prefix() {
+        let state = name_prefix_state("npm", None);
+        state
+            .validate()
+            .expect("npm + no field must validate clean");
+        assert!(validate_upstream_name_prefix_requires_consumer(&state, &capable(&[])).is_empty());
+    }
+
+    #[test]
+    fn upstream_name_prefix_row_words_an_empty_set_without_a_list() {
+        let state = name_prefix_state("oci", Some("docker.io"));
+        let errors = validate_upstream_name_prefix_requires_consumer(&state, &capable(&[]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("No format this build serves carries it."),
+            "{}",
+            errors[0]
+        );
+    }
+
+    /// A mapping naming no declared repository is row 0's
+    /// `DanglingReference`; this row adds no second error for it.
+    #[test]
+    fn upstream_name_prefix_row_skips_a_dangling_mapping() {
+        let state = DesiredState::parse_files(vec![(
+            p("mapping.yaml"),
+            um_yaml_with_prefix("orphan-um", "missing", Some("docker.io")),
+        )])
+        .unwrap();
+        assert!(validate_upstream_name_prefix_requires_consumer(&state, &capable(&[])).is_empty());
     }
 
     fn um_yaml_with_not_found_ttl(
@@ -3830,85 +4448,38 @@ spec:
         .into_bytes()
     }
 
-    /// `notFoundCacheSeconds` is Maven-effective today: only the Maven
-    /// pull-through legs pass it to `PullDedup`. Declared against any
-    /// other format it would be stored and never read — the operator
-    /// sets an hour and gets the deployment's 30 s — so it is rejected
-    /// rather than silently persisted (ADR 0015).
+    /// `notFoundCacheSeconds` is format-agnostic: every format's
+    /// pull-through legs hand the mapping's value to `PullDedup`, so the
+    /// validator accepts it against a repository of any pull-through
+    /// format, and — the back-compat half — refuses no format for
+    /// omitting it.
     #[test]
-    fn validate_rejects_not_found_cache_seconds_on_a_non_maven_repository() {
-        for (repo_format, repo_name) in [("npm", "npm-mirror"), ("oci", "oci-mirror")] {
-            let files = vec![
-                (
-                    p("repo.yaml"),
-                    repo_yaml_with_format(repo_name, repo_format, "proxy"),
-                ),
-                (
-                    p("mapping.yaml"),
-                    um_yaml_with_not_found_ttl("um", repo_name, Some(3600)),
-                ),
-            ];
-            let state = DesiredState::parse_files(files).unwrap();
-            let err = state
-                .validate()
-                .err()
-                .unwrap_or_else(|| panic!("{repo_format} + notFoundCacheSeconds must be rejected"));
-            let combined = err
-                .0
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                combined.contains("notFoundCacheSeconds"),
-                "error must name the offending field; got `{combined}`"
-            );
-            assert!(
-                combined.contains(repo_format),
-                "error must name the actual repository format; got `{combined}`"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_accepts_not_found_cache_seconds_on_a_maven_repository() {
-        let files = vec![
-            (
-                p("repo.yaml"),
-                repo_yaml_with_format("maven-mirror", "maven", "proxy"),
-            ),
-            (
-                p("mapping.yaml"),
-                um_yaml_with_not_found_ttl("um", "maven-mirror", Some(3600)),
-            ),
-        ];
-        let state = DesiredState::parse_files(files).unwrap();
-        state.validate().expect("maven + field must validate clean");
-    }
-
-    /// Back-compat: every existing mapping omits the field, so no
-    /// format may be refused for lacking it.
-    #[test]
-    fn validate_accepts_any_format_without_not_found_cache_seconds() {
+    fn validate_accepts_not_found_cache_seconds_on_every_pull_through_format() {
         for (repo_format, repo_name) in [
-            ("npm", "npm-mirror"),
-            ("oci", "oci-mirror"),
             ("maven", "maven-mirror"),
+            ("npm", "npm-mirror"),
+            ("pypi", "pypi-mirror"),
+            ("cargo", "cargo-mirror"),
+            ("oci", "oci-mirror"),
         ] {
-            let files = vec![
-                (
-                    p("repo.yaml"),
-                    repo_yaml_with_format(repo_name, repo_format, "proxy"),
-                ),
-                (
-                    p("mapping.yaml"),
-                    um_yaml_with_not_found_ttl("um", repo_name, None),
-                ),
-            ];
-            let state = DesiredState::parse_files(files).unwrap();
-            state
-                .validate()
-                .unwrap_or_else(|e| panic!("{repo_format} + no field must validate clean: {e:?}"));
+            for ttl in [Some(3600), None] {
+                let files = vec![
+                    (
+                        p("repo.yaml"),
+                        repo_yaml_with_format(repo_name, repo_format, "proxy"),
+                    ),
+                    (
+                        p("mapping.yaml"),
+                        um_yaml_with_not_found_ttl("um", repo_name, ttl),
+                    ),
+                ];
+                let state = DesiredState::parse_files(files).unwrap();
+                let verdict = state.validate();
+                assert!(
+                    verdict.is_ok(),
+                    "{repo_format} + notFoundCacheSeconds {ttl:?} must validate clean: {verdict:?}"
+                );
+            }
         }
     }
 
@@ -4637,6 +5208,158 @@ spec:
             !rendered.iter().any(|e| e.contains("npm-ok")),
             "the matching member is untouched: {rendered:?}"
         );
+    }
+
+    // -- type: virtual × the formats served virtually ----------------------
+
+    /// The set a build mounting the cargo, Maven, npm and PyPI crates
+    /// derives — the shape every test below judges against unless it is
+    /// testing the set itself.
+    fn served_virtually() -> std::collections::HashSet<String> {
+        capable(&["cargo", "gradle", "maven", "npm", "pypi"])
+    }
+
+    #[test]
+    fn a_virtual_on_a_format_no_crate_serves_virtually_is_rejected() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-oci", "oci", &["oci-a"]),
+        )])
+        .unwrap();
+        let errors =
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            matches!(
+                &errors[0],
+                ValidationError::Invalid { kind: Kind::ArtifactRepository, name, .. }
+                    if name == "all-oci"
+            ),
+            "got: {errors:?}"
+        );
+        let detail = errors[0].to_string();
+        assert!(
+            detail.contains("not serve-supported for format `oci`"),
+            "{detail}"
+        );
+        assert!(detail.contains("ADR 0015 inert-field"), "{detail}");
+        assert!(
+            detail.contains(
+                "Formats this build serves virtually: `cargo`, `gradle`, `maven`, `npm`, \
+                 `pypi`."
+            ),
+            "the message renders the set it was judged against, sorted: {detail}"
+        );
+    }
+
+    /// `gradle` resolves the Maven handler, and the Maven crate serves a
+    /// `gradle` repository — so a set holding the names each crate serves
+    /// carries the alias, and a `gradle` virtual is accepted. A set of
+    /// protocol names alone (`maven`, not `gradle`) refuses it, which is the
+    /// half of this test that says what it guards.
+    #[test]
+    fn a_gradle_virtual_is_accepted_when_its_name_is_served_and_refused_when_only_the_protocol_is()
+    {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-gradle", "gradle", &["gradle-a"]),
+        )])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually())
+                .is_empty()
+        );
+        let protocols_only = capable(&["cargo", "maven", "npm", "pypi"]);
+        let errors = validate_virtual_repository_requires_virtual_serve(&state, &protocols_only);
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            errors[0].to_string().contains("`gradle`"),
+            "{:?}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn a_virtual_on_every_served_format_is_accepted() {
+        for format in ["cargo", "gradle", "maven", "npm", "pypi"] {
+            let state = DesiredState::parse_files(vec![(
+                p("v.yaml"),
+                virtual_repo_yaml("agg", format, &["member"]),
+            )])
+            .unwrap();
+            let errors =
+                validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+            assert!(errors.is_empty(), "{format}: {errors:?}");
+        }
+    }
+
+    /// Compared after the same normalisation every runtime format lookup
+    /// applies, so `NPM` is the served `npm` rather than an unknown name.
+    #[test]
+    fn the_virtual_format_is_compared_after_normalisation() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("shouty", "NPM", &["member"]),
+        )])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually())
+                .is_empty()
+        );
+    }
+
+    /// Only a `type: virtual` repository resolves members; a hosted or
+    /// proxy repository on a format nothing serves virtually is not this
+    /// row's concern.
+    #[test]
+    fn a_non_virtual_repository_is_not_judged_on_virtual_serve() {
+        let state = DesiredState::parse_files(vec![
+            (p("h.yaml"), repo_yaml_with_format("oci-h", "oci", "hosted")),
+            (p("x.yaml"), repo_yaml_with_format("oci-p", "oci", "proxy")),
+        ])
+        .unwrap();
+        assert!(
+            validate_virtual_repository_requires_virtual_serve(&state, &capable(&[])).is_empty()
+        );
+    }
+
+    /// A build that mounts no virtual-serving crate refuses every virtual,
+    /// and says so rather than rendering an empty list.
+    #[test]
+    fn an_empty_set_refuses_every_virtual_and_says_so() {
+        let state = DesiredState::parse_files(vec![(
+            p("v.yaml"),
+            virtual_repo_yaml("all-npm", "npm", &["member"]),
+        )])
+        .unwrap();
+        let errors = validate_virtual_repository_requires_virtual_serve(&state, &capable(&[]));
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("This build serves no format virtually."),
+            "{:?}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn each_offending_virtual_gets_its_own_error_in_declaration_order() {
+        let state = DesiredState::parse_files(vec![
+            (p("a.yaml"), virtual_repo_yaml("oci-agg", "oci", &["m"])),
+            (p("b.yaml"), virtual_repo_yaml("npm-agg", "npm", &["m"])),
+            (p("c.yaml"), virtual_repo_yaml("helm-agg", "helm", &["m"])),
+        ])
+        .unwrap();
+        let errors =
+            validate_virtual_repository_requires_virtual_serve(&state, &served_virtually());
+        assert_eq!(errors.len(), 2, "got: {errors:?}");
+        for (error, expected) in errors.iter().zip(["oci-agg", "helm-agg"]) {
+            assert!(
+                matches!(error, ValidationError::Invalid { name, .. } if name == expected),
+                "expected `{expected}` in this position, got: {errors:?}"
+            );
+        }
     }
 
     // -- ScanPolicy.maxArtifactAge ----------------------------------------

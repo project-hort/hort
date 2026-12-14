@@ -245,35 +245,49 @@ let bytes = ctx
 a `UpstreamProxyByFormat` registry, not a single instance: the adapter
 takes its `format` metric label at construction, so the composition root
 builds one instance per served format. A new format crate with a
-pull-through read path therefore needs three things:
+pull-through read path therefore needs four things:
 
 1. a crate-level `pub(crate) const UPSTREAM_PROXY_FORMAT:
    RepositoryFormat` naming the format it serves, used at every
    `for_format` call site;
-2. an entry in
-   `hort_domain::ports::upstream_proxy::READ_PATH_PROXY_FORMATS`;
-3. the matching `format` label value documented in
+2. a router constructor that takes the registry
+   (`upstream_proxy: &UpstreamProxyByFormat`) and calls
+   `upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT)` before building
+   any route — every other public route builder of the crate delegates
+   to that one;
+3. an entry in `WIRED_READ_PATH_PROXY_FORMATS` in
+   `crates/hort-server/src/composition.rs`, which builds the instance;
+4. the matching `format` label value documented in
    `docs/metrics-catalog.md`.
 
-`UpstreamProxyByFormat::new` asserts at composition that every
-`READ_PATH_PROXY_FORMATS` entry is wired, so a missed step 2 fails at
-boot; a missed step 1 (looking up a format with no entry) panics rather
-than silently falling back to another format's instance — the fallback
-is the mis-attribution the registry exists to remove.
+The registry holds no list of served formats: the crate that looks its
+format up is the one that states it must be present. A missed step 3
+therefore fails at boot when step 2's assertion runs, naming the format,
+and `http.rs`'s
+`the_composition_roots_wired_set_is_exactly_what_the_production_mount_asserts`
+catches it without a database. A lookup with no entry still panics
+rather than silently falling back to another format's instance — the
+fallback is the mis-attribution the registry exists to remove.
 
 Build `dedup_key` via `DedupKey::metadata(format, repo_id, url)` or
 `DedupKey::blob_by_url(format, repo_id, url)` (see
 `crates/hort-app/src/pull_dedup.rs`). Both are scoped
-`{format}:{repo_id}:{urlhash}` — coalescing across `repository_id` or
+`{format}:{repo_id}:{url}` — coalescing across `repository_id` or
 across formats is forbidden by design for these two constructors (it would
 let one repository's upstream response leak into another's cache). A
-third constructor, `DedupKey::blob_by_hash(algorithm, hex_digest)`, is
-**deliberately the opposite**: cross-repository *and* cross-format,
-because the content hash is itself the natural dedup boundary — two
-callers of any shape asking for the same bytes can safely share the
-result. Failure outcomes (`404`, `5xx`, `429`, network errors, timeouts,
-checksum mismatches) coalesce into the same short-cached response for
-every follower; do not write a second-attempt loop on top.
+third constructor, `DedupKey::blob_by_hash(algorithm, hex_digest,
+format, repo_id, url)`, is **deliberately the opposite** for the fetch:
+cross-repository *and* cross-format, because the content hash is itself
+the natural dedup boundary — two callers of any shape asking for the
+same bytes can safely share the result. A failure is not shared that
+widely, because a miss answers only the request that produced it and a
+success answers everyone: pass the same `format`, `repo_id` and `url`
+you would pass `blob_by_url` for that fetch — the URL or path your
+closure hands the upstream — and a failed attempt answers only callers
+making that request. Failure outcomes (`404`, `5xx`, `429`, network
+errors, timeouts, checksum mismatches) coalesce into the same
+short-cached response for every follower making that request; do not
+write a second-attempt loop on top.
 
 For a worked example see the four shipped formats:
 `crates/hort-http-cargo/src/upstream_pull.rs` (Cargo NDJSON +
@@ -483,7 +497,25 @@ The global auth layer (`hort-http-core/src/router.rs`, the
 **by HTTP method**: every `GET`/`HEAD`/`OPTIONS` goes through
 `extract_optional_principal` (anonymous is *allowed* — the principal is
 `Option`), and only non-safe methods (`POST`/`PUT`/`DELETE`/…) go
-through `require_principal`. There is **no middleware-layer
+through `require_principal`.
+
+**Two path spaces are carved out of that dispatch entirely**, so "every
+`GET` goes through `extract_optional_principal`" is true of everything your
+crate will mount and not of the whole server: `/api/v1/auth/exchange`, and
+the OCI Distribution surface (`/v2` and `/v2/*`), which authenticates itself
+in `hort-http-oci`'s own middleware. If your crate needs that — a protocol
+whose spec mandates its own challenge flow — the carve-out is **declared by
+your crate** and supplied to the shared layer by the composition root
+(`hort_http_oci::AUTH_CARVE_OUT` is the one example;
+`hort_http_core::middleware::auth::AuthCarveOut` is the parameter type).
+`hort-http-core` holds no path literal for it, and that is load-bearing:
+the shared layer must not learn any format's paths. Widening that space is
+an inbound-auth change and carries the obligations in
+`docs/auth-catalog.md` — read its Entry 7 before you reach for this. The
+supply happens at **three** sites in `hort-server/src/http.rs` (main,
+control and metrics listeners), because the metrics listener attaches
+`require_principal` directly and axum's `Router::layer` also wraps the
+fallback; supplying only the main router silently changes the other two. There is **no middleware-layer
 defense-in-depth for reads** — read authorization is delegated
 *entirely* to each use case's per-resource visibility filter. That
 filter is the **only** authz gate on a read path.
@@ -585,14 +617,16 @@ hort-http-myfmt = { path = "../hort-http-myfmt" }
 Edit `crates/hort-server/src/http.rs` inside `build_router_with_oci_config`:
 
 ```rust
-let inner: Router<Arc<AppContext>> = Router::new()
-    .nest("/api/v1/admin", admin::admin_routes())
-    .nest("/cargo", hort_http_cargo::cargo_routes())
-    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(publish_limit))
-    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(publish_limit))
-    .nest("/myfmt", hort_http_myfmt::myfmt_routes())  // <-- new
-    .merge(hort_http_oci::oci_routes_with_config(oci_http_config));
+let non_oci: Router<Arc<AppContext>> = Router::new()
+    .nest("/cargo", hort_http_cargo::cargo_routes_with_publish_limit(&ctx.upstream_proxy, cargo_publish_limit))
+    .nest("/npm",   hort_http_npm::npm_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .nest("/pypi",  hort_http_pypi::pypi_routes_with_publish_limit(&ctx.upstream_proxy, publish_limit))
+    .nest("/myfmt", hort_http_myfmt::myfmt_routes(&ctx.upstream_proxy))  // <-- new
+    .merge(hort_http_oci::oci_routes_with_publish_limit(oci_http_config, ctx.clone(), publish_limit));
 ```
+
+A crate with no pull-through read path takes no registry; one with a read
+path passes `&ctx.upstream_proxy` exactly as the others do.
 
 The router integration tests in `crates/hort-server/src/http.rs::tests`
 pick up the new mount automatically — the middleware stack is applied
@@ -684,9 +718,15 @@ handler gets; "Override when" is the trigger.
 | `upstream_checksum_metadata_path(&self, coords) -> Option<String>` | `None` | Case B / B-floor: the path of the metadata body carrying the published checksum (npm packument, PyPI per-version JSON, cargo NDJSON, Maven `.sha1` sidecar = the floor). Returning `Some` mandates overriding `parse_upstream_checksum` too. |
 | `parse_upstream_checksum(&self, body: &mut dyn Read, coords) -> DomainResult<UpstreamPublishedChecksum>` | `Err(Invariant)` | Case B / B-floor: parse the body → checksum. **Streaming** (`&mut dyn Read`, ADR 0026). No soft-fail — a malformed body or a well-formed body without a checksum is `Err(Validation)` → 502. |
 
+### Upstream-index cache
+
+| Method | Default | Override when |
+|---|---|---|
+| `upstream_index_projection_key(&self, mapping_id, package_raw_name) -> Option<String>` | `None` | the format caches a projection of its upstream index in the evictable store. Build the cache row's key **only** through this member, from the writer in your `hort-http-<format>` crate: the cache invalidator in `hort-app` evicts through the same call after an `ArtifactRejected`, and a key spelled any other way leaves the rejected artifact advertised until the cache TTL. Return the per-package row, not a per-mapping one; if the format serves several representations that project to the same value, return the one shared key. The key prefix must be registered in `KEYSPACE_REGISTRY`. |
+
 ### Dependency extraction / prefetch (transitive cascade) — the `VersionDiscovery` trait
 
-These eight members back the scheduled/transitive prefetch cascade, but
+These ten members back the scheduled/transitive prefetch cascade, but
 **they do not live on `FormatHandler` any more** (issue #58). They were
 split into a separate `pub trait VersionDiscovery` with **no default method
 bodies** — every member is required for any format that participates at
@@ -698,13 +738,13 @@ fn version_discovery(&self) -> Option<&dyn VersionDiscovery> { None }
 
 A format either implements the whole group (returns `Some(self)` from the
 accessor, after a separate `impl VersionDiscovery for …FormatHandler`
-block) or inherits `None` and never reaches any of the eight methods —
+block) or inherits `None` and never reaches any of the ten methods —
 there is no per-method opt-in and no `capabilities() -> &[Group]` flag (a
-flag can disagree with reality; the accessor can't). **npm, Cargo, and
-PyPI are the shipped instances**, each implementing a strict subset of the
-eight (cargo 6, npm 5, pypi 5 — the rest return the same inert value the
-old `FormatHandler`-level defaults supplied). **OCI, Maven, and Helm do not
-implement the trait at all** and inherit the accessor's `None`. See ADR
+flag can disagree with reality; the accessor can't). **npm, Cargo, PyPI
+and Maven are the shipped instances**; a member a format has no use for
+answers an inert value (`None`, an empty list, or an `Err`) rather than
+being left out. **OCI and Helm do not implement the trait at all** and
+inherit the accessor's `None`. See ADR
 0005's "Realisation note (VersionDiscovery — shipped, issue #58)" for the
 full rationale, including why `resolve_mutable_version` (Maven SNAPSHOT
 resolution) belongs to `MultiFileArtifact`, not this trait, despite living
@@ -718,9 +758,10 @@ in the same "dependency extraction" mental bucket.
 | `path_carries_dependency_specs(&self, path) -> bool` | **always** — the group admits no default, and both defaults would be wrong (a defaulted "yes" enqueues a dependency walk over an artifact that declares nothing, a defaulted "no" un-warms a format that does participate). Answer which stored shape IS the document `extract_dependency_specs` reads: the archive itself where the manifest lives inside it (cargo `.crate`, npm `.tgz`, PyPI `.whl`/`.tar.gz`), and only the manifest where it is stored beside the binary (Maven `.pom`, never the jar). Total on the path, no I/O, and never keyed on a media type — a `Content-Type` is an inbound adapter's presentation default, and a stored one is a copy of it. |
 | `extract_dependency_specs(&self, content: &mut dyn Read) -> DomainResult<Vec<DependencySpec>>` | the format declares runtime deps inside its archive (npm `package.json`, cargo `Cargo.toml`, PyPI `METADATA`). **Runtime classes only** — never dev/test/peer. **Streaming** (ADR 0026, archive-aware). |
 | `resolve_range_max(&self, range, available) -> DomainResult<Option<String>>` | the format has a version-range grammar (`^1.2`, `>=2,<3`, `[1.0,2.0)`). Range-max only, not a SAT solver. |
-| `download_config_path(&self) -> Option<String>` | the leaf prefetch must fetch a registry config doc to learn its download URL (cargo `/config.json`, whose `dl` field is authoritative). Pairs with `compose_download_url_from_config`. |
-| `compose_download_url_from_config(&self, config_body, package, version, cksum_hex) -> DomainResult<String>` | the format composes its download URL from the config doc (cargo: parse `dl` + substitute the spec placeholders). Reached only when `download_config_path` returns `Some`. |
-| `resolve_download_url_from_metadata(&self, body: &mut dyn Read, coords) -> DomainResult<String>` | the AUTHORITATIVE download URL lives in the already-fetched upstream metadata (npm `versions[ver].dist.tarball`). **Streaming** (ADR 0026); rejects non-`https`. PyPI fans out per-distribution from the per-version JSON instead; cargo uses the config-doc pair above. |
+| `download_metadata_requests(&self, coords) -> Vec<DownloadMetadataRequest>` | **always** — the first half of the prefetch download leg: the upstream documents `download_legs` needs, in fetch order, each from the mapping's host (`MetadataHost::Base`) or the index host (`MetadataHost::IndexOverride`, which follows `repository.index_upstream_url`). Every path must be known from the coordinate alone. An empty list is a complete answer (Maven composes its legs from the GAV), which is why there is no default. The handler declares; the application layer fetches — a format crate does no I/O. |
+| `download_legs(&self, coords, documents: &dyn FetchedMetadata) -> DomainResult<DownloadResolution>` | **always** — reads the fetched documents (`read_fetched_document`, **streaming**, ADR 0026) into the version's legs: each a logical path, an authoritative reference (`DownloadRef::AbsoluteUrl` with its `UrlSchemeRule`, or `DownloadRef::MappedPath`), and a `ChecksumSource` (`Published`, or `Probe` sidecar candidates strongest first). `NoLegs` is an upstream condition (version not listed, checksum or reference unusable) and short-circuits the item; `Err` refuses the coordinate and fails it without retry; a per-leg `Err` slot fails that leg alone. A URL recovered from metadata declares `UrlSchemeRule::Https(subject)` and the caller applies the https rule; only a scheme the protocol deliberately admits (cargo's `dl`) declares `PlaintextTolerated` with its reason. The fan-out cap is the caller's, not the format's. |
+| `parse_probed_checksum(&self, algorithm, body: &mut dyn Read) -> DomainResult<UpstreamPublishedChecksum>` | **always** — parses one probed sidecar body as `algorithm`'s digest (Maven's `.sha512`/`.sha256`/`.sha1`, including the GNU `hex  filename` shape). Called only for a `ChecksumSource::Probe` candidate the handler itself returned, so a format that publishes its checksum answers with a refusal no caller reaches. **Streaming** (ADR 0026). |
+| `version_ordering(&self) -> &(dyn VersionOrdering + Send + Sync)` | **always** — the comparator the scheduled prefetch tick plans newest-first with and the self-service endpoint picks "latest" with. Implement `hort_domain::ports::format_handler::VersionOrdering` beside the handler (`crates/hort-formats/src/<format>/version_ordering.rs`; Cargo reuses npm's): ordering only, not range satisfaction, and total on every input — a malformed upstream version string must degrade, never panic. Borrowed from `&self`, so a handler can hold a configured ordering. An alias key resolves its protocol's handler, so it orders with that protocol's comparator and needs none of its own. `crates/hort-formats/tests/version_discovery_participation.rs` probes each handler's answer. |
 
 If your new format doesn't implement `VersionDiscovery` at all, leave
 `version_discovery()` at its default (`None`) — do not add per-method
@@ -740,6 +781,52 @@ A regression guard in `crates/hort-formats/src/lib.rs` pins which formats
 assert pypi/cargo/npm inherit the `None`/`Ok(None)` defaults, and
 `maven_overrides_multifile_defaults_tests` asserts Maven overrides both. Adding a
 new multi-file format means adding it to the overrides guard.
+
+### Content scanning — the shape, and the `PayloadMaterialisation` trait
+
+| Method | Default | Override when |
+|---|---|---|
+| `scan_kind(&self, artifact) -> ArtifactKind` | `Other` | the format distinguishes its stored rows for scanning — a Maven path's extension, an OCI row's path prefix. The answer is the **shape key** the format's own capabilities below answer by; it carries no answer itself. A format that distinguishes none of its rows keeps `Other` and answers for it. |
+| `payload_materialisation(&self) -> Option<&dyn PayloadMaterialisation>` | `None` | a content scanner can read the format's bytes. Return `Some(self)` after a separate `impl PayloadMaterialisation for …FormatHandler` block **beside the handler**. |
+
+`PayloadMaterialisation::layout(&self, kind) -> Option<LayoutRule>`
+**declares** how a row's bytes are laid out for a scanner and what they are
+read for. It performs no I/O and names no destination path: the scanner
+adapter executes the declaration with its own bounded extraction.
+
+It is answered **per shape, with no row in hand**, because "which formats
+can this backend scan?" is asked at apply time, where there is no row: the
+shapes a format can store are derived from these answers
+(`RowShape::range_of`) and joined with each scan backend's claim. Where a
+layout needs a name the row supplies, the rule carries a function that
+reads it from the row (`RowName`), and the scan path resolves it per row
+(`payload_layout_of`) — so a shape cannot be declared without the name its
+layout needs.
+
+- **Shape** — `ShapeRule::SingleFile { leaf }` (written unopened under one
+  name), `ShapeRule::Tree { container: GzipTar | Zip, placement }`
+  (unpacked, at the root — `PlacementRule::AtRoot` — or under a directory,
+  `PlacementRule::Under(..)`, with the archive's single root stripped), or
+  `ShapeRule::Opaque` (the consumer recognises the container from the
+  bytes). Names are `PathSegment`s, which cannot hold a separator or a
+  relative-path token.
+- **Evidence classes** — a set over `{ Declaration, Installed }`:
+  pre-build manifests and lockfiles, or post-build package metadata and
+  archives. Which scanner target reads each class is the **adapter's**
+  fact, never the format's.
+
+Match on `kind` with **no wildcard arm**: a layout answered `None` by
+default is a row no scanner reads, and the abstention that follows does not
+hold it. Declare a layout only for a shape your `scan_kind` gives a real
+row: a layout for a shape the format never stores would add it to the
+format's derived range, and a backend could then read as covering a format
+it never scans (`hort-formats`' derived-range guard fails on it). The
+capability also decides whether Trivy covers the format — a
+row whose layout one Trivy target reads is a row it produces a verdict for
+(`ScannerPort::produces_verdict_for`) — so a "yes" needs evidence: add a
+known-vulnerable fixture of the format, materialised through your handler's
+declaration, to
+`crates/hort-adapters-scanner-trivy/tests/materialisation_evidence.rs`.
 
 ## Verification matrix: Case A, Case B, and the SHA-1 floor
 

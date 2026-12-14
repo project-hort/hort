@@ -9,10 +9,12 @@ use hort_domain::entities::artifact::{Artifact, QuarantineStatus};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::{Actor, DomainEvent, StreamId};
 use hort_domain::ports::artifact_repository::{
-    ArtifactRepository, ChecksumMatchRow, PackageFileDigestRow,
+    ArtifactRepository, ChecksumMatchRow, PackageFileDigestRow, VersionMatchRow,
 };
 use hort_domain::ports::event_store::{AppendEvents, EventToAppend, ExpectedVersion};
-use hort_domain::types::{ContentHash, LimitedList, Page, PageRequest, LIMIT_LIST_MAX_ITEMS};
+use hort_domain::types::{
+    ContentHash, IdKeysetRequest, LimitedList, Page, PageRequest, LIMIT_LIST_MAX_ITEMS,
+};
 
 use crate::event_store::{PgEventStore, PgUnitOfWork};
 use crate::mappers::ArtifactRow;
@@ -264,6 +266,57 @@ impl ArtifactRepository for PgArtifactRepository {
                 out.push((hash, id, status));
             }
             Ok(out)
+        })
+    }
+
+    fn find_live_rows_by_repo_name_and_versions(
+        &self,
+        repository_id: Uuid,
+        normalized_name: &str,
+        versions: &[String],
+    ) -> BoxFuture<'_, DomainResult<Vec<VersionMatchRow>>> {
+        let name = normalized_name.to_owned();
+        let wanted = versions.to_vec();
+        Box::pin(async move {
+            if wanted.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Return all matches: a version can name multiple files, and
+            // truncating this read would turn ambiguity into a false pick.
+            let rows: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
+                // No element-type spelling here, unlike
+                // `find_live_rows_by_repo_and_checksums`. That query casts to
+                // `character(64)[]` because `bpchar` has its own operator
+                // class, so a `text[]` bound array makes the comparison
+                // `(checksum_sha256)::text` and no index on the column
+                // applies. `name` and `version` are `character varying`,
+                // which shares `text`'s operators: spelling the parameters
+                // `character varying` produced a byte-identical plan
+                // (measured), so the simpler binding stands.
+                //
+                // The read is covered by `idx_artifacts_repo_name_status_covering`
+                // — `(repository_id, name) INCLUDE (version, quarantine_status)
+                // WHERE deleted_at IS NULL` — whose key, INCLUDE columns and
+                // partial predicate match this statement's filter and its whole
+                // projection.
+                "SELECT version, id, quarantine_status FROM artifacts \
+                 WHERE repository_id = $1 AND name = $2 \
+                   AND version = ANY($3::text[]) AND deleted_at IS NULL",
+            )
+            .bind(repository_id)
+            .bind(&name)
+            .bind(&wanted)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error(&e, "Artifact", "version_set"))?;
+            rows.into_iter()
+                .map(|(version, id, status)| {
+                    quarantine_status_from_sql(status.as_deref(), || {
+                        format!("find_live_rows_by_repo_name_and_versions({repository_id}, {id})")
+                    })
+                    .map(|decoded| (version, id, decoded))
+                })
+                .collect()
         })
     }
 
@@ -1153,182 +1206,163 @@ impl ArtifactRepository for PgArtifactRepository {
     fn list_rejected_for_policy(
         &self,
         policy_id: Uuid,
-    ) -> BoxFuture<'_, DomainResult<LimitedList<Artifact>>> {
+        page: IdKeysetRequest,
+    ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>> {
         Box::pin(async move {
             tracing::debug!(
                 entity = "Artifact",
                 %policy_id,
+                after_id = ?page.after_id,
                 "list_rejected_for_policy"
             );
-            // Drives the post-exclusion-add re-evaluation pass.
-            //
-            // "Active scan-policy" is a runtime resolution rather than a
-            // denormalized column on `artifacts` — repo-scoped policies
-            // win over global, mirroring
-            // `QuarantineUseCase::resolve_active_policy_for_repo`. The
-            // SQL join below encodes the same rule:
-            //   1. If `policy_id` is a repo-scoped policy, return rejected
-            //      artifacts in that repo only.
-            //   2. If `policy_id` is global, return rejected artifacts in
-            //      every repo NOT shadowed by a non-archived repo-scoped
-            //      policy.
-            //
-            // Pre-release simplification: in-memory filter fallback would
-            // also work given the rejected set is expected ≪ 1k, but
-            // delegating to the policy_projections table keeps the
-            // shadowing rule in one place (the SQL) rather than splitting
-            // it across two adapters. The query touches at most three
-            // small tables (artifacts, policy_projections × 2) so the
-            // planner-side cost is dominated by the artifacts scan.
-            //
-            // Over-fetch `LIMIT_LIST_MAX_ITEMS + 1` and funnel through
-            // `LimitedList::from_overfetch`. See `list_active_for_repo`
-            // for the cap-as-defence-in-depth rationale.
-            let cap = LIMIT_LIST_MAX_ITEMS as i64;
-            let sql = format!(
-                r#"SELECT {SELECT_COLS} FROM artifacts a
-                   WHERE a.quarantine_status = 'rejected'
-                     AND a.deleted_at IS NULL
-                     AND (
-                       -- Repo-scoped policy: artifact's repo must match
-                       -- the policy's `scope.Repository` UUID.
-                       EXISTS (
-                         SELECT 1 FROM policy_projections p
-                         WHERE p.policy_id = $1
-                           AND p.archived = false
-                           AND p.scope ? 'Repository'
-                           AND (p.scope->>'Repository')::uuid = a.repository_id
-                       )
-                       OR
-                       -- Global policy: artifact's repo must NOT be
-                       -- shadowed by a non-archived repo-scoped policy.
-                       (
-                         EXISTS (
-                           SELECT 1 FROM policy_projections p
-                           WHERE p.policy_id = $1
-                             AND p.archived = false
-                             AND p.scope ? 'Global'
-                         )
-                         AND NOT EXISTS (
-                           SELECT 1 FROM policy_projections p2
-                           WHERE p2.archived = false
-                             AND p2.scope ? 'Repository'
-                             AND (p2.scope->>'Repository')::uuid = a.repository_id
-                         )
-                       )
-                     )
-                   LIMIT $2"#
-            );
-            let rows: Vec<ArtifactRow> = sqlx::query_as(AssertSqlSafe(sql))
-                .bind(policy_id)
-                .bind(cap + 1)
-                .fetch_all(&self.pool)
+            // The ADR 0041 loosen direction's population, one keyset page
+            // at a time. The policy resolution is `POLICY_SCOPE_PREDICATE`,
+            // shared with `list_active_for_policy`; only the status
+            // predicate differs. See that constant for why the liveness
+            // filter is spelled here rather than in it, and
+            // `fetch_policy_keyset_page` for why the first page and the
+            // rest are two statements.
+            let sql = match page.after_id {
+                None => format!(
+                    "SELECT {SELECT_COLS} FROM artifacts a \
+                     WHERE a.deleted_at IS NULL \
+                       AND a.quarantine_status = 'rejected' \
+                       AND ({POLICY_SCOPE_PREDICATE}) \
+                     ORDER BY a.id \
+                     LIMIT $2"
+                ),
+                Some(_) => format!(
+                    "SELECT {SELECT_COLS} FROM artifacts a \
+                     WHERE a.deleted_at IS NULL \
+                       AND a.quarantine_status = 'rejected' \
+                       AND a.id > $3 \
+                       AND ({POLICY_SCOPE_PREDICATE}) \
+                     ORDER BY a.id \
+                     LIMIT $2"
+                ),
+            };
+            fetch_policy_keyset_page(&self.pool, sql, policy_id, page, "list_rejected_for_policy")
                 .await
-                .map_err(|e| map_sqlx_error(&e, "Artifact", "list_rejected_for_policy"))?;
-            let items: Vec<Artifact> = rows
-                .into_iter()
-                .map(Artifact::try_from)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LimitedList::from_overfetch(items, cap as usize))
         })
     }
 
     fn list_active_for_policy(
         &self,
         policy_id: Uuid,
-        page: PageRequest,
-    ) -> BoxFuture<'_, DomainResult<Page<Artifact>>> {
-        let offset = page.offset as i64;
-        let limit = page.limit as i64;
+        page: IdKeysetRequest,
+    ) -> BoxFuture<'_, DomainResult<Vec<Artifact>>> {
         Box::pin(async move {
             tracing::debug!(
                 entity = "Artifact",
                 %policy_id,
+                after_id = ?page.after_id,
                 "list_active_for_policy"
             );
             // The complement of `list_rejected_for_policy` — the ADR 0041
-            // tighten direction. The WHERE clause that resolves an
-            // artifact's repo to `policy_id` (repo-scoped wins over global,
-            // mirroring `QuarantineUseCase::resolve_active_policy_for_repo`)
-            // is identical; only the leading status predicate differs
-            // (`quarantine_status IN ('quarantined','released')` instead of
-            // `= 'rejected'`).
-            //
-            // PAGINATED, not capped. Unlike the loosen direction (a capped
-            // `LimitedList` whose truncation merely defers a few would-be
-            // releases — fail-safe), a cap here would be fail-OPEN: a
-            // now-failing artifact past the cap would keep serving. The
-            // application pass walks pages until exhaustion. A stable
-            // `ORDER BY id` makes the OFFSET/LIMIT window skip- and
-            // duplicate-free across pages.
-            // Shared by the page query and its count twin so the two
-            // cannot disagree about which artifacts the policy scopes.
-            // The liveness filter is deliberately NOT in here: each
-            // consumer spells `a.deleted_at IS NULL` itself, because the
-            // `live_reads_exclude_deleted` guard reads the statement and
-            // not the fragments it interpolates — a predicate reachable
-            // only one indirection away is a predicate nothing checks.
-            const SCOPE_PREDICATE: &str = r#"
-                a.quarantine_status IN ('quarantined', 'released')
-                AND (
-                  EXISTS (
-                    SELECT 1 FROM policy_projections p
-                    WHERE p.policy_id = $1
-                      AND p.archived = false
-                      AND p.scope ? 'Repository'
-                      AND (p.scope->>'Repository')::uuid = a.repository_id
-                  )
-                  OR
-                  (
-                    EXISTS (
-                      SELECT 1 FROM policy_projections p
-                      WHERE p.policy_id = $1
-                        AND p.archived = false
-                        AND p.scope ? 'Global'
-                    )
-                    AND NOT EXISTS (
-                      SELECT 1 FROM policy_projections p2
-                      WHERE p2.archived = false
-                        AND p2.scope ? 'Repository'
-                        AND (p2.scope->>'Repository')::uuid = a.repository_id
-                    )
-                  )
-                )
-            "#;
-            let sql = format!(
-                "SELECT {SELECT_COLS} FROM artifacts a \
-                 WHERE a.deleted_at IS NULL AND ({SCOPE_PREDICATE}) \
-                 ORDER BY a.id \
-                 OFFSET $2 LIMIT $3"
-            );
-            let rows: Vec<ArtifactRow> = sqlx::query_as(AssertSqlSafe(sql))
-                .bind(policy_id)
-                .bind(offset)
-                .bind(limit)
-                .fetch_all(&self.pool)
+            // tighten direction. Same policy resolution, same keyset and
+            // the same two statements; only the status predicate differs.
+            let sql = match page.after_id {
+                None => format!(
+                    "SELECT {SELECT_COLS} FROM artifacts a \
+                     WHERE a.deleted_at IS NULL \
+                       AND a.quarantine_status IN ('quarantined', 'released') \
+                       AND ({POLICY_SCOPE_PREDICATE}) \
+                     ORDER BY a.id \
+                     LIMIT $2"
+                ),
+                Some(_) => format!(
+                    "SELECT {SELECT_COLS} FROM artifacts a \
+                     WHERE a.deleted_at IS NULL \
+                       AND a.quarantine_status IN ('quarantined', 'released') \
+                       AND a.id > $3 \
+                       AND ({POLICY_SCOPE_PREDICATE}) \
+                     ORDER BY a.id \
+                     LIMIT $2"
+                ),
+            };
+            fetch_policy_keyset_page(&self.pool, sql, policy_id, page, "list_active_for_policy")
                 .await
-                .map_err(|e| map_sqlx_error(&e, "Artifact", "list_active_for_policy"))?;
-
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM artifacts a \
-                 WHERE a.deleted_at IS NULL AND ({SCOPE_PREDICATE})"
-            );
-            let total: Option<i64> = sqlx::query_scalar(AssertSqlSafe(count_sql))
-                .bind(policy_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| map_sqlx_error(&e, "Artifact", "list_active_for_policy_count"))?;
-
-            let items: Vec<Artifact> = rows
-                .into_iter()
-                .map(Artifact::try_from)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Page {
-                items,
-                total: total.unwrap_or(0) as u64,
-            })
         })
     }
+}
+
+/// Which artifacts a scan policy resolves to — the rule both ADR 0041
+/// population reads (`list_rejected_for_policy`, `list_active_for_policy`)
+/// share, written once so the two directions cannot scope one policy
+/// differently. Binds `$1` to the policy id. It mirrors
+/// `QuarantineUseCase::resolve_active_policy_for_repo`:
+///
+///   1. If `$1` is a non-archived repo-scoped policy, an artifact in that
+///      repository resolves to it.
+///   2. If `$1` is a non-archived global policy, an artifact resolves to it
+///      unless its repository is shadowed by a non-archived repo-scoped
+///      policy (repo-scoped wins over global).
+///
+/// The liveness filter is deliberately NOT in here: each statement spells
+/// `a.deleted_at IS NULL` itself, because the `live_reads_exclude_deleted`
+/// guard reads the statement and not the fragments it interpolates — a
+/// predicate reachable only one indirection away is a predicate nothing
+/// checks.
+const POLICY_SCOPE_PREDICATE: &str = r#"
+    EXISTS (
+      SELECT 1 FROM policy_projections p
+      WHERE p.policy_id = $1
+        AND p.archived = false
+        AND p.scope ? 'Repository'
+        AND (p.scope->>'Repository')::uuid = a.repository_id
+    )
+    OR
+    (
+      EXISTS (
+        SELECT 1 FROM policy_projections p
+        WHERE p.policy_id = $1
+          AND p.archived = false
+          AND p.scope ? 'Global'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM policy_projections p2
+        WHERE p2.archived = false
+          AND p2.scope ? 'Repository'
+          AND (p2.scope->>'Repository')::uuid = a.repository_id
+      )
+    )
+"#;
+
+/// Run one of the policy-population keyset statements: `$1` the policy, `$2`
+/// the page size, and — on every page after the first — `$3` the exclusive
+/// id cursor.
+///
+/// **The first page and the rest are two statements, not one with a
+/// `($n IS NULL OR a.id > $n)` guard.** sqlx keeps each statement prepared
+/// per connection, and Postgres may serve a prepared statement from a
+/// generic plan, built before the cursor's value is known. Under a generic
+/// plan the guard is an `OR` no index condition can be drawn from, so the
+/// plan is a primary-key scan from the smallest id with the cursor applied
+/// as a filter: every page re-reads every row before it, and a walk is
+/// quadratic in its population. Measured over 200 000 rows with
+/// `plan_cache_mode = force_generic_plan`, the guarded form discarded
+/// 188 146 rows by filter to return a page 90 % of the way through; the
+/// bare `a.id > $3` form has `Index Cond: (id > $3)` under the same plan
+/// and discarded 8 900, page after page.
+async fn fetch_policy_keyset_page(
+    pool: &PgPool,
+    sql: String,
+    policy_id: Uuid,
+    page: IdKeysetRequest,
+    op: &'static str,
+) -> DomainResult<Vec<Artifact>> {
+    let query = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(policy_id)
+        .bind(page.limit as i64);
+    let query = match page.after_id {
+        None => query,
+        Some(after_id) => query.bind(after_id),
+    };
+    let rows: Vec<ArtifactRow> = query
+        .fetch_all(pool)
+        .await
+        .map_err(|e| map_sqlx_error(&e, "Artifact", op))?;
+    rows.into_iter().map(Artifact::try_from).collect()
 }
 
 impl PgArtifactRepository {
@@ -1365,7 +1399,9 @@ impl PgArtifactRepository {
     /// `quarantine_window_start`, the quarantine anchor) can be stale by
     /// commit time. A full-row `save_in_tx` write-back would clobber
     /// whatever a concurrently-committed transition wrote to those columns
-    /// in the meantime.
+    /// in the meantime. A verdict that stamps an anchor of its own goes
+    /// through [`Self::save_verdict_in_tx`], which is this same statement
+    /// plus a fill of a NULL anchor; this form fills nothing.
     ///
     /// #90 left `quarantine_status` ITSELF — the security-load-bearing
     /// column — written unconditionally from that same stale snapshot, so
@@ -1398,10 +1434,64 @@ impl PgArtifactRepository {
         updated_at: DateTime<Utc>,
         prior_status: QuarantineStatus,
     ) -> DomainResult<()> {
+        // Named here because the statement's own `debug!` reads
+        // `save_verdict_in_tx` for both entry points; this line is what
+        // tells a trace which of the two the caller asked for.
         tracing::debug!(
             entity = "Artifact",
             id = %artifact_id,
             "save_verdict_status_in_tx"
+        );
+        self.save_verdict_in_tx(
+            tx,
+            artifact_id,
+            quarantine_status,
+            updated_at,
+            prior_status,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::save_verdict_status_in_tx`], plus the one write a verdict
+    /// may make outside the status: **filling** an absent quarantine
+    /// anchor with `anchor_fill`.
+    ///
+    /// `quarantine_window_start = COALESCE(quarantine_window_start, $5)`
+    /// is monotone, which is what lets it ride a column-scoped write
+    /// without reopening what the scoping closes. It writes only where
+    /// the row holds NULL, so an anchor a concurrently-committed
+    /// transition stamped survives exactly as it does under the status-
+    /// only write, whatever the caller's stale snapshot carries. And a
+    /// NULL is never a value anything wrote over an anchor on purpose:
+    /// every anchor assignment in the domain writes `Some`, and the only
+    /// other statement that writes the column, the full-row upsert,
+    /// writes back the value the entity was loaded with. `None` here is
+    /// `COALESCE(x, NULL)`, which writes nothing.
+    ///
+    /// The value that needs it is one a verdict **stamps** on an artifact
+    /// whose row has none: a non-blocking verdict for an artifact that
+    /// reached `scan_indeterminate` from `None` returns it to
+    /// `Quarantined` under the anchor it derives
+    /// ([`Artifact::supersede_absent_verdict`]) and announces on its
+    /// `ArtifactQuarantined`. The row has to carry that anchor too: the
+    /// scan fast path and `is_window_elapsed` measure the window from the
+    /// column, and answer "not elapsed" for a row that has none.
+    ///
+    /// [`Artifact::supersede_absent_verdict`]: hort_domain::entities::artifact::Artifact::supersede_absent_verdict
+    pub(crate) async fn save_verdict_in_tx(
+        &self,
+        tx: &mut PgUnitOfWork,
+        artifact_id: Uuid,
+        quarantine_status: QuarantineStatus,
+        updated_at: DateTime<Utc>,
+        prior_status: QuarantineStatus,
+        anchor_fill: Option<DateTime<Utc>>,
+    ) -> DomainResult<()> {
+        tracing::debug!(
+            entity = "Artifact",
+            id = %artifact_id,
+            "save_verdict_in_tx"
         );
         let quarantine_str = quarantine_status_to_sql(quarantine_status);
         let prior_str = quarantine_status_to_sql(prior_status);
@@ -1418,7 +1508,10 @@ impl PgArtifactRepository {
                  SELECT 1 FROM artifacts WHERE id = $3
              ),
              updated AS (
-                 UPDATE artifacts SET quarantine_status = $1, updated_at = $2
+                 UPDATE artifacts
+                 SET quarantine_status = $1,
+                     updated_at = $2,
+                     quarantine_window_start = COALESCE(artifacts.quarantine_window_start, $5)
                  WHERE id = $3 AND quarantine_status IS NOT DISTINCT FROM $4
                  RETURNING 1
              )
@@ -1428,6 +1521,7 @@ impl PgArtifactRepository {
         .bind(updated_at)
         .bind(artifact_id)
         .bind(prior_str)
+        .bind(anchor_fill)
         .fetch_one(tx.conn())
         .await
         .map_err(|e| map_sqlx_error(&e, "Artifact", &artifact_id.to_string()))?;
@@ -1641,6 +1735,94 @@ mod tests {
         assert_eq!(page.items.len(), 20, "page size matches default limit");
         assert_eq!(page.total, 50, "total reflects the full row set");
 
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// The exact version read reaches a row past the first listing page.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn version_matches_reach_the_last_row_beyond_256() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        seed_artifacts_with_name(&pool, repo_id, "many-versions", 258).await;
+        let repo = repo_under_test(&pool).await;
+        let empty = repo
+            .find_live_rows_by_repo_name_and_versions(repo_id, "many-versions", &[])
+            .await
+            .expect("empty input has no matches");
+        assert!(empty.is_empty());
+        let rows = repo
+            .find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()],
+            )
+            .await
+            .expect("exact version query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "00000257");
+
+        // No plan assertion here, deliberately. A 258-row table makes every
+        // index path cost about the same, so the planner's choice is noise:
+        // forced with `enable_seqscan = off` it picked
+        // `idx_artifacts_name_as_published` and filtered both `name` and
+        // `version`, which says nothing about the plan at a real corpus. An
+        // assertion over that is one that cannot fail for the reason it was
+        // written — the earlier form here checked `"Index Cond"` and
+        // `"version"` as independent substrings and so was satisfied by
+        // `Index Cond: (repository_id = ...)` plus
+        // `Filter: (version = ANY (...))`, the exact miss it meant to exclude.
+        //
+        // What this test establishes is the correctness property the exact
+        // read exists for: a row past the old 256-row page is found. Whether
+        // the covering index is chosen is a cost question, and this project
+        // answers those on a production-shaped corpus, not a seeded handful.
+
+        sqlx::query("ALTER TABLE artifacts DROP CONSTRAINT artifacts_quarantine_status_check")
+            .execute(&pool)
+            .await
+            .expect("allow malformed stored status in isolated test database");
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'bogus' WHERE id = $1")
+            .bind(rows[0].1)
+            .execute(&pool)
+            .await
+            .expect("corrupt status");
+        assert!(
+            repo.find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()]
+            )
+            .await
+            .is_err(),
+            "an unreadable status cannot become a curation answer"
+        );
+        sqlx::query("UPDATE artifacts SET quarantine_status = NULL WHERE id = $1")
+            .bind(rows[0].1)
+            .execute(&pool)
+            .await
+            .expect("restore status");
+
+        sqlx::query("ALTER TABLE artifacts RENAME TO artifacts_hidden")
+            .execute(&pool)
+            .await
+            .expect("hide table to exercise query failure");
+        assert!(
+            repo.find_live_rows_by_repo_name_and_versions(
+                repo_id,
+                "many-versions",
+                &["00000257".into()]
+            )
+            .await
+            .is_err(),
+            "a query error cannot become absence"
+        );
+        sqlx::query("ALTER TABLE artifacts_hidden RENAME TO artifacts")
+            .execute(&pool)
+            .await
+            .expect("restore table");
         cleanup_repo(&pool, repo_id).await;
     }
 
@@ -2551,6 +2733,169 @@ mod tests {
         cleanup_repo(&pool, repo_id).await;
     }
 
+    /// Seed a row at `status` whose stored anchor is NULL — the shape a
+    /// verdict that stamped an anchor on the entity left behind when only
+    /// its status reached the row.
+    async fn seed_anchorless_artifact_at_status(
+        pool: &PgPool,
+        repo_id: Uuid,
+        seed: usize,
+        status: QuarantineStatus,
+    ) -> Uuid {
+        let (id, _anchor) = seed_artifact_at_status(pool, repo_id, seed, status).await;
+        sqlx::query("UPDATE artifacts SET quarantine_window_start = NULL WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("clear the seeded anchor");
+        id
+    }
+
+    /// A verdict that stamps an anchor on an artifact whose row has none
+    /// persists it. This is the `scan_indeterminate -> Quarantined`
+    /// supersede for an artifact that reached `scan_indeterminate` from
+    /// `None`: before the fill, the status landed and the anchor did not,
+    /// and the row was held with no window any reader could measure.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_fills_a_null_anchor() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let id = seed_anchorless_artifact_at_status(
+            &pool,
+            repo_id,
+            0xFEED_0488,
+            QuarantineStatus::ScanIndeterminate,
+        )
+        .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let stamped: DateTime<Utc> = "2025-07-01T00:00:00Z".parse().unwrap();
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Quarantined,
+            Utc::now(),
+            QuarantineStatus::ScanIndeterminate,
+            Some(stamped),
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Quarantined);
+        assert_eq!(
+            saved.quarantine_window_start,
+            Some(stamped),
+            "a row with no anchor must receive the one the verdict stamped"
+        );
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// The fill never replaces: a row that already carries an anchor keeps
+    /// it even when the verdict's snapshot holds a different one. The
+    /// snapshot was loaded before the verdict's slow round trip, so a
+    /// different value in it is exactly the stale column the scoped write
+    /// exists not to write back.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_keeps_a_present_anchor_over_a_different_snapshot_value() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let (id, stored) =
+            seed_artifact_at_status(&pool, repo_id, 0xFEED_0489, QuarantineStatus::Quarantined)
+                .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let snapshot_anchor: DateTime<Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        assert_ne!(
+            snapshot_anchor, stored,
+            "the two anchors must differ to show anything"
+        );
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Rejected,
+            Utc::now(),
+            QuarantineStatus::Quarantined,
+            Some(snapshot_anchor),
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Rejected);
+        assert_eq!(
+            saved.quarantine_window_start,
+            Some(stored),
+            "a present anchor must survive a verdict whose snapshot holds another"
+        );
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
+    /// With nothing to fill, a NULL anchor stays NULL: a verdict on an
+    /// artifact that holds no window (a permissive-mode `None -> Rejected`)
+    /// must not acquire one by way of the fill.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn save_verdict_in_tx_without_an_anchor_leaves_a_null_anchor_null() {
+        use crate::event_store::PgEventStore;
+
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let id =
+            seed_anchorless_artifact_at_status(&pool, repo_id, 0xFEED_048A, QuarantineStatus::None)
+                .await;
+
+        let event_store = PgEventStore::new(pool.clone())
+            .await
+            .expect("PgEventStore::new");
+        let repo = repo_under_test(&pool).await;
+
+        let mut uow = event_store.begin_unit_of_work().await.expect("begin uow");
+        repo.save_verdict_in_tx(
+            &mut uow,
+            id,
+            QuarantineStatus::Rejected,
+            Utc::now(),
+            QuarantineStatus::None,
+            None,
+        )
+        .await
+        .expect("save_verdict_in_tx");
+        uow.commit().await.expect("commit");
+
+        let saved = repo.find_by_id(id).await.expect("find_by_id");
+        assert_eq!(saved.quarantine_status, QuarantineStatus::Rejected);
+        assert_eq!(saved.quarantine_window_start, None);
+
+        cleanup_repo(&pool, repo_id).await;
+    }
+
     // ---------------------------------------------------------------------
     // find_pypi_wheels_without_kind PG SQL pin
     // ---------------------------------------------------------------------
@@ -3297,11 +3642,44 @@ mod tests {
         seed_base: usize,
     ) {
         for i in 0..n {
-            let id = Uuid::new_v4();
-            let path = format!("simple/{status}/{status}-{i:08}.tar.gz");
-            let sha256 = deterministic_hex64(seed_base + i);
-            sqlx::query(
-                r#"INSERT INTO artifacts (
+            insert_status_artifact(pool, repo, Uuid::new_v4(), status, i, seed_base + i).await;
+        }
+    }
+
+    /// Insert rows whose statuses interleave **by id** exactly as `layout`
+    /// lists them: the row at position `p` gets an id derived from
+    /// `seed_base` and `p`, so ascending id order is `layout` order on
+    /// every run. Returns the ids in that order.
+    async fn seed_status_layout(
+        pool: &PgPool,
+        repo: Uuid,
+        layout: &[&str],
+        seed_base: usize,
+    ) -> Vec<Uuid> {
+        let mut ids = Vec::with_capacity(layout.len());
+        for (p, status) in layout.iter().enumerate() {
+            let id = Uuid::from_u128(((seed_base as u128) << 32) | p as u128);
+            insert_status_artifact(pool, repo, id, status, p, seed_base + p).await;
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// One active artifact row with the given id and `quarantine_status`;
+    /// `ordinal` keeps version and path distinct, `checksum_seed` the
+    /// checksum.
+    async fn insert_status_artifact(
+        pool: &PgPool,
+        repo: Uuid,
+        id: Uuid,
+        status: &str,
+        ordinal: usize,
+        checksum_seed: usize,
+    ) {
+        let path = format!("simple/{status}/{status}-{ordinal:08}.tar.gz");
+        let sha256 = deterministic_hex64(checksum_seed);
+        sqlx::query(
+            r#"INSERT INTO artifacts (
                        id, repository_id, name, name_as_published, version, path,
                        size_bytes, checksum_sha256, content_type, storage_key,
                        quarantine_status
@@ -3310,27 +3688,87 @@ mod tests {
                        0, $6, 'application/octet-stream', $6,
                        $7
                    )"#,
-            )
-            .bind(id)
-            .bind(repo)
-            .bind(format!("active-{status}"))
-            .bind(format!("{i:08}"))
-            .bind(&path)
-            .bind(&sha256)
-            .bind(status)
-            .execute(pool)
-            .await
-            .expect("seed status artifact");
+        )
+        .bind(id)
+        .bind(repo)
+        .bind(format!("active-{status}"))
+        .bind(format!("{ordinal:08}"))
+        .bind(&path)
+        .bind(&sha256)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("seed status artifact");
+    }
+
+    /// Seed a non-archived **repo-scoped** policy over `repo`, which
+    /// shadows any global policy for that repository.
+    async fn seed_repo_scoped_policy(pool: &PgPool, repo: Uuid) -> Uuid {
+        let policy_id = Uuid::new_v4();
+        sqlx::query(
+            r#"INSERT INTO policy_projections (
+                   policy_id, name, scope, severity_threshold,
+                   quarantine_duration_secs, require_approval, stream_version
+               ) VALUES (
+                   $1, $2, jsonb_build_object('Repository', $3::text), 'high',
+                   86400, true, 0
+               )"#,
+        )
+        .bind(policy_id)
+        .bind(format!("it-scoped-{}", policy_id.simple()))
+        .bind(repo.to_string())
+        .execute(pool)
+        .await
+        .expect("seed repo-scoped policy");
+        policy_id
+    }
+
+    /// The ADR 0041 population read for `population` ("rejected" or
+    /// "active"), so one walk helper serves both.
+    async fn policy_page(
+        r: &PgArtifactRepository,
+        population: &str,
+        policy_id: Uuid,
+        after_id: Option<Uuid>,
+        limit: u64,
+    ) -> Vec<Artifact> {
+        let page = IdKeysetRequest::new(after_id, limit);
+        match population {
+            "rejected" => r.list_rejected_for_policy(policy_id, page).await,
+            "active" => r.list_active_for_policy(policy_id, page).await,
+            other => panic!("no population {other}"),
+        }
+        .expect("policy population page")
+    }
+
+    /// Walk a population by keyset in pages of `limit`, returning every
+    /// page as it came back.
+    async fn walk_policy_pages(
+        r: &PgArtifactRepository,
+        population: &str,
+        policy_id: Uuid,
+        limit: u64,
+    ) -> Vec<Vec<Artifact>> {
+        let mut pages = Vec::new();
+        let mut after_id = None;
+        loop {
+            let page = policy_page(r, population, policy_id, after_id, limit).await;
+            let full = page.len() as u64 == limit;
+            after_id = page.last().map(|a| a.id);
+            pages.push(page);
+            if !full {
+                return pages;
+            }
         }
     }
 
     /// `list_active_for_policy` returns ONLY the `Quarantined` / `Released`
     /// rows of a repo whose active policy resolves to `policy_id`,
-    /// excludes `Rejected` / `ScanIndeterminate`, paginates via
-    /// `PageRequest`, and reports the full in-scope `total`.
+    /// excludes `Rejected` / `ScanIndeterminate`, and a keyset walk over
+    /// it visits every in-scope row exactly once, ascending by id.
     #[tokio::test]
     #[serial(hort_pg_db)]
-    async fn list_active_for_policy_filters_status_and_paginates() {
+    async fn list_active_for_policy_filters_status_and_walks_by_keyset() {
         let Some(pool) = maybe_pool().await else {
             return;
         };
@@ -3345,15 +3783,19 @@ mod tests {
         seed_status_artifacts(&pool, repo_id, "scan_indeterminate", 5, 3_000).await;
 
         let r = repo_under_test(&pool).await;
-
-        // First page of 20 — total reflects the full in-scope set (50).
-        let page0 = r
-            .list_active_for_policy(policy_id, PageRequest::new(0, 20))
-            .await
-            .expect("list_active_for_policy page0");
-        assert_eq!(page0.items.len(), 20, "page size honoured");
-        assert_eq!(page0.total, 50, "total reflects every in-scope active row");
-        for a in &page0.items {
+        let pages = walk_policy_pages(&r, "active", policy_id, 20).await;
+        assert_eq!(
+            pages.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![20, 20, 10],
+            "page size honoured; the short page ends the walk"
+        );
+        let ids: Vec<Uuid> = pages.iter().flatten().map(|a| a.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids, sorted, "ascending by id, no row twice");
+        assert_eq!(ids.len(), 50, "every in-scope active row visited once");
+        for a in pages.iter().flatten() {
             assert!(
                 matches!(
                     a.quarantine_status,
@@ -3364,38 +3806,13 @@ mod tests {
             );
         }
 
-        // Walk every page (offset += page size); cumulative count == 50,
-        // no duplicates — proves the uncapped page walk covers the whole
-        // population with a stable `ORDER BY id`.
-        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-        let mut offset: u64 = 0;
-        let limit: u64 = 20;
-        loop {
-            let page = r
-                .list_active_for_policy(policy_id, PageRequest::new(offset, limit))
-                .await
-                .expect("page");
-            if page.items.is_empty() {
-                break;
-            }
-            for a in &page.items {
-                assert!(seen.insert(a.id), "no duplicate across pages: {}", a.id);
-            }
-            if (page.items.len() as u64) < limit {
-                break;
-            }
-            offset += page.items.len() as u64;
-        }
-        assert_eq!(seen.len(), 50, "every in-scope active row visited once");
-
         cleanup_repo(&pool, repo_id).await;
         cleanup_policy(&pool, policy_id).await;
     }
 
     /// A repo-scoped policy SHADOWS the global one: `list_active_for_policy`
     /// for the global policy must NOT return active artifacts in a repo
-    /// owned by a non-archived repo-scoped policy (mirrors
-    /// `list_rejected_for_policy`'s precedence rule).
+    /// owned by a non-archived repo-scoped policy.
     #[tokio::test]
     #[serial(hort_pg_db)]
     async fn list_active_for_policy_global_excludes_repo_shadowed_by_scoped_policy() {
@@ -3405,36 +3822,16 @@ mod tests {
         let global_policy = seed_global_policy(&pool).await;
         let shadowed_repo = seed_repo(&pool).await;
         let plain_repo = seed_repo(&pool).await;
-
-        // A repo-scoped policy over `shadowed_repo` shadows the global one.
-        let scoped_policy = Uuid::new_v4();
-        sqlx::query(
-            r#"INSERT INTO policy_projections (
-                   policy_id, name, scope, severity_threshold,
-                   quarantine_duration_secs, require_approval, stream_version
-               ) VALUES (
-                   $1, $2, jsonb_build_object('Repository', $3::text), 'high',
-                   86400, true, 0
-               )"#,
-        )
-        .bind(scoped_policy)
-        .bind(format!("it-scoped-{}", scoped_policy.simple()))
-        .bind(shadowed_repo.to_string())
-        .execute(&pool)
-        .await
-        .expect("seed repo-scoped policy");
+        let scoped_policy = seed_repo_scoped_policy(&pool, shadowed_repo).await;
 
         seed_status_artifacts(&pool, shadowed_repo, "released", 3, 5_000).await;
         seed_status_artifacts(&pool, plain_repo, "released", 4, 6_000).await;
 
         let r = repo_under_test(&pool).await;
-        let page = r
-            .list_active_for_policy(global_policy, PageRequest::new(0, 100))
-            .await
-            .expect("list");
+        let rows = policy_page(&r, "active", global_policy, None, 100).await;
         // Only the un-shadowed repo's 4 active rows resolve to the global.
-        assert_eq!(page.total, 4, "shadowed repo's rows excluded from global");
-        for a in &page.items {
+        assert_eq!(rows.len(), 4, "shadowed repo's rows excluded from global");
+        for a in &rows {
             assert_eq!(
                 a.repository_id, plain_repo,
                 "only un-shadowed repo rows returned"
@@ -3445,6 +3842,244 @@ mod tests {
         cleanup_repo(&pool, plain_repo).await;
         cleanup_policy(&pool, global_policy).await;
         cleanup_policy(&pool, scoped_policy).await;
+    }
+
+    /// The two population reads keep their cursor a bare `a.id > $3` in a
+    /// statement of its own, never a `NULL`-or guard folded into the
+    /// first-page statement — see `fetch_policy_keyset_page` for the
+    /// generic-plan cost that guard carries. A source scan, because the two
+    /// forms return the same rows and differ only in plan.
+    #[test]
+    fn policy_population_cursor_is_never_a_null_or_guard() {
+        // Code lines only: the rejected form is named in prose on purpose.
+        let code: Vec<&str> = include_str!("artifact_repo.rs")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let count = |needle: &str| code.iter().filter(|l| l.contains(needle)).count();
+        assert_eq!(count(&["IS NULL OR a", ".id >"].concat()), 0);
+        // Counter-assertion: both reads still page by the bare cursor, so a
+        // rename cannot make the scan vacuously green.
+        assert_eq!(count(&["AND a.id > ", "$3"].concat()), 2);
+    }
+
+    /// `list_rejected_for_policy` over five rejected rows in pages of two:
+    /// disjoint pages whose union is all five, ascending by id, the third
+    /// page short — the walk's end. Only `Rejected` rows come back.
+    ///
+    /// The ids are derived, not random, so the statuses interleave by id
+    /// exactly as `LAYOUT` lists them on every run — which is what lets
+    /// this test pin each half of the read on its own. The first page is
+    /// served by the statement without a cursor and every later page by
+    /// the cursor statement, and the smallest id overall and the id right
+    /// after the first page's last rejected row are both
+    /// `scan_indeterminate`: a status filter that admits it in either
+    /// statement alone changes that statement's page, deterministically.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn list_rejected_for_policy_pages_by_keyset_disjoint_ordered_and_complete() {
+        // In ascending id order. `scan_indeterminate` is the status the
+        // filter has to keep out for the loosen re-pair's entity refusal to
+        // stay unreachable: `re_evaluate` refuses a `ScanIndeterminate`
+        // row, and so must this read. `released` / `quarantined` are the
+        // other population's statuses and sit between rejected rows too.
+        const LAYOUT: [&str; 14] = [
+            "scan_indeterminate", // smallest id: first-page statement
+            "rejected",
+            "released",
+            "rejected",           // last row of page 1
+            "scan_indeterminate", // next id after page 1: cursor statement
+            "quarantined",
+            "rejected",
+            "rejected", // last row of page 2
+            "scan_indeterminate",
+            "released",
+            "rejected", // page 3, short
+            "quarantined",
+            "released",
+            "quarantined",
+        ];
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let policy_id = seed_global_policy(&pool).await;
+        let seeded = seed_status_layout(&pool, repo_id, &LAYOUT, 7_000).await;
+        let rejected: Vec<Uuid> = seeded
+            .iter()
+            .zip(LAYOUT)
+            .filter(|(_, status)| *status == "rejected")
+            .map(|(id, _)| *id)
+            .collect();
+        // Premise: the derived ids sort in layout order.
+        let mut by_id = seeded.clone();
+        by_id.sort();
+        assert_eq!(by_id, seeded, "derived ids ascend in layout order");
+
+        let r = repo_under_test(&pool).await;
+        let pages = walk_policy_pages(&r, "rejected", policy_id, 2).await;
+        let page_ids: Vec<Vec<Uuid>> = pages
+            .iter()
+            .map(|page| page.iter().map(|a| a.id).collect())
+            .collect();
+        // Each page against the seeded set: the first page is the cursorless
+        // statement's answer, the other two the cursor statement's.
+        assert_eq!(
+            page_ids,
+            vec![
+                rejected[0..2].to_vec(),
+                rejected[2..4].to_vec(),
+                rejected[4..5].to_vec()
+            ],
+            "pages are the seeded rejected rows, ascending by id, two at a time"
+        );
+        assert!(pages
+            .iter()
+            .flatten()
+            .all(|a| a.quarantine_status == QuarantineStatus::Rejected));
+
+        cleanup_repo(&pool, repo_id).await;
+        cleanup_policy(&pool, policy_id).await;
+    }
+
+    /// The repo-scoped-shadows-global resolution of
+    /// `list_rejected_for_policy`, from both sides: the global policy does
+    /// not reach the shadowed repository, and the repo-scoped policy
+    /// reaches exactly its own.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn list_rejected_for_policy_repo_scoped_policy_shadows_the_global_one() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let global_policy = seed_global_policy(&pool).await;
+        let shadowed_repo = seed_repo(&pool).await;
+        let plain_repo = seed_repo(&pool).await;
+        let scoped_policy = seed_repo_scoped_policy(&pool, shadowed_repo).await;
+        seed_status_artifacts(&pool, shadowed_repo, "rejected", 3, 8_000).await;
+        seed_status_artifacts(&pool, plain_repo, "rejected", 4, 8_100).await;
+
+        let r = repo_under_test(&pool).await;
+        let global_rows = policy_page(&r, "rejected", global_policy, None, 100).await;
+        assert_eq!(global_rows.len(), 4);
+        assert!(global_rows.iter().all(|a| a.repository_id == plain_repo));
+        let scoped_rows = policy_page(&r, "rejected", scoped_policy, None, 100).await;
+        assert_eq!(scoped_rows.len(), 3);
+        assert!(scoped_rows.iter().all(|a| a.repository_id == shadowed_repo));
+
+        // An archived repo-scoped policy shadows nothing and reaches
+        // nothing.
+        sqlx::query("UPDATE policy_projections SET archived = true WHERE policy_id = $1")
+            .bind(scoped_policy)
+            .execute(&pool)
+            .await
+            .expect("archive the scoped policy");
+        assert_eq!(
+            policy_page(&r, "rejected", global_policy, None, 100)
+                .await
+                .len(),
+            7
+        );
+        assert!(policy_page(&r, "rejected", scoped_policy, None, 100)
+            .await
+            .is_empty());
+
+        cleanup_repo(&pool, shadowed_repo).await;
+        cleanup_repo(&pool, plain_repo).await;
+        cleanup_policy(&pool, global_policy).await;
+        cleanup_policy(&pool, scoped_policy).await;
+    }
+
+    /// A soft-deleted rejected row is not in the loosen population.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn list_rejected_for_policy_excludes_soft_deleted_rows() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let policy_id = seed_global_policy(&pool).await;
+        seed_status_artifacts(&pool, repo_id, "rejected", 3, 9_000).await;
+        let r = repo_under_test(&pool).await;
+        let before = policy_page(&r, "rejected", policy_id, None, 100).await;
+        assert_eq!(before.len(), 3, "premise");
+        let deleted = before[1].id;
+        sqlx::query("UPDATE artifacts SET deleted_at = now() WHERE id = $1")
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .expect("soft delete");
+
+        let after = policy_page(&r, "rejected", policy_id, None, 100).await;
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|a| a.id != deleted));
+
+        cleanup_repo(&pool, repo_id).await;
+        cleanup_policy(&pool, policy_id).await;
+    }
+
+    /// **A failed population read is an error, never an empty page.** An
+    /// empty page is how a walker learns the population is exhausted, so a
+    /// read that failed and answered empty would end the walk as complete.
+    /// The pool is closed after the adapter is built, so every statement
+    /// fails.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn policy_population_read_failure_is_an_error_not_an_empty_page() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let r = repo_under_test(&pool).await;
+        pool.close().await;
+        let page = IdKeysetRequest::new(None, 10);
+        let policy_id = Uuid::new_v4();
+        assert!(r.list_rejected_for_policy(policy_id, page).await.is_err());
+        assert!(r.list_active_for_policy(policy_id, page).await.is_err());
+    }
+
+    /// **A row removed behind the cursor moves nothing ahead of it.**
+    /// After the first page of each population, the first row of that page
+    /// is soft-deleted — another writer acting on a row the walk has
+    /// already passed. The next page still starts at the row after the
+    /// last one returned, so every remaining row is reached. Under an
+    /// offset the rest would shift one rank down and one would be stepped
+    /// over.
+    #[tokio::test]
+    #[serial(hort_pg_db)]
+    async fn policy_population_keyset_survives_a_removal_behind_the_cursor() {
+        let Some(pool) = maybe_pool().await else {
+            return;
+        };
+        let repo_id = seed_repo(&pool).await;
+        let policy_id = seed_global_policy(&pool).await;
+        seed_status_artifacts(&pool, repo_id, "rejected", 6, 10_000).await;
+        seed_status_artifacts(&pool, repo_id, "released", 6, 10_100).await;
+        let r = repo_under_test(&pool).await;
+
+        for population in ["rejected", "active"] {
+            let all: Vec<Uuid> = policy_page(&r, population, policy_id, None, 100)
+                .await
+                .iter()
+                .map(|a| a.id)
+                .collect();
+            assert_eq!(all.len(), 6, "premise: {population}");
+            let first = policy_page(&r, population, policy_id, None, 3).await;
+            sqlx::query("UPDATE artifacts SET deleted_at = now() WHERE id = $1")
+                .bind(first[0].id)
+                .execute(&pool)
+                .await
+                .expect("soft delete a passed row");
+            let second =
+                policy_page(&r, population, policy_id, first.last().map(|a| a.id), 3).await;
+            let reached: Vec<Uuid> = first.iter().chain(&second).map(|a| a.id).collect();
+            assert_eq!(
+                reached, all,
+                "{population}: every row reached once, in order"
+            );
+        }
+
+        cleanup_repo(&pool, repo_id).await;
+        cleanup_policy(&pool, policy_id).await;
     }
 
     // -----------------------------------------------------------------

@@ -422,6 +422,20 @@ pub struct Config {
     /// max-age would prune every session immediately (including live
     /// ones) and set a zero TTL, which is never operator-meaningful.
     pub oci_session_max_age_secs: u64,
+    /// The staging window, in seconds: staged upload bytes last written
+    /// more recently than this are never reclaimed by the staging sweep,
+    /// whatever their owner says. Parsed from `HORT_STAGING_MAX_AGE_SECS`;
+    /// unset means "the longest upload-session lifetime" — today
+    /// [`Self::oci_session_max_age_secs`].
+    ///
+    /// It may be longer than the session lifetime, never shorter: a
+    /// window shorter than the time a session can stay live would make
+    /// the bytes of a live session old enough to reclaim, so the
+    /// composition root refuses to boot with one, naming both variables.
+    /// Zero surfaces as [`ConfigError::ValueNotPositive`]; a value above
+    /// [`STAGING_MAX_AGE_CEILING_SECS`] (30 days) as
+    /// [`ConfigError::InvalidValue`].
+    pub staging_max_age_secs: Option<u64>,
     /// Bound on how long a cold pull-through blob GET will wait for its
     /// own artifact's async scan to release it before falling back to
     /// the normal `503 + Retry-After` (issue #65). Parsed from
@@ -766,8 +780,13 @@ pub struct Config {
     /// is set to `1` at boot. Operators with legitimate internal
     /// webhook receivers flip this deliberately.
     pub allow_nonroutable_webhook_targets: bool,
-    /// When `Some(url)`, composition opens an
-    /// async-nats client and exposes a `NatsNotifier` to the dispatcher.
+    /// When `Some(url)`, composition registers a
+    /// `NatsNotifier` with the dispatcher, whose async-nats client opens on
+    /// the first delivery to a NATS target.
+    /// A `Some` has passed `hort_notifier_nats::parse_nats_url` at boot: a
+    /// URL whose userinfo, path, query, fragment or scheme hort cannot
+    /// honour, or which contains a control character, fails the start
+    /// rather than being connected without it.
     /// When `None`, the NATS adapter is not constructed (subscriptions
     /// with `SubscriptionTarget::NatsJetStream { ... }` will fail
     /// delivery with no notifier supporting that target_kind).
@@ -961,6 +980,7 @@ impl std::fmt::Debug for Config {
             oci_legacy_catalog_enabled,
             oci_max_sessions_per_principal,
             oci_session_max_age_secs,
+            staging_max_age_secs,
             oci_pullthrough_release_wait_secs,
             quarantine_retry_after_floor_secs,
             ephemeral_store_backend,
@@ -1049,6 +1069,7 @@ impl std::fmt::Debug for Config {
                 oci_max_sessions_per_principal,
             )
             .field("oci_session_max_age_secs", oci_session_max_age_secs)
+            .field("staging_max_age_secs", staging_max_age_secs)
             .field(
                 "oci_pullthrough_release_wait_secs",
                 oci_pullthrough_release_wait_secs,
@@ -1907,7 +1928,7 @@ pub enum ConfigError {
 /// `helm install`, ~10s later. The serve pod fails loud either way;
 /// no silent failure mode is introduced. Do NOT add a "validation
 /// parity" mode.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MinimalConfig {
     pub database_url: String,
     pub log_format: LogFormat,
@@ -1926,6 +1947,35 @@ pub struct MinimalConfig {
     /// matching `Config` field; one bool is the cheaper diff than
     /// reading the var directly in the CLI module.
     pub allow_admin_tokens: bool,
+}
+
+impl std::fmt::Debug for MinimalConfig {
+    /// Hand-rolled to redact `database_url` — a DSN with an inline
+    /// password whose value would otherwise leak through any `{:?}`
+    /// expansion. Mirrors [`Config`]'s redacting `Debug` and the
+    /// [`StorageConfig`] `<redacted>` placeholder spelling, and the
+    /// worker's `MinimalConfig` of the same shape. Every other field is
+    /// non-secret and passes through verbatim. The exhaustive destructure
+    /// forces this impl to stay in sync with the struct — a new field is a
+    /// compile error here.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            database_url: _,
+            log_format,
+            include_repository_label,
+            pg_statement_timeout_ms,
+            pg_acquire_timeout_secs,
+            allow_admin_tokens,
+        } = self;
+        f.debug_struct("MinimalConfig")
+            .field("database_url", &"<redacted>")
+            .field("log_format", log_format)
+            .field("include_repository_label", include_repository_label)
+            .field("pg_statement_timeout_ms", pg_statement_timeout_ms)
+            .field("pg_acquire_timeout_secs", pg_acquire_timeout_secs)
+            .field("allow_admin_tokens", allow_admin_tokens)
+            .finish()
+    }
 }
 
 impl MinimalConfig {
@@ -2125,6 +2175,11 @@ impl Config {
         // reference window.
         let oci_session_max_age_secs = parse_oci_session_max_age_secs()?;
 
+        // Staging window for the in-process staging sweep. Its ordering
+        // against the session lifetime is checked where both meet the
+        // sweep, in the composition root.
+        let staging_max_age_secs = parse_staging_max_age_secs()?;
+
         // OCI pull-through cold-blob release-race bounded-await (#65).
         // 0 disables (today's immediate-503 behaviour).
         let oci_pullthrough_release_wait_secs = parse_oci_pullthrough_release_wait_secs()?;
@@ -2273,13 +2328,25 @@ impl Config {
         let allow_plaintext_webhooks = parse_bool("HORT_WEBHOOK_ALLOW_PLAINTEXT", false)?;
         let allow_nonroutable_webhook_targets =
             parse_bool("HORT_WEBHOOK_ALLOW_NONROUTABLE_TARGETS", false)?;
-        // Optional NATS adapter. `Some(url)`
-        // opens an async-nats client; `None` skips the adapter.
-        // Subscriptions targeting NATS will fail delivery if this is
-        // unset.
+        // Optional NATS adapter. `Some(url)` registers a NATS notifier at
+        // composition, from configuration alone — nothing connects at
+        // config time or at boot; the client opens on the first delivery
+        // to a NATS target. `None` skips the adapter, and a delivery to a
+        // NATS target then fails for want of a notifier.
         let nats_url = std::env::var("HORT_NATS_URL")
             .ok()
             .filter(|v| !v.is_empty());
+        // Refuse at boot a URL the NATS client cannot honour as written —
+        // a credential that would be dropped or guessed, a query that looks
+        // like an nkey or credential-file setting. `InvalidValue`, not
+        // `InvalidUrlShape`: the latter echoes the input, and this one may
+        // hold a password. The parse error names the rule, never the value.
+        if let Some(url) = nats_url.as_deref() {
+            hort_notifier_nats::parse_nats_url(url).map_err(|e| ConfigError::InvalidValue {
+                var: "HORT_NATS_URL",
+                reason: e.to_string(),
+            })?;
+        }
         let allow_pat_over_http = parse_bool("HORT_BEARER_ALLOW_OVER_HTTP", false)?;
         // Hard-fail a self-contradictory "bearer over plaintext HTTP" + TLS
         // posture (INFRA-13) — see `enforce_pat_over_http_tls_contradiction`.
@@ -2379,6 +2446,7 @@ impl Config {
             oci_legacy_catalog_enabled,
             oci_max_sessions_per_principal,
             oci_session_max_age_secs,
+            staging_max_age_secs,
             oci_pullthrough_release_wait_secs,
             quarantine_retry_after_floor_secs,
             ephemeral_store_backend,
@@ -3001,6 +3069,32 @@ fn parse_oci_session_max_age_secs() -> Result<u64, ConfigError> {
         return Err(ConfigError::InvalidValue {
             var: VAR,
             reason: format!("must be <= {OCI_SESSION_MAX_AGE_CEILING_SECS} (7 days; got {secs})"),
+        });
+    }
+    Ok(secs)
+}
+
+/// Upper bound on `HORT_STAGING_MAX_AGE_SECS`: 30 days. The window only
+/// has to outlast an upload session (at most
+/// [`OCI_SESSION_MAX_AGE_CEILING_SECS`], 7 days); a value far beyond any
+/// session is not a window but a sweep that never reclaims anything, and
+/// is far more likely a unit slip (minutes or milliseconds typed as
+/// seconds) than an intent, so it is rejected at boot.
+const STAGING_MAX_AGE_CEILING_SECS: u64 = 30 * 24 * 60 * 60; // 2592000
+
+/// Parse `HORT_STAGING_MAX_AGE_SECS`.
+///
+/// Absent or empty → `None` (the window defaults to the longest
+/// upload-session lifetime). Non-integer → [`ConfigError::InvalidInt`];
+/// zero → [`ConfigError::ValueNotPositive`]; above
+/// [`STAGING_MAX_AGE_CEILING_SECS`] → [`ConfigError::InvalidValue`].
+fn parse_staging_max_age_secs() -> Result<Option<u64>, ConfigError> {
+    const VAR: &str = "HORT_STAGING_MAX_AGE_SECS";
+    let secs = parse_positive_optional::<u64>(VAR)?;
+    if let Some(secs) = secs.filter(|secs| *secs > STAGING_MAX_AGE_CEILING_SECS) {
+        return Err(ConfigError::InvalidValue {
+            var: VAR,
+            reason: format!("must be <= {STAGING_MAX_AGE_CEILING_SECS} (30 days; got {secs})"),
         });
     }
     Ok(secs)
@@ -4095,6 +4189,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_staging_max_age_unset_accept_zero_and_ceiling_reject() {
+        const VAR: &str = "HORT_STAGING_MAX_AGE_SECS";
+        temp_env::with_var(VAR, None::<&str>, || {
+            assert_eq!(parse_staging_max_age_secs().unwrap(), None);
+        });
+        temp_env::with_var(VAR, Some("7200"), || {
+            assert_eq!(parse_staging_max_age_secs().unwrap(), Some(7200));
+        });
+        temp_env::with_var(VAR, Some("0"), || {
+            assert!(matches!(
+                parse_staging_max_age_secs().unwrap_err(),
+                ConfigError::ValueNotPositive { .. }
+            ));
+        });
+        temp_env::with_var(VAR, Some("an hour"), || {
+            assert!(matches!(
+                parse_staging_max_age_secs().unwrap_err(),
+                ConfigError::InvalidInt { .. }
+            ));
+        });
+        temp_env::with_var(VAR, Some(&STAGING_MAX_AGE_CEILING_SECS.to_string()), || {
+            assert_eq!(
+                parse_staging_max_age_secs().unwrap(),
+                Some(STAGING_MAX_AGE_CEILING_SECS)
+            );
+        });
+        temp_env::with_var(
+            VAR,
+            Some(&(STAGING_MAX_AGE_CEILING_SECS + 1).to_string()),
+            || {
+                assert!(matches!(
+                    parse_staging_max_age_secs().unwrap_err(),
+                    ConfigError::InvalidValue { var, .. } if var == VAR
+                ));
+            },
+        );
+    }
+
     /// The quarantine `Retry-After` floor: the default is the shared
     /// constant and not a second copy of the number, and zero is refused.
     ///
@@ -4225,6 +4358,7 @@ mod tests {
             oci_legacy_catalog_enabled: false,
             oci_max_sessions_per_principal: 32,
             oci_session_max_age_secs: 3600,
+            staging_max_age_secs: None,
             oci_pullthrough_release_wait_secs: 10,
             quarantine_retry_after_floor_secs:
                 hort_http_core::artifact_gate::DEFAULT_QUARANTINE_RETRY_AFTER_FLOOR_SECS.get(),
@@ -4352,6 +4486,7 @@ mod tests {
             oci_legacy_catalog_enabled: false,
             oci_max_sessions_per_principal: 32,
             oci_session_max_age_secs: 3600,
+            staging_max_age_secs: None,
             oci_pullthrough_release_wait_secs: 10,
             quarantine_retry_after_floor_secs:
                 hort_http_core::artifact_gate::DEFAULT_QUARANTINE_RETRY_AFTER_FLOOR_SECS.get(),
@@ -4431,6 +4566,32 @@ mod tests {
         assert!(
             debug_repr.contains("<redacted>"),
             "Config Debug missing `<redacted>` placeholder: {debug_repr}"
+        );
+    }
+
+    #[test]
+    fn minimal_config_debug_does_not_leak_database_url() {
+        let minimal = MinimalConfig {
+            database_url: format!("postgres://user:{SENSITIVE_DATABASE_PASSWORD}@localhost/db"),
+            log_format: LogFormat::Json,
+            include_repository_label: true,
+            pg_statement_timeout_ms: Some(4321),
+            pg_acquire_timeout_secs: 30,
+            allow_admin_tokens: false,
+        };
+        assert!(minimal.database_url.contains(SENSITIVE_DATABASE_PASSWORD));
+        let debug_repr = format!("{minimal:?}");
+        assert!(
+            !debug_repr.contains(SENSITIVE_DATABASE_PASSWORD),
+            "MinimalConfig Debug leaked database_url password: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("database_url: \"<redacted>\""),
+            "MinimalConfig Debug missing `<redacted>` placeholder: {debug_repr}"
+        );
+        assert!(
+            debug_repr.contains("pg_statement_timeout_ms: Some(4321)"),
+            "MinimalConfig Debug dropped a non-secret field: {debug_repr}"
         );
     }
 
@@ -4864,6 +5025,72 @@ mod tests {
                 "expected Missing(HORT_DATABASE_URL|DATABASE_URL), got {err:?}"
             );
         });
+    }
+
+    fn with_nats_url(value: &'static str) -> Vec<(&'static str, Option<&'static str>)> {
+        let mut env = fs_env();
+        let slot = env
+            .iter_mut()
+            .find(|(k, _)| *k == "HORT_NATS_URL")
+            .expect("fs_env pins HORT_NATS_URL");
+        slot.1 = Some(value);
+        env
+    }
+
+    /// Every userinfo form the NATS client can honour boots, and the URL
+    /// is kept as written for composition to connect with.
+    #[test]
+    fn nats_url_accepted_forms_boot() {
+        for url in [
+            "nats://broker:4222",
+            "broker:4222",
+            "nats://hort:s3cret@broker:4222",
+            "nats://t0ken@broker:4222",
+            "tls://hort:pw%2540x@broker:4222",
+        ] {
+            temp_env::with_vars(with_nats_url(url), || {
+                let cfg =
+                    Config::from_env().unwrap_or_else(|e| panic!("{url:?} must boot, got: {e}"));
+                assert_eq!(cfg.nats_url.as_deref(), Some(url));
+            });
+        }
+    }
+
+    /// A URL hort cannot honour fails the boot with `InvalidValue` naming
+    /// the variable and the rule — and carrying neither the raw nor the
+    /// encoded spelling of the secret.
+    #[test]
+    fn nats_url_unhonourable_forms_fail_the_boot_without_the_secret() {
+        for (url, rule) in [
+            ("nats://topsecretuser:@broker", "empty password"),
+            ("nats://:topsecretpass@broker", "empty username"),
+            ("nats://@broker", "empty"),
+            ("nats://topsecretuser:topsecretpass%FF@broker", "UTF-8"),
+            ("nats://topsecretuser:topsecretpass@broker?creds=x", "nkeys"),
+            (
+                "nats://topsecretuser:top%73ecretpass@broker#f",
+                "credential files",
+            ),
+            ("wss://topsecretuser:topsecretpass@broker", "WebSocket"),
+            ("nats://topsecret/token@broker:4222", "%2F"),
+            ("nats://topsecretuser:topsecretpass@broker:4222/x", "path"),
+            ("nats://topsecrettoken\n@broker:4222", "control character"),
+        ] {
+            temp_env::with_vars(with_nats_url(url), || {
+                let err = Config::from_env().expect_err(url);
+                assert!(
+                    matches!(&err, ConfigError::InvalidValue { var: "HORT_NATS_URL", reason }
+                        if reason.contains(rule)),
+                    "{url:?}: expected InvalidValue naming {rule:?}, got {err:?}"
+                );
+                for text in [err.to_string(), format!("{err:?}")] {
+                    assert!(
+                        !text.contains("topsecret") && !text.contains("top%73ecret"),
+                        "{url:?}: the secret leaked into {text:?}"
+                    );
+                }
+            });
+        }
     }
 
     #[test]

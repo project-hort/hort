@@ -5,7 +5,8 @@
 //!
 //! Each task `kind` maps to a concrete `TaskParams` impl:
 //!
-//! - `NoopParams` and `StagingSweepParams` ship in this crate (v1).
+//! - `NoopParams`, `StagingSweepParams`, `RetentionEvaluateParams` and
+//!   `PolicyReEvaluationInvokeParams` are typed structs in this crate.
 //! - The five other v1 kinds (`scan`, `cron-rescan-tick`,
 //!   `advisory-watch-tick`, `retention-purge`,
 //!   `eventstore-archive`) are handled by a permissive
@@ -24,11 +25,15 @@
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+use hort_domain::events::ReEvaluationTrigger;
 use hort_domain::retention::RetentionEvaluationMode;
 
 /// Error returned by [`TaskParams::validate`] when the params are
-/// semantically invalid. Maps to HTTP 422 Unprocessable Content in
-/// the handler via [`hort_http_core::error::ApiError`].
+/// semantically invalid. The handler maps it to
+/// `DomainError::Validation`, which [`hort_http_core::error::ApiError`]
+/// answers with HTTP 400. (A body that does not deserialise into the
+/// struct at all — a missing required field, a malformed UUID — is
+/// refused earlier, by the `Json` extractor, with 422.)
 #[derive(Debug, Clone)]
 pub struct ValidationError(pub String);
 
@@ -56,7 +61,13 @@ pub trait TaskParams: serde::de::DeserializeOwned + Serialize + Send + Sync + 's
 
     /// Validate the params. Returns `Err(ValidationError)` for any
     /// semantically invalid value (e.g. a string that exceeds a
-    /// documented byte cap). HTTP 422 is emitted on failure.
+    /// documented byte cap). A refusal here becomes
+    /// `DomainError::Validation` and is answered with HTTP **400**, after
+    /// the caller has been authorized for the kind. HTTP 422 is not this
+    /// method's answer: it comes only from the `Json` extractor, for a
+    /// body that does not deserialise into the struct at all, and that
+    /// refusal happens before authorization. A check that must not run
+    /// ahead of the RBAC gate belongs here, not in `Deserialize`.
     fn validate(&self) -> Result<(), ValidationError>;
 }
 
@@ -100,8 +111,10 @@ impl TaskParams for NoopParams {
 
 /// Parameters for the `staging-sweep` task kind.
 ///
-/// The sweep handler scans the stateful-upload staging directory for
-/// orphaned sessions and removes them. No parameters are required;
+/// An in-process kind: the invocation runs the sweep on the server
+/// replica that receives it, over that replica's own staging directory,
+/// and reclaims the staged bytes of sessions their owner reports ended
+/// (`hort_app::use_cases::staging_sweep`). No parameters are required;
 /// the empty body is accepted for forward-compatibility with future
 /// filter knobs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -111,6 +124,79 @@ impl TaskParams for StagingSweepParams {
     const KIND: &'static str = "staging-sweep";
 
     fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PolicyReEvaluationInvokeParams
+// ---------------------------------------------------------------------------
+
+/// The trigger every operator-invoked pass carries; see
+/// [`PolicyReEvaluationInvokeParams::trigger`].
+fn operator_requested_pass() -> ReEvaluationTrigger {
+    ReEvaluationTrigger::OperatorRequestedPass
+}
+
+/// Parameters for the `policy-reevaluation` task kind, as an operator
+/// invokes it: run the policy's re-evaluation pass now, with nothing about
+/// the policy changed (ADR 0041).
+///
+/// The body is `{"policy_id": "<uuid>"}`. The kind is non-destructive, so
+/// the enqueue carries no per-UTC-day idempotency key (ADR 0028): **a
+/// second invocation for the same policy enqueues a second pass**, which
+/// may overlap the first. An `Idempotency-Key` header de-duplicates a
+/// retried *request* within its window; it does not make a deliberate
+/// second invocation a no-op.
+///
+/// A `policy_id` naming no policy is not refused here: answering that
+/// would need a projection read this validator does not have, and the
+/// pass already treats a missing or archived policy as a no-op, which is
+/// what the job then records (`policy_absent: true`).
+///
+/// The route needs `admin_task_invoke` and nothing else — a service
+/// account holding only that grant can invoke it (ADR 0038 §4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyReEvaluationInvokeParams {
+    /// The policy whose in-scope population the pass walks.
+    pub policy_id: uuid::Uuid,
+    /// What drove the pass, as every `ArtifactReEvaluated` it writes will
+    /// record it. **Server-stamped and not caller-settable**: skipped on
+    /// the way in and always [`ReEvaluationTrigger::OperatorRequestedPass`],
+    /// emitted on the way out — the handler forwards this struct's
+    /// serialisation as the `jobs` row's params, so this is what the worker
+    /// reads. A body that names a trigger is accepted and the name is
+    /// discarded; refusing it instead would be the same guarantee with a
+    /// worse error for a client that echoes back what it read off a row.
+    #[serde(skip_deserializing, default = "operator_requested_pass")]
+    trigger: ReEvaluationTrigger,
+}
+
+impl PolicyReEvaluationInvokeParams {
+    /// An operator-requested pass over `policy_id`.
+    pub fn new(policy_id: uuid::Uuid) -> Self {
+        Self {
+            policy_id,
+            trigger: operator_requested_pass(),
+        }
+    }
+
+    /// The trigger the enqueued pass will carry — always the
+    /// operator-requested one.
+    pub fn trigger(&self) -> ReEvaluationTrigger {
+        self.trigger
+    }
+}
+
+impl TaskParams for PolicyReEvaluationInvokeParams {
+    const KIND: &'static str = "policy-reevaluation";
+
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.policy_id.is_nil() {
+            return Err(ValidationError::new(
+                "policy_id must name a policy; the nil UUID names none",
+            ));
+        }
         Ok(())
     }
 }
@@ -378,6 +464,78 @@ mod tests {
         );
         assert_eq!(EventstoreCheckpointRawParams::KIND, "eventstore-checkpoint");
         assert_eq!(ReplaySeenPruneRawParams::KIND, "replay-seen-prune");
+    }
+
+    /// What the route forwards — this struct's serialisation — is the
+    /// policy and the operator-requested trigger, and nothing else.
+    #[test]
+    fn policy_reevaluation_params_serialise_the_server_stamped_trigger() {
+        let policy_id = uuid::Uuid::new_v4();
+        let params: PolicyReEvaluationInvokeParams =
+            serde_json::from_value(serde_json::json!({ "policy_id": policy_id })).unwrap();
+        assert_eq!(params.policy_id, policy_id);
+        assert_eq!(params.trigger(), ReEvaluationTrigger::OperatorRequestedPass);
+        assert!(params.validate().is_ok());
+        let wire = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({ "policy_id": policy_id, "trigger": "OperatorRequestedPass" }),
+        );
+        // The worker's half of the seam reads the trigger back as the
+        // domain type.
+        let read_back: ReEvaluationTrigger =
+            serde_json::from_value(wire["trigger"].clone()).unwrap();
+        assert_eq!(read_back, ReEvaluationTrigger::OperatorRequestedPass);
+        assert_eq!(
+            PolicyReEvaluationInvokeParams::new(policy_id).trigger(),
+            ReEvaluationTrigger::OperatorRequestedPass
+        );
+    }
+
+    /// **The caller cannot choose the trigger.** A body naming a
+    /// policy-change trigger — any of them, or the curator's — still
+    /// serialises the operator-requested one, which is what reaches the
+    /// `jobs` row and from there every `ArtifactReEvaluated` the pass
+    /// writes.
+    #[test]
+    fn policy_reevaluation_params_discard_a_caller_supplied_trigger() {
+        let policy_id = uuid::Uuid::new_v4();
+        for forged in [
+            serde_json::json!({ "ExclusionAdded": { "exclusion_id": uuid::Uuid::new_v4() } }),
+            serde_json::json!({ "ExclusionRemoved": { "exclusion_id": uuid::Uuid::new_v4() } }),
+            serde_json::json!({ "PolicyUpdated": { "policy_id": policy_id } }),
+            serde_json::json!("CuratorRequested"),
+            serde_json::json!("not a trigger at all"),
+        ] {
+            let params: PolicyReEvaluationInvokeParams = serde_json::from_value(
+                serde_json::json!({ "policy_id": policy_id, "trigger": forged }),
+            )
+            .unwrap_or_else(|e| panic!("a body carrying {forged} is accepted: {e}"));
+            assert_eq!(params.trigger(), ReEvaluationTrigger::OperatorRequestedPass);
+            assert_eq!(
+                serde_json::to_value(&params).unwrap()["trigger"],
+                serde_json::json!("OperatorRequestedPass"),
+                "forged {forged}"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_reevaluation_params_refuse_the_nil_policy() {
+        let err = PolicyReEvaluationInvokeParams::new(uuid::Uuid::nil())
+            .validate()
+            .unwrap_err();
+        assert!(err.0.contains("policy_id"), "{}", err.0);
+        assert_eq!(PolicyReEvaluationInvokeParams::KIND, "policy-reevaluation");
+    }
+
+    /// The field is required: there is no "every policy" pass to default to.
+    #[test]
+    fn policy_reevaluation_params_require_a_policy_id() {
+        assert!(
+            serde_json::from_value::<PolicyReEvaluationInvokeParams>(serde_json::json!({}))
+                .is_err()
+        );
     }
 
     #[test]

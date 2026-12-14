@@ -9,11 +9,10 @@
 #   GET  /metrics → all four hort_admin_tasks_* metric names present →
 #   Authorization event stream → TaskInvoked event recorded.
 #
-# Note on task dispatch: the v1 hort-worker only registers a
-# ScanTaskHandler (kind="scan"). The noop and staging-sweep kinds ship
-# in hort-app but are not registered in the hort-worker composition.
-# A general-purpose task worker that can dispatch noop/staging-sweep is
-# not yet deployed. The smoke therefore verifies:
+# Note on task dispatch: this smoke does not depend on a worker claiming
+# the noop row (staging-sweep is not a worker kind at all — hort-server
+# runs it in-process on the replica that receives the invocation). The
+# smoke therefore verifies:
 #   1. The HTTP enqueue surface (POST → 202, idempotency, token auth).
 #   2. The job row is persisted (GET returns the row, status may be
 #      "pending" since no worker claims noop jobs).

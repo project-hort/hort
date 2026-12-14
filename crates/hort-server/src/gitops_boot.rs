@@ -411,6 +411,22 @@ async fn apply_inner(
         oidc_issuers,
         service_accounts,
         users,
+        // Row 7 — the apply-time fail-closed provenance linter (ADR 0027):
+        // a `provenance_mode: Required` policy on a scope whose format no
+        // compiled-in verifier claims is apply-rejected, because no
+        // verifier could ever satisfy the gate and its artifacts would
+        // stay held. Joined from each verifier's leaf claim crate over the
+        // format registry (`crate::format_capabilities`), so this server
+        // states which formats are verifiable without linking a verifier.
+        // The check is necessarily static: apply runs server-side while a
+        // verifier's live enablement (`worker.provenance.cosign.enabled`)
+        // is a worker deploy concern apply cannot see — the how-to warns
+        // operators that `Required` also needs the matching verifier
+        // enabled on the worker. A required argument rather than an opt-in
+        // builder: an omitted set is never unsafe — it refuses `Required`
+        // on every format — but a composition point that forgot it would
+        // boot and blame every format for its own omission.
+        Arc::new(crate::format_capabilities::provenance_capable_formats()),
         // The apply-time fail-closed `PrefetchPolicy.triggers` linter
         // (row 6b, ADR 0015): a repository declaring `transitive_deps` or
         // `scheduled` on a format whose handler does not declare
@@ -424,6 +440,38 @@ async fn apply_inner(
         // any format the moment its handler starts declaring the
         // capability.
         Arc::new(crate::format_capabilities::version_discovery_capable_formats()),
+        // Row 18 — the formats whose artifacts are composed before they
+        // are assessed, so an empty `scanBackends` over one of them
+        // waives the only assessment its artifacts get. Required for the
+        // capability set's reason above, and derived from the same
+        // compiled-in registry the scan path resolves a row's role
+        // through (`crate::format_capabilities`).
+        Arc::new(crate::format_capabilities::composite_capable_formats()),
+        // Row 7c — the scanner capability map: each compiled-in scanner
+        // backend's own claim joined with the shapes each registered
+        // format can store. Required for the same reason, and computed
+        // from compile-time declarations only — never the live
+        // `scanner_registry`, which is empty on a fresh deployment until
+        // the first worker registers, while this apply is already running.
+        Arc::new(crate::format_capabilities::scan_coverage()),
+        // Row 19 — the formats a `type: virtual` repository can be served
+        // for: the union of what each mounted inbound crate declares it
+        // serves virtually, so a virtual whose `virtualMembers` nothing
+        // would serve is refused before it is persisted. Required for the
+        // capability set's reason above; read from the serving crates
+        // rather than the handler registry, because serving a virtual is
+        // the inbound crate's capability, not the handler's.
+        Arc::new(crate::format_capabilities::virtual_serve_capable_formats()),
+        // Rows 20 and 21 — the formats a per-format field is read for:
+        // `proxy.indexUpstreamUrl` by the cargo serving crate's
+        // pull-through, `upstreamNamePrefix` by the upstream proxy
+        // adapter's registry-API fetches. Each consumer declares the
+        // protocol it reads its field for and `crate::format_capabilities`
+        // expands it over the handler registry, so a field no fetch would
+        // read is refused before it is persisted (ADR 0015). Required for
+        // the capability set's reason above.
+        Arc::new(crate::format_capabilities::index_upstream_url_formats()),
+        Arc::new(crate::format_capabilities::upstream_name_prefix_formats()),
         // The event-sourced retention apply slot. A required argument,
         // not an opt-in builder, for the same reason as the capability
         // set above: this composition root inherited its way past the
@@ -449,24 +497,6 @@ async fn apply_inner(
     // `with_federated_jwt_validator` builder shape; the constructor
     // signature is byte-unchanged.
     let apply_uc = apply_uc.with_effective_storage_backend(effective_storage_backend);
-    // Activate the apply-time fail-closed
-    // provenance linter (ADR 0027). The set is the **static** backend→format
-    // capability map (Tier-1: cosign → OCI), passed as plain data so
-    // hort-server never depends on hort-adapters-provenance-sigstore (it
-    // mirrors the worker's registered cosign port, Tier-1: cosign → oci).
-    // A `provenance_mode: Required` policy on a scope whose format is
-    // absent from this set is apply-rejected (no verifier could ever
-    // satisfy the gate → artifacts stuck Pending forever). The check is
-    // necessarily static: apply runs server-side while a verifier's live
-    // enablement (`worker.provenance.cosign.enabled`) is a worker deploy
-    // concern apply cannot see — the how-to warns operators that
-    // `Required` also needs the matching verifier enabled on the worker.
-    let apply_uc = apply_uc.with_provenance_capable_formats(
-        hort_app::provenance::TIER1_PROVENANCE_CAPABLE_FORMATS
-            .iter()
-            .copied()
-            .map(String::from),
-    );
     // ---- 4. apply ----
     let env_snapshot = EnvSnapshot {
         auth_provider: match auth {
@@ -487,6 +517,19 @@ async fn apply_inner(
                 tracing::error!(
                     error = %msg,
                     "gitops boot: preflight validation failed (pre-write — parking not-ready)"
+                );
+                Err(GitopsBootError::PreflightValidate(msg))
+            }
+            // The configuration removes a repository that still holds
+            // artifacts. Refused before any write, and only the operator
+            // can resolve it (restore the repository to the
+            // configuration) — a config error, so it parks like one.
+            AppError::Domain(e @ hort_domain::error::DomainError::RepositoryNotEmpty { .. }) => {
+                let msg = e.to_string();
+                tracing::error!(
+                    error = %msg,
+                    "gitops boot: configuration removes a repository that still holds \
+                     artifacts (pre-write — parking not-ready)"
                 );
                 Err(GitopsBootError::PreflightValidate(msg))
             }

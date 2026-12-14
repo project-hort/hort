@@ -29,9 +29,11 @@
   `ArtifactRejected{Corruption}` alongside its axis event, and that guard has
   no `KnownGap` verdict left — a future `Rejected`-reaching transition
   without a companion fails it rather than being filed as an exception.
-  `TerminalRejectionRecord::CorruptionTombstone` survives that fix, because
-  the event store is append-only: tombstones written before it still carry
-  `ArtifactCorrupted` alone and must stay unrepairable.
+  Tombstones written before that fix still carry `ArtifactCorrupted` alone,
+  because the event store is append-only; they stay unrepairable because the
+  condemnation fold (ADR 0007) reads `ArtifactCorrupted` as a corruption
+  condemnation in force, and the repair refuses any stream with a condemnation
+  in force.
 - **The 2026-10-14 amendment is enforced**, as of the six changes that
   landed with it. D9–D13 are in the code: the domain carries
   `ProvenanceOutcome::Indeterminate` and holds on it
@@ -1436,8 +1438,8 @@ change is legible from the record that owns it:
   oversight. Note that `RepairProvenanceMisrejection` (D7) does **not**
   reach them, and fails on a different conjunct depending on when the
   rejection was written: one written after D6 landed carries its
-  `ArtifactRejected` companion and fails conjunct 2 (nothing terminal on
-  the stream), while an older one fails conjunct 3 — a fetch that never
+  `ArtifactRejected` companion and fails conjunct 2 (its provenance
+  rejection is in force), while an older one fails conjunct 3 — a fetch that never
   landed or a trust root with no usable key leaves no `ProvenanceVerified`
   to contradict the rejection, and repairing on the strength of the
   rejection alone would release an artifact nothing has verified. Naming

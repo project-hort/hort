@@ -1,6 +1,9 @@
 use crate::error::DomainResult;
 use crate::oci::{ImageLayout, ImageLayoutLayer};
-use crate::types::{ArtifactCoords, ArtifactKind, ContentHash, Finding, Sbom};
+use crate::types::{
+    ArtifactCoords, ArtifactKind, CompositionRole, ContentHash, Finding, PayloadLayout, RowShape,
+    Sbom,
+};
 
 use super::BoxFuture;
 
@@ -263,8 +266,8 @@ impl std::fmt::Display for LayerRole {
 /// analyzers from file names, extensions and directory layout, so an
 /// adapter has to materialise the CAS bytes under a name — or as a tree —
 /// its analyzers recognise. The bare content hash cannot answer "under
-/// what name?", which is why this struct carries the format identity and
-/// the [`ArtifactKind`] alongside it.
+/// what name?", which is why this struct carries the format's own answer
+/// to it, the [`PayloadLayout`], alongside the format identity.
 ///
 /// A backend that adjudicates something other than the payload (the OSV
 /// adapter scans the supplied SBOM) reads only the fields it needs and
@@ -281,24 +284,38 @@ pub struct ScanTarget<'a> {
     /// diagnostics and for the format × backend attribution an operator
     /// needs when a pairing turns out to analyse nothing.
     pub format: &'a str,
-    /// The artifact's coordinates. The adapter derives a natural file
-    /// name from these when the kind is materialised as a single file
-    /// (a `.jar` has to keep its extension, and `log4j-core-2.14.1.jar`
-    /// is more use in a report than a bare digest).
+    /// The artifact's coordinates — what the row is called. No backend in
+    /// this workspace reads them: the names a materialisation writes are
+    /// [`Self::layout`]'s, already derived from them by the format that
+    /// owns the naming rule.
     pub coords: &'a ArtifactCoords,
-    /// What the bytes are, per the format handler
-    /// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)).
+    /// The shape the format handler gave the row
+    /// ([`FormatHandler::scan_kind`](crate::ports::format_handler::FormatHandler::scan_kind)),
+    /// **for attribution only**: it is what an operator reads on a log
+    /// line to know which kind of row a backend was handed.
     ///
-    /// The kind of the artifact *row* — for a composed image that is the
-    /// manifest, whose own bytes carry no package surface. The
-    /// materialisation of a composition comes from
-    /// [`ScanUnit::Image`], never from this field.
+    /// It is not a materialisation input. How the bytes are put on disk
+    /// is [`Self::layout`], which the format declares for this shape; an
+    /// adapter that chose a layout from the kind would be holding a second
+    /// copy of every format's declaration, which is the copy this field
+    /// stopped being.
     pub kind: ArtifactKind,
+    /// How the row's bytes are materialised, as its own format declares it
+    /// ([`payload_layout_of`](crate::ports::format_handler::payload_layout_of))
+    /// — `None` when nothing about them is a scanner's to read: a
+    /// descriptor document, a row no format classifies, a format that
+    /// declares no materialisation.
+    ///
+    /// The layout of the artifact *row* — for a composed image that is the
+    /// manifest, which has none. The materialisation of a composition
+    /// comes from [`ScanUnit::Image`], never from this field.
+    pub layout: Option<&'a PayloadLayout>,
     /// What hort's own manifests declare about this row's place in a
     /// composed image (ADR 0064 D6) — see [`LayerRole`].
     ///
-    /// Meaningful for a row whose [`ArtifactKind::is_composition_constituent`]
-    /// is true, which today is the OCI blob and nothing else. Every other
+    /// Meaningful for a row whose
+    /// [`CompositionRole`](crate::types::CompositionRole) is a constituent,
+    /// which today is the OCI blob and nothing else. Every other
     /// row carries [`LayerRole::Unknown`], which is not a placeholder but
     /// the literal answer: hort's manifests say nothing about the layer
     /// role of a Java archive, and no materialisation asks.
@@ -337,6 +354,20 @@ pub enum NoAnalyzerCause {
     RootfsLinksSkipped,
     /// A filesystem scan returned no analysed targets.
     FsEmptyReport,
+    /// A root filesystem walk over a tree materialised whole returned no
+    /// analysed targets.
+    ///
+    /// Not "the tree has no package surface": a root filesystem target
+    /// runs the post-build analyzers, and a pre-build declaration beside
+    /// them is read only under the filesystem target, so the same bytes
+    /// can carry findings this walk could not see. Nor does the OS-package
+    /// analyzer run over a package database with no OS marker beside it.
+    RootfsEmptyReport,
+    /// Every target of a layout read under several targets returned no
+    /// analysed targets. Kept apart from one target's own cause because
+    /// it is a different statement: when only some targets abstain, the
+    /// others' verdict is the backend's, and no abstention is reported.
+    AllTargetsAbstained,
     /// No backend abstention was available after a composition was assembled.
     EmptyCompositionAbstentions,
 }
@@ -398,23 +429,16 @@ pub enum NoAnalyzerCause {
 pub enum NotAnalysable {
     /// The artifact carries no package surface for this backend to look
     /// at — an OCI manifest or image config, or a payload no format
-    /// handler claims. No scanner invocation was attempted. The same
-    /// arm also covers a `rootfs`-mode invocation that *was* attempted
-    /// and reported an empty result: Trivy's `rootfs` target runs every
-    /// OS-package, language and binary analyzer over the whole
-    /// materialised tree, so an empty report there is those analyzers
-    /// agreeing the tree has no package surface at all — a completed
-    /// fact about the artifact, not an unassessed pairing.
+    /// handler claims. No scanner invocation was attempted.
     ///
-    /// **Both halves of that are load-bearing, and the second one is
-    /// the adapter's to establish.** "No package surface" has to be a
-    /// positive finding about the bytes, never the residue of a sniffer
-    /// that failed to place them; and "over the whole materialised
-    /// tree" has to be true of the tree the analyzers actually walked,
-    /// which it is not when entries were skipped on the way in (a link
-    /// entry is never materialised, and Trivy selects analyzers by
-    /// path). Where either does not hold, the empty report is an
-    /// expected surface left unassessed and belongs on a gating arm.
+    /// "No package surface" has to be a positive finding about the
+    /// bytes, never the residue of a sniffer that failed to place them.
+    /// And it is never what one target's empty report says about a tree
+    /// that target walked: a target runs only its own analyzer set, so
+    /// its empty report is an absence of analysis, which is
+    /// [`Self::NoAnalyzerMatched`] — a `rootfs` walk over a source
+    /// distribution reads none of the declarations an `fs` walk finds
+    /// advisories in.
     ///
     /// An `image`-mode invocation that reported an empty result is the
     /// same statement about the composition, and its second half costs
@@ -483,7 +507,9 @@ pub enum NotAnalysable {
     UnsupportedContainer,
     /// An expected surface went unassessed. The cause distinguishes an
     /// inert effective backend/format pairing, an incomplete root
-    /// filesystem walk, an empty filesystem report, and an assembled
+    /// filesystem walk, an empty filesystem report, an empty root
+    /// filesystem report over a tree walked whole, every target of a
+    /// several-target layout reporting nothing, and an assembled
     /// composition with no backend abstention to explain its absence.
     /// None is an analysed and clean verdict.
     ///
@@ -508,7 +534,7 @@ pub enum NotAnalysable {
     /// obligation moves rather than being dropped.
     ///
     /// On every other row it gates as before: a manifest is not a
-    /// constituent ([`ArtifactKind::is_composition_constituent`]), so
+    /// constituent ([`CompositionRole::is_constituent`]), so
     /// where a manifest row does reach this value — including the
     /// orchestrator's inert-pairing record and the composite empty-set
     /// fallback — there is nothing above it for the obligation to move
@@ -565,7 +591,7 @@ impl NotAnalysable {
     ///
     /// [`Self::UnsupportedContainer`] and [`Self::NoAnalyzerMatched`] are
     /// the arms whose answer depends on the artifact rather than only on
-    /// the refusal, and `kind` is what that depends on (ADR 0064 D2).
+    /// the refusal, and `role` is what that depends on (ADR 0064 D2).
     /// What puts them together is the criterion D2 states: whether what
     /// the scan says is about *the bytes* or about *the resulting
     /// filesystem*, which governs the **absence** of an assessment
@@ -584,7 +610,7 @@ impl NotAnalysable {
     /// assessment, so it has nothing above it to hand the obligation to.
     ///
     /// **The composite verdict is the only verdict** (ADR 0064 D2), so
-    /// `kind` is the whole input: the obligation moves to the composition
+    /// `role` is the whole input: the obligation moves to the composition
     /// for every constituent, not only where an operator had granted the
     /// composed verdict authority. This arm used to take a second input —
     /// the resolved per-policy posture — and an absence of that grant left
@@ -593,21 +619,24 @@ impl NotAnalysable {
     /// exists to prevent reached through the one case it does not
     /// propagate.
     ///
-    /// "Which rows are constituents?" is
-    /// [`ArtifactKind::is_composition_constituent`]'s answer rather than a
-    /// match here, so an absent assessment and a
+    /// "Does this row hand its filesystem to a composition?" is
+    /// [`CompositionRole::is_constituent`]'s answer rather than a match
+    /// here, so an absent assessment and a
     /// [`Finding`](crate::types::Finding) over the same surface cannot
-    /// disagree about whether the row is a constituent.
+    /// disagree about whether the row is a constituent. And a row can only
+    /// *be* one where its format's composite capability also supplies the
+    /// composition ([`CompositionRole::of`]): a format without that
+    /// capability has no constituents, so on every row of it these two
+    /// arms hold, and the obligation never moves to a composition that
+    /// does not exist.
     ///
     /// Exhaustive over the variants with no wildcard arm, so a future one
     /// has to state its answer rather than inheriting one.
     #[must_use]
-    pub fn gates_release(&self, kind: ArtifactKind) -> bool {
+    pub fn gates_release(&self, role: CompositionRole) -> bool {
         match self {
             Self::NotApplicable => false,
-            Self::UnsupportedContainer | Self::NoAnalyzerMatched(_) => {
-                !kind.is_composition_constituent()
-            }
+            Self::UnsupportedContainer | Self::NoAnalyzerMatched(_) => !role.is_constituent(),
             Self::UnusableArchive | Self::IncompleteComposition => true,
         }
     }
@@ -629,6 +658,12 @@ impl NotAnalysable {
             }
             Self::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport) => {
                 "no_analyzer_matched_fs_empty_report"
+            }
+            Self::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport) => {
+                "no_analyzer_matched_rootfs_empty_report"
+            }
+            Self::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained) => {
+                "no_analyzer_matched_all_targets_abstained"
             }
             Self::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions) => {
                 "no_analyzer_matched_empty_composition_abstentions"
@@ -724,6 +759,36 @@ pub enum EvidenceBasis {
     SuppliedSbom,
 }
 
+/// A scanner backend's statement of its own reach, made without its
+/// adapter: the backend's name, what it reads, and which rows it produces a
+/// verdict for — the three answers its [`ScannerPort`] gives, as values.
+///
+/// It exists because "which backends cover this repository format?" is
+/// asked where no adapter is constructed — the apply path runs in the
+/// server, which links no scanner adapter — and where one is constructed
+/// only if an operator enabled it, while coverage is a property of the
+/// build. So each backend states its claim in a leaf crate that depends on
+/// this one alone, and its adapter **returns that same claim** from
+/// [`ScannerPort::name`], [`ScannerPort::evidence_basis`] and
+/// [`ScannerPort::produces_verdict_for`]: one statement with two readers,
+/// which therefore cannot disagree about what the backend reads.
+///
+/// Compile-time values only — a name, a basis and a function — so a
+/// consumer reading one opens no connection and waits on no process: what
+/// a backend *can* read is knowable before any worker is running.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanBackendClaim {
+    /// The backend's name — a `ScanPolicy.scanBackends` entry, and its
+    /// adapter's [`ScannerPort::name`].
+    pub name: &'static str,
+    /// What the backend reads — its adapter's
+    /// [`ScannerPort::evidence_basis`].
+    pub evidence_basis: EvidenceBasis,
+    /// Which rows the backend produces a verdict for — its adapter's
+    /// [`ScannerPort::produces_verdict_for`].
+    pub produces_verdict_for: fn(&RowShape) -> bool,
+}
+
 // ---------------------------------------------------------------------------
 // ScannerPort
 // ---------------------------------------------------------------------------
@@ -756,38 +821,59 @@ pub trait ScannerPort: Send + Sync {
     /// `"osv"`). Must match the registry name registered at startup.
     fn name(&self) -> &str;
 
-    /// Whether this backend can produce a verdict for at least one
-    /// artifact kind of the given repository format (`trivy` → every
-    /// format whose kinds it can materialise; `osv` → every format whose
-    /// handler exposes an SBOM). The orchestrator does not invoke a
-    /// backend on a format it does not apply to, because such an
-    /// invocation can only ever return the absence of a verdict — an
-    /// inert pairing that would look like coverage in a policy while
-    /// analysing nothing at runtime.
+    /// Whether this backend produces a verdict for rows of `shape` — the
+    /// row's [`CompositionRole`] and its name-free layout ([`RowShape`]).
     ///
-    /// The mirror of
-    /// [`ProvenancePort::applies_to`](crate::ports::provenance::ProvenancePort::applies_to)
-    /// on the scan axis. The answer is the **adapter's own truth**: it
-    /// derives from that backend's materialisation (or SBOM) capability
-    /// and is mirrored — never duplicated by hand — by the static record
-    /// the apply path reads, which has no adapters to ask.
+    /// The question is **"do you produce a verdict for rows like this?"**,
+    /// never "do you materialise them". The two come apart at the
+    /// composition row: an OCI image manifest declares no layout and is
+    /// verdicted by assembling the image, not by reading the manifest's own
+    /// bytes (ADR 0064 D4). A materialisation-shaped answer is `false`
+    /// there, the composite scan is skipped, and every image is held
+    /// fail-closed with nothing able to clear it. So a backend whose
+    /// composition path produces the composite verdict answers `true` for
+    /// `RowShape { role: Composition, layout: None }` — by role, before
+    /// and independently of any layout a format ships.
     ///
-    /// A backend answers `true` for a format only where a test proves a
-    /// known-vulnerable fixture of that format yields at least one
-    /// finding through this backend. No such test means `false`: a cell
-    /// claimed without evidence is the false release authority the split
-    /// between a verdict and an abstention exists to prevent.
-    fn applies_to(&self, format: &str) -> bool;
+    /// **Who asks, and who does not.** The composite path asks it for the
+    /// composition, by role, before spending an invocation there. Which
+    /// backends cover a repository *format* — read by the apply path and
+    /// by the scan run's pairing, neither of which holds an adapter — is
+    /// built from the same claim, stated as the backend's
+    /// [`ScanBackendClaim`]: a format is covered when a row its handler
+    /// stores is one the backend claims and, for a supplied-BOM backend,
+    /// the handler exposes a BOM. The scan run's per-row gate does **not** ask it: a
+    /// row of a covered format is the backend's to answer in
+    /// [`scan`](Self::scan). The split is not a convenience. A
+    /// supplied-BOM backend's capability is "this format's handler exposes
+    /// a BOM", a fact about the format that no row shape carries; asked per
+    /// row, a covered format's row with no layout would read as "this
+    /// backend cannot, another can" and hold as an inert pairing where it
+    /// is released as not applicable.
+    ///
+    /// A claim is what the backend can read, stated over shapes rather
+    /// than artifacts, so it is not by itself evidence that any format's
+    /// rows yield findings. That evidence is owed per format: a handler
+    /// that declares a row of a claimed shape makes its format covered by
+    /// the join, so it ships a test proving a known-vulnerable fixture of
+    /// that format yields at least one finding through this backend. A
+    /// cell claimed without that evidence is the false release authority
+    /// the split between a verdict and an abstention exists to prevent.
+    ///
+    /// Required, with no default: a defaulted answer would let a new
+    /// adapter inherit a blanket claim about every row it never checked.
+    fn produces_verdict_for(&self, shape: &RowShape) -> bool;
 
     /// What this backend looked at to produce its findings — see
     /// [`EvidenceBasis`].
     ///
     /// Required, with no default, for the same reason
-    /// [`applies_to`](Self::applies_to) is: a defaulted answer would let a
-    /// new adapter inherit a claim about its own evidence that nobody
-    /// checked. The two readings differ in what the consumer records for a
-    /// finding the SBOM does not list, so an inherited wrong answer is
-    /// silent — it produces a plausible relation on every such finding.
+    /// [`produces_verdict_for`](Self::produces_verdict_for) is: a
+    /// defaulted answer would let a new adapter inherit a claim about its
+    /// own evidence that nobody checked. The two readings differ in what
+    /// the consumer records for a finding the SBOM does not list, so an
+    /// inherited wrong answer is silent — it produces a plausible relation
+    /// on every such finding.
     fn evidence_basis(&self) -> EvidenceBasis;
 
     /// Run the scanner against the target and return what came of it.
@@ -821,20 +907,21 @@ mod tests {
         let _ = size_of::<&dyn ScannerPort>();
     }
 
-    /// `applies_to` is a required method with no default, so a new
-    /// adapter cannot inherit a blanket "yes" (or "no") for every
-    /// format: it has to state its own capability. This stub proves the
-    /// method is dispatchable through the trait object the orchestrator
-    /// holds.
+    /// `produces_verdict_for` is a required method with no default, so a
+    /// new adapter cannot inherit a blanket "yes" (or "no") for every row:
+    /// it has to state its own claim. This stub proves the method is
+    /// dispatchable through the trait object the orchestrator holds, and
+    /// that a claim can tell the composition apart from an unlaid-out row
+    /// by role alone.
     #[test]
-    fn applies_to_is_answered_per_format_through_the_trait_object() {
-        struct OnlyMaven;
-        impl ScannerPort for OnlyMaven {
+    fn produces_verdict_for_is_answered_per_shape_through_the_trait_object() {
+        struct CompositionsOnly;
+        impl ScannerPort for CompositionsOnly {
             fn name(&self) -> &str {
-                "only-maven"
+                "compositions-only"
             }
-            fn applies_to(&self, format: &str) -> bool {
-                format == "maven"
+            fn produces_verdict_for(&self, shape: &RowShape) -> bool {
+                shape.role == CompositionRole::Composition
             }
             fn evidence_basis(&self) -> EvidenceBasis {
                 EvidenceBasis::MaterialisedPayload
@@ -850,14 +937,15 @@ mod tests {
                 Box::pin(async { Ok(()) })
             }
         }
-        let port: &dyn ScannerPort = &OnlyMaven;
-        assert!(port.applies_to("maven"));
-        assert!(!port.applies_to("oci"));
-        assert!(!port.applies_to("gradle"));
+        let port: &dyn ScannerPort = &CompositionsOnly;
+        assert!(port.produces_verdict_for(&RowShape::new(CompositionRole::Composition, None)));
+        assert!(!port.produces_verdict_for(&RowShape::new(CompositionRole::Neither, None)));
+        assert!(!port.produces_verdict_for(&RowShape::new(CompositionRole::Constituent, None)));
         // Same shape, same reason: `evidence_basis` is required, so the
         // stub had to state it, and it is dispatchable through the trait
         // object the orchestrator holds.
         assert_eq!(port.evidence_basis(), EvidenceBasis::MaterialisedPayload);
+        assert_eq!(port.name(), "compositions-only");
     }
 
     /// The two bases are distinct values and both are constructible —
@@ -903,23 +991,34 @@ mod tests {
     /// The target is `Copy` so an adapter can pass it by value into a
     /// helper without the orchestrator having to clone coords.
     #[test]
-    fn scan_target_carries_identity_and_kind_and_is_copy() {
+    fn scan_target_carries_identity_kind_and_layout_and_is_copy() {
+        use crate::types::{EvidenceClass, EvidenceClasses, PathSegment, PayloadShape};
+
         let h = hash();
         let c = coords();
+        let layout = PayloadLayout::new(
+            PayloadShape::SingleFile {
+                leaf: PathSegment::literal("log4j-core-2.14.1.jar"),
+            },
+            EvidenceClasses::only(EvidenceClass::Installed),
+        );
         let target = ScanTarget {
             unit: ScanUnit::Blob(&h),
             format: "maven",
             coords: &c,
             kind: ArtifactKind::MavenJar,
+            layout: Some(&layout),
             layer_role: LayerRole::Unknown,
         };
         let copied = target;
         assert_eq!(copied.format, "maven");
         assert_eq!(copied.kind, ArtifactKind::MavenJar);
+        assert_eq!(copied.layout, Some(&layout));
         assert_eq!(copied.subject_hash(), &h);
         assert!(copied.coords.path.ends_with(".jar"));
         // Both bindings remain usable — that is what `Copy` buys.
         assert_eq!(target.kind, copied.kind);
+        assert_eq!(target.layout, copied.layout);
     }
 
     /// The layer digests and media types the strict parse resolved, in
@@ -973,10 +1072,12 @@ mod tests {
 
     /// Every arm, so a new one has to be added here before the
     /// assertions below can be read as covering the enum.
-    const EVERY_CAUSE: [NoAnalyzerCause; 4] = [
+    const EVERY_CAUSE: [NoAnalyzerCause; 6] = [
         NoAnalyzerCause::InertPairing,
         NoAnalyzerCause::RootfsLinksSkipped,
         NoAnalyzerCause::FsEmptyReport,
+        NoAnalyzerCause::RootfsEmptyReport,
+        NoAnalyzerCause::AllTargetsAbstained,
         NoAnalyzerCause::EmptyCompositionAbstentions,
     ];
 
@@ -988,6 +1089,8 @@ mod tests {
                 "no_analyzer_matched_inert_pairing",
                 "no_analyzer_matched_rootfs_links_skipped",
                 "no_analyzer_matched_fs_empty_report",
+                "no_analyzer_matched_rootfs_empty_report",
+                "no_analyzer_matched_all_targets_abstained",
                 "no_analyzer_matched_empty_composition_abstentions",
             ]
         );
@@ -995,35 +1098,37 @@ mod tests {
 
     #[test]
     fn abstention_gate_table_is_independent_of_no_analyzer_cause() {
-        for (kind, constituent) in [
-            (ArtifactKind::OciBlob, true),
-            (ArtifactKind::OciManifest, false),
-            (ArtifactKind::NpmTarball, false),
+        for (role, constituent) in [
+            (CompositionRole::Constituent, true),
+            (CompositionRole::Composition, false),
+            (CompositionRole::Neither, false),
         ] {
-            assert!(!NotAnalysable::NotApplicable.gates_release(kind));
+            assert!(!NotAnalysable::NotApplicable.gates_release(role));
             assert_eq!(
-                NotAnalysable::UnsupportedContainer.gates_release(kind),
+                NotAnalysable::UnsupportedContainer.gates_release(role),
                 !constituent
             );
             for cause in EVERY_CAUSE {
                 assert_eq!(
-                    NotAnalysable::NoAnalyzerMatched(cause).gates_release(kind),
+                    NotAnalysable::NoAnalyzerMatched(cause).gates_release(role),
                     !constituent,
-                    "{kind} {cause:?}"
+                    "{role:?} {cause:?}"
                 );
             }
-            assert!(NotAnalysable::UnusableArchive.gates_release(kind));
-            assert!(NotAnalysable::IncompleteComposition.gates_release(kind));
+            assert!(NotAnalysable::UnusableArchive.gates_release(role));
+            assert!(NotAnalysable::IncompleteComposition.gates_release(role));
         }
     }
 
-    const EVERY_ABSTENTION: [NotAnalysable; 8] = [
+    const EVERY_ABSTENTION: [NotAnalysable; 10] = [
         NotAnalysable::NotApplicable,
         NotAnalysable::UnusableArchive,
         NotAnalysable::UnsupportedContainer,
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+        NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
         NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions),
         NotAnalysable::IncompleteComposition,
     ];
@@ -1044,43 +1149,43 @@ mod tests {
         }
     }
 
-    /// Every kind for which nothing has moved — which is every kind but
+    /// Every role for which nothing has moved — which is every role but
     /// a constituent. Over all five abstentions, so "a non-constituent
     /// row is byte-for-byte unchanged" is asserted rather than reasoned
     /// about.
-    const UNMOVED: [ArtifactKind; 2] = [
+    const UNMOVED: [CompositionRole; 2] = [
         // The composition itself, which carries its own verdict and so
         // has nothing above it for the obligation to move to.
-        ArtifactKind::OciManifest,
-        // A format ADR 0064 leaves undecided.
-        ArtifactKind::NpmTarball,
+        CompositionRole::Composition,
+        // Every row of a format without the composite capability.
+        CompositionRole::Neither,
     ];
 
     /// The split the release gate rests on: only the absence of a
     /// surface is releasable; an unassessed surface still holds.
     ///
-    /// Asserted on every kind for which nothing has moved, because the
+    /// Asserted on every role for which nothing has moved, because the
     /// answers below are what every non-constituent row must keep
     /// getting.
     #[test]
     fn only_not_applicable_does_not_gate_release() {
-        for kind in UNMOVED {
-            assert!(!NotAnalysable::NotApplicable.gates_release(kind));
-            assert!(NotAnalysable::UnusableArchive.gates_release(kind));
+        for role in UNMOVED {
+            assert!(!NotAnalysable::NotApplicable.gates_release(role));
+            assert!(NotAnalysable::UnusableArchive.gates_release(role));
             assert!(
                 NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport)
-                    .gates_release(kind)
+                    .gates_release(role)
             );
             // An image that was never assembled is an image whose
             // filesystem went unassessed — the one answer that must not
             // be the non-gating one.
-            assert!(NotAnalysable::IncompleteComposition.gates_release(kind));
+            assert!(NotAnalysable::IncompleteComposition.gates_release(role));
             // Asserted again below as a pair with `UnusableArchive`,
             // which is the form that makes the day one of them stops a
             // deliberate edit rather than a line disappearing unnoticed.
             assert!(
-                NotAnalysable::UnsupportedContainer.gates_release(kind),
-                "{kind}: nothing has moved for this row"
+                NotAnalysable::UnsupportedContainer.gates_release(role),
+                "{role:?}: nothing has moved for this row"
             );
         }
     }
@@ -1098,14 +1203,14 @@ mod tests {
     /// defect this moves.
     #[test]
     fn a_constituent_does_not_gate_on_a_missing_decoder_but_does_on_a_hostile_archive() {
-        let kind = ArtifactKind::OciBlob;
+        let role = CompositionRole::Constituent;
         assert!(
-            !NotAnalysable::UnsupportedContainer.gates_release(kind),
+            !NotAnalysable::UnsupportedContainer.gates_release(role),
             "a missing decoder is a statement about hort, not about the layer; \
              the composition that reads these bytes carries the verdict"
         );
         assert!(
-            NotAnalysable::UnusableArchive.gates_release(kind),
+            NotAnalysable::UnusableArchive.gates_release(role),
             "an extraction bound tripped, or an entry that tried to escape the \
              workspace, is about these bytes and holds them wherever their \
              filesystem verdict lives"
@@ -1128,67 +1233,64 @@ mod tests {
     /// `UnusableArchive` is about the bytes.
     #[test]
     fn a_constituent_does_not_gate_on_an_unmatched_analyzer_but_does_on_the_composition() {
-        let kind = ArtifactKind::OciBlob;
+        let role = CompositionRole::Constituent;
         assert!(
-            !NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport).gates_release(kind),
+            !NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport).gates_release(role),
             "no analyzer claiming this layer is an absence of analysis, not a claim \
              about the bytes; the composition that is assessed carries it"
         );
         assert!(
-            NotAnalysable::IncompleteComposition.gates_release(kind),
+            NotAnalysable::IncompleteComposition.gates_release(role),
             "an image that was never assembled is the composition's own absent \
              assessment — there is nothing above it for the obligation to move to"
         );
         assert!(
-            NotAnalysable::UnusableArchive.gates_release(kind),
+            NotAnalysable::UnusableArchive.gates_release(role),
             "an extraction bound tripped is about these bytes and keeps holding them"
         );
     }
 
     /// And the cells that moved are the only ones: every variant over
-    /// every kind.
+    /// every role.
     ///
     /// Two refusal families state an absence of analysis rather than a
     /// fact about the bytes — a container with no decoder and a tree no
-    /// analyzer claimed — and both only stop gating an OCI blob. Every
+    /// analyzer claimed — and both only stop gating a constituent. Every
     /// cause of the second family has the same answer.
     ///
-    /// The exhaustive form is what scopes the loosening. ADR 0064 decides
-    /// the OCI image and says of every other format "not decided here";
-    /// a kind drifting onto the moved side would hand an npm tarball a
+    /// The exhaustive form is what scopes the loosening. Only a format's
+    /// composite capability makes a row a constituent, and ADR 0064 says
+    /// of every format without it "not decided here"; the composition or a
+    /// non-composing row drifting onto the moved side would hand it a
     /// decision nobody took, and it would do so silently — the refusal
     /// would simply stop holding. The same is true one axis over: a third
     /// abstention joining `MOVED_REFUSALS` would release a layer on a
     /// statement that is about its bytes.
     #[test]
     fn only_absent_analysis_refusals_stop_gating_a_constituent() {
-        const EVERY_KIND: [ArtifactKind; 9] = [
-            ArtifactKind::MavenJar,
-            ArtifactKind::MavenPom,
-            ArtifactKind::NpmTarball,
-            ArtifactKind::CargoCrate,
-            ArtifactKind::PyWheel,
-            ArtifactKind::PySdist,
-            ArtifactKind::OciBlob,
-            ArtifactKind::OciManifest,
-            ArtifactKind::Other,
+        const EVERY_ROLE: [CompositionRole; 3] = [
+            CompositionRole::Constituent,
+            CompositionRole::Composition,
+            CompositionRole::Neither,
         ];
         /// The abstentions ADR 0064 D2 places with the composition: each
         /// says an assessment is *absent*, neither says anything about the
         /// layer's bytes.
-        const MOVED_REFUSALS: [NotAnalysable; 5] = [
+        const MOVED_REFUSALS: [NotAnalysable; 7] = [
             NotAnalysable::UnsupportedContainer,
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::InertPairing),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsLinksSkipped),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::FsEmptyReport),
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::RootfsEmptyReport),
+            NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::AllTargetsAbstained),
             NotAnalysable::NoAnalyzerMatched(NoAnalyzerCause::EmptyCompositionAbstentions),
         ];
         let mut moved = 0usize;
         for refusal in EVERY_ABSTENTION {
-            for kind in EVERY_KIND {
-                let gates = refusal.gates_release(kind);
+            for role in EVERY_ROLE {
+                let gates = refusal.gates_release(role);
                 let is_moved_cell =
-                    MOVED_REFUSALS.contains(&refusal) && kind == ArtifactKind::OciBlob;
+                    MOVED_REFUSALS.contains(&refusal) && role == CompositionRole::Constituent;
                 if is_moved_cell {
                     moved += 1;
                     assert!(!gates, "{refusal}: a moved cell must not gate");
@@ -1197,7 +1299,7 @@ mod tests {
                 } else {
                     assert!(
                         gates,
-                        "{refusal} on {kind} must gate exactly as it did before \
+                        "{refusal} on {role:?} must gate exactly as it did before \
                          ADR 0064 D2's loosening"
                     );
                 }
@@ -1239,8 +1341,8 @@ mod tests {
             "the log line and the metric label are the same string"
         );
         assert_eq!(
-            NotAnalysable::UnusableArchive.gates_release(ArtifactKind::OciManifest),
-            NotAnalysable::UnsupportedContainer.gates_release(ArtifactKind::OciManifest),
+            NotAnalysable::UnusableArchive.gates_release(CompositionRole::Composition),
+            NotAnalysable::UnsupportedContainer.gates_release(CompositionRole::Composition),
             "splitting the reason changed no outcome on its own; what separates \
              the two is the constituent asserted above"
         );
@@ -1324,16 +1426,38 @@ mod tests {
             // `gates_release` is an exhaustive match, so this call is
             // what proves the arm was given an answer rather than
             // falling through a wildcard.
-            let _ = refusal.gates_release(ArtifactKind::NpmTarball);
+            let _ = refusal.gates_release(CompositionRole::Neither);
         }
         assert_eq!(
             EVERY_ABSTENTION
                 .iter()
-                .filter(|r| !r.gates_release(ArtifactKind::NpmTarball))
+                .filter(|r| !r.gates_release(CompositionRole::Neither))
                 .count(),
             1,
             "exactly one arm is the absence of a surface rather than an unassessed one"
         );
+    }
+
+    /// **One target's empty report is an absence of analysis, not the
+    /// absence of a surface** — and neither is every target of a layout
+    /// reporting nothing. A target runs only its own analyzers: a source
+    /// distribution's `rootfs` walk reads none of the declarations its
+    /// `fs` walk finds advisories in. So both hold a row of its own and
+    /// the composition, and move off a constituent exactly as every other
+    /// absent analysis does — never the unconditional release
+    /// [`NotAnalysable::NotApplicable`] answers.
+    #[test]
+    fn an_empty_target_report_holds_every_row_but_a_constituent() {
+        for cause in [
+            NoAnalyzerCause::RootfsEmptyReport,
+            NoAnalyzerCause::AllTargetsAbstained,
+        ] {
+            let why = NotAnalysable::NoAnalyzerMatched(cause);
+            assert_ne!(why, NotAnalysable::NotApplicable);
+            assert!(why.gates_release(CompositionRole::Neither), "{why}");
+            assert!(why.gates_release(CompositionRole::Composition), "{why}");
+            assert!(!why.gates_release(CompositionRole::Constituent), "{why}");
+        }
     }
 
     /// The two composite outcomes are distinct values. An assembled

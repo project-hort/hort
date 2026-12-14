@@ -5,8 +5,8 @@
 //! authority owns the manual release"). Emits the curator-attributed
 //! [`ArtifactReleased`](hort_domain::events::ArtifactReleased)
 //! (`authority = CuratorWaiver`, `reason = Curator`). Source states are
-//! `Quarantined`, `ScanIndeterminate` and `Rejected`; `None` and
-//! `Released` answer 409 — there is nothing there to release (ADR 0025).
+//! `Quarantined`, `ScanIndeterminate` and `Rejected`; `None` answers
+//! 409 while `Released` is an idempotent success (ADR 0025).
 //!
 //! A `Rejected` artifact is reachable only on the axes the curator's
 //! instrument reaches — scan, curation and provenance, never the
@@ -17,20 +17,19 @@
 //! entirely in `Artifact::release`.
 //!
 //! Status-code mapping:
-//! - `200 OK` — success
+//! - `200 OK` — `released` or `already_released` outcome
 //! - `400 Bad Request` — justification empty / oversize (handler enforces
 //!   BEFORE the use-case call as defence-in-depth; use case re-checks),
-//!   OR domain-rule validation (source-state mismatch, etc.) propagated
-//!   via `AppError::Domain(DomainError::Validation(_))`
+//!   OR domain-rule input validation propagated via
+//!   `AppError::Domain(DomainError::Validation(_))`
 //! - `403 Forbidden` — principal lacks both `Permission::Curate` AND
 //!   `Permission::Admin` (the [`CurateOrAdminPrincipal`] extractor
 //!   short-circuits before the handler body runs)
 //! - `404 Not Found` — `artifact_id` does not resolve (the use case's
 //!   `find_by_id` returns `DomainError::NotFound`)
 //! - `409 Conflict` — event-store optimistic-concurrency conflict
-//!   (`DomainError::Conflict`) OR domain-state invariant
-//!   (`DomainError::Invariant`) classified as a conflict-at-decision-
-//!   time per `classify_append_error`
+//!   (`DomainError::Conflict`) or source-state refusal
+//!   (`DomainError::InvalidState`)
 //! - `500 Internal Server Error` — infrastructure failure (Repository,
 //!   Storage, EventStore, etc.)
 
@@ -40,7 +39,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use hort_app::error::AppError;
@@ -69,6 +68,11 @@ use super::MAX_JUSTIFICATION_BYTES;
 #[derive(Debug, Deserialize)]
 pub struct WaiveRequestDto {
     justification: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WaiveResponseDto {
+    outcome: &'static str,
 }
 
 /// `POST /api/v1/admin/curation/quarantine/:artifact_id/waive`.
@@ -127,11 +131,18 @@ pub async fn post_waive(
         writable_repository_ids: Vec::new(),
     };
 
-    ctx.curation_use_case
+    let outcome = ctx
+        .curation_use_case
         .waive(artifact_id, actor, privileges, body.justification)
         .await?;
 
-    Ok(StatusCode::OK.into_response())
+    Ok((
+        StatusCode::OK,
+        Json(WaiveResponseDto {
+            outcome: outcome.wire_kind(),
+        }),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -279,6 +290,30 @@ mod tests {
             }
             other => panic!("expected ArtifactReleased, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn already_released_response_reports_no_new_release() {
+        let (router, mocks) = harness();
+        let artifact = sample_artifact(QuarantineStatus::Released);
+        let mut repo = sample_repository();
+        repo.id = artifact.repository_id;
+        let id = artifact.id;
+        mocks.artifacts.insert(artifact);
+        mocks.repositories.insert(repo);
+        let resp = router
+            .oneshot(waive_post(
+                id,
+                r#"{"justification":"already reviewed"}"#,
+                Some(principal_with_claims(&["curate"])),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outcome"], "already_released");
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 
     /// Admin caller (no explicit Curate grant) is ALSO accepted by the
@@ -436,6 +471,116 @@ mod tests {
             body_str.contains("cannot release artifact in state"),
             "409 body should carry the state-precondition message, got: {body_str}"
         );
+    }
+
+    /// A waive refused on the rejection axis is a 409 whose body a curator
+    /// reads — and so does every other caller holding the waive privilege.
+    /// The body names the unwaivable axis in force **and nothing else**:
+    /// not the curator id a `Curator` rejection carries, not the rule id a
+    /// `CurationRetroactive` one carries, not any rejection's free text,
+    /// not the caller's own id or justification. What is pinned is the
+    /// absence; the axis being named is the use case's own test.
+    #[tokio::test]
+    async fn waive_refused_on_an_unwaivable_axis_is_409_carrying_no_payload() {
+        use hort_app::use_cases::test_support::{
+            dummy_persisted_event, persisted_artifact_rejected,
+        };
+        use hort_domain::events::{RejectionReason, StreamId};
+
+        let (router, mocks) = harness();
+        let artifact = sample_artifact(QuarantineStatus::Rejected);
+        let mut repo = sample_repository();
+        repo.id = artifact.repository_id;
+        let id = artifact.id;
+        mocks.artifacts.insert(artifact);
+        mocks.repositories.insert(repo);
+        let curator_id = Uuid::from_u128(0x0B10_C0FF_EE00);
+        let rule_id = Uuid::from_u128(0x0000_0000_00AB_CDEF);
+        let stream_id = StreamId::artifact(id);
+        mocks.events.set_stream(
+            &stream_id,
+            vec![
+                dummy_persisted_event(&stream_id, id, 0),
+                persisted_artifact_rejected(id, RejectionReason::Corruption, 1),
+                persisted_artifact_rejected(id, RejectionReason::Curator { curator_id }, 2),
+                persisted_artifact_rejected(
+                    id,
+                    RejectionReason::CurationRetroactive { rule_id },
+                    3,
+                ),
+            ],
+        );
+        let principal = principal_with_claims(&["curate"]);
+        let caller_id = principal.user_id;
+        let justification = "compared the digest against the release page";
+
+        let resp = router
+            .oneshot(waive_post(
+                id,
+                &format!(r#"{{"justification":"{justification}"}}"#),
+                Some(principal),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("corruption rejection"),
+            "the refusal is the rejection axis's, not some other 409: {body}"
+        );
+        let mut leaks = vec![justification.to_string(), "seeded rejection".to_string()];
+        for payload in [curator_id, rule_id, caller_id] {
+            leaks.push(payload.to_string());
+            leaks.push(payload.simple().to_string());
+        }
+        for leaked in &leaks {
+            assert!(
+                !body.contains(leaked.as_str()),
+                "the 409 body carries {leaked:?}: {body}"
+            );
+        }
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
+    }
+
+    /// A held artifact whose stream is already past the event cap cannot
+    /// be waived — the rejections in force cannot be read off a truncated
+    /// prefix — and the curator is told so: **409 naming the cap**, the
+    /// answer the bulk route gives the same row as `stream_full`, not an
+    /// opaque 500 `internal error` with the reason only in the server log.
+    #[tokio::test]
+    async fn waive_of_a_stream_past_the_cap_is_409_naming_the_cap() {
+        use hort_app::use_cases::test_support::dummy_persisted_event;
+        use hort_domain::events::StreamId;
+
+        let (router, mocks) = harness();
+        let artifact_id = seed_quarantined(&mocks);
+        let stream_id = StreamId::artifact(artifact_id);
+        // The event cap, which `hort-app` keeps private.
+        let cap: u64 = 1000;
+        mocks.events.set_stream(
+            &stream_id,
+            (0..=cap)
+                .map(|p| dummy_persisted_event(&stream_id, artifact_id, p))
+                .collect(),
+        );
+
+        let resp = router
+            .oneshot(waive_post(
+                artifact_id,
+                r#"{"justification":"reviewed"}"#,
+                Some(principal_with_claims(&["curate"])),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains(&format!("{cap}-event cap")),
+            "the body names the refusal, not `internal error`: {body}"
+        );
+        assert!(mocks.lifecycle.committed_transitions().is_empty());
     }
 
     /// Event-store optimistic-concurrency conflict → 409 CONFLICT.

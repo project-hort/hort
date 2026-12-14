@@ -75,8 +75,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use hort_app::use_cases::index_serve_filter::VersionOrdering;
 use hort_domain::entities::repository::{PrefetchTrigger, Repository};
+use hort_domain::ports::format_handler::VersionOrdering;
 use hort_domain::types::ContentHash;
 use hort_http_core::context::AppContext;
 

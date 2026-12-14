@@ -16,14 +16,14 @@
 //! The statement half takes a **second** input, and that is why it is
 //! worth policing as hard as the relation half. A producer states only
 //! what it read (`Bytes` / `Filesystem` / `Unstated`); whose filesystem
-//! the claim is about is the row's `ArtifactKind`, and the predicate
-//! composes the two where it decides rather than anything storing them
-//! already joined (ADR 0040 — storing a composition is storing a
-//! conclusion). So the role test
-//! `kind.is_composition_constituent()` is part of the single definition,
-//! pinned by [`the_scanned_corpus_is_real`]: a copy of it elsewhere, or
-//! its deletion here, is the same class of defect as a second copy of
-//! the match.
+//! the claim is about is the row's `CompositionRole` — answered by the
+//! row's own format's composite capability — and the predicate composes
+//! the two where it decides rather than anything storing them already
+//! joined (ADR 0040 — storing a composition is storing a conclusion). So
+//! the role test `role.is_constituent()` is part of the single
+//! definition, pinned by [`the_scanned_corpus_is_real`]: a copy of it
+//! elsewhere, or its deletion here, is the same class of defect as a
+//! second copy of the match.
 //!
 //! It used to be a *conjunction* of that test with an operator-granted
 //! per-policy posture (`composite_verdict.carries_release_authority()`).
@@ -197,7 +197,7 @@ const STATEMENT_ENUM: &str = "FindingStatement";
 /// the loosening was also conditional on an operator-granted posture,
 /// and the shape stays so a future second input is added here rather
 /// than beside it.
-const CONJUNCTION_HALVES: &[&str] = &["is_composition_constituent"];
+const CONJUNCTION_HALVES: &[&str] = &["is_constituent"];
 
 /// The pipeline **above** the producers — the layers a finding travels
 /// through between the adapter that stated its `statement` and the
@@ -586,7 +586,7 @@ fn statement_writes(root: &Path) -> Vec<(String, usize)> {
 /// persisting the field closed.)
 ///
 /// The pass that used to write it placed the producer's half against the
-/// row's `ArtifactKind` — a composition, and therefore a conclusion
+/// row's role — a composition, and therefore a conclusion
 /// (ADR 0040). The composition now happens inside
 /// [`Finding::may_condemn_artifact`], where it is spent rather than
 /// stored, so there is nothing above the producers for a write to do.
@@ -611,7 +611,7 @@ fn the_statement_is_not_restated_above_its_producers() {
         "`.statement` is written in the pipeline above the producers ({} \
          site(s)). The producer states what it read; whose filesystem the \
          claim is about belongs in `Finding::{PREDICATE_FN}`, composed from \
-         the row's `ArtifactKind` where the decision is taken, not written \
+         the row's `CompositionRole` where the decision is taken, not written \
          onto the finding — a stored composition is a stored conclusion \
          (ADR 0040), and a re-stated fact makes the blob and the fresh scan \
          disagree.\nWrites:\n  {}",

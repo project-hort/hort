@@ -208,10 +208,23 @@ impl ApplyConfigUseCase {
                 // The row itself is as old as the page it came from and
                 // the pairing does not refresh it: refreshing would change
                 // what the retroactive pass decides.
-                let paired =
-                    ArtifactAtVersion::pair(&*self.events, artifact, OverCapStream::Tolerate)
-                        .await
-                        .map_err(map_concurrent_modification)?;
+                //
+                // Unchecked: this pass decides from its row, and a pairing
+                // error here aborts the whole apply rather than skipping
+                // one artifact. A row check would turn a row its stream
+                // contradicts — including one that stays contradicted on
+                // every retry — into an apply that cannot complete, with
+                // no attempt budget behind it to end that. Whether this
+                // pass should refuse a stale row is a decision about the
+                // apply's failure shape, not a disposition to choose here.
+                let paired = ArtifactAtVersion::pair(
+                    &*self.events,
+                    artifact,
+                    OverCapStream::Tolerate,
+                    RowExpectation::Unchecked,
+                )
+                .await
+                .map_err(map_concurrent_modification)?;
                 let artifact = paired.artifact();
                 let coords = hort_domain::types::ArtifactCoords {
                     name: artifact.name.clone(),

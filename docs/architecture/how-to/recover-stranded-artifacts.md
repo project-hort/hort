@@ -360,6 +360,19 @@ a last resort if the HTTP surface itself is unreachable.
   works too. Post-exclusion policy re-evaluation is another. See
   [the curator workflow guide](curator-workflow.md).
 
+  **Where scanning is waived, the release sweep is the automatic exit.**
+  If the artifact's resolved `ScanPolicy` — its repository's own, else the
+  Global one — declares `scanBackends: []`, no verdict will ever arrive, and
+  the release sweep releases a `scan_indeterminate` artifact once its
+  `quarantineDuration` has elapsed, measured from its window anchor or, where
+  none was stored, from when the artifact was created. It decides on what the
+  artifact's history already holds: one never scanned to a verdict releases on
+  the waiver, and one with an earlier verdict releases only if that verdict
+  would release a `quarantined` artifact. `provenanceMode: required` still
+  holds it until its signature verifies. A repository with no resolvable
+  policy is not waived — the default scans — so there, and in any scope that
+  names a backend, the exits above are the only ones.
+
   **`compositeVerdictMode: promoted` is not a lever here, and reaching for
   it costs an outage rather than a no-op.** A composed image's verdict
   decides its manifest's release unconditionally
@@ -372,7 +385,11 @@ a last resort if the HTTP surface itself is unreachable.
   Remove the line from every policy document.
 - **Waiting past `quarantine_until` does nothing on its own.** The
   release predicate has no timer-only authority (ADR 0007); a stranded
-  artifact only releases once a scan actually succeeds.
+  artifact only releases once a scan actually succeeds — *except* where the
+  resolved `ScanPolicy` declares `scanBackends: []`, which is the operator
+  saying this scope is not scanned. There the elapsed window is paired with
+  the waiver authority and the sweep releases the artifact without a scan.
+  See the paragraph above on the automatic exit.
 
 ---
 
@@ -434,14 +451,18 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   | jq '.entries[] | select(.rejection_reason_kind == null)'
 ```
 
-A row with a non-null `rejection_reason_kind` is a **real** rejection and
-is not part of this population. A null one is *probably* in it but not
-necessarily — a CAS-corruption tombstone written by an older Hort also
-shows null (a current one shows `corruption`, since the tombstone now
-records its own rejection event), and the repair refuses those; the dry
-run below is what tells you which is which. `?reason=provenance` lists the opposite
-group — artifacts a *positive disproof* rejected (signature present and
-invalid), which are terminal by design and stay that way.
+`rejection_reason_kind` is projected from the artifact's **latest
+`ArtifactRejected` event** — a historical discriminator, not the row's own
+column and not a verdict on what is still in force. A null kind is the
+population's usual shape but not a guarantee — a CAS-corruption tombstone
+written by an older Hort also shows null (a current one shows
+`corruption`, since the tombstone now records its own rejection event),
+and the repair refuses those. A **non-null** kind can describe a rejection
+that was since lifted, so it does **not** rule a row out: the narrowed dry
+run below is what decides eligibility, for a null kind and a non-null one
+alike. Likewise `?reason=provenance` selects rows whose latest *recorded*
+rejection was on the provenance axis; that rejection may also have been
+lifted since, so the filter does not identify a uniformly terminal group.
 
 ### The repair — dry run first
 
@@ -483,11 +504,14 @@ operator with an IdP-assumed admin session runs it.
 It repairs an artifact only when **all three** hold:
 
 1. `quarantine_status = 'rejected'`;
-2. its stream records **no terminal condemnation** — no
-   `ArtifactRejected` (every real rejection writes one) and no
-   `ArtifactCorrupted` (the CAS integrity tombstone reaches `rejected`
-   without writing an `ArtifactRejected`, so it needs naming separately);
-   and
+2. **nothing is in force** on its stream — every rejection its stream
+   records has been lifted by an authority entitled to lift it, or it
+   never recorded one. A live rejection on any axis refuses, and so does a
+   CAS-corruption tombstone (which is in force whether or not an older
+   Hort wrote its `ArtifactRejected` companion, and which nothing lifts).
+   A row whose earlier `ArtifactRejected` a competent authority has since
+   lifted — a curator's waive, say — is **not** refused on that account:
+   it is judged on the third condition like any other; and
 3. its provenance evidence shows the rejection was **never entitled to
    be terminal** — either of:
    - a `ProvenanceVerified` **is** on its stream (the rejection is
@@ -497,18 +521,50 @@ It repairs an artifact only when **all three** hold:
      ever being terminal, and the shape for which no contradiction can
      ever arrive.
 
-   A **positive disproof** on the stream (a signature present and wrong,
-   any reason other than `Unsigned`) is terminal by design and refuses
-   here, including when an `Unsigned` rejection precedes it. So does a
-   stream carrying no provenance verdict at all: nothing there
+   A stream carrying no provenance verdict at all refuses: nothing there
    establishes that the artifact was rejected on the provenance axis.
 
-So it leaves alone: an artifact rejected by a *positive disproof*
-(present-but-invalid signature — whether or not it carries the
-`ArtifactRejected` companion), a scan-rejected artifact, a curator- or
-admin-blocked one, an artifact tombstoned because its stored bytes do not
+A **positive disproof** — a signature present and wrong, any reason
+other than `Unsigned` — is terminal by design, and a stream carrying one
+or more is decided in this order:
+
+1. **any rejection still in force** — left alone (the second condition);
+2. **any positive disproof without a companion of its own** — left
+   alone, whatever else the stream carries, a `ProvenanceVerified`
+   included. Since ADR 0039's D6 every disproof is written together with
+   an `ArtifactRejected` on the provenance axis; a disproof recorded
+   before that carries no companion, so no rejection was ever recorded for
+   it and nothing has lifted it. The companion is recognised **per
+   disproof** — it is the event immediately after the disproof on the
+   stream and carries the same correlation id — so the row is left alone
+   if **any** of its disproofs lacks one, even when another disproof on
+   the same stream was paired and waived. (That recognition is an
+   observation, not a proof that the two were written together, and it
+   errs towards leaving a row alone.);
+3. every positive disproof paired, **no verification** — left alone;
+4. every positive disproof paired, its provenance rejection lifted by a
+   **curator's waive**, and a verification present — **eligible for the
+   dry run**, and then subject to the live gates like any repaired row,
+   not repaired as a matter of course.
+
+An `Unsigned` rejection beside a positive disproof changes nothing: the
+disproof decides.
+
+So it leaves alone: a live rejection on any axis (a scan rejection, a
+curator or admin block, a provenance disproof still in force), any
+positive disproof without a companion of its own, a paired disproof with
+no verification, an artifact tombstoned because its stored bytes do not
 match their content hash, a never-signed artifact still held
-`quarantined`, and anything already released.
+`quarantined`, and anything already released. Compared with earlier
+releases it now reaches one more population — a row whose recorded
+rejection a competent authority has since lifted — and it refuses one it
+used to accept: a companion-less disproof on a stream that also carries a
+verification.
+
+The dry run answers per artifact by **presence or absence in
+`affected`**; it returns no reason for an absence. The server logs one
+line for a row it leaves alone because of a disproof without a companion,
+naming the artifact.
 
 ### What happens after
 
@@ -519,7 +575,9 @@ stream (the repair is recorded as events; the status is only the
 projection). The ordinary release sweep picks it up on its next tick and
 applies the live scan, curation and provenance gates. **The repair never
 releases anything itself** — it hands the decision back to the sweep, and
-what the sweep then does depends on which arm matched:
+what the sweep then does depends on which arm matched (and is the same
+for a row whose earlier rejection was lifted: the sweep reads the same
+empty set of rejections in force the repair did):
 
 - **Contradicted by a `ProvenanceVerified`:** that is the same event the
   release gate reads, so the provenance conjunct clears and the artifact
@@ -636,3 +694,171 @@ The tick is the `quarantine-release-sweep` CronJob
 schedule `*/5 * * * *`). It has no admin-task HTTP route, so draining
 once off-schedule means running its own command against the runtime DSN:
 `hort-server enqueue-quarantine-release-sweep`.
+
+## 7. A fourth strand: a `policy-reevaluation` job that keeps failing and names artifacts
+
+The three strands above are about an artifact waiting for a verdict, a
+window or a signature. This one is about an artifact a re-evaluation pass
+will not judge at all — and the symptom is not on the artifact, it is on
+the job.
+
+**What you see.** The `policy-reevaluation` job for a policy ends
+`failed`, and its reason starts with the count:
+
+```
+3 artifacts could not be judged and are still owed a verdict: <id>, <id>, <id>
+```
+
+Past ten ids the list is truncated and says so (`(first 10 shown)`), so
+with more than ten such rows the same ten recur and a new one shows only
+as a changed count. The job is retried on the ordinary backoff and, if
+every attempt ends the same way, reaches a terminal `failed` at the
+configured attempt budget (`HORT_SCANNER_MAX_ATTEMPTS`, default 6
+executions over about 156 minutes).
+
+**What it does not mean.** The pass is not lost. Every other row on the
+policy was judged, every transition it decided was committed, the cursor
+advanced, and `result_summary`'s counts are of rows actually judged. The
+failure is the pass refusing to decide about the *named* rows, and saying
+so rather than counting them as held.
+
+**The reason text does not say why**, and neither does the `skipped`
+count: an over-cap event stream is skipped by the same label and is also
+permanent. The surface that distinguishes them is the per-artifact
+`tracing::error!` the pass writes for each skipped row, whose `error`
+field carries the refusal. Read that before working from the id alone.
+
+**Why a row is refused.** A pass pages artifact rows and then pairs each
+one with its event stream read now. If the stream contradicts the row the
+page produced, the pass takes no decision from it. There are two
+contradictions, one per direction:
+
+- a row paged as **rejected** whose stream records no rejection in force;
+- a row paged as **active** (`released` / `quarantined`) whose stream
+  carries one.
+
+Judging the first would re-judge a status the artifact has left; judging
+the second is what used to append a second rejection on top of a
+curator's block and displace it as the stream's latest reason.
+
+### Which shape you have
+
+**The transient shape heals itself.** A curator's block or waive that
+commits between the page read and the pairing is exactly this
+contradiction, and the next pass pages the row as it now is. The
+discriminating fact is whether the **same** artifact ids come back in the
+reason of the next pass — a race names different rows each time, or none.
+
+**A row that comes back on every pass is a projection that contradicts
+its own history.** Which shape it is decides whether there is a remedy,
+and the row's own status says which half to read.
+
+#### An active row (`released` / `quarantined`) carrying a rejection in force
+
+Legacy residue: a rejection nothing lifted, under a status that says
+otherwise. The curation queue shows the reason; the artifact is **served**
+while it reads `released`, and it stays served — before this behaviour a
+tightening policy re-held such a row as a side effect, and a pass no
+longer takes that decision from a row it cannot trust.
+
+**The exit exists and is a curator's decision**: block the artifact
+(`hort-cli curation block artifact <id> --justification <text>`), which is
+admitted from
+`released` and `quarantined` and records the rejection the row's status
+should have had. The row then pairs coherently and the pass judges it
+again.
+
+#### A legacy corruption tombstone is not this shape
+
+A corruption tombstone written before 0.14.0 carries `ArtifactCorrupted`
+and no `ArtifactRejected` companion. Its corruption is **in force** all
+the same — the stored bytes disagreed with the hash naming them, and
+nothing lifts that — so it is a coherent `rejected` row, not a
+contradiction: the `policy-reevaluation` pass **pairs** it as the
+condemned row it is and holds it (`held_cross_axis`), so it does not
+recur among the pass's skipped ids. A curator's waive is refused naming
+the corruption axis, also when a later, waivable rejection sits on top of
+it.
+
+**No repair exists for it**, by design and unchanged: a re-scrub writes
+nothing (`TombstoneFromCorruption` is refused from `rejected`, so
+`hort-server scrub` logs `tombstone skipped`), §5's repair refuses it
+because corruption is in force, a curator's block is recorded as
+`already_rejected` on a row that is already `rejected`, and a waive does
+not reach the corruption axis. **Retention does not reach it either, by
+design** — the row has no held-state entry event, so the retention
+evaluator answers "nothing may expire it"; opting `held_states:
+[rejected]` in to chase this row expires your genuine rejections and
+leaves the tombstone exactly where it was.
+
+#### A `rejected` row with nothing in force
+
+Read the artifact's stream (`stream_id` is `'artifact-' || the artifact
+uuid`):
+
+```sql
+SELECT event_type, count(*)
+  FROM events
+ WHERE stream_id = 'artifact-<artifact-uuid>'
+   AND event_type IN ('ArtifactRejected', 'ArtifactReleased',
+                      'ArtifactReEvaluated', 'ArtifactCorrupted')
+ GROUP BY event_type;
+```
+
+This is an **event inventory**, and it cannot tell you what is in force:
+the rejections in force are a replay of the stream in order — an
+`ArtifactReleased` or an accepted `ArtifactReEvaluated` lifts what came
+before it, and only what it was entitled to lift — not a count. Use it to
+see which shape you are looking at; the narrowed dry run below is what
+answers.
+
+- **`ArtifactCorrupted` present** — not this shape; see the legacy
+  corruption tombstone above.
+- **No `ArtifactRejected`** — run §5's repair as a **dry run narrowed to
+  the artifact** (`{"artifact_id": "<uuid>"}`). The `affected` list is the
+  answer: a row the repair will touch leaves this population as soon as
+  you run it for real. A row it does not is one it refuses by design — a
+  positive provenance disproof (signature present and wrong) or a stream
+  with no provenance verdict at all — and has no remedy, in the same way
+  as the legacy corruption tombstone above.
+- **`ArtifactRejected` present** — the rejections the stream recorded
+  were lifted (a waive, or an accepted re-judgement) while the row still
+  reads `rejected`. A waive attempt answers `409` with *"a rejection with
+  no recorded reason in force — every rejection its stream records has
+  been lifted, so the row's status and its stream disagree"*, which is the
+  same diagnosis from the other end. Such a row **may be a §5 dry-run
+  candidate**, but only when all three hold: nothing is in force on its
+  stream, its provenance evidence qualifies (a `ProvenanceVerified`, or an
+  `Unsigned` rejection as its only provenance verdict), and **every**
+  positive disproof on the stream has a companion of its own — one disproof
+  without one leaves the row alone even if another was paired and waived.
+  Run the dry run narrowed to the artifact; its answer is the artifact's
+  presence or absence in `affected`, with no reason given. If the row is
+  absent and keeps recurring, the projection did not follow its stream;
+  the stream is the authority and the row is the thing to explain.
+
+### Removing such a row, where that is possible at all
+
+For an **OCI manifest** the registry API deletes it whatever its
+quarantine status — `DELETE /v2/<name>/manifests/<digest>` — which
+soft-retires the row and takes it out of the population. The CAS bytes
+stay; a soft delete retires the row, not the evidence. There is no
+equivalent surface for any other format, nor for an OCI blob row.
+
+One path does move a `rejected` row with nothing in force out without
+being a remedy: a **disproving provenance verification** completing over
+it appends a rejection of its own, after which the row is coherent again.
+Over a corruption tombstone — legacy or current — it changes nothing that
+matters: the disproof adds a provenance rejection beside the corruption
+that is already in force, never makes corruption waivable, and does not
+move the tombstone out of the no-remedy class. That is the interaction the
+fold's event-set boundary is about
+([ADR 0007](../../adr/0007-fail-closed-quarantine-release-predicate.md),
+"what the fold holds"), not a recovery to aim for.
+
+### What not to do about it
+
+Do not quiet the job. The named ids are the only place the system reports
+a projection that disagrees with its own history, and the pass that would
+"succeed" instead is the one that takes a decision from a row it cannot
+trust.

@@ -224,6 +224,72 @@ const RESULT_IDP_UNAVAILABLE: &str = "idp_unavailable";
 const RESULT_TRANSPORT_REFUSED: &str = "transport_refused";
 
 // ---------------------------------------------------------------------------
+// AuthCarveOut — a path space whose mounted crate authenticates itself
+// ---------------------------------------------------------------------------
+
+/// A request-path space whose mounted inbound crate authenticates its own
+/// requests.
+///
+/// The crate that owns the protocol declares it and the composition root
+/// hands it in; this crate holds the parameter and never the path. Two
+/// decisions read it, and both read this one value, so they cannot disagree
+/// about which paths it covers:
+///
+/// - The method-based auth dispatch that
+///   [`crate::router::wrap_with_middleware`] attaches passes a covered
+///   request through untouched — neither [`require_principal`] nor
+///   [`extract_optional_principal`] runs — so the owning crate's own
+///   middleware is the only auth gate on it.
+/// - [`require_principal`], wherever it is attached directly rather than
+///   behind that dispatch (the metrics listener's router is one such
+///   router, and its unmatched paths reach it), answers a covered path's
+///   `401` with the lone `Basic` challenge [`www_authenticate_for`] selects
+///   for it.
+///
+/// The OCI Distribution surface is the one carve-out:
+/// `hort_http_oci::AUTH_CARVE_OUT`. It is declared as the predicate itself
+/// rather than as a prefix string, so the declaring crate's definition is
+/// the only one and this crate never re-derives the rule from a fragment of
+/// it.
+#[derive(Clone, Copy)]
+pub struct AuthCarveOut {
+    covers: fn(&str) -> bool,
+}
+
+impl AuthCarveOut {
+    /// Declare a carve-out by the predicate that decides whether a request
+    /// path lies in it. `const`, so the declaring crate states it as a
+    /// `const`.
+    pub const fn new(covers: fn(&str) -> bool) -> Self {
+        Self { covers }
+    }
+
+    /// Whether the request path `path` lies in the carve-out.
+    pub fn covers(&self, path: &str) -> bool {
+        (self.covers)(path)
+    }
+}
+
+/// What [`require_principal`] is attached with: the application context,
+/// and the [`AuthCarveOut`] whose paths it challenges with `Basic` alone.
+///
+/// Built by the composition root for a router that attaches
+/// [`require_principal`] directly, and by the method-based auth dispatch
+/// for the write requests it forwards. The carve-out is a required argument
+/// so no router can attach the layer without stating it.
+#[derive(Clone)]
+pub struct RequirePrincipalState {
+    ctx: Arc<AppContext>,
+    carve_out: AuthCarveOut,
+}
+
+impl RequirePrincipalState {
+    pub fn new(ctx: Arc<AppContext>, carve_out: AuthCarveOut) -> Self {
+        Self { ctx, carve_out }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // require_principal
 // ---------------------------------------------------------------------------
 
@@ -260,7 +326,7 @@ const RESULT_TRANSPORT_REFUSED: &str = "transport_refused";
 /// password-brute-force surface. See
 /// `docs/auth-catalog.md` Entry 8 (`Forbidden-in-release`).
 pub async fn require_principal(
-    State(ctx): State<Arc<AppContext>>,
+    State(RequirePrincipalState { ctx, carve_out }): State<RequirePrincipalState>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -290,7 +356,7 @@ pub async fn require_principal(
         .map(std::net::IpAddr::to_string)
         .unwrap_or_else(|| "unknown".to_string());
 
-    let path_is_oci = is_oci_path(&req);
+    let path_is_oci = carve_out.covers(req.uri().path());
     let token_source = resolve_token(&req);
     let token = match token_source.as_bearer_token() {
         Some(t) => t.to_string(),
@@ -433,34 +499,6 @@ pub async fn require_principal(
             unauthorized_invalid_token(&ctx.auth, path_is_oci)
         }
     }
-}
-
-/// Whether this request targets an OCI Distribution Spec endpoint, which
-/// determines the WWW-Authenticate challenge scheme on a 401 response.
-///
-/// containers/image (skopeo, crane, podman) follows OCI Distribution v2:
-/// first request unauthenticated → parse WWW-Authenticate on 401 → retry
-/// with the appropriate scheme. If the challenge advertises `Bearer`, the
-/// client expects `realm` to be a real token-endpoint URL it can hit to
-/// exchange credentials for a JWT. Without a configured OCI token
-/// endpoint, advertising `Bearer realm="..."`
-/// breaks the client because the realm isn't a resolvable URL.
-///
-/// For OCI paths we therefore advertise `Basic` instead. With `--dest-creds
-/// USER:PASS`, skopeo retries directly with `Authorization: Basic`, and
-/// require_principal accepts it via the existing Basic-with-JWT-password
-/// path (the JWT in the password field flows through the same JWKS
-/// validation as a Bearer token). With a real /v2/token
-/// endpoint configured, this branch flips to
-/// Bearer with a resolvable realm.
-///
-/// Non-OCI paths (pypi, npm, cargo, admin) keep the Bearer challenge —
-/// those clients send Basic preemptively (twine, cargo, npm publish) and
-/// never consume the challenge anyway, but the Bearer label is the
-/// modern-correct one for browser-style consumers that may hit /admin.
-fn is_oci_path(req: &Request) -> bool {
-    let path = req.uri().path();
-    path == "/v2" || path == "/v2/" || path.starts_with("/v2/")
 }
 
 // ---------------------------------------------------------------------------
@@ -850,9 +888,13 @@ fn extract_basic_password_as_token(req: &Request) -> BasicAuthResult {
 ///
 /// 1. **OCI path (`is_oci=true`) — always `Basic`.** OCI Distribution
 ///    Spec interop: skopeo / docker / podman send Basic preemptively
-///    and don't consume a Bearer challenge. This branch fires
-///    *before* the `AuthContext` arms so the multi-scheme outcome
-///    cannot leak into the OCI surface.
+///    and don't consume a Bearer challenge, and containers/image reads a
+///    `Bearer` challenge's `realm` as a token endpoint to exchange
+///    credentials at — an IdP realm is not one, so advertising it here
+///    would break the retry. This branch fires *before* the
+///    `AuthContext` arms so the multi-scheme outcome cannot leak into
+///    the OCI surface. Whether a path is an OCI path is the
+///    [`AuthCarveOut`] [`require_principal`] was attached with.
 /// 2. **`AuthContext::Disabled` — always `Basic`.** Defense-in-depth
 ///    backstop; `serve::ensure_auth_enabled` rejects this combo at
 ///    boot.
@@ -897,8 +939,9 @@ pub(crate) fn www_authenticate_for(ctx: &AuthContext, is_oci: bool) -> Vec<Strin
 /// `401` response used when the `Authorization` header is missing.
 ///
 /// The challenge scheme is selected by [`www_authenticate_for`] based
-/// on the live `(AuthContext, is_oci)` tuple. The internal
-/// [`is_oci_path`] classifier still feeds the `is_oci` argument.
+/// on the live `(AuthContext, is_oci)` tuple. The `is_oci` argument is
+/// whether the request path lies in the [`AuthCarveOut`] the layer was
+/// attached with.
 fn unauthorized_missing_header(auth: &AuthContext, is_oci: bool) -> Response {
     let www = www_authenticate_for(auth, is_oci);
     let schemes: Vec<_> = www
@@ -1194,6 +1237,21 @@ mod tests {
 
     // -- Fixtures ---------------------------------------------------------
 
+    /// The path space the tests carve out. This crate holds no production
+    /// carve-out path — the crate that owns the protocol declares one and
+    /// the composition root supplies it — so the tests declare their own to
+    /// drive the mechanism, under a path no real route shares.
+    fn covers_test_carve_out(path: &str) -> bool {
+        path.starts_with("/carved-out/")
+    }
+
+    const TEST_CARVE_OUT: AuthCarveOut = AuthCarveOut::new(covers_test_carve_out);
+
+    /// `require_principal`'s state over `ctx` and [`TEST_CARVE_OUT`].
+    fn require_state(ctx: Arc<AppContext>) -> RequirePrincipalState {
+        RequirePrincipalState::new(ctx, TEST_CARVE_OUT)
+    }
+
     type MetricEntry = (
         CompositeKey,
         Option<metrics::Unit>,
@@ -1368,7 +1426,7 @@ mod tests {
         Router::new()
             .route("/protected", get(handler))
             .layer(axum::middleware::from_fn_with_state(
-                ctx.clone(),
+                require_state(ctx.clone()),
                 require_principal,
             ))
             .layer(axum::Extension(trust_for_transport(
@@ -1640,15 +1698,17 @@ mod tests {
         }
     }
 
-    // -- /v2/ Basic challenge ------------------------------------------
+    // -- Carve-out Basic challenge ---------------------------------------
     //
     // OCI Distribution clients (skopeo, containers/image) parse the 401's
     // WWW-Authenticate header to decide what scheme to retry with. Bearer
-    // requires a resolvable realm URL pointing at a token endpoint; when
-    // none is configured, /v2/ paths advertise
-    // Basic, and the existing Basic-with-JWT-password fallback in
-    // resolve_token routes the credential through the same JWT validator
-    // as a Bearer token.
+    // requires a resolvable realm URL pointing at a token endpoint, so a
+    // path in the carve-out `require_principal` was attached with
+    // advertises Basic alone, and the existing Basic-with-JWT-password
+    // fallback in resolve_token routes the credential through the same JWT
+    // validator as a Bearer token. Which paths that is belongs to the
+    // declaring crate; the OCI declaration itself is pinned where it is
+    // declared and where the composition root supplies it.
 
     /// Write-path router at an arbitrary path, with TLS evidence so the
     /// transport decision is satisfied and the test under it is about
@@ -1678,7 +1738,7 @@ mod tests {
         Router::new()
             .route(path, get(handler))
             .layer(axum::middleware::from_fn_with_state(
-                ctx.clone(),
+                require_state(ctx.clone()),
                 require_principal,
             ))
             .layer(axum::Extension(trust))
@@ -1686,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn require_principal_emits_basic_challenge_on_v2_path_without_auth() {
+    fn require_principal_emits_basic_challenge_on_a_carved_out_path_without_auth() {
         let www = capture(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1694,10 +1754,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     let (ctx, _idp) = enabled_ctx(prom_handle());
-                    let router = router_with_require_at_path(ctx, "/v2/myrepo/blobs/uploads/");
+                    let router =
+                        router_with_require_at_path(ctx, "/carved-out/myrepo/blobs/uploads/");
                     let resp = router
                         .oneshot(
-                            HttpRequest::post("/v2/myrepo/blobs/uploads/")
+                            HttpRequest::post("/carved-out/myrepo/blobs/uploads/")
                                 .body(Body::empty())
                                 .unwrap(),
                         )
@@ -1716,17 +1777,17 @@ mod tests {
     }
 
     #[test]
-    fn require_principal_emits_basic_challenge_on_v2_invalid_token() {
+    fn require_principal_emits_basic_challenge_on_a_carved_out_path_with_an_invalid_token() {
         let www = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 let (ctx, _idp) = enabled_ctx(prom_handle());
-                let router = router_with_require_at_path(ctx, "/v2/myrepo/blobs/uploads/");
+                let router = router_with_require_at_path(ctx, "/carved-out/myrepo/blobs/uploads/");
                 let resp = router
                     .oneshot(
-                        HttpRequest::post("/v2/myrepo/blobs/uploads/")
+                        HttpRequest::post("/carved-out/myrepo/blobs/uploads/")
                             .header(header::AUTHORIZATION, "Bearer not-registered")
                             .body(Body::empty())
                             .unwrap(),
@@ -1744,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn require_principal_keeps_bearer_challenge_on_non_v2_paths() {
+    fn require_principal_keeps_bearer_challenge_outside_the_carve_out() {
         let www = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1773,22 +1834,65 @@ mod tests {
     }
 
     #[test]
-    fn is_oci_path_classification() {
+    fn auth_carve_out_covers_exactly_what_its_declared_predicate_says() {
         let cases: &[(&str, bool)] = &[
-            ("/v2", true),
-            ("/v2/", true),
-            ("/v2/foo", true),
-            ("/v2/foo/blobs/uploads/", true),
-            ("/v2x", false),
-            ("/admin", false),
+            ("/carved-out/", true),
+            ("/carved-out/myrepo/blobs/uploads/", true),
+            ("/carved-out", false),
+            ("/carved-outx/", false),
             ("/admin/repositories", false),
             ("/", false),
-            ("/pypi/test/simple/", false),
         ];
         for (path, expected) in cases {
-            let req: Request<Body> = HttpRequest::get(*path).body(Body::empty()).unwrap();
-            assert_eq!(is_oci_path(&req), *expected, "is_oci_path({path:?}) wrong");
+            assert_eq!(
+                TEST_CARVE_OUT.covers(path),
+                *expected,
+                "covers({path:?}) must be the declared predicate's answer"
+            );
+            assert_eq!(TEST_CARVE_OUT.covers(path), covers_test_carve_out(path));
         }
+    }
+
+    /// The carve-out `require_principal` challenges with Basic is the one
+    /// it was attached with, not a rule of its own: the same request on
+    /// the same path gets the Bearer + Basic pair once the state names a
+    /// carve-out that does not cover it.
+    #[test]
+    fn require_principal_reads_the_carve_out_it_was_attached_with() {
+        fn covers_nothing(_: &str) -> bool {
+            false
+        }
+        let www = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ctx, _idp) = enabled_ctx(prom_handle());
+                let path = "/carved-out/myrepo/blobs/uploads/";
+                let router = Router::new()
+                    .route(path, get(|| async { StatusCode::OK }))
+                    .layer(axum::middleware::from_fn_with_state(
+                        RequirePrincipalState::new(ctx.clone(), AuthCarveOut::new(covers_nothing)),
+                        require_principal,
+                    ))
+                    .layer(axum::Extension(trust_for_transport(
+                        crate::middleware::trust::TransportSecurity::Tls,
+                    )))
+                    .with_state(ctx);
+                let resp = router
+                    .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                resp.headers()
+                    .get_all(header::WWW_AUTHENTICATE)
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(www.len(), 2, "expected separate challenges: {www:?}");
+        assert!(www[0].starts_with("Bearer realm="), "got: {www:?}");
+        assert_eq!(www[1], r#"Basic realm="hort""#);
     }
 
     // -- End-to-end: port-contract enum → metric label -----------------
@@ -2412,7 +2516,7 @@ mod tests {
                 let router = Router::new()
                     .route("/protected", get(handler))
                     .layer(axum::middleware::from_fn_with_state(
-                        ctx.clone(),
+                        require_state(ctx.clone()),
                         require_principal,
                     ))
                     .layer(axum::Extension(trust_for_transport(
@@ -3215,7 +3319,7 @@ mod tests {
         Router::new()
             .route("/protected", get(handler))
             .layer(axum::middleware::from_fn_with_state(
-                ctx.clone(),
+                require_state(ctx.clone()),
                 require_principal,
             ))
             .layer(axum::Extension(trust))
@@ -3533,7 +3637,7 @@ mod tests {
             Router::new()
                 .route("/protected", get(report_observed))
                 .layer(axum::middleware::from_fn_with_state(
-                    ctx.clone(),
+                    require_state(ctx.clone()),
                     require_principal,
                 ))
         };
