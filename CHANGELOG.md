@@ -135,8 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cached upstream `404` now answers only the request that received it, so it no
   longer hides the same digest from another repository, path prefix or image (#469).
 - Pushing a cosign signature manifest to a repository whose declared format is
-  not `oci` now returns a validation error, as every other push already did;
-  declare the repository with the format whose protocol serves it (#472).
+  not `oci` is now refused; declare the repository with the format whose
+  protocol serves it (#472).
 - `staging-sweep` runs in whichever `hort-server` replica the invocation
   reaches, not on the worker — where, on Helm, it deleted nothing — and fails
   when it cannot see that replica's staging directory. Uploads staged before
