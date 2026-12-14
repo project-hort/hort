@@ -52,9 +52,11 @@ use hort_domain::entities::repository::{Repository, RepositoryFormat, Repository
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
+use hort_domain::serving::ServedFormatsByProtocol;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::maven::coords::{self, MAVEN_KIND_METADATA_A, MAVEN_KIND_METADATA_V};
 use hort_formats::maven::MavenFormatHandler;
+use hort_http_core::serving::ServingProtocol;
 
 use hort_http_core::authz::write::{reject_write_to_virtual, resolve_actor_user_id};
 use hort_http_core::body::{stream_blob, DEFAULT_STREAM_CAPACITY};
@@ -92,26 +94,28 @@ use serve::MetadataLevel;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Maven;
 
-/// The repository formats this crate serves: a `maven` or `gradle`
-/// repository's key resolves under this mount, and any other format's
-/// answers 404 ([`resolve_maven_repo`]). `gradle` is here because Gradle
-/// resolves and publishes over the Maven repository layout, so the same
-/// handlers serve it.
-const SERVED_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT, RepositoryFormat::Gradle];
-
-/// The repository formats this crate declares it serves as a
-/// `type: virtual` repository — the fact gitops apply checks a virtual's
-/// `format` against, through the union the composition root assembles
-/// from every mounted serving crate.
+/// This crate's serving protocol: every repository its routes resolve is
+/// scoped by the formats it serves ([`AppContext::served_by`]), so a key
+/// naming a repository of another protocol answers as a missing key.
 ///
-/// Exactly `SERVED_FORMATS`, by construction rather than by agreement:
-/// every repository this crate resolves is served by `serve_file`, whose
-/// `RepositoryType::Virtual` branch resolves the authoritative member for
-/// the whole request (A-level metadata merge, V-level snapshot walk and
-/// file download, ADR 0031) whatever the format. A second list here could
-/// only say less than the gate admits — refusing at apply a virtual this
-/// crate serves — or more, accepting one it answers 404 for.
-pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = SERVED_FORMATS;
+/// Public for the composition root, which reads the protocol and
+/// [`ServingProtocol::SERVES_VIRTUAL`] from it to derive the formats gitops
+/// apply admits a `type: virtual` repository for — the same constant
+/// expressions the routes read, so the two cannot be stated apart.
+pub struct MavenProtocol;
+
+impl ServingProtocol for MavenProtocol {
+    const FORMAT: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+    /// `serve_file`'s `RepositoryType::Virtual` branch resolves the
+    /// authoritative member for the whole request (A-level metadata merge,
+    /// V-level snapshot walk and file download, ADR 0031).
+    const SERVES_VIRTUAL: bool = true;
+}
+
+/// The served-format set this crate's routes resolve repositories through.
+pub(crate) fn served(ctx: &AppContext) -> &hort_domain::serving::ServedFormats {
+    ctx.served_by::<MavenProtocol>()
+}
 
 /// Build the Maven route tree with the default publish body limit
 /// (GET / HEAD / PUT on a wildcard tail).
@@ -126,8 +130,11 @@ pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = SERVED_FORMATS;
 ///
 /// Delegates to [`maven_routes_with_publish_limit`], so the router it
 /// returns has passed the same upstream-proxy assertion.
-pub fn maven_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
-    maven_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
+pub fn maven_routes(
+    upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
+) -> Router<Arc<AppContext>> {
+    maven_routes_with_publish_limit(upstream_proxy, served_formats, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the Maven route tree with a custom publish body limit (in bytes).
@@ -161,12 +168,21 @@ pub fn maven_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppCon
 ///
 /// # Panics
 ///
-/// When `upstream_proxy` has no instance for Maven.
+/// When `upstream_proxy` has no instance for Maven, or
+/// `served_formats` has no set for it.
+///
+/// `served_formats` is the map the mounted routes resolve every
+/// repository through (`AppContext.served_formats`, via
+/// [`AppContext::served_by`] with this crate's protocol) — the composition root
+/// passes the context's own, and the builder asserts it holds Maven's
+/// set for the same reason it asserts the proxy.
 pub fn maven_routes_with_publish_limit(
     upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
     limit: usize,
 ) -> Router<Arc<AppContext>> {
     upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
+    served_formats.assert_wired(&UPSTREAM_PROXY_FORMAT);
     let routes = Router::new().route(
         "/{repo_key}/{*artifact_path}",
         get(download)
@@ -176,10 +192,11 @@ pub fn maven_routes_with_publish_limit(
     refuse_publishes_when_disabled(routes, limit, publish_disabled_response)
 }
 
-/// Resolve the repo for a Maven request and confirm its format is one of
-/// [`SERVED_FORMATS`]. Returns the same `NotFound` 404 envelope for a
-/// wrong-format repo as for a missing/invisible one — a Maven client
-/// hitting a non-Maven repo key sees "not here", never a format oracle.
+/// Resolve the repo for a Maven request, scoped by the formats the Maven
+/// protocol serves ([`served`]). Returns the same `NotFound` 404 envelope
+/// for a wrong-format repo as for a missing/invisible one — a Maven
+/// client hitting a non-Maven repo key sees "not here", never a format
+/// oracle.
 ///
 /// `actor` is threaded so a Read denial on a private repo collapses to the
 /// same 404 (anti-enumeration).
@@ -188,19 +205,10 @@ async fn resolve_maven_repo(
     repo_key: &str,
     actor: Option<&CallerPrincipal>,
 ) -> Result<Repository, ApiError> {
-    let repo = ctx
+    Ok(ctx
         .repository_access_use_case
-        .resolve(repo_key, actor, AccessLevel::Read)
-        .await?;
-    if !SERVED_FORMATS.contains(&repo.format) {
-        return Err(ApiError::from(hort_app::error::AppError::Domain(
-            hort_domain::error::DomainError::NotFound {
-                entity: "Repository",
-                id: repo_key.to_string(),
-            },
-        )));
-    }
-    Ok(repo)
+        .resolve(served(ctx), repo_key, actor, AccessLevel::Read)
+        .await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +428,7 @@ async fn serve_file(
     // dispatch precisely.
     match ctx
         .artifact_use_case
-        .find_visible_by_path(&repo.key, lookup_path, actor)
+        .find_visible_by_path(served(ctx), &repo.key, lookup_path, actor)
         .await
     {
         Ok((_repo, artifact)) => render_file_response(ctx, artifact, is_head, actor).await,
@@ -476,6 +484,7 @@ async fn serve_virtual_maven_file(
     let resolved: Option<Response> = ctx
         .virtual_resolution_use_case
         .resolve_download(
+            served(ctx),
             virtual_repo,
             actor,
             move |member| async move {
@@ -569,7 +578,13 @@ async fn resolve_unresolved_snapshot(
     // metadata source (anti-enumeration: a Read denial collapses to 404).
     let (_resolved_repo, artifact_list) = ctx
         .artifact_use_case
-        .list_by_raw_name_visible(&repo.key, &MavenFormatHandler, &coords.name, actor)
+        .list_by_raw_name_visible(
+            served(ctx),
+            &repo.key,
+            &MavenFormatHandler,
+            &coords.name,
+            actor,
+        )
         .await?;
     let available: Vec<String> = artifact_list
         .items
@@ -759,7 +774,7 @@ async fn upload(
     // shifts a 201 to a 200 (both are success; Maven clients accept either).
     let preexisting = ctx
         .artifact_use_case
-        .find_visible_by_path(&repo.key, &artifact_path, actor)
+        .find_visible_by_path(served(&ctx), &repo.key, &artifact_path, actor)
         .await
         .is_ok();
 
@@ -946,3 +961,9 @@ pub(crate) fn content_type_for(filename: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+// A route of this protocol answers for another protocol's repository as it
+// answers for a missing one.
+#[cfg(test)]
+#[path = "protocol_gate_tests.rs"]
+mod protocol_gate_tests;

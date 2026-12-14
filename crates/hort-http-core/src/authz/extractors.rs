@@ -4,8 +4,9 @@
 //!
 //! - [`AdminPrincipal`] — `Permission::Admin`, no repo resolution.
 //! - [`WriteRepoAccess`] — `Permission::Write` scoped to a `repo_key` path
-//!   param. Resolved `Arc<Repository>` carried on the extractor AND stashed
-//!   into request extensions for handler re-use.
+//!   param, resolved for one serving protocol `P`. Resolved
+//!   `Arc<Repository>` carried on the extractor; a second extraction in
+//!   the same request reuses it without a second fetch.
 //! - [`ReadRepoAccess`] — `Permission::Read`, same shape as Write.
 //! - [`DeleteRepoAccess`] — `Permission::Delete`, same shape as Write.
 //!   Used by endpoints that destroy landed content visible to other
@@ -16,8 +17,21 @@
 //!
 //! All four delegate metric emission to [`super::emit_authz_decision`] —
 //! single call site per extractor, zero duplication across types.
+//!
+//! # Served formats
+//!
+//! The three repository extractors are generic over the
+//! [`ServingProtocol`] of the route they guard, and resolve the
+//! `repo_key` only to a repository that protocol serves
+//! ([`AppContext::served_by`]): a repository of another protocol takes
+//! exactly the 404 a missing key takes, before authorization runs and
+//! before anything is cached. An extractor that does not name its
+//! protocol does not compile, and the resolved repository is cached only
+//! as a private type the extractors re-check, so no handler can read a
+//! repository out of the request that did not pass the check.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -37,6 +51,7 @@ use hort_domain::error::DomainError;
 use crate::authz::{emit_authz_decision, emit_authz_denial, emit_repo_not_found};
 use crate::context::{AppContext, AuthContext};
 use crate::middleware::auth::AuthenticatedPrincipal;
+use crate::serving::ServingProtocol;
 
 // ---------------------------------------------------------------------------
 // Permission / result label constants
@@ -198,29 +213,30 @@ pub struct MetricsReaderPrincipal(pub CallerPrincipal);
 pub struct AuthenticatedCaller(pub CallerPrincipal);
 
 /// Asserts the caller carries `Permission::Write` scoped to the repository
-/// identified by the `repo_key` route param. Carries the resolved
-/// [`Repository`] aggregate; downstream handlers can also pull it from
-/// request extensions via `Extension<Arc<Repository>>` — either form reads
-/// the same `Arc`, no re-fetch.
+/// identified by the `repo_key` route param, which the serving protocol
+/// `P` serves. Carries the resolved [`Repository`] aggregate.
+///
+/// Only extraction builds one — the protocol marker is private — so
+/// holding one is proof the repository passed `P`'s served-format check.
 ///
 /// Under Disabled, grants unconditionally and logs an info-level audit
 /// line. RBAC enforcement resumes when `AuthContext::Enabled`.
-#[derive(Debug, Clone)]
-pub struct WriteRepoAccess {
+pub struct WriteRepoAccess<P: ServingProtocol> {
     pub principal: CallerPrincipal,
     pub repository: Arc<Repository>,
+    protocol: PhantomData<P>,
 }
 
 /// Asserts the caller carries `Permission::Read` scoped to the repository
-/// identified by the `repo_key` route param. Shape mirrors
-/// [`WriteRepoAccess`].
+/// identified by the `repo_key` route param, which the serving protocol
+/// `P` serves. Shape mirrors [`WriteRepoAccess`].
 ///
 /// Under Disabled, grants unconditionally and logs an info-level audit
 /// line. RBAC enforcement resumes when `AuthContext::Enabled`.
-#[derive(Debug, Clone)]
-pub struct ReadRepoAccess {
+pub struct ReadRepoAccess<P: ServingProtocol> {
     pub principal: CallerPrincipal,
     pub repository: Arc<Repository>,
+    protocol: PhantomData<P>,
 }
 
 /// Asserts the caller carries `Permission::Delete` scoped to the
@@ -242,11 +258,39 @@ pub struct ReadRepoAccess {
 ///
 /// Under Disabled, grants unconditionally and logs an info-level audit
 /// line. RBAC enforcement resumes when `AuthContext::Enabled`.
-#[derive(Debug, Clone)]
-pub struct DeleteRepoAccess {
+pub struct DeleteRepoAccess<P: ServingProtocol> {
     pub principal: CallerPrincipal,
     pub repository: Arc<Repository>,
+    protocol: PhantomData<P>,
 }
+
+/// `Debug` and `Clone` for the three repository extractors, by hand: a
+/// derive would demand both of the marker type, which carries nothing.
+macro_rules! repo_access_common_impls {
+    ($($extractor:ident),+) => {$(
+        impl<P: ServingProtocol> std::fmt::Debug for $extractor<P> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($extractor))
+                    .field("protocol", &P::FORMAT)
+                    .field("principal", &self.principal)
+                    .field("repository", &self.repository)
+                    .finish()
+            }
+        }
+
+        impl<P: ServingProtocol> Clone for $extractor<P> {
+            fn clone(&self) -> Self {
+                Self {
+                    principal: self.principal.clone(),
+                    repository: Arc::clone(&self.repository),
+                    protocol: PhantomData,
+                }
+            }
+        }
+    )+};
+}
+
+repo_access_common_impls!(WriteRepoAccess, ReadRepoAccess, DeleteRepoAccess);
 
 // ---------------------------------------------------------------------------
 // FromRequestParts impls
@@ -371,79 +415,75 @@ impl FromRequestParts<Arc<AppContext>> for AuthenticatedCaller {
     }
 }
 
-impl FromRequestParts<Arc<AppContext>> for WriteRepoAccess {
+impl<P: ServingProtocol> FromRequestParts<Arc<AppContext>> for WriteRepoAccess<P> {
     type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &Arc<AppContext>,
     ) -> Result<Self, Self::Rejection> {
-        let principal = extract_principal(parts, state).map_err(|b| *b)?;
-        let repository = resolve_repository(parts, state).await.map_err(|b| *b)?;
-        authorize(
-            state,
-            &principal,
-            Permission::Write,
-            Some(repository.id),
-            PERMISSION_WRITE,
-        )
-        .map_err(|b| *b)?;
-        parts.extensions.insert(repository.clone());
+        let (principal, repository) =
+            extract_repo_access::<P>(parts, state, Permission::Write, PERMISSION_WRITE).await?;
         Ok(Self {
             principal,
             repository,
+            protocol: PhantomData,
         })
     }
 }
 
-impl FromRequestParts<Arc<AppContext>> for ReadRepoAccess {
+impl<P: ServingProtocol> FromRequestParts<Arc<AppContext>> for ReadRepoAccess<P> {
     type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &Arc<AppContext>,
     ) -> Result<Self, Self::Rejection> {
-        let principal = extract_principal(parts, state).map_err(|b| *b)?;
-        let repository = resolve_repository(parts, state).await.map_err(|b| *b)?;
-        authorize(
-            state,
-            &principal,
-            Permission::Read,
-            Some(repository.id),
-            PERMISSION_READ,
-        )
-        .map_err(|b| *b)?;
-        parts.extensions.insert(repository.clone());
+        let (principal, repository) =
+            extract_repo_access::<P>(parts, state, Permission::Read, PERMISSION_READ).await?;
         Ok(Self {
             principal,
             repository,
+            protocol: PhantomData,
         })
     }
 }
 
-impl FromRequestParts<Arc<AppContext>> for DeleteRepoAccess {
+impl<P: ServingProtocol> FromRequestParts<Arc<AppContext>> for DeleteRepoAccess<P> {
     type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &Arc<AppContext>,
     ) -> Result<Self, Self::Rejection> {
-        let principal = extract_principal(parts, state).map_err(|b| *b)?;
-        let repository = resolve_repository(parts, state).await.map_err(|b| *b)?;
-        authorize(
-            state,
-            &principal,
-            Permission::Delete,
-            Some(repository.id),
-            PERMISSION_DELETE,
-        )
-        .map_err(|b| *b)?;
-        parts.extensions.insert(repository.clone());
+        let (principal, repository) =
+            extract_repo_access::<P>(parts, state, Permission::Delete, PERMISSION_DELETE).await?;
         Ok(Self {
             principal,
             repository,
+            protocol: PhantomData,
         })
     }
+}
+
+/// The shared body of the three repository extractors: the principal,
+/// then the repository `P` serves under the `repo_key` param, then
+/// `permission` on it.
+///
+/// The repository resolves before authorization so a key `P` does not
+/// serve takes the missing key's 404 whatever the principal holds.
+async fn extract_repo_access<P: ServingProtocol>(
+    parts: &mut Parts,
+    state: &Arc<AppContext>,
+    permission: Permission,
+    label: &'static str,
+) -> Result<(CallerPrincipal, Arc<Repository>), Response> {
+    let principal = extract_principal(parts, state).map_err(|b| *b)?;
+    let repository = resolve_repository::<P>(parts, state)
+        .await
+        .map_err(|b| *b)?;
+    authorize(state, &principal, permission, Some(repository.id), label).map_err(|b| *b)?;
+    Ok((principal, repository))
 }
 
 // ---------------------------------------------------------------------------
@@ -555,41 +595,59 @@ fn unauthorized_bearer_response(_parts: &Parts) -> RejectResponse {
     Box::new(resp)
 }
 
-/// Resolve the repository aggregate identified by the `repo_key` route
-/// param. Caches the resolved `Arc<Repository>` in request extensions as a
-/// side-effect — handlers that also declare `Extension<Arc<Repository>>`
-/// read from the same `Arc` with no second fetch.
+/// A repository a repository extractor resolved in this request, cached
+/// in request extensions so a second extraction does not fetch it again.
 ///
-/// Returns a pre-built 404 [`Response`] when the key does not resolve and
-/// emits `hort_http_404_repo_lookups_total{format="unknown"}`. Enumeration
-/// resistance: every unknown key returns 404 regardless of whether the
-/// caller would have been allowed to read a real repo with that key.
-/// Distinct from the `deny` signal so operator dashboards can watch
-/// probing separately from authorization failures.
+/// Private on purpose: the only reader is [`resolve_repository`], which
+/// re-applies the served-format check to it. A raw `Arc<Repository>` in
+/// the extensions would be readable by any handler through
+/// `Extension<Arc<Repository>>` with no check at all.
+#[derive(Clone)]
+struct ResolvedRepository(Arc<Repository>);
+
+/// Resolve the repository aggregate identified by the `repo_key` route
+/// param, if the serving protocol `P` serves it. Caches it in request
+/// extensions as [`ResolvedRepository`], so a second extraction in the
+/// same request makes no second fetch.
+///
+/// Returns a pre-built 404 [`Response`] when the key does not resolve,
+/// or resolves to a repository `P` does not serve, and emits
+/// `hort_http_404_repo_lookups_total{format="unknown"}` for both.
+/// Enumeration resistance: every unknown or unserved key returns the same
+/// 404 regardless of whether the caller would have been allowed to read a
+/// real repo with that key. Distinct from the `deny` signal so operator
+/// dashboards can watch probing separately from authorization failures.
 ///
 /// The `format` label cannot be the *real* format (we have no repo to
-/// ask); `"unknown"` is the catalog-sanctioned sentinel for
-/// pre-resolution misses.
-async fn resolve_repository(
+/// ask, or must not name the one we found); `"unknown"` is the
+/// catalog-sanctioned sentinel for pre-resolution misses.
+async fn resolve_repository<P: ServingProtocol>(
     parts: &mut Parts,
     state: &Arc<AppContext>,
 ) -> Result<Arc<Repository>, RejectResponse> {
+    let served = state.served_by::<P>();
+
     // Fast-path: the extractor was invoked twice in the same request
-    // (e.g. a handler that has both `ReadRepoAccess` and
-    // `Extension<Arc<Repository>>` — redundant but legal). The second
-    // pass must NOT incur a DB round-trip.
-    if let Some(existing) = parts.extensions.get::<Arc<Repository>>() {
-        return Ok(existing.clone());
+    // (`delete_dispatch` extracts by hand after the router did). The
+    // second pass must NOT incur a DB round-trip — and must not skip the
+    // served-format check either, so the cached repository is checked
+    // again against this extraction's protocol.
+    if let Some(ResolvedRepository(existing)) = parts.extensions.get::<ResolvedRepository>() {
+        if served.admits(existing) {
+            return Ok(existing.clone());
+        }
+        return Err(unserved_repository(&existing.key));
     }
 
     let repo_key = extract_repo_key(parts, state).await?;
 
     match state.repositories.find_by_key(&repo_key).await {
-        Ok(repo) => {
+        Ok(repo) if served.admits(&repo) => {
             let arc = Arc::new(repo);
-            parts.extensions.insert(arc.clone());
+            parts.extensions.insert(ResolvedRepository(arc.clone()));
             Ok(arc)
         }
+        Ok(_) => Err(unserved_repository(&repo_key)),
         Err(DomainError::NotFound { .. }) => {
             emit_repo_not_found("unknown");
             tracing::info!(
@@ -607,6 +665,19 @@ async fn resolve_repository(
             Err(internal_error_response())
         }
     }
+}
+
+/// The answer to a key that resolves to a repository the extracting
+/// protocol does not serve: the missing key's 404, metric and audit line,
+/// plus a reason only the server log carries.
+fn unserved_repository(repo_key: &str) -> RejectResponse {
+    emit_repo_not_found("unknown");
+    tracing::info!(
+        repo_key = %repo_key,
+        reason = "not served by this protocol",
+        "repository lookup returned 404"
+    );
+    not_found_response()
 }
 
 /// Pull the `repo_key` capture off the route template. Uses
@@ -1045,7 +1116,7 @@ mod tests {
         sample_repository, MockRepositoryRepository, MockUserRepository,
     };
     use hort_domain::entities::managed_by::ManagedBy;
-    use hort_domain::entities::rbac::{ClaimMapping, GrantSubject, PermissionGrant};
+    use hort_domain::entities::rbac::{ClaimMapping, GrantSubject, Permission, PermissionGrant};
     use hort_domain::entities::repository::{Repository, RepositoryFormat};
     use hort_domain::error::{DomainError, DomainResult};
     use hort_domain::ports::repository_repository::RepositoryRepository;
@@ -1337,16 +1408,40 @@ mod tests {
             .unwrap()
     }
 
-    /// Handler that also declares `Extension<Arc<Repository>>` to prove
-    /// the extractor stashed the aggregate and the second read does NOT
-    /// re-fetch.
-    async fn write_handler(
-        extractor: WriteRepoAccess,
-        Extension(from_ext): Extension<Arc<Repository>>,
+    /// The serving protocol these tests' extractors guard. The seeded
+    /// repositories are `pypi`, which the harness's served map gives to
+    /// the PyPI protocol.
+    struct PypiRoutes;
+
+    impl ServingProtocol for PypiRoutes {
+        const FORMAT: RepositoryFormat = RepositoryFormat::Pypi;
+        const SERVES_VIRTUAL: bool = false;
+    }
+
+    /// A second protocol, which does not serve the seeded repositories.
+    struct NpmRoutes;
+
+    impl ServingProtocol for NpmRoutes {
+        const FORMAT: RepositoryFormat = RepositoryFormat::Npm;
+        const SERVES_VIRTUAL: bool = false;
+    }
+
+    async fn write_handler(extractor: WriteRepoAccess<PypiRoutes>) -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from(extractor.repository.key.clone()))
+            .unwrap()
+    }
+
+    /// Extracts twice in one request: the second extraction must reuse
+    /// the first's repository rather than fetching it again.
+    async fn write_twice_handler(
+        extractor: WriteRepoAccess<PypiRoutes>,
+        again: WriteRepoAccess<PypiRoutes>,
     ) -> Response {
-        assert_eq!(
-            extractor.repository.id, from_ext.id,
-            "extractor repo and Extension<Arc<Repository>> must be the same aggregate"
+        assert!(
+            Arc::ptr_eq(&extractor.repository, &again.repository),
+            "a second extraction must carry the first's aggregate"
         );
         Response::builder()
             .status(StatusCode::OK)
@@ -1354,14 +1449,50 @@ mod tests {
             .unwrap()
     }
 
-    async fn read_handler(extractor: ReadRepoAccess) -> Response {
+    /// The handler of every served-format route: it answers only once
+    /// both of its extractors have admitted the request.
+    async fn admitted<A, B>(_first: A, _second: B) -> &'static str {
+        "admitted"
+    }
+
+    /// Every route the served-format tests drive, on one router. `cross`
+    /// extracts under PyPI and then under npm, so the second finds the
+    /// first's cached repository; `raw` asks for a raw repository after an
+    /// extraction.
+    fn served_format_router(ctx: Arc<AppContext>) -> Router {
+        Router::new()
+            .route("/{repo_key}/twice", get(write_twice_handler))
+            .route(
+                "/{repo_key}/cross",
+                get(admitted::<WriteRepoAccess<PypiRoutes>, WriteRepoAccess<NpmRoutes>>),
+            )
+            .route(
+                "/{repo_key}/raw",
+                get(admitted::<WriteRepoAccess<PypiRoutes>, Extension<Arc<Repository>>>),
+            )
+            .route(
+                "/{repo_key}/npm-write",
+                get(admitted::<WriteRepoAccess<NpmRoutes>, ()>),
+            )
+            .route(
+                "/{repo_key}/npm-read",
+                get(admitted::<ReadRepoAccess<NpmRoutes>, ()>),
+            )
+            .route(
+                "/{repo_key}/npm-delete",
+                get(admitted::<DeleteRepoAccess<NpmRoutes>, ()>),
+            )
+            .with_state(ctx)
+    }
+
+    async fn read_handler(extractor: ReadRepoAccess<PypiRoutes>) -> Response {
         Response::builder()
             .status(StatusCode::OK)
             .body(Body::from(extractor.repository.key.clone()))
             .unwrap()
     }
 
-    async fn delete_handler(extractor: DeleteRepoAccess) -> Response {
+    async fn delete_handler(extractor: DeleteRepoAccess<PypiRoutes>) -> Response {
         Response::builder()
             .status(StatusCode::OK)
             .body(Body::from(extractor.repository.key.clone()))
@@ -1928,9 +2059,14 @@ mod tests {
     // ================================================================
 
     fn seeded_repo() -> (Arc<SpyRepoRepo>, Repository) {
+        seeded_repo_of(RepositoryFormat::Pypi)
+    }
+
+    /// The repository `my-repo`, of `format`, behind a counting port.
+    fn seeded_repo_of(format: RepositoryFormat) -> (Arc<SpyRepoRepo>, Repository) {
         let mut repo = sample_repository();
         repo.key = "my-repo".into();
-        repo.format = RepositoryFormat::Pypi;
+        repo.format = format;
         let spy = Arc::new(SpyRepoRepo::new());
         spy.insert(repo.clone());
         (spy, repo)
@@ -1959,11 +2095,6 @@ mod tests {
         let find_calls = spy_out.lock().unwrap().as_ref().unwrap().find_calls();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(String::from_utf8(body_bytes).unwrap(), "my-repo");
-        // Perf invariant: extractor fetches once; handler's
-        // `Extension<Arc<Repository>>` read does NOT produce a second
-        // call. (The assert inside `write_handler` proves extractor and
-        // extension carry the same Arc; this one proves the port was
-        // hit exactly once.)
         assert_eq!(find_calls, 1);
         let entries = snap.into_vec();
         let v = find(
@@ -2071,6 +2202,251 @@ mod tests {
             &[("permission", "write"), ("result", "deny")]
         )
         .is_none());
+    }
+
+    // ================================================================
+    // Served formats
+    // ================================================================
+
+    /// A principal granted Read, Write and Delete everywhere, so a refusal
+    /// it receives is the served-format check's and never RBAC's.
+    fn rbac_granting_everything() -> RbacEvaluator {
+        RbacEvaluator::new(
+            [Permission::Read, Permission::Write, Permission::Delete]
+                .into_iter()
+                .map(|permission| PermissionGrant {
+                    id: Uuid::new_v4(),
+                    subject: GrantSubject::Claims(vec!["everything".into()]),
+                    repository_id: None,
+                    permission,
+                    created_at: Utc::now(),
+                    managed_by: ManagedBy::Local,
+                    managed_by_digest: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// What one request to [`served_format_router`] showed: status, every
+    /// header, body, and how many times the repository port was asked.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Seen {
+        status: StatusCode,
+        headers: Vec<(String, String)>,
+        body: String,
+        fetches: usize,
+    }
+
+    /// Send `uri` to [`served_format_router`] over the `pypi` repository
+    /// `my-repo`, as the all-granted principal.
+    fn send_granted(uri: &str) -> (Snapshot, Seen) {
+        send_granted_over(RepositoryFormat::Pypi, uri)
+    }
+
+    /// [`send_granted`] over a `my-repo` of `format`.
+    fn send_granted_over(format: RepositoryFormat, uri: &str) -> (Snapshot, Seen) {
+        capture(|| {
+            run_async(async {
+                let (spy, _repo) = seeded_repo_of(format);
+                let ctx = ctx_with_repos(spy.clone(), enabled_auth(rbac_granting_everything()));
+                let req = request_with_principal(uri, Some(principal(&["everything"])));
+                let resp = served_format_router(ctx).oneshot(req).await.unwrap();
+                let status = resp.status();
+                let mut headers: Vec<(String, String)> = resp
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+                    .collect();
+                headers.sort();
+                let body = to_bytes(resp.into_body(), 1024).await.unwrap().to_vec();
+                Seen {
+                    status,
+                    headers,
+                    body: String::from_utf8(body).unwrap(),
+                    fetches: spy.find_calls(),
+                }
+            })
+        })
+    }
+
+    /// Each repository extractor answers a key naming a repository its
+    /// protocol does not serve exactly as it answers a key naming nothing
+    /// — status, headers and body — for a principal holding every
+    /// permission, records the same `format="unknown"` lookup miss, and
+    /// reaches no authorization decision: the refusal precedes RBAC, so
+    /// what the principal holds cannot make it say anything else.
+    #[test]
+    fn a_repository_of_another_protocol_takes_the_missing_keys_404() {
+        for route in ["npm-write", "npm-read", "npm-delete"] {
+            let (snap, wrong) = send_granted(&format!("/my-repo/{route}"));
+            let (_, missing) = send_granted(&format!("/ghost-repo/{route}"));
+            assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{route}: {wrong:?}");
+            assert_eq!(
+                (&wrong.status, &wrong.headers, &wrong.body),
+                (&missing.status, &missing.headers, &missing.body),
+                "{route}: a `pypi` repository answered differently from a missing key"
+            );
+            let entries = snap.into_vec();
+            let misses = find(
+                &entries,
+                MetricKind::Counter,
+                "hort_http_404_repo_lookups_total",
+                &[("format", "unknown")],
+            );
+            assert!(
+                matches!(misses, Some(DebugValue::Counter(1))),
+                "{route}: {misses:?}"
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .any(|(key, ..)| key.key().name() == "hort_authz_decisions_total"),
+                "{route}: an authorization decision was reached"
+            );
+        }
+    }
+
+    /// A lookup that fails is not a missing key: the repository port's
+    /// error is a `500`, before any served-format answer, so an outage
+    /// never reads as "no such repository" to a client that caches misses.
+    #[test]
+    fn a_failed_lookup_answers_500_not_the_missing_key() {
+        let (status, body) = run_async(async {
+            let repos = Arc::new(MockRepositoryRepository::new());
+            repos.fail_next_find_by_key(DomainError::Invariant("store unreachable".into()));
+            let ctx = ctx_with_repos(repos, enabled_auth(rbac_granting_everything()));
+            let req =
+                request_with_principal("/my-repo/npm-write", Some(principal(&["everything"])));
+            let resp = served_format_router(ctx).oneshot(req).await.unwrap();
+            let status = resp.status();
+            (
+                status,
+                to_bytes(resp.into_body(), 1024).await.unwrap().to_vec(),
+            )
+        });
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = String::from_utf8(body).unwrap();
+        assert!(!body.contains("store unreachable"), "{body}");
+    }
+
+    /// The control for the refusal above: the same three npm extractors
+    /// admit an `npm` repository under the same key, for the same
+    /// principal — so the 404 is the served set's, not the route's.
+    #[test]
+    fn a_repository_of_the_extracting_protocol_is_admitted() {
+        for route in ["npm-write", "npm-read", "npm-delete"] {
+            let (_, seen) = send_granted_over(RepositoryFormat::Npm, &format!("/my-repo/{route}"));
+            assert_eq!(
+                (seen.status, seen.body.as_str(), seen.fetches),
+                (StatusCode::OK, "admitted", 1),
+                "{route}: {seen:?}"
+            );
+        }
+    }
+
+    /// The refusal keeps the reason the caller is not told on the server
+    /// log, beside the key — the only place a client aimed at the wrong
+    /// protocol's route shows up.
+    #[tracing_test::traced_test]
+    #[test]
+    fn an_unserved_repository_is_logged_with_its_reason() {
+        let response = unserved_repository("my-repo");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        logs_assert(|lines: &[&str]| {
+            let refusals = lines
+                .iter()
+                .filter(|l| l.contains("reason=\"not served by this protocol\""))
+                .filter(|l| {
+                    [
+                        " INFO ",
+                        "repository lookup returned 404",
+                        "repo_key=my-repo",
+                    ]
+                    .iter()
+                    .all(|part| l.contains(part))
+                })
+                .count();
+            assert_eq!(refusals, 1, "{lines:?}");
+            Ok(())
+        });
+    }
+
+    /// The hand-written `Debug` names the protocol an extractor serves
+    /// beside what it carries, and `Clone` keeps the one repository.
+    #[test]
+    fn each_extractor_debugs_its_protocol_and_clones_its_repository() {
+        let principal = principal(&["developer"]);
+        let repository = Arc::new(seeded_repo().1);
+        let write = WriteRepoAccess::<PypiRoutes> {
+            principal: principal.clone(),
+            repository: Arc::clone(&repository),
+            protocol: PhantomData,
+        };
+        let read = ReadRepoAccess::<PypiRoutes> {
+            principal: principal.clone(),
+            repository: Arc::clone(&repository),
+            protocol: PhantomData,
+        };
+        let delete = DeleteRepoAccess::<NpmRoutes> {
+            principal,
+            repository: Arc::clone(&repository),
+            protocol: PhantomData,
+        };
+        for (rendered, name, protocol) in [
+            (format!("{write:?}"), "WriteRepoAccess", "Pypi"),
+            (format!("{read:?}"), "ReadRepoAccess", "Pypi"),
+            (format!("{delete:?}"), "DeleteRepoAccess", "Npm"),
+        ] {
+            assert!(
+                rendered.starts_with(&format!("{name} {{ protocol: {protocol}, principal: ")),
+                "{rendered}"
+            );
+            assert!(rendered.contains("my-repo"), "{rendered}");
+        }
+        assert!(Arc::ptr_eq(&write.clone().repository, &repository));
+        assert!(Arc::ptr_eq(&read.clone().repository, &repository));
+        assert!(Arc::ptr_eq(&delete.clone().repository, &repository));
+    }
+
+    /// The protocol that does serve the repository admits it — so the
+    /// refusal above is the protocol's, not the fixture's — and a second
+    /// extraction in the same request reuses the first's repository
+    /// without a second fetch.
+    #[test]
+    fn a_second_extraction_reuses_the_first_repository_without_a_fetch() {
+        let (_, seen) = send_granted("/my-repo/twice");
+        assert_eq!(seen.status, StatusCode::OK, "{seen:?}");
+        assert_eq!(seen.body, "my-repo");
+        assert_eq!(seen.fetches, 1);
+    }
+
+    /// The repository a first extraction cached does not carry a second
+    /// extraction under another protocol past that protocol's check: the
+    /// second reads the cache — no second fetch — and refuses it with the
+    /// missing key's 404.
+    #[test]
+    fn a_cached_repository_does_not_pass_another_protocols_extraction() {
+        let (_, crossed) = send_granted("/my-repo/cross");
+        let (_, missing) = send_granted("/ghost-repo/npm-write");
+        assert_eq!(crossed.status, StatusCode::NOT_FOUND, "{crossed:?}");
+        assert_eq!(
+            (&crossed.headers, &crossed.body),
+            (&missing.headers, &missing.body)
+        );
+        assert_eq!(
+            crossed.fetches, 1,
+            "the second extraction must read the cache"
+        );
+    }
+
+    /// An extraction leaves no raw repository in the request for a
+    /// handler to read past the check: asking for one is axum's
+    /// missing-extension rejection.
+    #[test]
+    fn an_extraction_exposes_no_raw_repository_to_the_handler() {
+        let (_, seen) = send_granted("/my-repo/raw");
+        assert_eq!(seen.status, StatusCode::INTERNAL_SERVER_ERROR, "{seen:?}");
+        assert!(!seen.body.contains("my-repo"), "{seen:?}");
     }
 
     // ================================================================

@@ -40,8 +40,10 @@ use hort_domain::entities::repository::RepositoryFormat;
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
+use hort_domain::serving::ServedFormatsByProtocol;
 use hort_domain::types::ArtifactCoords;
 use hort_formats::npm::NpmFormatHandler;
+use hort_http_core::serving::ServingProtocol;
 
 use hort_http_core::artifact_gate::non_servable_response;
 use hort_http_core::authz::write::{reject_write_to_virtual, resolve_actor_user_id};
@@ -69,18 +71,29 @@ use hort_http_core::middleware::trust::RequestTrust;
 /// the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Npm;
 
-/// The repository formats this crate declares it serves as a
-/// `type: virtual` repository — the fact gitops apply checks a virtual's
-/// `format` against, through the union the composition root assembles
-/// from every mounted serving crate.
+/// This crate's serving protocol: every repository its routes resolve is
+/// scoped by the formats it serves ([`AppContext::served_by`]), so a key
+/// naming a repository of another protocol answers as a missing key.
 ///
-/// `npm`, the format whose upstream-proxy instance this crate reads
-/// (`UPSTREAM_PROXY_FORMAT`): its tarball download and packument handlers
-/// branch on `RepositoryType::Virtual` into member resolution
-/// (`serve_virtual_tarball`, and `VirtualNpmSource` for the packument;
-/// ADR 0031). This crate states no other format as its own, so it
-/// declares no other.
-pub const VIRTUAL_SERVE_FORMATS: &[RepositoryFormat] = &[UPSTREAM_PROXY_FORMAT];
+/// Public for the composition root, which reads the protocol and
+/// [`ServingProtocol::SERVES_VIRTUAL`] from it to derive the formats gitops
+/// apply admits a `type: virtual` repository for — the same constant
+/// expressions the routes read, so the two cannot be stated apart.
+pub struct NpmProtocol;
+
+impl ServingProtocol for NpmProtocol {
+    const FORMAT: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+    /// Its tarball download and packument handlers branch on
+    /// `RepositoryType::Virtual` into member resolution
+    /// (`serve_virtual_tarball`, and `VirtualNpmSource` for the packument;
+    /// ADR 0031).
+    const SERVES_VIRTUAL: bool = true;
+}
+
+/// The served-format set this crate's routes resolve repositories through.
+pub(crate) fn served(ctx: &AppContext) -> &hort_domain::serving::ServedFormats {
+    ctx.served_by::<NpmProtocol>()
+}
 
 // Packument pull-through cache for Proxy repos (see ADR 0006). The
 // dispatch hop in `packument_unscoped` / `packument_scoped` resolves
@@ -115,6 +128,11 @@ pub(crate) mod streaming_publish;
 // upstream-fetch + cache path (`packument::fetch_raw_with_cache`).
 pub(crate) mod index_source;
 pub(crate) mod serve;
+// A route of this protocol answers for another protocol's repository as
+// it answers for a missing one.
+#[cfg(test)]
+#[path = "protocol_gate_tests.rs"]
+mod protocol_gate_tests;
 
 /// Build the npm route tree with the default publish body limit.
 ///
@@ -125,8 +143,11 @@ pub(crate) mod serve;
 ///
 /// Delegates to [`npm_routes_with_publish_limit`], so the router it
 /// returns has passed the same upstream-proxy assertion.
-pub fn npm_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppContext>> {
-    npm_routes_with_publish_limit(upstream_proxy, DEFAULT_PUBLISH_BODY_LIMIT)
+pub fn npm_routes(
+    upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
+) -> Router<Arc<AppContext>> {
+    npm_routes_with_publish_limit(upstream_proxy, served_formats, DEFAULT_PUBLISH_BODY_LIMIT)
 }
 
 /// Build the npm route tree with a custom publish body limit (in bytes).
@@ -168,12 +189,21 @@ pub fn npm_routes(upstream_proxy: &UpstreamProxyByFormat) -> Router<Arc<AppConte
 ///
 /// # Panics
 ///
-/// When `upstream_proxy` has no instance for npm.
+/// When `upstream_proxy` has no instance for npm, or
+/// `served_formats` has no set for it.
+///
+/// `served_formats` is the map the mounted routes resolve every
+/// repository through (`AppContext.served_formats`, via
+/// [`AppContext::served_by`] with this crate's protocol) — the composition root
+/// passes the context's own, and the builder asserts it holds npm's
+/// set for the same reason it asserts the proxy.
 pub fn npm_routes_with_publish_limit(
     upstream_proxy: &UpstreamProxyByFormat,
+    served_formats: &ServedFormatsByProtocol,
     limit: usize,
 ) -> Router<Arc<AppContext>> {
     upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
+    served_formats.assert_wired(&UPSTREAM_PROXY_FORMAT);
     // Scoped (more-specific) routes are registered first. axum's matchit
     // disambiguates by segment count, but ordering first preserves intent
     // and guards against a future matcher rule change.
@@ -414,7 +444,7 @@ async fn serve_tarball(
     // falls through to the type-check branch below.
     let (_repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path(repo_key, &artifact_path, actor)
+        .find_visible_by_path(served(ctx), repo_key, &artifact_path, actor)
         .await
     {
         Ok(pair) => pair,
@@ -429,7 +459,7 @@ async fn serve_tarball(
             // legitimate miss — anti-enumeration preserved).
             let repo = ctx
                 .repository_access_use_case
-                .resolve(repo_key, actor, AccessLevel::Read)
+                .resolve(served(ctx), repo_key, actor, AccessLevel::Read)
                 .await?;
             match repo.repo_type {
                 RepositoryType::Proxy => {
@@ -460,7 +490,7 @@ async fn serve_tarball(
                             // same use case the local-CAS path uses. This keeps
                             // the response body read-from-CAS path identical.
                             ctx.artifact_use_case
-                                .find_visible_by_path(repo_key, &artifact_path, actor)
+                                .find_visible_by_path(served(ctx), repo_key, &artifact_path, actor)
                                 .await?
                         }
                         Err(e) => return Ok(upstream_pull::map_upstream_pull_error(&e)),
@@ -580,6 +610,7 @@ async fn serve_virtual_tarball(
     let resolved: Option<VirtualMemberDownload> =
         ctx.virtual_resolution_use_case
             .resolve_download(
+                served(ctx),
                 virtual_repo,
                 actor,
                 // Phase 1 — non-proxy name presence (reuses the member's own
@@ -615,7 +646,10 @@ async fn serve_virtual_tarball(
 /// Non-proxy member name presence for the download pinning decision
 /// (ADR 0031 rule 2b). Reuses the member's own [`IndexSource`] — the same
 /// path the index aggregation uses — so the ownership signal is identical
-/// across the index and download paths. Only invoked for non-proxy members.
+/// across the index and download paths. Only invoked for non-proxy members; a
+/// member this protocol does not speak never reaches it — member resolution
+/// refuses the virtual before reading any member — so a `NotFound` here is
+/// the member's own absence, never the served-set gate's.
 async fn npm_member_name_presence(
     ctx: &Arc<AppContext>,
     member: &hort_domain::entities::repository::Repository,
@@ -662,7 +696,7 @@ async fn npm_member_coord_fetch(
     // Local CAS hit on the member (any type) → authoritative.
     match ctx
         .artifact_use_case
-        .find_visible_by_path(&member.key, artifact_path, actor)
+        .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
         .await
     {
         Ok((_repo, artifact)) => return Ok(Some(VirtualMemberDownload::Found(Box::new(artifact)))),
@@ -674,6 +708,8 @@ async fn npm_member_coord_fetch(
         })) => {}
         // Member vanished between resolve and fetch (Repository NotFound) →
         // treat as absent (continue the walk); other infra errors propagate.
+        // Never a member this protocol does not speak: member resolution
+        // refuses that virtual before any member is read.
         Err(hort_app::error::AppError::Domain(hort_domain::error::DomainError::NotFound {
             ..
         })) => return Ok(None),
@@ -695,7 +731,7 @@ async fn npm_member_coord_fetch(
         Ok(_artifact) => {
             let (_repo, artifact) = ctx
                 .artifact_use_case
-                .find_visible_by_path(&member.key, artifact_path, actor)
+                .find_visible_by_path(served(ctx), &member.key, artifact_path, actor)
                 .await?;
             Ok(Some(VirtualMemberDownload::Found(Box::new(artifact))))
         }
@@ -787,7 +823,7 @@ async fn do_publish(
     let actor = principal.as_deref().map(AuthenticatedPrincipal::as_caller);
     let repo = ctx
         .repository_access_use_case
-        .resolve(repo_key, actor, AccessLevel::Read)
+        .resolve(served(ctx), repo_key, actor, AccessLevel::Read)
         .await?;
 
     // Gate write on authorization; see `handlers::pypi::resolve_actor_user_id`
@@ -937,7 +973,9 @@ async fn do_publish(
         name_as_published: pkg_name.to_string(),
         version: Some(version),
         path,
-        format: RepositoryFormat::Npm,
+        // The resolved repository's format, not the protocol's key: this
+        // route also serves the npm handler's alias keys.
+        format: repo.format.clone(),
         metadata: serde_json::Value::Null,
     };
 
@@ -1234,7 +1272,7 @@ async fn resolve_dist_tag_write(
     let caller = principal.as_deref().map(AuthenticatedPrincipal::as_caller);
     let repo = ctx
         .repository_access_use_case
-        .resolve(repo_key, caller, AccessLevel::Read)
+        .resolve(served(ctx), repo_key, caller, AccessLevel::Read)
         .await
         .map_err(|e| Box::new(ApiError::from(e).into_response()))?;
     let actor_user_id = resolve_actor_user_id(ctx, principal, repo.id)?;
@@ -1404,7 +1442,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "read path for format npm built with no upstream proxy wired")]
     fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
-        let _ = npm_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
+        let _ = npm_routes(
+            &UpstreamProxyByFormat::new(std::iter::empty()),
+            &ServedFormatsByProtocol::derive(&hort_formats::compiled_in_format_handlers()),
+        );
+    }
+
+    /// The route tree refuses to be built over a served-format map that has
+    /// no set for npm, and says which protocol is missing: every
+    /// repository its routes resolve is scoped by that set, so a mount
+    /// without it fails at boot rather than on its first request.
+    #[tokio::test]
+    #[should_panic(expected = "routes for protocol npm built with no served-format set")]
+    async fn routes_refuse_to_mount_without_this_crates_served_formats() {
+        let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle();
+        let (ctx, _mocks) = build_mock_ctx(handle);
+        let _ = npm_routes(
+            &ctx.upstream_proxy,
+            &ServedFormatsByProtocol::declared(std::iter::empty()),
+        );
     }
 
     use std::sync::Arc;
@@ -1500,7 +1558,7 @@ mod tests {
     fn router(ctx: Arc<AppContext>) -> Router {
         let trust_cfg = ctx.trust_config.clone();
         Router::new()
-            .nest("/npm", npm_routes(&ctx.upstream_proxy))
+            .nest("/npm", npm_routes(&ctx.upstream_proxy, &ctx.served_formats))
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
             ))
@@ -1512,7 +1570,7 @@ mod tests {
         Router::new()
             .nest(
                 "/npm",
-                npm_routes_with_publish_limit(&ctx.upstream_proxy, limit),
+                npm_routes_with_publish_limit(&ctx.upstream_proxy, &ctx.served_formats, limit),
             )
             .layer(hort_http_core::middleware::trust::request_trust_layer(
                 trust_cfg,
@@ -1521,11 +1579,27 @@ mod tests {
     }
 
     fn insert_repo(h: &TestHarness, key: &str) -> Repository {
+        insert_repo_with_format(h, key, RepositoryFormat::Npm)
+    }
+
+    /// A hosted repository declared under `format` — the npm key itself or
+    /// one of the keys the npm handler registers as an alias.
+    fn insert_repo_with_format(h: &TestHarness, key: &str, format: RepositoryFormat) -> Repository {
         let mut repo = sample_repository();
         repo.key = key.to_string();
-        repo.format = RepositoryFormat::Npm;
+        repo.format = format;
         h.repositories.insert(repo.clone());
         repo
+    }
+
+    /// The format recorded on each committed artifact's metadata row, in
+    /// commit order — `None` for a commit that carried no metadata row.
+    fn stored_formats(lifecycle: &MockArtifactLifecycle) -> Vec<Option<RepositoryFormat>> {
+        lifecycle
+            .committed_transitions()
+            .into_iter()
+            .map(|(_, _, metadata)| metadata.map(|m| m.format))
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2634,6 +2708,88 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].0.name, "express");
         assert_eq!(stored[0].0.version.as_deref(), Some("1.0.0"));
+    }
+
+    /// A publish through the npm protocol into a repository declared under
+    /// one of the npm handler's alias keys is stored under that repository's
+    /// own format. Ingest refuses coordinates whose format is not the target
+    /// repository's, so a publish that stamped the protocol's own key instead
+    /// was refused with a format mismatch.
+    #[tokio::test]
+    async fn publish_into_an_alias_repository_is_stored_under_the_repositorys_format() {
+        let aliases = [RepositoryFormat::Yarn, RepositoryFormat::Pnpm];
+        let mut outcomes = Vec::new();
+        let mut bodies = Vec::new();
+        for format in aliases.clone() {
+            let h = harness();
+            let key = format!("{format}-hosted");
+            insert_repo_with_format(&h, &key, format.clone());
+            let router = router(h.ctx.clone());
+
+            let res = router
+                .oneshot(
+                    Request::put(format!("/npm/{key}/express"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(build_publish_body("express", "1.0.0")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 4 * 1024).await.unwrap();
+            bodies.push(format!("{format}: {}", String::from_utf8_lossy(&body)));
+            outcomes.push((format, status, stored_formats(&h.lifecycle)));
+        }
+
+        // Every alias publishes, and exactly one row is committed for it,
+        // carrying the repository's own format.
+        let expected: Vec<_> = aliases
+            .into_iter()
+            .map(|format| (format.clone(), StatusCode::OK, vec![Some(format)]))
+            .collect();
+        assert_eq!(outcomes, expected, "response bodies: {bodies:#?}");
+    }
+
+    /// A publish through the npm protocol into a `bower` repository commits
+    /// nothing, and answers exactly as a publish to a key naming nothing.
+    /// Bower's registry protocol is not npm's, and the npm protocol serves
+    /// only the formats its handler declares — `npm`, `yarn` and `pnpm` —
+    /// so the route resolves the `bower` repository as missing, before the
+    /// body is read and long before ingest's admission check could refuse
+    /// it.
+    #[tokio::test]
+    async fn a_publish_into_a_bower_repository_answers_as_a_missing_key() {
+        use hort_http_core::test_support::protocol_gate::sorted_headers;
+
+        async fn publish(h: &TestHarness) -> (StatusCode, Vec<(String, String)>, String) {
+            let res = router(h.ctx.clone())
+                .oneshot(
+                    Request::put("/npm/frontend-hosted/express")
+                        .header("content-type", "application/json")
+                        .body(Body::from(build_publish_body("express", "1.0.0")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let headers = sorted_headers(res.headers());
+            let body = to_bytes(res.into_body(), 4 * 1024).await.unwrap();
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        let h = harness();
+        insert_repo_with_format(&h, "frontend-hosted", RepositoryFormat::Bower);
+        let wrong = publish(&h).await;
+        let missing = publish(&harness()).await;
+
+        assert_eq!(
+            wrong, missing,
+            "a `bower` repository answered differently from no repository"
+        );
+        assert_eq!(wrong.0, StatusCode::NOT_FOUND, "{wrong:?}");
+        assert!(!wrong.2.contains("bower"), "{wrong:?}");
+        assert_eq!(stored_formats(&h.lifecycle), Vec::new());
+        assert_eq!(h.storage.put_call_count(), 0);
     }
 
     /// An attachment payload that is not a tarball at all cannot show that
@@ -4962,9 +5118,15 @@ mod tests {
         }
 
         fn proxy_npm_repo(key: &str) -> Repository {
+            proxy_repo_with_format(key, RepositoryFormat::Npm)
+        }
+
+        /// A proxy repository declared under `format` — the npm key itself
+        /// or one of the keys the npm handler registers as an alias.
+        fn proxy_repo_with_format(key: &str, format: RepositoryFormat) -> Repository {
             let mut r = sample_repository();
             r.key = key.into();
-            r.format = RepositoryFormat::Npm;
+            r.format = format;
             r.repo_type = RepositoryType::Proxy;
             r.upstream_url = Some("https://registry.npmjs.org".into());
             r
@@ -5024,7 +5186,7 @@ mod tests {
 
         fn router_for(ctx: Arc<AppContext>) -> Router {
             Router::new()
-                .nest("/npm", npm_routes(&ctx.upstream_proxy))
+                .nest("/npm", npm_routes(&ctx.upstream_proxy, &ctx.served_formats))
                 .with_state(ctx)
         }
 
@@ -5107,6 +5269,63 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
             assert_eq!(&bytes[..], body_bytes.as_slice());
+        }
+
+        /// A pull-through into a proxy declared under one of the npm
+        /// handler's alias keys verifies, ingests and serves exactly as an
+        /// `npm` proxy does, and the row is stored under the proxy's own
+        /// format. Ingest refuses coordinates whose format is not the target
+        /// repository's, so stamping the protocol's own key answered 500.
+        #[tokio::test]
+        async fn serve_tarball_alias_proxy_cache_miss_pulls_through_under_the_repositorys_format() {
+            let aliases = [RepositoryFormat::Yarn, RepositoryFormat::Pnpm];
+            let mut outcomes = Vec::new();
+            let mut bodies = Vec::new();
+            for format in aliases.clone() {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let key = format!("{format}-mirror");
+                let repo = proxy_repo_with_format(&key, format.clone());
+                mocks.repositories.insert(repo.clone());
+                seed_mapping(&mocks, repo.id);
+
+                let body_bytes = b"the actual express 4.18.2 tarball".to_vec();
+                let sri = sri_sha512(&body_bytes);
+                let url = "https://registry.npmjs.org/express/-/express-4.18.2.tgz";
+                let json = packument_json("4.18.2", &sri, url);
+                mocks.upstream_proxy.insert_metadata("", "/express", json);
+                mocks
+                    .upstream_proxy
+                    .insert_artifact("", url, body_bytes.clone());
+
+                let router = router_for(ctx);
+                let res = router
+                    .oneshot(
+                        Request::get(format!("/npm/{key}/express/-/express-4.18.2.tgz"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                let served_upstream_bytes = bytes[..] == body_bytes[..];
+                bodies.push(format!("{format}: {}", String::from_utf8_lossy(&bytes)));
+                outcomes.push((
+                    format,
+                    status,
+                    served_upstream_bytes,
+                    stored_formats(&mocks.lifecycle),
+                ));
+            }
+
+            // Every alias proxy serves the verified upstream bytes, and
+            // exactly one row is committed for it, carrying the proxy's own
+            // format.
+            let expected: Vec<_> = aliases
+                .into_iter()
+                .map(|format| (format.clone(), StatusCode::OK, true, vec![Some(format)]))
+                .collect();
+            assert_eq!(outcomes, expected, "response bodies: {bodies:#?}");
         }
 
         /// Cache miss + Proxy + upstream serves bytes that disagree with
@@ -5922,14 +6141,110 @@ mod tests {
             assert_eq!(&body[..], b"from-a");
         }
 
-        /// Every format this crate declares it serves virtually is served
-        /// through a virtual: the declaration is what gitops apply admits a
-        /// `type: virtual` repository against, so a format in it that this
-        /// crate did not serve would be accepted and never served.
+        /// The formats apply admits an npm virtual for: every key the
+        /// compiled-in registry files under this protocol. Guarded against
+        /// an empty or protocol-only loop without restating which aliases
+        /// the handler declares — that is the handler's to say.
+        fn derived_virtual_formats() -> Vec<RepositoryFormat> {
+            let formats =
+                hort_formats::test_support::compiled_in_formats_speaking(&UPSTREAM_PROXY_FORMAT);
+            assert!(formats.len() > 1, "no alias reaches the loop: {formats:?}");
+            assert!(formats.contains(&UPSTREAM_PROXY_FORMAT), "{formats:?}");
+            formats
+        }
+
+        /// What `path` answers through the full router, which layers the
+        /// request trust the packument route reads: the status and the body
+        /// as text, so a refusal's body reaches the assertion that reports it.
+        async fn get_packument(ctx: Arc<AppContext>, path: &str) -> (StatusCode, String) {
+            let res = router(ctx)
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        /// A virtual of every derived format reads from a hosted **and** a
+        /// pull-through proxy member of its own format, on both paths: the
+        /// tarball download, and the packument the virtual aggregates. The
+        /// proxy pull lands in the member under the member's format.
         #[tokio::test]
-        async fn every_declared_virtual_format_is_served_through_a_virtual() {
-            assert_eq!(VIRTUAL_SERVE_FORMATS, [RepositoryFormat::Npm]);
-            for format in VIRTUAL_SERVE_FORMATS {
+        async fn every_derived_virtual_format_reads_hosted_and_proxy_members_on_both_paths() {
+            for format in &derived_virtual_formats() {
+                let (ctx, mocks) = build_mock_ctx(handle());
+                let mut hosted = hosted_member_with_tarball(
+                    &mocks,
+                    "hosted",
+                    "lib",
+                    "1.0.0",
+                    "lib-1.0.0.tgz",
+                    b"from-hosted",
+                    QuarantineStatus::Released,
+                );
+                hosted.format = format.clone();
+                mocks.repositories.insert(hosted.clone());
+                let proxy = proxy_repo_with_format("proxy", format.clone());
+                mocks.repositories.insert(proxy.clone());
+                seed_mapping(&mocks, proxy.id);
+                seed_upstream_tarball(&mocks, "leftpad", "2.0.0", b"LEFTPAD-BYTES");
+                let mut virt = virtual_member_repo(&mocks, "virt", &[&hosted, &proxy]);
+                virt.format = format.clone();
+                mocks.repositories.insert(virt);
+
+                let res = get_download(ctx.clone(), "/npm/virt/lib/-/lib-1.0.0.tgz").await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}: hosted download");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(&body[..], b"from-hosted", "{format}");
+
+                let res = get_download(ctx.clone(), "/npm/virt/leftpad/-/leftpad-2.0.0.tgz").await;
+                assert_eq!(res.status(), StatusCode::OK, "{format}: proxy download");
+                let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+                assert_eq!(
+                    &body[..],
+                    b"LEFTPAD-BYTES",
+                    "{format}: the upstream's bytes"
+                );
+                let stored = mocks.lifecycle.committed_transitions();
+                assert_eq!(stored.len(), 1, "{format}: one pulled row");
+                assert_eq!(
+                    stored[0].0.repository_id, proxy.id,
+                    "{format}: into the member"
+                );
+                assert_eq!(
+                    stored_formats(&mocks.lifecycle),
+                    [Some(format.clone())],
+                    "{format}: under the member's format"
+                );
+
+                for (name, version, from) in
+                    [("lib", "1.0.0", "hosted"), ("leftpad", "2.0.0", "proxy")]
+                {
+                    let (status, body) =
+                        get_packument(ctx.clone(), &format!("/npm/virt/{name}")).await;
+                    assert_eq!(status, StatusCode::OK, "{format}: {from} packument {body}");
+                    let packument: serde_json::Value =
+                        serde_json::from_str(&body).expect("a packument is JSON");
+                    assert!(
+                        packument["versions"].get(version).is_some(),
+                        "{format}: the {from} member's {name}@{version} is listed: {body}"
+                    );
+                }
+            }
+        }
+
+        /// Every format a `type: virtual` repository of this protocol may be
+        /// declared with is served through one. Apply admits a virtual for
+        /// each key the handler registry files under a protocol whose crate
+        /// states `SERVES_VIRTUAL`, so the loop runs over that derived set
+        /// and not a list of its own: an alias the handler gains becomes a
+        /// case here, and is either served or fails here.
+        #[tokio::test]
+        async fn every_derived_virtual_format_is_served_through_a_virtual() {
+            const { assert!(<NpmProtocol as ServingProtocol>::SERVES_VIRTUAL) };
+            let formats = derived_virtual_formats();
+            for format in &formats {
                 let (ctx, mocks) = build_mock_ctx(handle());
                 let mut a = hosted_member_with_tarball(
                     &mocks,
@@ -6080,6 +6395,75 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "owned name: the attacker's proxy-only version is NOT served"
             );
+        }
+
+        /// The new-version pinning fixture above with one change: the
+        /// non-proxy owner declares a format the npm protocol does not
+        /// speak. A member the protocol cannot read is not a member that
+        /// lacks the name — reading it as absent would hand the owner's name
+        /// to the proxy's upstream, which is the substitution the pinning
+        /// rule exists to close. The virtual refuses the request instead,
+        /// before any member is read, so the proxy's upstream is never asked.
+        fn unserved_owner_fixture() -> (Arc<AppContext>, MockPorts) {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let mut owner = hosted_member_with_tarball(
+                &mocks,
+                "npm-private",
+                "internal-pkg",
+                "1.0.0",
+                "internal-pkg-1.0.0.tgz",
+                b"legit",
+                QuarantineStatus::Released,
+            );
+            owner.format = RepositoryFormat::Pypi;
+            mocks.repositories.insert(owner.clone());
+            let proxy = proxy_member(&mocks, "npm-proxy");
+            seed_upstream_tarball(&mocks, "internal-pkg", "9.9.9", b"ATTACKER-PAYLOAD");
+            let mut virt = virtual_member_repo(&mocks, "npm-virt", &[&owner, &proxy]);
+            // So an upstream version the index aggregated would be listed
+            // rather than filtered as never ingested.
+            virt.index_mode = hort_domain::entities::repository::IndexMode::IncludePending;
+            mocks.repositories.insert(virt);
+            (ctx, mocks)
+        }
+
+        /// What the virtual answers when a member is withheld: the opaque
+        /// server error, naming neither the member nor its format, with no
+        /// member read and the proxy's upstream never contacted.
+        async fn assert_refused_unread(res: Response, mocks: &MockPorts) {
+            let status = res.status();
+            let body = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(!body.contains("ATTACKER-PAYLOAD"), "{body}");
+            assert!(!body.contains("pypi"), "the member's format leaks: {body}");
+            assert!(!body.contains("npm-private"), "the member leaks: {body}");
+            assert_eq!(mocks.upstream_proxy.metadata_calls(), 0);
+            assert_eq!(mocks.upstream_proxy.artifact_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn virtual_download_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            let res =
+                get_download(ctx, "/npm/npm-virt/internal-pkg/-/internal-pkg-9.9.9.tgz").await;
+            assert_refused_unread(res, &mocks).await;
+        }
+
+        #[tokio::test]
+        async fn virtual_index_an_unserved_owner_does_not_unpin_its_name() {
+            let (ctx, mocks) = unserved_owner_fixture();
+            // The packument route reads the request's trust, which the
+            // download-only `router_for` does not layer.
+            let res = router(ctx)
+                .oneshot(
+                    Request::get("/npm/npm-virt/internal-pkg")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_refused_unread(res, &mocks).await;
         }
 
         #[tokio::test]

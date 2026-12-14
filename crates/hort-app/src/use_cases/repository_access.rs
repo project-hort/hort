@@ -1,9 +1,22 @@
 //! `RepositoryAccessUseCase`.
 //!
 //! Single source of truth for repository-key resolution + Read/Write authz +
-//! visibility filtering. The two callers today are the `hort-http-core::authz`
-//! extractors (which keep their thin wrapper for handler-signature ergonomics)
-//! and the `ArtifactUseCase::find_visible_*` methods.
+//! visibility filtering. The callers are the serving routes — directly, and
+//! through the `ArtifactUseCase::find_visible_*` methods — and the system
+//! and discovery passes that look a repository up for their own purposes.
+//!
+//! # Served formats
+//!
+//! A serving route addresses a repository by the key in its URL, and that
+//! key may name a repository of a format the route's protocol does not
+//! speak. Every method that resolves a repository *for a serving route*
+//! takes the route's [`ServedFormats`] as a required argument and resolves
+//! a repository outside it exactly as a missing one — same error, same
+//! envelope — before any authorization runs, so a wrong-protocol key is
+//! indistinguishable from a missing key whatever the caller may hold.
+//! The `*_any_format` methods are the unscoped siblings for callers that
+//! are not a protocol route; no serving crate names them (the
+//! `serving_resolution_is_scoped` guard in `hort-app/tests/`).
 //!
 //! # Anti-enumeration
 //!
@@ -41,6 +54,7 @@ use hort_domain::entities::rbac::Permission;
 use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::DomainError;
 use hort_domain::ports::repository_repository::RepositoryRepository;
+use hort_domain::serving::ServedFormats;
 use hort_domain::types::{Page, PageRequest};
 
 use crate::error::{AppError, AppResult};
@@ -149,13 +163,29 @@ impl RepositoryAccessUseCase {
         }
     }
 
-    /// Resolve `repo_key` and enforce `level` on `actor`.
+    /// Resolve `repo_key` for a route serving `served` and enforce `level`
+    /// on `actor`.
     ///
-    /// Returns `NotFound` indistinguishably for: repo absent OR repo
-    /// invisible to actor (anti-enumeration). Returns `Forbidden` ONLY
-    /// when the actor IS Read-visible but lacks Write.
+    /// Returns `NotFound` indistinguishably for: repo absent, repo of a
+    /// format outside `served`, OR repo invisible to actor
+    /// (anti-enumeration). Returns `Forbidden` ONLY when the repo is served
+    /// and the actor IS Read-visible but lacks Write.
     #[tracing::instrument(skip(self))]
     pub async fn resolve(
+        &self,
+        served: &ServedFormats,
+        repo_key: &str,
+        actor: Option<&CallerPrincipal>,
+        level: AccessLevel,
+    ) -> AppResult<Repository> {
+        let repo = Self::admit(served, self.load_by_key(repo_key).await?, repo_key)?;
+        self.enforce(&repo, actor, level, AuthorityBasis::CapIntersected)
+    }
+
+    /// [`Self::resolve`] for a caller that is not a protocol route: no
+    /// served-format check. A serving crate never calls this.
+    #[tracing::instrument(skip(self))]
+    pub async fn resolve_any_format(
         &self,
         repo_key: &str,
         actor: Option<&CallerPrincipal>,
@@ -184,16 +214,17 @@ impl RepositoryAccessUseCase {
     /// in ADR 0039 §10 — not for use by any other decision.
     ///
     /// Same repo-resolution and anti-enumeration error shapes as
-    /// [`resolve`] with [`AccessLevel::Write`]: missing/invisible repo
-    /// collapses to `NotFound`; Read-visible-but-not-write-granted
-    /// returns `Forbidden`.
+    /// [`resolve`] with [`AccessLevel::Write`]: missing, unserved or
+    /// invisible repo collapses to `NotFound`;
+    /// Read-visible-but-not-write-granted returns `Forbidden`.
     #[tracing::instrument(skip(self))]
     pub async fn resolve_granted_write(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         actor: Option<&CallerPrincipal>,
     ) -> AppResult<Repository> {
-        let repo = self.load_by_key(repo_key).await?;
+        let repo = Self::admit(served, self.load_by_key(repo_key).await?, repo_key)?;
         self.enforce(
             &repo,
             actor,
@@ -206,17 +237,29 @@ impl RepositoryAccessUseCase {
     #[tracing::instrument(skip(self))]
     pub async fn resolve_by_id(
         &self,
+        served: &ServedFormats,
         repo_id: Uuid,
         actor: Option<&CallerPrincipal>,
         level: AccessLevel,
     ) -> AppResult<Repository> {
-        let repo = match self.repositories.find_by_id(repo_id).await {
-            Ok(r) => r,
-            Err(DomainError::NotFound { .. }) => {
-                return Err(AppError::Domain(not_found_repo(&repo_id.to_string())));
-            }
-            Err(other) => return Err(AppError::Domain(other)),
-        };
+        let repo = Self::admit(
+            served,
+            self.load_by_id(repo_id).await?,
+            &repo_id.to_string(),
+        )?;
+        self.enforce(&repo, actor, level, AuthorityBasis::CapIntersected)
+    }
+
+    /// [`Self::resolve_by_id`] for a caller that is not a protocol route:
+    /// no served-format check. A serving crate never calls this.
+    #[tracing::instrument(skip(self))]
+    pub async fn resolve_by_id_any_format(
+        &self,
+        repo_id: Uuid,
+        actor: Option<&CallerPrincipal>,
+        level: AccessLevel,
+    ) -> AppResult<Repository> {
+        let repo = self.load_by_id(repo_id).await?;
         self.enforce(&repo, actor, level, AuthorityBasis::CapIntersected)
     }
 
@@ -231,7 +274,7 @@ impl RepositoryAccessUseCase {
     /// and filters in-memory. The visibility predicate's worst case is
     /// O(grants × roles) per repo, which is small (<10 in practice).
     #[tracing::instrument(skip(self))]
-    pub async fn list_visible(
+    pub async fn list_visible_any_format(
         &self,
         actor: Option<&CallerPrincipal>,
         page: PageRequest,
@@ -239,6 +282,24 @@ impl RepositoryAccessUseCase {
         let raw = self.repositories.list(page, None).await?;
         let total = raw.total;
         let items: Vec<Repository> = raw.into_iter_visible(|r| self.can_see(r, actor)).collect();
+        Ok(Page { items, total })
+    }
+
+    /// [`Self::list_visible_any_format`] narrowed to the repositories a
+    /// route serving `served` answers for — a protocol's catalog lists
+    /// only what that protocol's routes would serve.
+    #[tracing::instrument(skip(self))]
+    pub async fn list_visible(
+        &self,
+        served: &ServedFormats,
+        actor: Option<&CallerPrincipal>,
+        page: PageRequest,
+    ) -> AppResult<Page<Repository>> {
+        let raw = self.repositories.list(page, None).await?;
+        let total = raw.total;
+        let items: Vec<Repository> = raw
+            .into_iter_visible(|r| served.admits(r) && self.can_see(r, actor))
+            .collect();
         Ok(Page { items, total })
     }
 
@@ -255,13 +316,20 @@ impl RepositoryAccessUseCase {
     /// with a 404 (partial-grant semantics).
     /// Keeping the helper narrowly scoped to id-only avoids handing
     /// callers the full `Repository` row through a no-authz door.
+    ///
+    /// A repository outside `served` is `Ok(None)`, exactly as a missing
+    /// one: a scope minted for a repository the protocol's routes refuse
+    /// could never be exercised.
     #[tracing::instrument(skip(self))]
-    pub async fn find_repo_id_by_key_unchecked(&self, repo_key: &str) -> AppResult<Option<Uuid>> {
-        match self.repositories.find_by_key(repo_key).await {
-            Ok(r) => Ok(Some(r.id)),
-            Err(DomainError::NotFound { .. }) => Ok(None),
-            Err(other) => Err(AppError::Domain(other)),
-        }
+    pub async fn find_repo_id_by_key_unchecked(
+        &self,
+        served: &ServedFormats,
+        repo_key: &str,
+    ) -> AppResult<Option<Uuid>> {
+        Ok(self
+            .find_by_key_unchecked(served, repo_key)
+            .await?
+            .map(|r| r.id))
     }
 
     /// Public-metadata bootstrap lookup — returns the full [`Repository`] row
@@ -286,12 +354,17 @@ impl RepositoryAccessUseCase {
     /// that serves package content (index entries, tarballs, manifests, blobs).
     /// Use [`resolve`] for every content path.
     ///
-    /// Returns `Ok(Some(repo))` when the repo exists, `Ok(None)` on a
-    /// genuine miss, or propagates an infrastructure error.
+    /// Returns `Ok(Some(repo))` when the repo exists and is served,
+    /// `Ok(None)` on a genuine miss or a repository outside `served`, or
+    /// propagates an infrastructure error.
     #[tracing::instrument(skip(self))]
-    pub async fn find_by_key_unchecked(&self, repo_key: &str) -> AppResult<Option<Repository>> {
+    pub async fn find_by_key_unchecked(
+        &self,
+        served: &ServedFormats,
+        repo_key: &str,
+    ) -> AppResult<Option<Repository>> {
         match self.repositories.find_by_key(repo_key).await {
-            Ok(r) => Ok(Some(r)),
+            Ok(r) => Ok(Self::admit(served, r, repo_key).ok()),
             Err(DomainError::NotFound { .. }) => Ok(None),
             Err(other) => Err(AppError::Domain(other)),
         }
@@ -339,14 +412,44 @@ impl RepositoryAccessUseCase {
     // -- internals ---------------------------------------------------------
 
     /// Key-based repo load with the canonical anti-enumeration
-    /// `NotFound` envelope. Shared by [`Self::resolve`] and
-    /// [`Self::resolve_granted_write`].
+    /// `NotFound` envelope. Shared by every key-addressed resolution.
     async fn load_by_key(&self, repo_key: &str) -> AppResult<Repository> {
         match self.repositories.find_by_key(repo_key).await {
             Ok(r) => Ok(r),
             Err(DomainError::NotFound { .. }) => Err(AppError::Domain(not_found_repo(repo_key))),
             Err(other) => Err(AppError::Domain(other)),
         }
+    }
+
+    /// Id-based repo load with the same envelope.
+    async fn load_by_id(&self, repo_id: Uuid) -> AppResult<Repository> {
+        match self.repositories.find_by_id(repo_id).await {
+            Ok(r) => Ok(r),
+            Err(DomainError::NotFound { .. }) => {
+                Err(AppError::Domain(not_found_repo(&repo_id.to_string())))
+            }
+            Err(other) => Err(AppError::Domain(other)),
+        }
+    }
+
+    /// The served-format half of every serving resolution: `repo` if a
+    /// route serving `served` answers for it, else the `NotFound` a missing
+    /// repository gets — under `addressed`, the key or id the caller
+    /// resolved it by, so the envelope carries nothing a miss would not.
+    ///
+    /// Runs before [`Self::enforce`]: a refusal that depended on the
+    /// caller's grants would tell a caller who can read the repository
+    /// that it exists under another protocol.
+    fn admit(served: &ServedFormats, repo: Repository, addressed: &str) -> AppResult<Repository> {
+        if served.admits(&repo) {
+            return Ok(repo);
+        }
+        tracing::debug!(
+            repo_key = %repo.key,
+            protocol = %served.protocol(),
+            "repository is not served by this protocol — resolved as missing"
+        );
+        Err(AppError::Domain(not_found_repo(addressed)))
     }
 
     /// Apply the level-specific authz check. Logs at the right level.
@@ -489,6 +592,13 @@ mod tests {
     use super::*;
     use crate::use_cases::test_support::{sample_repository, MockRepositoryRepository};
 
+    /// The served set admitting this module's `Generic` test repositories.
+    fn generic() -> ServedFormats {
+        crate::use_cases::test_support::serving(
+            hort_domain::entities::repository::RepositoryFormat::Generic,
+        )
+    }
+
     // -- Helpers ------------------------------------------------------------
 
     fn principal(roles: &[&str]) -> CallerPrincipal {
@@ -603,11 +713,11 @@ mod tests {
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
 
         let invisible_err = uc
-            .resolve("vault", None, AccessLevel::Read)
+            .resolve(&generic(), "vault", None, AccessLevel::Read)
             .await
             .unwrap_err();
         let missing_err = uc
-            .resolve("vault", None, AccessLevel::Read)
+            .resolve(&generic(), "vault", None, AccessLevel::Read)
             .await
             .unwrap_err(); // same key — same resolution → same body
         assert_eq!(invisible_err.to_string(), missing_err.to_string());
@@ -615,7 +725,7 @@ mod tests {
         // Now compare against a key that genuinely doesn't exist —
         // different ID, but the format must still be the same shape.
         let missing_err2 = uc
-            .resolve("ghost", None, AccessLevel::Read)
+            .resolve(&generic(), "ghost", None, AccessLevel::Read)
             .await
             .unwrap_err();
         // Both are the canonical `not found: Repository <id>` envelope,
@@ -634,7 +744,7 @@ mod tests {
         repos.insert(private_repo("vault"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve("vault", None, AccessLevel::Read)
+            .resolve(&generic(), "vault", None, AccessLevel::Read)
             .await
             .unwrap_err();
         match err {
@@ -653,7 +763,7 @@ mod tests {
         repos.insert(public_repo("public-pkg"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let repo = uc
-            .resolve("public-pkg", None, AccessLevel::Read)
+            .resolve(&generic(), "public-pkg", None, AccessLevel::Read)
             .await
             .unwrap();
         assert_eq!(repo.key, "public-pkg");
@@ -670,7 +780,7 @@ mod tests {
             RepositoryAccessUseCase::new(repos, enabled(rbac_with_read_and_write(repo_id)), true);
         let reader = principal(&["reader"]);
         let resolved = uc
-            .resolve("vault", Some(&reader), AccessLevel::Read)
+            .resolve(&generic(), "vault", Some(&reader), AccessLevel::Read)
             .await
             .unwrap();
         assert_eq!(resolved.key, "vault");
@@ -683,7 +793,7 @@ mod tests {
         repos.fail_next_find_by_key(DomainError::Invariant("connection reset".into()));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve("anything", None, AccessLevel::Read)
+            .resolve(&generic(), "anything", None, AccessLevel::Read)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("connection reset"));
@@ -703,7 +813,7 @@ mod tests {
             RepositoryAccessUseCase::new(repos, enabled(rbac_with_read_and_write(repo_id)), true);
         let reader = principal(&["reader"]); // global Read, no Write
         let err = uc
-            .resolve("vault", Some(&reader), AccessLevel::Write)
+            .resolve(&generic(), "vault", Some(&reader), AccessLevel::Write)
             .await
             .unwrap_err();
         match err {
@@ -721,7 +831,7 @@ mod tests {
         let repos = Arc::new(MockRepositoryRepository::new());
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve("ghost", None, AccessLevel::Write)
+            .resolve(&generic(), "ghost", None, AccessLevel::Write)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -741,7 +851,7 @@ mod tests {
         repos.insert(private_repo("vault"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve("vault", None, AccessLevel::Write)
+            .resolve(&generic(), "vault", None, AccessLevel::Write)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -764,7 +874,7 @@ mod tests {
             RepositoryAccessUseCase::new(repos, enabled(rbac_with_read_and_write(repo_id)), true);
         let dev = principal(&["developer"]);
         let resolved = uc
-            .resolve("public-pkg", Some(&dev), AccessLevel::Write)
+            .resolve(&generic(), "public-pkg", Some(&dev), AccessLevel::Write)
             .await
             .unwrap();
         assert_eq!(resolved.key, "public-pkg");
@@ -829,14 +939,17 @@ mod tests {
         );
         let p = pull_scoped_cap_principal(uid);
         let err = uc
-            .resolve("oci", Some(&p), AccessLevel::Write)
+            .resolve(&generic(), "oci", Some(&p), AccessLevel::Write)
             .await
             .unwrap_err();
         assert!(
             matches!(err, AppError::Domain(DomainError::Forbidden(_))),
             "cap-intersected Write resolve must deny a pull-scoped cap"
         );
-        let resolved = uc.resolve_granted_write("oci", Some(&p)).await.unwrap();
+        let resolved = uc
+            .resolve_granted_write(&generic(), "oci", Some(&p))
+            .await
+            .unwrap();
         assert_eq!(resolved.key, "oci");
     }
 
@@ -856,7 +969,7 @@ mod tests {
         );
         let p = pull_scoped_cap_principal(uid);
         let err = uc
-            .resolve_granted_write("vault", Some(&p))
+            .resolve_granted_write(&generic(), "vault", Some(&p))
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Domain(DomainError::Forbidden(_))));
@@ -870,7 +983,10 @@ mod tests {
         repos.insert(private_repo("vault"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         for key in ["vault", "ghost"] {
-            let err = uc.resolve_granted_write(key, None).await.unwrap_err();
+            let err = uc
+                .resolve_granted_write(&generic(), key, None)
+                .await
+                .unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -897,7 +1013,7 @@ mod tests {
             RepositoryAccessUseCase::new(repos, enabled(rbac_with_read_and_write(repo_id)), true);
         let dev = principal(&["developer"]);
         let resolved = uc
-            .resolve_granted_write("public-pkg", Some(&dev))
+            .resolve_granted_write(&generic(), "public-pkg", Some(&dev))
             .await
             .unwrap();
         assert_eq!(resolved.key, "public-pkg");
@@ -916,7 +1032,10 @@ mod tests {
         for kind in [TokenKind::Pat, TokenKind::ServiceAccount] {
             let mut p = principal(&["admin"]);
             p.token_kind = Some(kind);
-            let err = uc.resolve_granted_write("oci", Some(&p)).await.unwrap_err();
+            let err = uc
+                .resolve_granted_write(&generic(), "oci", Some(&p))
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, AppError::Domain(DomainError::Forbidden(_))),
                 "claims-admin {kind:?} with None cap must fail closed"
@@ -930,7 +1049,10 @@ mod tests {
         let repos = Arc::new(MockRepositoryRepository::new());
         repos.insert(private_repo("vault"));
         let uc = RepositoryAccessUseCase::new(repos, RbacAccess::Disabled, true);
-        let resolved = uc.resolve_granted_write("vault", None).await.unwrap();
+        let resolved = uc
+            .resolve_granted_write(&generic(), "vault", None)
+            .await
+            .unwrap();
         assert_eq!(resolved.key, "vault");
     }
 
@@ -941,7 +1063,7 @@ mod tests {
         repos.fail_next_find_by_key(DomainError::Invariant("connection reset".into()));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve_granted_write("anything", None)
+            .resolve_granted_write(&generic(), "anything", None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("connection reset"));
@@ -1091,7 +1213,9 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let _ = uc.resolve("vault", Some(&reader), AccessLevel::Write).await;
+            let _ = uc
+                .resolve(&generic(), "vault", Some(&reader), AccessLevel::Write)
+                .await;
         });
 
         let records = captured.lock().unwrap();
@@ -1137,13 +1261,19 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             // Read denial with an actor — exercises line 247 closure.
-            let _ = uc.resolve("vault", Some(&p), AccessLevel::Read).await;
+            let _ = uc
+                .resolve(&generic(), "vault", Some(&p), AccessLevel::Read)
+                .await;
             // Read denial without actor — exercises line 247 closure under
             // the `None` arm.
-            let _ = uc.resolve("vault", None, AccessLevel::Read).await;
+            let _ = uc
+                .resolve(&generic(), "vault", None, AccessLevel::Read)
+                .await;
             // Write denial without Read — exercises line 279 closure
             // (the second debug! branch in `enforce`).
-            let _ = uc.resolve("vault", Some(&p), AccessLevel::Write).await;
+            let _ = uc
+                .resolve(&generic(), "vault", Some(&p), AccessLevel::Write)
+                .await;
         });
 
         let records = captured.lock().unwrap();
@@ -1184,11 +1314,11 @@ mod tests {
         for key in ["public", "vault"] {
             for level in [AccessLevel::Read, AccessLevel::Write] {
                 // Anonymous
-                let r = uc.resolve(key, None, level).await.unwrap();
+                let r = uc.resolve(&generic(), key, None, level).await.unwrap();
                 assert_eq!(r.key, key);
                 // Authenticated (no roles)
                 let p = principal(&[]);
-                let r = uc.resolve(key, Some(&p), level).await.unwrap();
+                let r = uc.resolve(&generic(), key, Some(&p), level).await.unwrap();
                 assert_eq!(r.key, key);
             }
         }
@@ -1204,7 +1334,7 @@ mod tests {
         repos.insert(r);
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve_by_id(id, None, AccessLevel::Read)
+            .resolve_by_id(&generic(), id, None, AccessLevel::Read)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1221,7 +1351,7 @@ mod tests {
         let repos = Arc::new(MockRepositoryRepository::new());
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve_by_id(Uuid::new_v4(), None, AccessLevel::Read)
+            .resolve_by_id(&generic(), Uuid::new_v4(), None, AccessLevel::Read)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1336,7 +1466,7 @@ mod tests {
         let repos = Arc::new(FailingFindRepo);
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let err = uc
-            .resolve_by_id(Uuid::new_v4(), None, AccessLevel::Read)
+            .resolve_by_id(&generic(), Uuid::new_v4(), None, AccessLevel::Read)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("db down"));
@@ -1383,7 +1513,7 @@ mod tests {
         repos.insert(public_repo("c"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let page = uc
-            .list_visible(None, PageRequest::new(0, 100))
+            .list_visible_any_format(None, PageRequest::new(0, 100))
             .await
             .unwrap();
         let keys: Vec<&str> = page.items.iter().map(|r| r.key.as_str()).collect();
@@ -1397,7 +1527,7 @@ mod tests {
         repos.insert(private_repo("b"));
         let uc = RepositoryAccessUseCase::new(repos, RbacAccess::Disabled, true);
         let page = uc
-            .list_visible(None, PageRequest::new(0, 100))
+            .list_visible_any_format(None, PageRequest::new(0, 100))
             .await
             .unwrap();
         assert_eq!(page.items.len(), 2);
@@ -1417,7 +1547,7 @@ mod tests {
         );
         let reader = principal(&["reader"]); // global Read
         let page = uc
-            .list_visible(Some(&reader), PageRequest::new(0, 100))
+            .list_visible_any_format(Some(&reader), PageRequest::new(0, 100))
             .await
             .unwrap();
         assert_eq!(page.items.len(), 2);
@@ -1431,7 +1561,7 @@ mod tests {
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let p = principal(&["ghost"]); // role unknown to evaluator
         let page = uc
-            .list_visible(Some(&p), PageRequest::new(0, 100))
+            .list_visible_any_format(Some(&p), PageRequest::new(0, 100))
             .await
             .unwrap();
         let keys: Vec<&str> = page.items.iter().map(|r| r.key.as_str()).collect();
@@ -1447,7 +1577,7 @@ mod tests {
         repos.insert(private_repo("b"));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
         let page = uc
-            .list_visible(None, PageRequest::new(0, 100))
+            .list_visible_any_format(None, PageRequest::new(0, 100))
             .await
             .unwrap();
         // total = raw page total = 2 (both repos seen by the port)
@@ -1494,7 +1624,7 @@ mod tests {
         let r = private_repo("vault");
         repos.insert(r.clone());
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
-        let result = uc.find_by_key_unchecked("vault").await.unwrap();
+        let result = uc.find_by_key_unchecked(&generic(), "vault").await.unwrap();
         assert!(result.is_some(), "expected Some for existing private repo");
         assert_eq!(result.unwrap().key, "vault");
     }
@@ -1506,7 +1636,10 @@ mod tests {
         let r = public_repo("open-crates");
         repos.insert(r.clone());
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
-        let result = uc.find_by_key_unchecked("open-crates").await.unwrap();
+        let result = uc
+            .find_by_key_unchecked(&generic(), "open-crates")
+            .await
+            .unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().key, "open-crates");
     }
@@ -1516,7 +1649,7 @@ mod tests {
     async fn find_by_key_unchecked_missing_repo_returns_none() {
         let repos = Arc::new(MockRepositoryRepository::new());
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
-        let result = uc.find_by_key_unchecked("ghost").await.unwrap();
+        let result = uc.find_by_key_unchecked(&generic(), "ghost").await.unwrap();
         assert!(result.is_none());
     }
 
@@ -1526,7 +1659,10 @@ mod tests {
         let repos = Arc::new(MockRepositoryRepository::new());
         repos.fail_next_find_by_key(DomainError::Invariant("disk fault".into()));
         let uc = RepositoryAccessUseCase::new(repos, enabled(RbacEvaluator::new(Vec::new())), true);
-        let err = uc.find_by_key_unchecked("anything").await.unwrap_err();
+        let err = uc
+            .find_by_key_unchecked(&generic(), "anything")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("disk fault"));
     }
 
@@ -1555,5 +1691,232 @@ mod tests {
         assert_eq!(r.format, RepositoryFormat::Generic);
         assert_eq!(r.repo_type, RepositoryType::Hosted);
         assert_eq!(r.replication_priority, ReplicationPriority::OnDemand);
+    }
+
+    // -- Served formats ------------------------------------------------------
+
+    /// The served set of a protocol that does not serve this module's
+    /// `Generic` repositories.
+    fn npm() -> ServedFormats {
+        crate::use_cases::test_support::serving(RepositoryFormat::Npm)
+    }
+
+    /// A use case over one private `Generic` repository keyed `vault`, the
+    /// `reader` claim holding global Read and `developer` Write on it.
+    fn served_fixture() -> (RepositoryAccessUseCase, Repository) {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let repo = private_repo("vault");
+        repos.insert(repo.clone());
+        let uc =
+            RepositoryAccessUseCase::new(repos, enabled(rbac_with_read_and_write(repo.id)), true);
+        (uc, repo)
+    }
+
+    /// The use case of [`served_fixture`] with no repository at all.
+    fn empty_fixture(repo_id: Uuid) -> RepositoryAccessUseCase {
+        RepositoryAccessUseCase::new(
+            Arc::new(MockRepositoryRepository::new()),
+            enabled(rbac_with_read_and_write(repo_id)),
+            true,
+        )
+    }
+
+    /// A repository outside the served set is answered exactly as a missing
+    /// key, for a caller holding every grant on it — and before RBAC is
+    /// asked: a Read-visible caller without Write is told `NotFound`, never
+    /// the `Forbidden` a served repository would give it.
+    #[tokio::test]
+    async fn resolve_answers_an_unserved_repository_as_a_missing_key() {
+        let (uc, repo) = served_fixture();
+        let missing = empty_fixture(repo.id);
+        let developer = principal(&["developer", "reader"]);
+        let reader = principal(&["reader"]);
+        for (actor, level) in [
+            (Some(&developer), AccessLevel::Read),
+            (Some(&developer), AccessLevel::Write),
+            (Some(&reader), AccessLevel::Write),
+            (None, AccessLevel::Read),
+        ] {
+            let unserved = uc.resolve(&npm(), "vault", actor, level).await.unwrap_err();
+            let absent = missing
+                .resolve(&generic(), "vault", actor, level)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                unserved.to_string(),
+                absent.to_string(),
+                "{actor:?} {level:?}"
+            );
+            assert!(
+                matches!(unserved, AppError::Domain(DomainError::NotFound { .. })),
+                "{unserved:?}"
+            );
+        }
+        // The control: served, the same reader is Forbidden and the
+        // developer resolves.
+        assert!(matches!(
+            uc.resolve(&generic(), "vault", Some(&reader), AccessLevel::Write)
+                .await,
+            Err(AppError::Domain(DomainError::Forbidden(_)))
+        ));
+        let resolved = uc
+            .resolve(&generic(), "vault", Some(&developer), AccessLevel::Write)
+            .await
+            .unwrap();
+        assert_eq!(resolved.id, repo.id);
+    }
+
+    #[tokio::test]
+    async fn resolve_granted_write_answers_an_unserved_repository_as_a_missing_key() {
+        let (uc, repo) = served_fixture();
+        let developer = principal(&["developer"]);
+        let unserved = uc
+            .resolve_granted_write(&npm(), "vault", Some(&developer))
+            .await
+            .unwrap_err();
+        let absent = empty_fixture(repo.id)
+            .resolve_granted_write(&generic(), "vault", Some(&developer))
+            .await
+            .unwrap_err();
+        assert_eq!(unserved.to_string(), absent.to_string());
+        let resolved = uc
+            .resolve_granted_write(&generic(), "vault", Some(&developer))
+            .await
+            .unwrap();
+        assert_eq!(resolved.id, repo.id);
+    }
+
+    /// By id, the refusal names the id that was addressed — what a missing
+    /// id's refusal names — never the key it would have disclosed.
+    #[tokio::test]
+    async fn resolve_by_id_answers_an_unserved_repository_as_a_missing_id() {
+        let (uc, repo) = served_fixture();
+        let developer = principal(&["developer", "reader"]);
+        let unserved = uc
+            .resolve_by_id(&npm(), repo.id, Some(&developer), AccessLevel::Read)
+            .await
+            .unwrap_err();
+        let absent = empty_fixture(repo.id)
+            .resolve_by_id(&generic(), repo.id, Some(&developer), AccessLevel::Read)
+            .await
+            .unwrap_err();
+        assert_eq!(unserved.to_string(), absent.to_string());
+        assert!(!unserved.to_string().contains("vault"), "{unserved}");
+        let resolved = uc
+            .resolve_by_id(&generic(), repo.id, Some(&developer), AccessLevel::Read)
+            .await
+            .unwrap();
+        assert_eq!(resolved.id, repo.id);
+    }
+
+    /// The unscoped siblings answer for a repository of any format: they
+    /// are what a caller that is not a protocol route uses.
+    #[tokio::test]
+    async fn the_any_format_resolutions_ignore_the_served_set() {
+        let (uc, repo) = served_fixture();
+        let developer = principal(&["developer", "reader"]);
+        let by_key = uc
+            .resolve_any_format("vault", Some(&developer), AccessLevel::Write)
+            .await
+            .unwrap();
+        let by_id = uc
+            .resolve_by_id_any_format(repo.id, Some(&developer), AccessLevel::Read)
+            .await
+            .unwrap();
+        assert_eq!((by_key.id, by_id.id), (repo.id, repo.id));
+    }
+
+    /// A protocol's listing leaves out what its routes would answer as
+    /// missing; the unscoped listing keeps it.
+    #[tokio::test]
+    async fn list_visible_leaves_out_unserved_repositories() {
+        let (uc, repo) = served_fixture();
+        let developer = principal(&["reader"]);
+        let page = PageRequest::new(0, 10);
+        let keys = |p: Page<Repository>| p.items.into_iter().map(|r| r.key).collect::<Vec<_>>();
+        assert_eq!(
+            keys(
+                uc.list_visible(&npm(), Some(&developer), page.clone())
+                    .await
+                    .unwrap()
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            keys(
+                uc.list_visible(&generic(), Some(&developer), page.clone())
+                    .await
+                    .unwrap()
+            ),
+            vec![repo.key.clone()]
+        );
+        assert_eq!(
+            keys(
+                uc.list_visible_any_format(Some(&developer), page)
+                    .await
+                    .unwrap()
+            ),
+            vec![repo.key]
+        );
+    }
+
+    /// The refusal leaves an operator line naming the repository and the
+    /// protocol that refused it: the caller's answer is a missing key, so
+    /// this line is the only place a misdirected client shows up.
+    #[test]
+    fn an_unserved_resolution_is_logged_with_the_refusing_protocol() {
+        let (uc, _) = served_fixture();
+        let (outcome, events) =
+            crate::use_cases::test_support::tracing_capture::capture_audit_events(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(uc.resolve(&npm(), "vault", None, AccessLevel::Read))
+            });
+        assert!(outcome.is_err());
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.target == module_path!().trim_end_matches("::tests")
+                    && e.message()
+                        == "repository is not served by this protocol — resolved as missing"
+            })
+            .map(|e| (e.level, e.field("repo_key"), e.field("protocol")))
+            .collect();
+        assert_eq!(
+            refusals,
+            [(tracing::Level::DEBUG, Some("vault"), Some("npm"))],
+            "{events:?}"
+        );
+    }
+
+    /// The no-authz lookups miss an unserved repository as they miss an
+    /// absent one.
+    #[tokio::test]
+    async fn the_unchecked_lookups_miss_an_unserved_repository() {
+        let (uc, repo) = served_fixture();
+        assert_eq!(
+            uc.find_by_key_unchecked(&npm(), "vault").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            uc.find_repo_id_by_key_unchecked(&npm(), "vault")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            uc.find_repo_id_by_key_unchecked(&generic(), "vault")
+                .await
+                .unwrap(),
+            Some(repo.id)
+        );
+        assert_eq!(
+            uc.find_by_key_unchecked(&generic(), "vault")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(repo.id)
+        );
     }
 }

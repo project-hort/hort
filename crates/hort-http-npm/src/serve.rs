@@ -200,7 +200,7 @@ async fn resolve_served_versions(
     // `repo_type` on without an extra check round.
     let repo: Repository = ctx
         .repository_access_use_case
-        .resolve(repo_key, caller, AccessLevel::Read)
+        .resolve(crate::served(ctx), repo_key, caller, AccessLevel::Read)
         .await
         .map_err(ApiError::from)?;
 
@@ -2386,7 +2386,7 @@ mod tests {
 
         let (_repo, hydrated) = ctx
             .artifact_use_case
-            .find_visible_by_path(&repo.key, &held_artifact.path, None)
+            .find_visible_by_path(crate::served(&ctx), &repo.key, &held_artifact.path, None)
             .await
             .unwrap_or_else(|_| panic!("the held artifact must resolve on the content path"));
         let tarball_deadline = hydrated

@@ -36,7 +36,7 @@ use hort_app::error::AppError;
 use hort_app::pull_dedup::DedupKey;
 use hort_app::use_cases::ingest_use_case::{RegisterExistingCasBlobRequest, VerifiedIngestRequest};
 use hort_domain::entities::artifact::Artifact;
-use hort_domain::entities::repository::{Repository, RepositoryFormat};
+use hort_domain::entities::repository::Repository;
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::format_handler::{require_https_metadata_url, FormatHandler};
@@ -227,7 +227,10 @@ pub(crate) async fn try_upstream_file_pull(
         name_as_published: project_name.to_string(),
         version: Some(version.clone()),
         path,
-        format: RepositoryFormat::Pypi,
+        // The proxy's own format, not the protocol's key: ingest requires
+        // the target repository's format, and a PyPI alias proxy pulls
+        // through this same path.
+        format: repo.format.clone(),
         metadata: serde_json::Value::Null,
     };
 

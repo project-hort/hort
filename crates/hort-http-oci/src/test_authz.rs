@@ -414,6 +414,7 @@ pub(crate) fn with_native_oci_tokens(
         users,
         rbac,
         repo_access,
+        crate::served(ctx).clone(),
         signing_key.clone(),
         cfg,
     ));

@@ -519,10 +519,12 @@ part in it off `ArtifactKind`: `OciBlob` is a constituent, `OciManifest` is the
 composition, every other kind is neither. That reading is correct and it is
 **not** what this amendment touches.
 
-What it touches is **who says which of the three a row is.** Today one enum
-carries three unrelated facts at once — how the bytes lay out on disk, which of
-the three roles the row has, and (through
-`ArtifactKind::is_composition_constituent`) what that role means for release.
+What it touches is **who says which of the three a row is.** One enum carried
+three unrelated facts at once — how the bytes lay out on disk, which of the
+three roles the row has, and what that role means for release. The release
+reading is now `CompositionRole::is_constituent`
+(`crates/hort-domain/src/types/composition_role.rs`), which a format answers for its own
+rows; the `ArtifactKind` predicate it replaced is gone.
 The first is a statement about a format's own bytes and belongs to the format
 ([0069](0069-a-statement-about-an-artifact-belongs-to-whoever-can-observe-it.md)
 D2). The third is this decision's and stays here. The second sat between them

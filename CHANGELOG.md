@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy-reevaluation`, params `{"policy_id": "<uuid>"}`) runs a scan policy's
   re-evaluation pass without changing the policy, recorded under the invoking
   operator; use it to recover a pass that never ran (#485).
+- A `type: virtual` repository can now be declared `yarn`, `pnpm` or `poetry`,
+  over members of that same format; apply previously refused it (#469).
 
 ### Changed
 
@@ -86,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Publishing to `poetry`, `yarn` and `pnpm` repositories, and pulling through
+  `gradle`, `poetry`, `yarn` and `pnpm` proxy repositories, now work (#469).
 - Maven version sets that Maven itself orders in a cycle (`MNG-6568`) — a flat
   unknown qualifier such as `.BUILD-SNAPSHOT` beside a pre-release of the same
   base, as Spring names its artifacts — no longer fail their `maven-metadata.xml`
@@ -150,6 +154,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A repository key of another protocol's repository now gets the missing-key response on
+  every protocol route (OCI still challenges an anonymous caller), leaves the OCI catalog
+  and is minted no OCI token scope (#469).
 - A plaintext (`http://`) upstream request, on any hop, is refused unless its mapping carries
   `insecureUpstreamUrl: true`; an `http://` `indexUpstreamUrl` without it is rejected at apply (#501).
 - A Python sdist is now scanned for the dependencies it declares as well as its

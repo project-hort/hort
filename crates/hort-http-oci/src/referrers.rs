@@ -167,7 +167,7 @@ pub async fn serve(
     //    the DB doesn't see 404s on every request.
     let repo = match ctx
         .repository_access_use_case
-        .resolve(repo_key, actor, AccessLevel::Read)
+        .resolve(crate::served(&ctx), repo_key, actor, AccessLevel::Read)
         .await
     {
         Ok(r) => r,
@@ -245,7 +245,13 @@ pub async fn serve(
     //    subject existence on this read would hide that accepted push.
     let rows = match ctx
         .content_reference_use_case
-        .find_by_visible_target(repo_key, &target_hash, Some("oci_subject"), actor)
+        .find_by_visible_target(
+            crate::served(&ctx),
+            repo_key,
+            &target_hash,
+            Some("oci_subject"),
+            actor,
+        )
         .await
     {
         Ok((_repo, r)) => r,
@@ -299,7 +305,7 @@ pub async fn serve(
         // source surfaces as `Artifact NotFound`, dropped silently.
         let (_repo, artifact) = match ctx
             .artifact_use_case
-            .find_visible_by_id(row.source_artifact_id, actor)
+            .find_visible_by_id(crate::served(&ctx), row.source_artifact_id, actor)
             .await
         {
             Ok(t) => t,

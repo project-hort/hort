@@ -43,6 +43,35 @@ use hort_domain::entities::repository::RepositoryFormat;
 /// looks it up, so it is the party that states it must be present.
 pub(crate) const UPSTREAM_PROXY_FORMAT: RepositoryFormat = RepositoryFormat::Oci;
 
+/// This crate's serving protocol: every repository its routes resolve —
+/// through the use cases or the repository-access extractors — is scoped
+/// by the formats it serves ([`AppContext::served_by`]), so a key naming a
+/// repository of another protocol answers as a missing key.
+///
+/// Public for the composition root, which hands the OCI token exchange its
+/// served set: it looks that set up under this type's
+/// [`ServingProtocol::FORMAT`](hort_http_core::serving::ServingProtocol::FORMAT),
+/// the key every route here reads through `served_by::<OciProtocol>()`, so
+/// the scopes a token may name and the repositories the routes serve are
+/// the same entry of the same map, under a key stated once. The
+/// composition root also reads [`Self::SERVES_VIRTUAL`] from it.
+///
+/// [`Self::SERVES_VIRTUAL`]: hort_http_core::serving::ServingProtocol::SERVES_VIRTUAL
+pub struct OciProtocol;
+
+impl hort_http_core::serving::ServingProtocol for OciProtocol {
+    const FORMAT: RepositoryFormat = UPSTREAM_PROXY_FORMAT;
+    /// No OCI route branches on `RepositoryType::Virtual`: a `type: virtual`
+    /// repository has no member resolution here, so gitops apply refuses
+    /// one on any format this protocol serves.
+    const SERVES_VIRTUAL: bool = false;
+}
+
+/// The served-format set this crate's routes resolve repositories through.
+pub(crate) fn served(ctx: &AppContext) -> &hort_domain::serving::ServedFormats {
+    ctx.served_by::<OciProtocol>()
+}
+
 /// The request-path space this crate authenticates itself: the OCI
 /// Distribution surface, `/v2` and everything under `/v2/`.
 ///
@@ -119,6 +148,11 @@ pub(crate) mod test_authz;
 pub(crate) mod test_tracing;
 pub mod upload_session;
 pub mod uploads;
+// A route of this protocol answers for another protocol's repository as
+// it answers for a missing one.
+#[cfg(test)]
+#[path = "protocol_gate_tests.rs"]
+mod protocol_gate_tests;
 // Distribution-Spec `/v2/auth` token-exchange handler + the
 // `path_to_scope` helper consumed by the challenge middleware (ADR 0012).
 pub mod v2_auth;
@@ -465,6 +499,7 @@ pub fn oci_routes_with_publish_limit(
     publish_limit: usize,
 ) -> Router<Arc<AppContext>> {
     ctx.upstream_proxy.assert_wired(&UPSTREAM_PROXY_FORMAT);
+    ctx.served_formats.assert_wired(&UPSTREAM_PROXY_FORMAT);
     // Split the OCI route tree into two sub-routers so the upload-write
     // surface can opt out of the global 5-minute request deadline.
     //
@@ -619,7 +654,7 @@ pub fn oci_routes_with_publish_limit(
 /// neither surfaces as `NAME_UNKNOWN` via the downstream handler
 /// (both branches' tail parsers agree on that).
 async fn put_dispatch(
-    access: hort_http_core::authz::WriteRepoAccess,
+    access: hort_http_core::authz::WriteRepoAccess<OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     axum::Extension(oci_cfg): axum::Extension<OciHttpConfig>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
@@ -703,14 +738,15 @@ async fn delete_dispatch(
         // but is a manifest reference, and must route to the
         // Delete-gated manifest branch — the substring test would
         // misroute it to this Write-gated cancel branch and 404.
-        let access = match hort_http_core::authz::WriteRepoAccess::from_request_parts(
-            &mut parts, &ctx,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+        let access =
+            match hort_http_core::authz::WriteRepoAccess::<OciProtocol>::from_request_parts(
+                &mut parts, &ctx,
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
         uploads::delete_upload_dispatch(
             access,
             State(ctx),
@@ -724,8 +760,10 @@ async fn delete_dispatch(
         // `delete_manifest_dispatch` runs its own `DeleteRepoAccess`
         // extractor over the original parts.
         let access =
-            match hort_http_core::authz::DeleteRepoAccess::from_request_parts(&mut parts, &ctx)
-                .await
+            match hort_http_core::authz::DeleteRepoAccess::<OciProtocol>::from_request_parts(
+                &mut parts, &ctx,
+            )
+            .await
             {
                 Ok(a) => a,
                 Err(resp) => return resp,
@@ -1344,6 +1382,41 @@ mod tests {
             .collect();
         // Qualified names, byte-sorted.
         assert_eq!(names, vec!["mirror/alpine", "myrepo/nginx"]);
+    }
+
+    /// The global catalog lists only repositories the OCI protocol serves:
+    /// a visible repository of another protocol holding a manifest group is
+    /// left out, as a key naming nothing would be.
+    #[test]
+    fn global_catalog_leaves_out_repositories_of_another_protocol() {
+        let (status, body) = run(async {
+            let h = harness();
+            let oci = oci_repo("myrepo", true);
+            let mut npm = oci_repo("frontend", true);
+            npm.format = RepositoryFormat::Npm;
+            let oci_id = oci.id;
+            let npm_id = npm.id;
+            h.repositories.insert(oci);
+            h.repositories.insert(npm);
+            seed_manifest_group(&h.groups, oci_id, "nginx");
+            seed_manifest_group(&h.groups, npm_id, "leftpad");
+
+            let cfg = OciHttpConfig {
+                legacy_catalog_enabled: true,
+                ..OciHttpConfig::default()
+            };
+            let router = oci_routes_with_config(&cfg, h.ctx.clone()).with_state(h.ctx);
+            let resp = router
+                .oneshot(Request::get("/v2/_catalog").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 4 * 1024).await.unwrap().to_vec();
+            (status, body)
+        });
+        assert_eq!(status, StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["repositories"], serde_json::json!(["myrepo/nginx"]));
     }
 
     #[test]

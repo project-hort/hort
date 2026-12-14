@@ -165,7 +165,7 @@ impl IndexSource for HostedCargoSource {
         let handler = CargoFormatHandler;
         let (resolved_repo, artifact_list) = ctx
             .artifact_use_case
-            .list_by_raw_name_visible(&repo.key, &handler, crate_name, caller)
+            .list_by_raw_name_visible(crate::served(ctx), &repo.key, &handler, crate_name, caller)
             .await?;
         // Defence-in-depth: the use case re-resolved the repo (its
         // visibility predicate is authoritative); the `repo` the
@@ -271,6 +271,7 @@ impl IndexSource for ProxyCargoSource {
         let _ = ctx
             .repository_access_use_case
             .resolve(
+                crate::served(ctx),
                 &repo.key,
                 caller,
                 hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -544,7 +545,7 @@ impl IndexSource for VirtualCargoSource {
     ) -> Result<IndexSourceOutput, AppError> {
         let entries = ctx
             .virtual_resolution_use_case
-            .aggregate_virtual_index(repo, caller, move |member| async move {
+            .aggregate_virtual_index(crate::served(ctx), repo, caller, move |member| async move {
                 Ok(select_source(&member)
                     .fetch(ctx, &member, crate_name, caller)
                     .await?

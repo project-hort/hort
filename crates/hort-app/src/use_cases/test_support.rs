@@ -5616,6 +5616,16 @@ pub fn findings_in_tier(count: u32, tier: SeverityThreshold) -> SeveritySummary 
     summary
 }
 
+/// The served set of a route whose protocol speaks exactly `format`.
+///
+/// What a resolution test passes when the served-format check is not what
+/// it exercises: the repository it seeds is of `format`, so the check
+/// admits it and the test runs the path it ran before the check existed.
+/// A test *of* the check builds the set it needs itself.
+pub fn serving(format: RepositoryFormat) -> hort_domain::serving::ServedFormats {
+    hort_domain::serving::ServedFormats::declared(format.clone(), [format])
+}
+
 pub fn sample_repository() -> Repository {
     Repository {
         id: Uuid::new_v4(),
@@ -5642,13 +5652,19 @@ pub fn sample_repository() -> Repository {
     }
 }
 
-/// The provenance capability set the shipped build derives — keyless and
-/// keyed cosign both verify `oci`, nothing else — for the tests of its
+/// The provenance capability set the shipped build derives
+/// ([`SHIPPED_PROVENANCE_CAPABLE_FORMATS`]), for the tests of its
 /// consumers, which link neither the leaf claim crates nor the format
-/// registry. The real derivation is held to the real verifiers in
-/// `hort-worker`'s composition tests.
+/// registry. `hort-server`'s `tests/shipped_protocols_agree.rs` holds it
+/// equal to the derivation, which `hort-worker`'s composition tests hold to
+/// the real verifiers.
 pub fn provenance_capable_formats() -> Arc<std::collections::HashSet<String>> {
-    Arc::new(std::iter::once("oci".to_owned()).collect())
+    Arc::new(
+        SHIPPED_PROVENANCE_CAPABLE_FORMATS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect(),
+    )
 }
 
 pub fn api_actor() -> ApiActor {
@@ -6153,6 +6169,143 @@ pub fn participating_stub_registry() -> HashMap<String, Arc<dyn FormatHandler>> 
 }
 
 // ---------------------------------------------------------------------------
+// The shipped handlers, as the doubles standing in for them declare them
+// ---------------------------------------------------------------------------
+
+/// One handler the shipped registry holds, as a double standing in for it
+/// declares it: the key it is registered under as its own (`format_key()`)
+/// and the formats its `alias_formats()` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShippedProtocol {
+    /// The handler's own `format_key()`.
+    pub key: &'static str,
+    /// What the handler's `alias_formats()` answers.
+    pub aliases: &'static [RepositoryFormat],
+}
+
+/// Every handler `hort_formats::compiled_in_format_handlers()` registers,
+/// with the aliases each declares — the one statement of those
+/// declarations a `hort-app` test reads.
+///
+/// `hort-app` cannot depend on `hort-formats` (ADR 0008), so a double
+/// standing in for a shipped handler cannot ask it what it declares, and a
+/// stated copy is the only way to declare it. A copy is a second authority
+/// unless something holds it to the first: `hort-server`'s
+/// `tests/shipped_protocols_agree.rs` asserts this table equals the
+/// registry in both directions — every entry's aliases are exactly its
+/// handler's, and every registered handler has an entry.
+///
+/// What depends on the copy being exact: ingest admits a write only
+/// through a handler that declares the repository's format, as its own key
+/// or an alias. A double declaring **less** than its handler refuses a
+/// write production accepts, and the test standing on it fails. A double
+/// declaring **more** admits a write production refuses, and the test
+/// standing on it passes over a capability the system does not have —
+/// which is why the copy lives here once, and a test names the protocol
+/// ([`StubFormatHandler::shipped`], [`shipped_aliases`]) and never its
+/// aliases.
+pub const SHIPPED_PROTOCOLS: &[ShippedProtocol] = &[
+    ShippedProtocol {
+        key: "cargo",
+        aliases: &[],
+    },
+    ShippedProtocol {
+        key: "maven",
+        aliases: &[RepositoryFormat::Gradle],
+    },
+    ShippedProtocol {
+        key: "npm",
+        aliases: &[RepositoryFormat::Yarn, RepositoryFormat::Pnpm],
+    },
+    ShippedProtocol {
+        key: "oci",
+        aliases: &[],
+    },
+    ShippedProtocol {
+        key: "pypi",
+        aliases: &[RepositoryFormat::Poetry],
+    },
+];
+
+/// The aliases the shipped handler whose own key is `key` declares, as
+/// [`SHIPPED_PROTOCOLS`] states them.
+///
+/// # Panics
+///
+/// When no shipped handler's own key is `key` — a double standing in for a
+/// handler that does not ship has no declaration to copy.
+pub fn shipped_aliases(key: &str) -> &'static [RepositoryFormat] {
+    let Some(protocol) = SHIPPED_PROTOCOLS.iter().find(|p| p.key == key) else {
+        panic!("no shipped handler is registered under `{key}` as its own key");
+    };
+    protocol.aliases
+}
+
+/// Every key the shipped registry files the handler whose own key is
+/// `protocol` under: that key and each alias it declares — the registry's
+/// `registry_keys_speaking` over [`SHIPPED_PROTOCOLS`].
+///
+/// # Panics
+///
+/// As [`shipped_aliases`].
+pub fn shipped_keys_speaking(protocol: &str) -> std::collections::HashSet<String> {
+    std::iter::once(protocol.to_owned())
+        .chain(shipped_aliases(protocol).iter().map(ToString::to_string))
+        .collect()
+}
+
+/// The protocols whose serving crate states it serves a `type: virtual`
+/// repository (`ServingProtocol::SERVES_VIRTUAL`), by their handler's key.
+///
+/// The second section of the same statement, and a different fact: which
+/// protocols serve virtuals is each serving crate's, and which formats
+/// that reaches is the handler's ([`shipped_keys_speaking`]) — the two
+/// inputs `hort-server`'s `virtual_serve_capable_formats` joins.
+/// [`shipped_virtual_serve_formats`] joins them the same way, and
+/// `tests/shipped_protocols_agree.rs` holds the join equal to the
+/// server's, so an alias a handler gains reaches row 19's test oracle
+/// through [`SHIPPED_PROTOCOLS`] alone.
+pub const SHIPPED_VIRTUAL_SERVING_PROTOCOLS: &[&str] = &["cargo", "maven", "npm", "pypi"];
+
+/// The protocol whose fetches read `proxy.indexUpstreamUrl`, as the cargo
+/// serving crate states it — row 20's input, expanded by
+/// [`shipped_index_upstream_url_formats`] as `hort-server`'s
+/// `index_upstream_url_formats` expands it.
+pub const SHIPPED_INDEX_UPSTREAM_URL_PROTOCOL: &str = "cargo";
+
+/// The protocol whose upstream requests carry `upstreamNamePrefix`, as the
+/// upstream proxy adapter states it — row 21's input, expanded by
+/// [`shipped_upstream_name_prefix_formats`] as `hort-server`'s
+/// `upstream_name_prefix_formats` expands it.
+pub const SHIPPED_UPSTREAM_NAME_PREFIX_PROTOCOL: &str = "oci";
+
+/// The registry keys some shipped provenance verifier verifies — keyless
+/// and keyed cosign both claim `oci`, nothing else. A verifier's claim is
+/// asked about each registry key itself rather than about a protocol, so
+/// this is a set of keys, not a protocol to expand.
+pub const SHIPPED_PROVENANCE_CAPABLE_FORMATS: &[&str] = &["oci"];
+
+/// The formats a `type: virtual` repository can be served for in the
+/// shipped build: every key of each protocol in
+/// [`SHIPPED_VIRTUAL_SERVING_PROTOCOLS`].
+pub fn shipped_virtual_serve_formats() -> std::collections::HashSet<String> {
+    SHIPPED_VIRTUAL_SERVING_PROTOCOLS
+        .iter()
+        .flat_map(|protocol| shipped_keys_speaking(protocol))
+        .collect()
+}
+
+/// The formats whose `proxy.indexUpstreamUrl` the shipped build reads.
+pub fn shipped_index_upstream_url_formats() -> std::collections::HashSet<String> {
+    shipped_keys_speaking(SHIPPED_INDEX_UPSTREAM_URL_PROTOCOL)
+}
+
+/// The formats whose `upstreamNamePrefix` the shipped build carries.
+pub fn shipped_upstream_name_prefix_formats() -> std::collections::HashSet<String> {
+    shipped_keys_speaking(SHIPPED_UPSTREAM_NAME_PREFIX_PROTOCOL)
+}
+
+// ---------------------------------------------------------------------------
 // StubFormatHandler
 // ---------------------------------------------------------------------------
 
@@ -6258,6 +6411,13 @@ pub struct StubFormatHandler {
     /// `GET {root}/{repository_key}/{package}` — the request a refusal
     /// points at. `None` (default) is the trait default: it names none.
     native_version_listing_root: Option<&'static str>,
+    /// What `alias_formats` answers. Empty (default) is the trait
+    /// default. A stub standing in for a shipped handler declares what
+    /// that handler declares — ingest admits a repository only if the
+    /// handler it is handed declares the repository's format, so a stub
+    /// that omits an alias refuses a write production accepts, and one
+    /// that adds an alias accepts a write production refuses.
+    alias_formats: Vec<RepositoryFormat>,
 }
 
 /// Which [`PayloadAccess`](hort_domain::types::PayloadAccess) variant a
@@ -6338,7 +6498,29 @@ impl StubFormatHandler {
             wheel_payload_shapes: Arc::new(Mutex::new(Vec::new())),
             projection_key_prefix: None,
             native_version_listing_root: None,
+            alias_formats: Vec::new(),
         }
+    }
+
+    /// A stub standing in for the shipped handler whose own key is `key`:
+    /// that key, and the aliases [`SHIPPED_PROTOCOLS`] states the handler
+    /// declares. The other knobs start as [`Self::new`] leaves them.
+    ///
+    /// # Panics
+    ///
+    /// When no shipped handler's own key is `key` ([`shipped_aliases`]).
+    pub fn shipped(key: &'static str) -> Self {
+        Self::new(key).with_alias_formats(shipped_aliases(key).to_vec())
+    }
+
+    /// Make this stub declare `aliases` as its `alias_formats` — the
+    /// repository formats, besides its own key, it serves. A stub
+    /// standing in for a shipped handler is built by [`Self::shipped`]
+    /// instead, for the reason on the `alias_formats` field; this is for a
+    /// handler no build ships.
+    pub fn with_alias_formats(mut self, aliases: Vec<RepositoryFormat>) -> Self {
+        self.alias_formats = aliases;
+        self
     }
 
     /// Make this stub name the request its own protocol answers with a
@@ -6455,6 +6637,9 @@ impl StubFormatHandler {
 impl FormatHandler for StubFormatHandler {
     fn format_key(&self) -> &str {
         self.key
+    }
+    fn alias_formats(&self) -> &[RepositoryFormat] {
+        &self.alias_formats
     }
     fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
         unimplemented!("StubFormatHandler does not support parse_download_path")
@@ -11176,6 +11361,32 @@ mod tests {
     use super::*;
 
     use tokio::io::AsyncReadExt;
+
+    /// A double for a handler that does not ship has no declaration to
+    /// copy, so asking for one is refused rather than answered with none —
+    /// "no aliases" is a declaration, and the wrong one to invent.
+    #[test]
+    #[should_panic(expected = "no shipped handler is registered under `yarn` as its own key")]
+    fn an_alias_key_is_not_a_shipped_protocol() {
+        let _ = StubFormatHandler::shipped("yarn");
+    }
+
+    /// The stub built for a protocol declares what the table states for
+    /// it, and the expansion is that protocol's own key plus each alias.
+    #[test]
+    fn a_shipped_stub_declares_its_protocols_aliases() {
+        for protocol in SHIPPED_PROTOCOLS {
+            let stub = StubFormatHandler::shipped(protocol.key);
+            assert_eq!(stub.format_key(), protocol.key);
+            assert_eq!(stub.alias_formats(), protocol.aliases);
+            assert_eq!(
+                shipped_keys_speaking(protocol.key).len(),
+                1 + protocol.aliases.len(),
+                "{}",
+                protocol.key
+            );
+        }
+    }
 
     /// The rejection-axis fixtures seed streams directly, which no
     /// validation reaches — so every event they build is checked here

@@ -78,7 +78,7 @@ use hort_domain::types::{ByteRange, ContentHash};
 use hort_formats::oci::OciFormatHandler;
 
 use super::content_verdict;
-use super::coords::oci_blob_coords;
+use super::coords::{oci_blob_coords, oci_blob_path};
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::download_refusal::{self, FailedDownload};
 use super::error::OciError;
@@ -430,10 +430,10 @@ pub(super) async fn serve(
     //    isolation is preserved: the use case scopes the path lookup
     //    to the resolved `repo.id`, so a foreign blob addressable by
     //    the same digest in another repo stays invisible.
-    let coords = oci_blob_coords(name, &hash);
+    let path = oci_blob_path(name, &hash);
     let (repo, artifact) = match ctx
         .artifact_use_case
-        .find_visible_by_path(repo_key, &coords.path, actor)
+        .find_visible_by_path(crate::served(&ctx), repo_key, &path, actor)
         .await
     {
         Ok((r, a)) => (r, a),
@@ -475,6 +475,7 @@ pub(super) async fn serve(
             let Ok(repo) = ctx
                 .repository_access_use_case
                 .resolve(
+                    crate::served(&ctx),
                     repo_key,
                     actor,
                     hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -655,7 +656,7 @@ pub(super) async fn serve(
         ) || bytes_verdict.is_some())
         && ctx
             .repository_access_use_case
-            .resolve_granted_write(repo_key, actor)
+            .resolve_granted_write(crate::served(&ctx), repo_key, actor)
             .await
             .is_ok();
 
@@ -1003,7 +1004,7 @@ async fn find_post_coalesce_blob(
     content_hash: &ContentHash,
 ) -> Result<Option<Artifact>, AppError> {
     ctx.artifact_use_case
-        .find_in_repo_by_path(repo_id, &oci_blob_coords(name, content_hash).path)
+        .find_in_repo_by_path(repo_id, &oci_blob_path(name, content_hash))
         .await
 }
 
@@ -1081,7 +1082,7 @@ pub(crate) async fn try_upstream_blob_pull(
     let blob_digest_str = digest_str.clone();
     let blob_repo_id = repo.id;
     let blob_hash = hash.clone();
-    let blob_coords = oci_blob_coords(name, hash);
+    let blob_coords = oci_blob_coords(name, hash, &repo.format);
     let blob_upstream_url = mapping.upstream_url.clone();
     // Capture the serving mapping's per-upstream opt-in
     // (`trust_upstream_publish_time`) **before** the closure consumes
@@ -1254,7 +1255,7 @@ async fn finalise_blob_pull(
                 .register_existing_cas_blob(
                     RegisterExistingCasBlobRequest {
                         repository_id: repo.id,
-                        coords: oci_blob_coords(name, &content_hash),
+                        coords: oci_blob_coords(name, &content_hash, &repo.format),
                         content_type: "application/octet-stream".to_string(),
                         actor: ApiActor {
                             user_id: Uuid::nil(),
@@ -1748,7 +1749,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
+        a.path = oci_blob_path(SERVED_NAME, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -1793,11 +1794,11 @@ mod tests {
             let hash: ContentHash = hex.parse().unwrap();
             let mut artifact = h
                 .artifacts
-                .find_by_path(repo_id, &oci_blob_coords(SERVED_NAME, &hash).path)
+                .find_by_path(repo_id, &oci_blob_path(SERVED_NAME, &hash))
                 .await
                 .unwrap()
                 .unwrap();
-            artifact.path = oci_blob_coords("library/nginx", &hash).path;
+            artifact.path = oci_blob_path("library/nginx", &hash);
             h.artifacts.insert(artifact);
             let router = blob_router(h.ctx.clone());
             let same = router
@@ -1855,7 +1856,7 @@ mod tests {
         let hash: ContentHash = hex.parse().unwrap();
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(SERVED_NAME, &hash).path;
+        a.path = oci_blob_path(SERVED_NAME, &hash);
         a.sha256_checksum = hash.clone();
         a.size_bytes = content.len() as i64;
         a.quarantine_status = status;
@@ -3169,11 +3170,10 @@ mod tests {
     ) -> Uuid {
         let mut a = sample_artifact(QuarantineStatus::None);
         a.repository_id = repo_id;
-        a.path = oci_blob_coords(
+        a.path = oci_blob_path(
             name,
             &hex.parse().expect("the fixture hex is a content hash"),
-        )
-        .path;
+        );
         a.sha256_checksum = hex.parse().unwrap();
         a.size_bytes = TERMINAL_BLOB_CONTENT.len() as i64;
         a.quarantine_status = status;
@@ -6423,7 +6423,7 @@ mod tests {
 
             let mut rewritten = sample_artifact(QuarantineStatus::None);
             rewritten.repository_id = repo.id;
-            rewritten.path = oci_blob_coords(name, &hash).path;
+            rewritten.path = oci_blob_path(name, &hash);
             rewritten.sha256_checksum = hash.clone();
             let rewritten_id = rewritten.id;
             mocks.artifacts.insert(rewritten);

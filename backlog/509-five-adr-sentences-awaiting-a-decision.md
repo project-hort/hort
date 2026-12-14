@@ -151,10 +151,16 @@ Maven and Gradle virtuals were lifted **before** Item 5, so both sentences have
 misdescribed shipped behaviour since then. Item 5 only changed *where* the set
 comes from.
 
-The unit's proposed wording, which I endorse: *"OCI and every format no serving
-crate declares in `VIRTUAL_SERVE_FORMATS` remain apply-rejected."* It states the
-reach as a derivation rather than a list, so it cannot go stale the same way
-again.
+The unit's proposed wording, which I endorse in substance: *"OCI and every format
+no serving crate declares in `VIRTUAL_SERVE_FORMATS` remain apply-rejected."* It
+states the reach as a derivation rather than a list, so it cannot go stale the same
+way again. **Corrected since:** `VIRTUAL_SERVE_FORMATS` no longer exists — the
+virtual-serve set is derived (each serving crate's `ServingProtocol::SERVES_VIRTUAL`
+statement, expanded over every handler-registry key whose handler speaks that
+protocol, aliases included; `hort-server`'s `virtual_serve_capable_formats`). The
+wording ADR 0031 now carries says the same thing against the derivation: *"OCI, and
+every format no virtual-serving protocol's handler is registered under, remain
+apply-rejected."*
 
 Two neighbouring sentences are **still true in substance** and need no edit —
 line 7 and rule 7 (lines 104–107) describe an apply-time linter whose supported

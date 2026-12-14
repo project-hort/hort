@@ -93,6 +93,9 @@ use hort_domain::ports::stateful_upload_staging::StatefulUploadStagingPort;
 use hort_domain::ports::storage::StoragePort;
 use hort_domain::ports::upstream_proxy::UpstreamProxyByFormat;
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
+use hort_domain::serving::{ServedFormats, ServedFormatsByProtocol};
+
+use crate::serving::ServingProtocol;
 
 /// Authentication context for the router.
 ///
@@ -247,7 +250,16 @@ impl AuthContext {
 /// are format-agnostic generalisations consumed across the format
 /// crates.
 pub struct AppContext {
-    pub repository_use_case: Arc<RepositoryUseCase>,
+    /// Repository CRUD — `get_by_key`, `get_by_id`, `list`, `create`,
+    /// `update` — with no authorization and no served set, so it answers
+    /// for a repository of every format. That is what the admin surface in
+    /// this crate needs and what a protocol route must never have: a route
+    /// resolves through [`Self::repository_access_use_case`] with its
+    /// protocol's served set, and answers for another protocol's repository
+    /// as it answers for a missing one. `pub(crate)` for the reason the
+    /// `repositories` port is (ADR 0008): a serving crate naming it is a
+    /// compile error, not a review finding.
+    pub(crate) repository_use_case: Arc<RepositoryUseCase>,
     pub artifact_use_case: Arc<ArtifactUseCase>,
     /// Single source of truth for repo-key
     /// resolution + Read/Write authz + visibility filtering. Composed
@@ -785,6 +797,16 @@ pub struct AppContext {
     /// fetch — including the `hort_upstream_insecure_total` security
     /// signal — to one label.
     pub upstream_proxy: UpstreamProxyByFormat,
+    /// The repository formats each serving protocol answers for, derived
+    /// at composition from the handler registry.
+    ///
+    /// A serving crate resolves every repository it serves through the
+    /// set of its own protocol ([`Self::served_by`]), and its route tree
+    /// asserts that set is present while it is built
+    /// ([`ServedFormatsByProtocol::assert_wired`]), so a route of one
+    /// protocol answers for a repository of another exactly as for a
+    /// missing one.
+    pub served_formats: ServedFormatsByProtocol,
     /// Prometheus handle used by `GET /metrics` to render the current
     /// snapshot. Constructed by the caller — `main.rs` installs the
     /// recorder globally via `PrometheusBuilder::install_recorder()`;
@@ -1012,7 +1034,8 @@ pub struct AppContext {
 ///
 /// The seven data ports (`repositories`, `artifacts`, `refs`,
 /// `artifact_groups`, `content_references`, `artifact_metadata`,
-/// `storage`) are `pub(crate)` on [`AppContext`] so format crates
+/// `storage`), and the unscoped `repository_use_case` wrapped around the
+/// first of them, are `pub(crate)` on [`AppContext`] so format crates
 /// compile-error on direct access. Composition still has to wire them,
 /// though, so this struct exposes the same set with `pub` fields and
 /// hands off to [`AppContext::new`]. The two shapes share field names
@@ -1125,6 +1148,7 @@ pub struct AppContextParts {
     pub repository_upstream_mappings: Arc<dyn RepositoryUpstreamMappingRepository>,
     pub upstream_resolver: Arc<dyn UpstreamResolver>,
     pub upstream_proxy: UpstreamProxyByFormat,
+    pub served_formats: ServedFormatsByProtocol,
     pub policy_projections: Arc<dyn PolicyProjectionRepository>,
     pub curation_rules: Arc<dyn CurationRuleRepository>,
     pub metrics_handle: PrometheusHandle,
@@ -1163,6 +1187,19 @@ pub struct AppContextParts {
 }
 
 impl AppContext {
+    /// The repository formats the serving protocol `P` answers for — what
+    /// every resolution a route of `P` makes is scoped by.
+    ///
+    /// # Panics
+    ///
+    /// When no set was derived for `P`'s protocol; `P`'s route tree
+    /// asserts it while it is built, so a request cannot reach this
+    /// unwired.
+    #[must_use]
+    pub fn served_by<P: ServingProtocol>(&self) -> &ServedFormats {
+        self.served_formats.for_protocol(&P::FORMAT)
+    }
+
     /// Construct an [`AppContext`] from a fully-wired parts struct.
     ///
     /// This is the public construction surface for the seven `pub(crate)`
@@ -1235,6 +1272,7 @@ impl AppContext {
             repository_upstream_mappings: parts.repository_upstream_mappings,
             upstream_resolver: parts.upstream_resolver,
             upstream_proxy: parts.upstream_proxy,
+            served_formats: parts.served_formats,
             policy_projections: parts.policy_projections,
             curation_rules: parts.curation_rules,
             metrics_handle: parts.metrics_handle,

@@ -129,7 +129,7 @@ impl ManualRescanUseCase {
         //    the repo (parallels `ArtifactUseCase::find_visible_by_id`).
         let repo = match self
             .repository_access
-            .resolve_by_id(artifact.repository_id, actor, AccessLevel::Write)
+            .resolve_by_id_any_format(artifact.repository_id, actor, AccessLevel::Write)
             .await
         {
             Ok(r) => r,

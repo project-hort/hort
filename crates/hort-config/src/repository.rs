@@ -651,8 +651,8 @@ fn validate_virtual_members_entries(members: &[String], name: &str) -> Vec<Valid
 /// and per-entry validation.
 ///
 /// Whether the declared `format` is served virtually at all is not a
-/// per-envelope question: the serving crates declare it and the
-/// composition root supplies the set, so it is the apply-time linter's
+/// per-envelope question: the composition root derives the set from the
+/// serving crates and the handler registry, so it is the apply-time linter's
 /// row ([`crate::desired::validate_virtual_repository_requires_virtual_serve`]).
 fn validate_virtual_type_shape(env: &Envelope<RepositorySpec>, name: &str) -> Vec<ValidationError> {
     let kind = Kind::ArtifactRepository;
@@ -1263,7 +1263,7 @@ spec:
 
     /// The per-envelope shape check does not judge the format: whether a
     /// `type: virtual` repository's format is served virtually is a fact the
-    /// serving crates declare and the composition root supplies, so it is
+    /// composition root derives and supplies, so it is
     /// the apply-time linter's row, not this validator's. A virtual on a
     /// format nothing serves virtually (`oci`) and one on an alias (`gradle`)
     /// draw the same per-envelope verdict here: none, beyond the shape rules.

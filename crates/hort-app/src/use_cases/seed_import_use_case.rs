@@ -438,9 +438,9 @@ mod tests {
     use crate::use_cases::artifact_group_use_case::ArtifactGroupUseCase;
     use crate::use_cases::ingest_use_case::IngestUseCase;
     use crate::use_cases::test_support::{
-        api_actor, sample_repository, MockArtifactGroupLifecyclePort, MockArtifactGroupRepository,
-        MockArtifactLifecycle, MockArtifactRepository, MockContentReferenceIndex,
-        MockCurationRuleRepository, MockEventStore, MockJobsRepository,
+        api_actor, sample_repository, shipped_keys_speaking, MockArtifactGroupLifecyclePort,
+        MockArtifactGroupRepository, MockArtifactLifecycle, MockArtifactRepository,
+        MockContentReferenceIndex, MockCurationRuleRepository, MockEventStore, MockJobsRepository,
         MockPolicyProjectionRepository, MockRepositoryRepository, MockStoragePort,
         StubFormatHandler,
     };
@@ -535,15 +535,17 @@ mod tests {
             crate::use_cases::test_support::provenance_capable_formats(),
         ));
 
+        // Keyed as the handler registry keys them: each stub under its own
+        // key and under every alias it declares, as the same `Arc`. The
+        // stubs declare what the shipped PyPI and OCI handlers declare.
         let mut handlers: HashMap<String, Arc<dyn FormatHandler>> = HashMap::new();
-        handlers.insert(
-            "pypi".to_string(),
-            Arc::new(StubFormatHandler::new("pypi").with_max_bytes(10 * 1024 * 1024)),
-        );
-        handlers.insert(
-            "oci".to_string(),
-            Arc::new(StubFormatHandler::new("oci").with_max_bytes(10 * 1024 * 1024)),
-        );
+        for key in ["pypi", "oci"] {
+            let handler: Arc<dyn FormatHandler> =
+                Arc::new(StubFormatHandler::shipped(key).with_max_bytes(10 * 1024 * 1024));
+            for registered in shipped_keys_speaking(key) {
+                handlers.insert(registered, Arc::clone(&handler));
+            }
+        }
 
         let uc = SeedImportUseCase::new(
             ingest,
@@ -850,6 +852,116 @@ mod tests {
         assert_eq!(summary_2.registered, 0);
         assert_eq!(summary_2.already_imported, 1);
         assert!(summary_2.errors.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Consistency: the operator's format is held to the repository's
+    // -----------------------------------------------------------------------
+
+    /// Seed import is the ingest caller whose coordinate format does not
+    /// come from the repository it resolved: it stamps the operator's input
+    /// format and selects the handler by the same value. So it is the one
+    /// caller whose coordinates can disagree with the repository, and
+    /// ingest's comparison of the two is what refuses the row.
+    ///
+    /// The handler cannot be what refuses it here. A `pypi` row selects the
+    /// PyPI handler, which declares `poetry` as an alias, so admission —
+    /// "the handler serves this repository" — admits a write into a
+    /// `poetry` repository; the `poetry` row beside it is that write, and
+    /// it lands. Only the format comparison tells the two rows apart.
+    #[tokio::test]
+    async fn an_input_format_other_than_the_repositorys_is_refused_though_its_handler_serves_both()
+    {
+        let (uc, _a, lifecycle, storage, repos, _p) = make_use_case();
+        let mut repo = sample_repository();
+        repo.format = RepositoryFormat::Poetry;
+        let repo_id = repo.id;
+        repos.insert(repo);
+        let hash = put_blob(&storage, 0x51, 64);
+        let row = |format: RepositoryFormat, name: &str| SeedImportItem {
+            repository_id: repo_id,
+            format,
+            name: name.into(),
+            version: "1.0.0".into(),
+            content_hash: hash.clone(),
+        };
+
+        let summary = uc
+            .run(
+                vec![
+                    row(RepositoryFormat::Pypi, "declared-pypi"),
+                    row(RepositoryFormat::Poetry, "declared-poetry"),
+                ],
+                api_actor(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!((summary.registered, summary.errors.len()), (1, 1));
+        assert!(
+            summary.errors[0].contains("coords declare pypi"),
+            "{:?}",
+            summary.errors
+        );
+        let stored: Vec<String> = lifecycle
+            .committed_transitions()
+            .into_iter()
+            .map(|(artifact, _, _)| artifact.name)
+            .collect();
+        assert_eq!(stored, vec!["declared-poetry".to_owned()]);
+    }
+
+    /// When a submission fails both of ingest's format checks, the answer
+    /// is the consistency refusal, because consistency is checked first:
+    /// coordinates that do not describe the repository are the caller's
+    /// defect whichever handler it passed, so they are named before the
+    /// handler is asked whether it serves the repository.
+    ///
+    /// Seed import makes such a submission with no hand-set coordinate: it
+    /// selects the handler by the row's format and stamps the same value on
+    /// the coordinates. So a `pypi` row aimed at a `bower` repository fails
+    /// consistency (`pypi` is not `bower`) and admission (the PyPI handler
+    /// declares `pypi` and `poetry`) at once.
+    ///
+    /// The order is also what keeps a coordinate stamp observable on the
+    /// callers that reach ingest without passing a serving route — seed
+    /// import, prefetch and the OCI index-child handler. A serving route
+    /// answers a repository its protocol does not serve as a missing key
+    /// before ingest is reached; these callers get no such answer. Into a
+    /// repository their handler does not declare, a caller that stamped the
+    /// handler's own key instead of the repository's format is refused by
+    /// consistency, as `coords declare <key>`, and one that stamped
+    /// correctly is refused by admission; with admission checked first, both
+    /// would read as the admission refusal.
+    #[tokio::test]
+    async fn a_row_failing_both_format_checks_is_refused_by_consistency_first() {
+        let (uc, _a, _l, storage, repos, _p) = make_use_case();
+        let mut repo = sample_repository();
+        repo.format = RepositoryFormat::Bower;
+        let repo_id = repo.id;
+        repos.insert(repo);
+        let hash = put_blob(&storage, 0x52, 64);
+
+        let summary = uc
+            .run(
+                vec![SeedImportItem {
+                    repository_id: repo_id,
+                    format: RepositoryFormat::Pypi,
+                    name: "pkg".into(),
+                    version: "1.0.0".into(),
+                    content_hash: hash,
+                }],
+                api_actor(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!((summary.registered, summary.errors.len()), (0, 1));
+        assert!(
+            summary.errors[0].contains("is bower, coords declare pypi"),
+            "{:?}",
+            summary.errors
+        );
     }
 
     // -----------------------------------------------------------------------

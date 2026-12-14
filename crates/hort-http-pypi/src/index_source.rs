@@ -171,7 +171,13 @@ impl IndexSource for HostedPypiSource {
         let handler = PyPiFormatHandler;
         let (resolved_repo, artifact_list) = ctx
             .artifact_use_case
-            .list_by_raw_name_visible(&repo.key, &handler, package_name, caller)
+            .list_by_raw_name_visible(
+                crate::served(ctx),
+                &repo.key,
+                &handler,
+                package_name,
+                caller,
+            )
             .await?;
         debug_assert_eq!(resolved_repo.id, repo.id);
         let truncated = artifact_list.truncated;
@@ -375,6 +381,7 @@ impl IndexSource for ProxyPypiSource {
         let _ = ctx
             .repository_access_use_case
             .resolve(
+                crate::served(ctx),
                 &repo.key,
                 caller,
                 hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -810,7 +817,7 @@ impl IndexSource for VirtualPypiSource {
     ) -> Result<IndexSourceOutput, AppError> {
         let entries = ctx
             .virtual_resolution_use_case
-            .aggregate_virtual_index(repo, caller, move |member| async move {
+            .aggregate_virtual_index(crate::served(ctx), repo, caller, move |member| async move {
                 Ok(select_source(&member)
                     .fetch(ctx, &member, package_name, caller)
                     .await?
