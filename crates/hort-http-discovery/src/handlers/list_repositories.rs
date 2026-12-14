@@ -2,7 +2,7 @@
 //!
 //! Read-endpoint pattern (ADR 0013): GET routes through
 //! `extract_optional_principal`; visibility is enforced by
-//! `RepositoryAccessUseCase::list_visible` (`can_see`), so an anonymous
+//! `RepositoryAccessUseCase::list_visible_any_format` (`can_see`), so an anonymous
 //! caller sees only public repos. No new auth mechanism, no new outbound
 //! port, no domain change, no metric.
 //!
@@ -61,19 +61,19 @@ pub struct RepositoriesListDto {
 ///
 /// Anonymous callers see only public repositories. Authenticated callers see
 /// public repositories plus any private repository for which they hold at
-/// least `Permission::Read` (enforced inside `list_visible` via `can_see`).
+/// least `Permission::Read` (enforced inside `list_visible_any_format` via `can_see`).
 pub async fn list_repositories(
     State(ctx): State<Arc<AppContext>>,
     Extension(principal): Extension<Option<AuthenticatedPrincipal>>,
 ) -> Result<(StatusCode, Json<RepositoriesListDto>), ApiError> {
     let page = PageRequest::new(0, MAX_REPOSITORIES);
-    // `as_caller()` returns `&CallerPrincipal`; `list_visible` takes
+    // `as_caller()` returns `&CallerPrincipal`; `list_visible_any_format` takes
     // `Option<&CallerPrincipal>`. Mirror the borrow shape from
     // `list_versions.rs` (same crate, same pattern).
     let caller = principal.as_ref().map(AuthenticatedPrincipal::as_caller);
     let visible = ctx
         .repository_access_use_case
-        .list_visible(caller, page)
+        .list_visible_any_format(caller, page)
         .await?;
     let dto = RepositoriesListDto {
         repositories: visible
@@ -179,7 +179,7 @@ mod tests {
         mocks.repositories.insert(private_repo("cargo-private"));
 
         // Rebuild with an RBAC-Enabled (empty) evaluator so that
-        // `list_visible` enforces `is_public` for anonymous callers rather
+        // `list_visible_any_format` enforces `is_public` for anonymous callers rather
         // than admitting everything (RbacAccess::Disabled admits all).
         let access = Arc::new(RepositoryAccessUseCase::new(
             mocks.repositories.clone(),

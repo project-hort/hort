@@ -20,11 +20,12 @@
 //! compiled-in scanner backend's own claim ([`scan_backend_claims`])
 //! joined with the shapes each registered format can store.
 //!
-//! [`virtual_serve_capable_formats`] is a fact that is not the format
-//! handler's: which formats a `type: virtual` repository can be served
-//! for, row 19's answer. A virtual is served by the inbound HTTP crate
-//! that serves its format, so each serving crate declares it and this
-//! module only takes the union.
+//! [`virtual_serve_capable_formats`] is row 19's answer: which formats a
+//! `type: virtual` repository can be served for. Whether a protocol
+//! serves virtuals at all is not the format handler's fact — member
+//! resolution runs in the inbound HTTP crate — so each serving crate
+//! states it on its protocol marker; which formats that reaches is the
+//! handler registry's, expanded as for rows 20 and 21 below.
 //!
 //! [`provenance_capable_formats`] is the other: which formats some
 //! compiled-in provenance verifier verifies — row 7's answer, and the set
@@ -40,13 +41,15 @@
 //! and this module expands that protocol to every registry key whose
 //! handler speaks it, aliases included.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use hort_app::scanning::ScanCoverage;
 use hort_domain::entities::repository::RepositoryFormat;
-use hort_domain::ports::format_handler::protocol_format;
+use hort_domain::ports::format_handler::FormatHandler;
 use hort_domain::ports::provenance::ProvenanceBackendClaim;
 use hort_domain::ports::scanner::ScanBackendClaim;
+use hort_http_core::serving::ServingProtocol;
 
 /// The registry key of every compiled-in `FormatHandler` whose
 /// `version_discovery()` declares the group — today `npm`, `cargo`,
@@ -91,36 +94,66 @@ pub fn composite_capable_formats() -> HashSet<String> {
 }
 
 /// The formats a `type: virtual` repository can be served for in this
-/// build: the union of what each inbound HTTP crate
-/// [`crate::http::build_router`] mounts declares it serves virtually —
-/// today `cargo`, `maven`, `gradle`, `npm` and `pypi`.
+/// build — today `cargo`, `maven`, `gradle`, `npm`, `yarn`, `pnpm`, `pypi`
+/// and `poetry`.
 ///
-/// Read from the serving crates and not from the handler registry,
-/// because serving a virtual is not the format handler's capability: the
-/// member resolution runs in the inbound crate that serves the format, so
-/// a fact about it is that crate's to state. It is not a list here either
-/// — a crate that starts (or stops) serving a format virtually changes
-/// its own declaration and so row 19's verdict, with no edit here. Each
-/// crate states its own names, aliases included: the Maven crate serves a
-/// `gradle` repository and declares `gradle`, which a set derived from
-/// protocol names would leave out.
+/// Two facts, each read from where it is decided. Whether a protocol
+/// serves virtuals is its serving crate's
+/// ([`ServingProtocol::SERVES_VIRTUAL`]): the member resolution runs
+/// there, not in the format handler. Which formats a protocol serves is
+/// the handler registry's — every key whose handler speaks it, aliases
+/// included ([`registry_keys_speaking`]), the same derivation the routes
+/// resolve a repository through ([`hort_domain::serving::ServedFormats`]).
+/// So a crate states *whether* and never *which*: a virtual is admitted
+/// for exactly the formats its routes resolve, and a handler gaining an
+/// alias is the whole of making the alias's virtuals admissible.
 ///
-/// `hort-http-oci` is mounted and absent here because it serves no
-/// virtual repository. A crate mounted beside these four that serves
-/// virtuals and is left out of this union would have its virtuals refused
-/// at apply — a loud failure naming this set in the message, never a
-/// silent one.
+/// A format no mounted crate serves virtually — `oci`, whose crate states
+/// it serves none — is refused at apply, naming this set.
 pub fn virtual_serve_capable_formats() -> HashSet<String> {
+    virtual_serve_formats_over(
+        &hort_formats::compiled_in_format_handlers(),
+        mounted_virtual_statements(),
+    )
+}
+
+/// [`virtual_serve_capable_formats`]' join over any registry and any
+/// `(protocol, serves_virtual)` statements: every key of `registry` whose
+/// handler speaks a protocol stated to serve virtuals.
+///
+/// Pure over its two inputs, the shape `ServedFormats::derive` has, so a
+/// test can hand it a registry of its own and watch an alias it adds or
+/// removes move the set with the statements unchanged — which is the claim
+/// that a handler gaining an alias is the whole of admitting its virtuals.
+fn virtual_serve_formats_over(
+    registry: &HashMap<String, Arc<dyn FormatHandler>>,
+    statements: impl IntoIterator<Item = (RepositoryFormat, bool)>,
+) -> HashSet<String> {
+    statements
+        .into_iter()
+        .filter(|(_, serves_virtual)| *serves_virtual)
+        .flat_map(|(protocol, _)| {
+            hort_domain::ports::format_handler::registry_keys_speaking(registry, &protocol)
+        })
+        .collect()
+}
+
+/// Each serving crate [`crate::http::build_router`] mounts, as its
+/// protocol marker states it: the protocol its routes speak and whether
+/// they serve a `type: virtual` repository. Read off the same marker the
+/// routes resolve their served set by, so the statement apply reads and
+/// the one the routes act on are one constant.
+fn mounted_virtual_statements() -> [(RepositoryFormat, bool); 5] {
+    fn statement<P: ServingProtocol>() -> (RepositoryFormat, bool) {
+        (P::FORMAT, P::SERVES_VIRTUAL)
+    }
     [
-        hort_http_cargo::VIRTUAL_SERVE_FORMATS,
-        hort_http_maven::VIRTUAL_SERVE_FORMATS,
-        hort_http_npm::VIRTUAL_SERVE_FORMATS,
-        hort_http_pypi::VIRTUAL_SERVE_FORMATS,
+        statement::<hort_http_cargo::CargoProtocol>(),
+        statement::<hort_http_maven::MavenProtocol>(),
+        statement::<hort_http_npm::NpmProtocol>(),
+        statement::<hort_http_oci::OciProtocol>(),
+        statement::<hort_http_pypi::PypiProtocol>(),
     ]
-    .into_iter()
-    .flatten()
-    .map(ToString::to_string)
-    .collect()
 }
 
 /// Every provenance verifier compiled into this build, as the claim its
@@ -213,21 +246,22 @@ pub fn upstream_name_prefix_formats() -> HashSet<String> {
 }
 
 /// Every key of [`hort_formats::compiled_in_format_handlers`] whose
-/// handler speaks `protocol` ([`protocol_format`]): the protocol's own key
-/// and every alias its handler lists. Keyed by the registry key because a
-/// repository's declared `format:` is that key — an alias names a format
-/// whose clients speak the protocol, and the fetch that reads a field for
-/// the protocol reads it for them.
+/// handler speaks `protocol` — the domain's
+/// [`registry_keys_speaking`](hort_domain::ports::format_handler::registry_keys_speaking)
+/// over the compiled-in registry. An alias names a format whose clients
+/// speak the protocol, and the fetch that reads a field for the protocol
+/// reads it for them.
 fn registry_keys_speaking(protocol: &RepositoryFormat) -> HashSet<String> {
-    hort_formats::compiled_in_format_handlers()
-        .into_iter()
-        .filter(|(_, handler)| protocol_format(handler.as_ref()) == *protocol)
-        .map(|(key, _)| key)
-        .collect()
+    hort_domain::ports::format_handler::registry_keys_speaking(
+        &hort_formats::compiled_in_format_handlers(),
+        protocol,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use hort_app::use_cases::test_support::StubFormatHandler;
+
     use super::*;
 
     /// Every set names registry keys and nothing else. A set derived from
@@ -235,9 +269,7 @@ mod tests {
     /// registry does not have — a repository format whose capability was
     /// decided by a list no composition root reads — and that is the
     /// failure this catches; the per-set assertions below say what each
-    /// one holds today. For the virtual-serve set it is a different
-    /// failure: a serving crate declaring a format no handler parses would
-    /// admit a virtual whose members' artifacts nothing can ingest.
+    /// one holds today.
     #[test]
     fn every_capability_set_names_registered_handlers() {
         let registered: HashSet<String> = hort_formats::compiled_in_format_handlers()
@@ -337,35 +369,127 @@ mod tests {
         }
     }
 
-    /// Exactly what the four serving crates declare, and nothing the
-    /// handler registry would add: the `yarn`, `pnpm` and `poetry` names
-    /// the npm and PyPI handlers are registered under are not declared by
-    /// the npm and PyPI crates, so they are not served virtually.
+    /// Every protocol a served set is derived for states whether it serves
+    /// virtuals: the statements cover exactly the protocols the handler
+    /// registry gives a set to, the ones whose routes are mounted. A
+    /// protocol with routes and no statement would have its virtuals
+    /// refused at apply however it served them.
     #[test]
-    fn the_virtual_serve_set_is_what_the_serving_crates_declare() {
-        let set = virtual_serve_capable_formats();
-        let expected: HashSet<String> = ["cargo", "gradle", "maven", "npm", "pypi"]
+    fn every_served_protocol_states_whether_it_serves_virtuals() {
+        let stated: HashSet<RepositoryFormat> = mounted_virtual_statements()
             .into_iter()
-            .map(String::from)
+            .map(|(protocol, _)| protocol)
             .collect();
-        assert_eq!(set, expected);
-        assert!(!set.contains("oci"));
+        let derived: HashSet<RepositoryFormat> = hort_formats::compiled_in_format_handlers()
+            .values()
+            .map(|handler| hort_domain::ports::format_handler::protocol_format(handler.as_ref()))
+            .collect();
+        assert_eq!(stated, derived);
+        assert_eq!(stated.len(), mounted_virtual_statements().len());
     }
 
-    /// `gradle` is served virtually because the Maven crate declares it,
-    /// not because the Maven handler is registered under it — and a set
-    /// built from the serving crates' protocol names (each handler's
-    /// `format_key()`) would not hold it, which is the derivation this
-    /// test exists to tell apart.
+    /// The protocols that serve virtuals, each expanded to every key its
+    /// handler is registered under: the aliases are in because their
+    /// protocol's routes resolve them, and `oci` is out because its crate
+    /// states it serves no virtual — not because it is missing from a
+    /// list.
     #[test]
-    fn gradle_is_virtual_capable_because_the_maven_crate_serves_it() {
-        assert!(virtual_serve_capable_formats().contains("gradle"));
+    fn the_virtual_serve_set_is_each_virtual_serving_protocol_and_its_aliases() {
+        let expected: HashSet<String> = [
+            "cargo", "gradle", "maven", "npm", "pnpm", "poetry", "pypi", "yarn",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(virtual_serve_capable_formats(), expected);
+
+        let oci = mounted_virtual_statements()
+            .into_iter()
+            .find(|(protocol, _)| *protocol == RepositoryFormat::Oci)
+            .expect("the OCI crate is mounted");
+        assert_eq!(oci, (RepositoryFormat::Oci, false));
+        assert!(!registry_keys_speaking(&RepositoryFormat::Oci).is_empty());
+    }
+
+    /// The set is the serving routes' own: for each protocol that serves
+    /// virtuals, a format is admitted exactly when the served set its
+    /// routes resolve through admits a repository of it, over every
+    /// registry key.
+    #[test]
+    fn a_virtual_is_admitted_exactly_where_its_protocol_resolves_it() {
         let registry = hort_formats::compiled_in_format_handlers();
-        let protocol_names: HashSet<String> = virtual_serve_capable_formats()
-            .iter()
-            .map(|key| registry[key].format_key().to_string())
-            .collect();
-        assert!(!protocol_names.contains("gradle"), "{protocol_names:?}");
+        let virtual_formats = virtual_serve_capable_formats();
+        for (protocol, serves_virtual) in mounted_virtual_statements() {
+            let served = hort_domain::serving::ServedFormats::derive(&registry, &protocol);
+            for key in registry.keys() {
+                let Ok(format) = key.parse::<RepositoryFormat>();
+                if served.speaks(&format) {
+                    assert_eq!(
+                        virtual_formats.contains(key),
+                        serves_virtual,
+                        "`{key}` under `{protocol}`"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A registry built as the composition root builds one, from an `npm`
+    /// handler declaring `npm_aliases` and an `oci` handler declaring none —
+    /// the test's own declarations, not the shipped handlers'.
+    fn npm_and_oci(npm_aliases: &[RepositoryFormat]) -> HashMap<String, Arc<dyn FormatHandler>> {
+        hort_formats::registry_of([
+            Arc::new(StubFormatHandler::new("npm").with_alias_formats(npm_aliases.to_vec()))
+                as Arc<dyn FormatHandler>,
+            Arc::new(StubFormatHandler::new("oci")),
+        ])
+    }
+
+    fn keys(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    /// The virtual set follows the registry it is joined over, with the
+    /// serving crates' statements held fixed: an alias a handler gains is
+    /// admitted, one it drops is refused, and a protocol stated not to
+    /// serve virtuals contributes nothing however many keys it holds. No
+    /// statement changes between the three, so no serving crate is edited.
+    #[test]
+    fn adding_or_removing_an_alias_changes_the_virtual_set_and_nothing_else_does() {
+        let statements = [
+            (RepositoryFormat::Npm, true),
+            (RepositoryFormat::Oci, false),
+        ];
+        let shipped_shape = [RepositoryFormat::Yarn, RepositoryFormat::Pnpm];
+
+        assert_eq!(
+            virtual_serve_formats_over(&npm_and_oci(&shipped_shape), statements.clone()),
+            keys(&["npm", "yarn", "pnpm"])
+        );
+        assert_eq!(
+            virtual_serve_formats_over(&npm_and_oci(&[RepositoryFormat::Yarn]), statements.clone()),
+            keys(&["npm", "yarn"]),
+            "an alias the handler dropped is no longer admitted"
+        );
+        let gained = [
+            RepositoryFormat::Yarn,
+            RepositoryFormat::Pnpm,
+            RepositoryFormat::Bower,
+        ];
+        assert_eq!(
+            virtual_serve_formats_over(&npm_and_oci(&gained), statements.clone()),
+            keys(&["npm", "yarn", "pnpm", "bower"]),
+            "an alias the handler gained is admitted"
+        );
+        assert!(
+            npm_and_oci(&gained).contains_key("oci"),
+            "`oci` is registered, so its absence above is its statement's"
+        );
+        assert_eq!(
+            virtual_serve_formats_over(&npm_and_oci(&gained), [(RepositoryFormat::Npm, false)]),
+            HashSet::new(),
+            "a protocol stated not to serve virtuals contributes none of its keys"
+        );
     }
 
     /// Keyless and keyed cosign, in that order, by the names the policy's
@@ -425,7 +549,7 @@ mod tests {
         // protocol expansion, and a format no handler is registered under
         // expands to nothing.
         for (key, handler) in hort_formats::compiled_in_format_handlers() {
-            let protocol = protocol_format(handler.as_ref());
+            let protocol = hort_domain::ports::format_handler::protocol_format(handler.as_ref());
             assert!(
                 registry_keys_speaking(&protocol).contains(&key),
                 "`{key}` resolves the `{protocol}` handler and must be in its expansion"

@@ -102,7 +102,7 @@ pub async fn serve(
     // before the path lookup, closing anonymous read on private repos.
     let repo = match ctx
         .repository_access_use_case
-        .resolve(repo_key, actor, AccessLevel::Read)
+        .resolve(crate::served(&ctx), repo_key, actor, AccessLevel::Read)
         .await
     {
         Ok(r) => r,

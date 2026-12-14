@@ -189,7 +189,7 @@ mod rust_scan;
 
 use rust_scan::{
     block_end, call_args, is_ident_byte, line_of, parse_fns, production_region, skip_ws,
-    split_args, walk_rust, workspace_root, FnItem,
+    split_args, test_support_enabled_outside_dev_dependencies, walk_rust, workspace_root, FnItem,
 };
 
 /// The method call that hands `Artifact` its observation-window anchor.
@@ -970,49 +970,12 @@ fn every_skipped_test_file_is_really_compiled_out() {
 /// the `test-support` feature does so from `[dev-dependencies]`, so the
 /// fixture builders are test code in every build that exists.
 ///
-/// A lexical check of the manifests, not a resolved feature graph — the
-/// guard has no cargo-metadata dependency, in keeping with its siblings.
-/// It reads the table headings in file order and asks which one an
-/// enablement sits under, which is exactly how the manifests are written;
-/// a `[features]` entry that re-exported the feature under another name
-/// would slip past it, and that would be a review conversation about this
-/// scope rather than a silent change.
+/// The manifest read is [`rust_scan::test_support_enabled_outside_dev_dependencies`],
+/// shared with `serving_resolution_is_scoped`, which rests on the same fact;
+/// its doc carries what the lexical check can and cannot see.
 #[test]
 fn every_test_support_file_is_dev_only() {
-    let root = workspace_root();
-    let mut offenders: Vec<String> = Vec::new();
-    let entries = fs::read_dir(root.join("crates")).expect("crates/ exists under the root");
-    for entry in entries.flatten() {
-        let manifest = entry.path().join("Cargo.toml");
-        let Ok(source) = fs::read_to_string(&manifest) else {
-            continue;
-        };
-        // The dependency tables, in file order: an enablement counts as
-        // dev-only when the nearest preceding table heading is a
-        // dev-dependencies one.
-        let mut dev_only = false;
-        for line in source.lines() {
-            // A trailing comment is not an enablement, so it comes off
-            // before the line is read.
-            let trimmed = line.split('#').next().unwrap_or("").trim();
-            if trimmed.starts_with('[') {
-                dev_only = trimmed.contains("dev-dependencies");
-                continue;
-            }
-            if !trimmed.contains("\"test-support\"") {
-                continue;
-            }
-            // The feature's own declaration (`test-support = [...]`) is
-            // not an enablement of it.
-            if trimmed.starts_with("test-support") {
-                continue;
-            }
-            if !dev_only {
-                offenders.push(format!("{}: {trimmed}", relative(&root, &manifest)));
-            }
-        }
-    }
-    offenders.sort();
+    let offenders = test_support_enabled_outside_dev_dependencies(&workspace_root());
 
     assert!(
         offenders.is_empty(),

@@ -67,6 +67,7 @@ use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::error::DomainError;
 use hort_domain::ports::content_reference_index::ContentReferenceIndex;
 use hort_domain::ports::storage::StoragePort;
+use hort_domain::serving::ServedFormats;
 use hort_domain::types::ContentHash;
 
 use crate::error::{AppError, AppResult};
@@ -212,6 +213,7 @@ impl WheelMetadataUseCase {
     #[tracing::instrument(skip(self), fields(endpoint_kind = "wheel_metadata"))]
     pub async fn serve(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         artifact_path: &str,
         caller: Option<&CallerPrincipal>,
@@ -227,7 +229,7 @@ impl WheelMetadataUseCase {
         // crate reading an event stream it may not reach (ADR 0008).
         let (repo, artifact) = self
             .artifacts
-            .find_visible_by_path(repo_key, artifact_path, caller)
+            .find_visible_by_path(served, repo_key, artifact_path, caller)
             .await?;
 
         // ---- (2) Per-artifact status filter -------------------------
@@ -319,6 +321,11 @@ mod tests {
         MockArtifactMetadataRepository, MockArtifactRepository, MockContentReferenceIndex,
         MockEventStore, MockRepositoryRepository, MockStoragePort,
     };
+
+    /// The served set admitting this module's `Pypi` test repositories.
+    fn pypi() -> ServedFormats {
+        crate::use_cases::test_support::serving(RepositoryFormat::Pypi)
+    }
 
     /// SHA-256 of the constant test METADATA payload below; used as the
     /// row's `target_content_hash` and seeded into the mock storage.
@@ -462,7 +469,7 @@ mod tests {
             QuarantineStatus::None,
         );
 
-        let outcome = h.uc.serve("pypi-test", &path, None).await.unwrap();
+        let outcome = h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap();
         let blob = match outcome {
             WheelMetadataServeOutcome::Available(b) => b,
             other => panic!("expected Available, got {other:?}"),
@@ -493,7 +500,10 @@ mod tests {
             "example-1.0.0-py3-none-any.whl",
             QuarantineStatus::None,
         );
-        let available = format!("{:?}", h.uc.serve("pypi-test", &path, None).await.unwrap());
+        let available = format!(
+            "{:?}",
+            h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap()
+        );
         assert!(
             available.starts_with("Available") && available.contains("content_hash"),
             "unexpected Available debug: {available}"
@@ -507,7 +517,10 @@ mod tests {
             "example-1.0.0-py3-none-any.whl",
             QuarantineStatus::Rejected,
         );
-        let withheld = format!("{:?}", h.uc.serve("pypi-test", &path, None).await.unwrap());
+        let withheld = format!(
+            "{:?}",
+            h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap()
+        );
         assert!(
             withheld.starts_with("NonServable")
                 && withheld.contains("quarantine_status")
@@ -536,7 +549,7 @@ mod tests {
         let path = "simple/secret/secret-1.0.0-py3-none-any.whl".to_string();
 
         let err =
-            h.uc.serve("private-pypi", &path, None)
+            h.uc.serve(&pypi(), "private-pypi", &path, None)
                 .await
                 .expect_err("anonymous on private MUST be denied");
         assert!(
@@ -548,6 +561,33 @@ mod tests {
                 })
             ),
             "expected Repository NotFound (anti-enumeration), got {err:?}"
+        );
+    }
+
+    /// A repository outside the served set is refused as a missing one,
+    /// whatever its visibility: the PyPI metadata route never serves another
+    /// protocol's repository.
+    #[tokio::test]
+    async fn serve_on_an_unserved_repo_returns_notfound() {
+        let h = build_harness(RbacAccess::Disabled);
+        let repo = private_pypi_repo("private-pypi");
+        h.repositories.insert(repo);
+        let path = "simple/secret/secret-1.0.0-py3-none-any.whl".to_string();
+        let npm = crate::use_cases::test_support::serving(RepositoryFormat::Npm);
+
+        let err =
+            h.uc.serve(&npm, "private-pypi", &path, None)
+                .await
+                .expect_err("a repository the route does not serve is refused");
+        assert!(
+            matches!(
+                err,
+                AppError::Domain(DomainError::NotFound {
+                    entity: "Repository",
+                    ..
+                })
+            ),
+            "{err:?}"
         );
     }
 
@@ -583,7 +623,8 @@ mod tests {
             QuarantineStatus::Quarantined,
         );
 
-        let artifact = expect_non_servable(h.uc.serve("pypi-test", &path, None).await.unwrap());
+        let artifact =
+            expect_non_servable(h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap());
         assert_eq!(artifact.quarantine_status, QuarantineStatus::Quarantined);
         assert!(
             artifact.quarantine_deadline.is_some(),
@@ -630,7 +671,8 @@ mod tests {
             )],
         );
 
-        let artifact = expect_non_servable(h.uc.serve("pypi-test", &path, None).await.unwrap());
+        let artifact =
+            expect_non_servable(h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap());
         assert_eq!(artifact.quarantine_status, QuarantineStatus::Rejected);
         assert_eq!(
             artifact.rejection_reason,
@@ -661,7 +703,8 @@ mod tests {
             QuarantineStatus::ScanIndeterminate,
         );
 
-        let artifact = expect_non_servable(h.uc.serve("pypi-test", &path, None).await.unwrap());
+        let artifact =
+            expect_non_servable(h.uc.serve(&pypi(), "pypi-test", &path, None).await.unwrap());
         assert_eq!(
             artifact.quarantine_status,
             QuarantineStatus::ScanIndeterminate
@@ -684,6 +727,7 @@ mod tests {
 
         let err =
             h.uc.serve(
+                &pypi(),
                 "pypi-test",
                 "simple/example/example-1.0.0-py3-none-any.whl",
                 None,
@@ -709,6 +753,7 @@ mod tests {
 
         let err =
             h.uc.serve(
+                &pypi(),
                 "pypi-test",
                 "simple/missing/missing-1.0.0-py3-none-any.whl",
                 None,

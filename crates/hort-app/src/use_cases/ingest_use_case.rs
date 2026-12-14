@@ -8,7 +8,7 @@ use tokio::io::AsyncRead;
 use uuid::Uuid;
 
 use hort_domain::entities::artifact::{Artifact, ArtifactMetadata, QuarantineStatus};
-use hort_domain::entities::repository::Repository;
+use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::entities::scan_policy::{ProvenanceMode, ScanPolicyProjection};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::{
@@ -593,6 +593,31 @@ type IngestInnerError = Box<(InnerIngestError, Option<String>, Option<IngestResu
 /// `ingest_inner`'s success shape: `(artifact, was_duplicate, repo_key,
 /// ingested_event_id)` — see [`IngestUseCase::ingest_inner`] docstring.
 type IngestInnerOk = (Artifact, bool, String, Uuid);
+
+/// Whether `handler` declares `format`, as its own `format_key` or one of
+/// its `alias_formats` — the admission half of
+/// [`IngestUseCase::verify_repository_and_format`].
+///
+/// The relation is the handler registry's own: the registry files a handler
+/// under its `format_key` and under every alias's `to_string()`, and a
+/// repository resolves its handler by its format's `to_string()`. So both
+/// halves compare the rendered key. Typed containment of the aliases is a
+/// different relation — `RepositoryFormat::Other("conda")` and
+/// `RepositoryFormat::Conda` render to one key yet compare unequal — and so
+/// is parsing `format_key` back into a `RepositoryFormat`, which maps a
+/// deprecated spelling onto a variant the registry files under another key.
+///
+/// What it proves is that *this* handler declares the format, not that a
+/// registered one does: the use case is handed a handler, never the
+/// registry it came from.
+fn handler_declares_format(handler: &dyn FormatHandler, format: &RepositoryFormat) -> bool {
+    let key = format.to_string();
+    handler.format_key() == key
+        || handler
+            .alias_formats()
+            .iter()
+            .any(|alias| alias.to_string() == key)
+}
 
 /// Output of [`IngestUseCase::resolve_scan_and_provenance_decision`]: the
 /// scan/provenance decisions for one ingest, resolved from a single
@@ -1711,15 +1736,16 @@ impl IngestUseCase {
         stream: Box<dyn AsyncRead + Send + Unpin>,
         handler: &dyn FormatHandler,
     ) -> AppResult<IngestOutcome> {
-        // 0a. Repository exists and its declared format is the coords'
-        //     format — the same primitive `ingest_direct` and
-        //     `ingest_verified` run, and before any byte is stored so a
-        //     mismatch cannot leave a CAS orphan. The inbound routes stamp
-        //     their own protocol's format on the coords and no extractor
-        //     filters repositories by format, so this comparison is the only
-        //     thing that keeps a repository whose format the route does not
-        //     serve from acquiring an artifact here.
-        self.verify_repository_and_format(repository_id, &coords)
+        // 0a. Repository exists, the coords describe it, and `handler`
+        //     declares its format — the same primitive `ingest_direct`,
+        //     `ingest_verified` and `register_by_hash` run, and before any
+        //     byte is stored so a refusal cannot leave a CAS orphan. The
+        //     route stamps the coords from the repository it resolved, so
+        //     they say nothing about which repositories its protocol
+        //     serves: the handler's own declaration is what keeps a
+        //     repository the OCI handler does not serve from acquiring a
+        //     signature manifest here.
+        self.verify_repository_and_format(repository_id, &coords, handler)
             .await
             .map_err(|e| e.0.into_app_error())?;
 
@@ -2661,17 +2687,44 @@ impl IngestUseCase {
         Ok(())
     }
 
-    /// Steps 1-2: verify repository exists and the format matches — a PyPI
-    /// handler must not ingest into an npm repository. Reject BEFORE
-    /// `storage.put` so a mismatched request cannot create a CAS orphan.
-    /// The caller controls both `coords.format` (derived from the route)
-    /// and the target repo (its key), so the mismatch is a clean
-    /// `Validation` error. The repo is needed both for the `repository`
-    /// metric label and for downstream quarantine emission.
+    /// Steps 1-2: the repository exists, and the request may write into it.
+    /// The single site of two independent refusals, run by every
+    /// `IngestUseCase` entry point that creates an artifact, and run BEFORE
+    /// `storage.put` so a refused request cannot create a CAS orphan. The
+    /// repo is needed both for the `repository` metric label and for
+    /// downstream quarantine emission.
+    ///
+    /// One creator of an `artifacts` row runs no part of it:
+    /// `ProvenanceOrchestration::commit_referrer_manifest` builds a referrer
+    /// manifest's row against the lifecycle port and holds no
+    /// `FormatHandler`. It needs no check, because it writes only beside an
+    /// artifact that already exists, into that artifact's repository: it
+    /// adds no artifact to a repository that did not already hold one, and
+    /// the three creators checked here decide which repositories those are.
+    /// A creator that chooses its own repository has no such premise and
+    /// belongs behind this check.
+    ///
+    /// - **Consistency** — `coords.format` is the repository's format: the
+    ///   coordinates describe this repository. A caller that stamps them
+    ///   from the resolved repository satisfies it by construction; one
+    ///   that takes the format from elsewhere (seed import takes it from
+    ///   the operator's input) is held to the repository by it.
+    /// - **Admission** — `handler` declares the repository's format, as its
+    ///   own `format_key` or one of its `alias_formats`: a protocol writes
+    ///   only into a repository its handler serves. This cannot be read off
+    ///   the coordinates, because a caller stamping them from the
+    ///   repository copies the very value it would be compared against. So
+    ///   a repository whose format no shipped handler declares — `bower`,
+    ///   `conda`, `generic` — acquires no artifact, and a PyPI handler
+    ///   cannot write into an npm repository.
+    ///
+    /// Consistency is checked first: coordinates that do not describe the
+    /// repository are the caller's defect whichever handler it passed.
     async fn verify_repository_and_format(
         &self,
         repository_id: Uuid,
         coords: &ArtifactCoords,
+        handler: &dyn FormatHandler,
     ) -> Result<Repository, IngestInnerError> {
         let repo = self
             .repositories
@@ -2679,12 +2732,24 @@ impl IngestUseCase {
             .await
             .map_err(|e| (InnerIngestError::Other(AppError::Domain(e)), None, None))?;
 
-        if coords.format != repo.format {
+        let refusal = if coords.format != repo.format {
+            Some(format!(
+                "format mismatch: repository {} is {}, coords declare {}",
+                repo.key, repo.format, coords.format
+            ))
+        } else if !handler_declares_format(handler, &repo.format) {
+            Some(format!(
+                "format mismatch: repository {} is {}, which the {} handler does not serve",
+                repo.key,
+                repo.format,
+                handler.format_key()
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
             return Err(Box::new((
-                InnerIngestError::Other(AppError::Domain(DomainError::Validation(format!(
-                    "format mismatch: repository {} is {}, coords declare {}",
-                    repo.key, repo.format, coords.format
-                )))),
+                InnerIngestError::Other(AppError::Domain(DomainError::Validation(message))),
                 Some(repo.key.clone()),
                 None,
             )));
@@ -4155,7 +4220,7 @@ impl IngestUseCase {
         suppress_cascade_seed: bool,
     ) -> Result<(IngestInnerOk, u64), IngestInnerError> {
         let repo = self
-            .verify_repository_and_format(repository_id, &coords)
+            .verify_repository_and_format(repository_id, &coords, handler)
             .await?;
         let repo_key = repo.key.clone();
 
@@ -5005,31 +5070,23 @@ impl IngestUseCase {
             return Err(RegisterError::MetadataTooLarge { err, repo_key });
         }
 
-        // Resolve target repo — needed for the `repository` metric label
-        // and the format-match check below.
-        let repo = match self.repositories.find_by_id(repository_id).await {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(RegisterError::Other {
-                    err: AppError::Domain(e),
-                    repo_key: None,
-                });
-            }
-        };
+        // Resolve the target repo — needed for the `repository` metric
+        // label — through the one check every `IngestUseCase` entry point
+        // that creates an artifact runs: the coords describe the
+        // repository, and `handler` declares its format. Rejected before
+        // any authorisation or event work; a mis-routed mount is a caller
+        // bug, not a security-sensitive state transition.
+        let repo = self
+            .verify_repository_and_format(repository_id, &coords, handler)
+            .await
+            .map_err(|refused| {
+                let (err, repo_key, _) = *refused;
+                RegisterError::Other {
+                    err: err.into_app_error(),
+                    repo_key,
+                }
+            })?;
         let repo_key = repo.key.clone();
-
-        // Format mismatch — same invariant as `Self::ingest`. Reject
-        // before any authorisation or event work; a mis-routed mount is
-        // a caller bug, not a security-sensitive state transition.
-        if coords.format != repo.format {
-            return Err(RegisterError::Other {
-                err: AppError::Domain(DomainError::Validation(format!(
-                    "format mismatch: repository {} is {}, coords declare {}",
-                    repo.key, repo.format, coords.format
-                ))),
-                repo_key: Some(repo_key),
-            });
-        }
 
         // Captured now (not read off `repo.format` again later) because
         // `ArtifactMetadata { format: repo.format, .. }` below MOVES
@@ -7312,20 +7369,39 @@ mod tests {
         assert_metric_absent(&entries, "hort_ingest_size_bytes");
     }
 
-    /// A repository whose format no handler serves cannot hold an
-    /// artifact: the serving routes that answer for it stamp their own
-    /// protocol's format on the coords (`bower` is answered by the npm
-    /// route, `conda` by the PyPI route), and ingest refuses coords whose
-    /// format differs from the repository's before any byte is stored or
-    /// event written, on all three artifact-creating entry points: the
-    /// upload path, the mount path and the signature-manifest path.
+    /// A repository whose format no handler declares cannot hold an
+    /// artifact. The serving routes stamp their coordinates from the
+    /// repository they resolved, so the coordinates always describe it and
+    /// cannot say which repositories the route's protocol serves. What
+    /// refuses the write is the admission half of the one check every
+    /// `IngestUseCase` entry point that creates an artifact runs: the
+    /// handler the route hands over must declare the repository's format,
+    /// as its own key or one of its aliases. It refuses before any byte is
+    /// stored or event written, on all three paths that run the check:
+    /// `ingest_inner` (the upload and pull-through leader path),
+    /// `register_by_hash_inner` (the mount and follower path) and the
+    /// signature-manifest path, which builds its artifact by hand. Those are
+    /// the three creators in `IngestUseCase`; an entry point added beside
+    /// them belongs in this test too. The fourth creator of an `artifacts`
+    /// row, `ProvenanceOrchestration::commit_referrer_manifest`, runs no
+    /// check and needs none: it writes only into the repository of an
+    /// artifact one of these three already admitted (see
+    /// `verify_repository_and_format`).
     ///
-    /// The signature path was the third and was missing from this list
-    /// because it builds its artifact by hand rather than through
-    /// `ingest_inner` or `register_by_hash_inner`, so the two paths that
-    /// shared a check were the two this test could see. A reader finding the
-    /// list later should read three as the complete set: a fourth
-    /// artifact-creating entry point belongs here too.
+    /// The formats driven include the OCI-family names no handler declares:
+    /// `docker`, the name an operator is likeliest to give an OCI registry,
+    /// and `helm_oci` and `wasm_oci`, whose keys end in the OCI handler's
+    /// own — so a comparison looser than equality on the handler's key
+    /// would admit them.
+    ///
+    /// Every submission below is one a route makes: coordinates stamped
+    /// from the resolved repository, handed with that route's handler to
+    /// the entry point the route calls — the pull-through leader and
+    /// follower on every protocol, the hosted publish on the three that
+    /// publish through `ingest_direct`, and OCI's cross-repository mount
+    /// and signature manifest. The stubs declare exactly what the shipped
+    /// handlers declare; one declaring more would admit a write production
+    /// refuses.
     ///
     /// The upstream-index cache invalidator relies on exactly this: it is
     /// entered only after an `ArtifactRejected` on an existing artifact,
@@ -7335,48 +7411,116 @@ mod tests {
     /// naming the row.
     #[test]
     fn a_repository_no_handler_serves_cannot_hold_an_artifact() {
-        for (repo_format, route_format) in [
-            (RepositoryFormat::Bower, RepositoryFormat::Npm),
-            (RepositoryFormat::Conda, RepositoryFormat::Pypi),
+        // Every shipped protocol, by its handler's key, with whether its
+        // hosted publish calls `ingest_direct` — a fact of the serving
+        // crate, not of the handler. Each stub declares what its handler
+        // declares, read from the one table that states it.
+        const PUBLISHES_DIRECT: [(&str, bool); 5] = [
+            ("npm", true),
+            ("pypi", false),
+            ("maven", true),
+            ("cargo", true),
+            ("oci", false),
+        ];
+        let mut covered: Vec<&str> = PUBLISHES_DIRECT.iter().map(|(key, _)| *key).collect();
+        covered.sort_unstable();
+        let mut shipped: Vec<&str> = SHIPPED_PROTOCOLS.iter().map(|p| p.key).collect();
+        shipped.sort_unstable();
+        assert_eq!(
+            covered, shipped,
+            "a shipped protocol this test does not drive"
+        );
+        let protocols = PUBLISHES_DIRECT
+            .map(|(key, publishes_direct)| (StubFormatHandler::shipped(key), publishes_direct));
+        let refused_for_admission = |err: AppError, what: &str| {
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::Validation(m))
+                    if m.contains("handler does not serve")),
+                "{what}: {err:?}"
+            );
+        };
+
+        for repo_format in [
+            RepositoryFormat::Bower,
+            RepositoryFormat::Conda,
+            RepositoryFormat::Generic,
+            RepositoryFormat::Podman,
+            RepositoryFormat::Docker,
+            RepositoryFormat::HelmOci,
+            RepositoryFormat::WasmOci,
         ] {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let (uc, _artifacts, _events, lifecycle, storage, repos) = make_use_case();
                 let mut repo = sample_repository();
                 repo.format = repo_format.clone();
                 let repo_id = repo.id;
+                // What every serving route hands ingest: the coordinates
+                // carry the format of the repository it resolved.
+                let route_coords = ArtifactCoords {
+                    format: repo.format.clone(),
+                    ..sample_coords()
+                };
                 repos.insert(repo);
-
-                let mut direct = req(repo_id);
-                direct.coords.format = route_format.clone();
-                let err = uc
-                    .ingest_direct(direct, content_stream(b"never stored"), &test_handler())
-                    .await
-                    .expect_err("the upload path must refuse the route's format");
-                assert!(
-                    matches!(&err, AppError::Domain(DomainError::Validation(m))
-                        if m.contains("format mismatch")),
-                    "{repo_format:?}: {err:?}"
-                );
-
-                let mut mount = req_legacy(repo_id);
-                mount.coords.format = route_format.clone();
                 let hash: ContentHash = EMPTY_HASH.parse().unwrap();
-                let err = uc
-                    .register_by_hash(mount, hash, None, &test_handler())
-                    .await
-                    .expect_err("the mount path must refuse the route's format");
-                assert!(
-                    matches!(&err, AppError::Domain(DomainError::Validation(m))
-                        if m.contains("format mismatch")),
-                    "{repo_format:?}: {err:?}"
-                );
+                storage.insert_content(hash.clone(), b"bytes another repository holds".to_vec());
 
-                let mut signature = oci_coords();
-                signature.format = route_format.clone();
+                for (handler, publishes_direct) in &protocols {
+                    let what = format!("{repo_format} through the {} route", handler.key);
+
+                    let leader = VerifiedIngestRequest::ProtocolNative {
+                        repository_id: repo_id,
+                        coords: route_coords.clone(),
+                        content_type: "application/octet-stream".into(),
+                        actor: sample_actor(),
+                        payload_metadata: serde_json::Value::Null,
+                        upstream_digest: sha256_of(b"never stored").parse().unwrap(),
+                        upstream_published_at: None,
+                        trust_upstream_publish_time: false,
+                    };
+                    let err = uc
+                        .ingest_verified(leader, &[], content_stream(b"never stored"), handler)
+                        .await
+                        .expect_err("the pull-through leader must be refused");
+                    refused_for_admission(err, &format!("{what}, leader"));
+
+                    let follower = RegisterExistingCasBlobRequest {
+                        coords: route_coords.clone(),
+                        ..recb_req(repo_id, hash.clone())
+                    };
+                    let err = uc
+                        .register_existing_cas_blob(follower, handler)
+                        .await
+                        .expect_err("the pull-through follower must be refused");
+                    refused_for_admission(err, &format!("{what}, follower"));
+
+                    if *publishes_direct {
+                        let publish = DirectIngestRequest {
+                            coords: route_coords.clone(),
+                            ..req(repo_id)
+                        };
+                        let err = uc
+                            .ingest_direct(publish, content_stream(b"never stored"), handler)
+                            .await
+                            .expect_err("the hosted publish must be refused");
+                        refused_for_admission(err, &format!("{what}, publish"));
+                    }
+                }
+
+                let oci = &protocols[4].0;
+                let mount = IngestRequest {
+                    coords: route_coords.clone(),
+                    ..req_legacy(repo_id)
+                };
+                let err = uc
+                    .register_by_hash(mount, hash.clone(), None, oci)
+                    .await
+                    .expect_err("the OCI cross-repository mount must be refused");
+                refused_for_admission(err, &format!("{repo_format}, OCI mount"));
+
                 let err = uc
                     .ingest_signature_manifest(
                         repo_id,
-                        signature,
+                        route_coords.clone(),
                         "application/vnd.oci.image.manifest.v1+json".into(),
                         sample_actor(),
                         serde_json::Value::Null,
@@ -7384,32 +7528,99 @@ mod tests {
                         None,
                         &[],
                         content_stream(b"never stored"),
-                        &test_handler(),
+                        oci,
                     )
                     .await
-                    .expect_err("the signature path must refuse the route's format");
-                assert!(
-                    matches!(&err, AppError::Domain(DomainError::Validation(m))
-                        if m.contains("format mismatch")),
-                    "{repo_format:?}: {err:?}"
-                );
+                    .expect_err("the OCI signature manifest must be refused");
+                refused_for_admission(err, &format!("{repo_format}, OCI signature"));
 
-                assert_eq!(storage.put_call_count(), 0, "{repo_format:?}");
+                assert_eq!(storage.put_call_count(), 0, "{repo_format}");
                 assert!(
                     lifecycle.committed_transitions().is_empty(),
-                    "{repo_format:?}: no artifact row may be minted"
+                    "{repo_format}: no artifact row may be minted"
                 );
             });
         }
     }
 
+    /// Admission is the handler registry's own relation — the rendered
+    /// key, on both halves — and not one that merely agrees with it on the
+    /// shipped handlers. Typed containment of the aliases would refuse the
+    /// first case (`Other("conda")` and `Conda` compare unequal yet render
+    /// to one key, the key a `conda` repository resolves its handler by);
+    /// parsing the handler's key into a format would admit the second
+    /// (`conda_native` parses as `Conda`, but the registry files that
+    /// handler under `conda_native`, which no repository's format renders
+    /// to).
+    ///
+    /// `registry_of` refuses both declarations, so neither handler can be
+    /// registered. The use case is handed a handler, never the registry,
+    /// so the relation it applies is pinned here on its own.
+    #[test]
+    fn admission_compares_the_rendered_key_the_registry_resolves_by() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (uc, _artifacts, _events, lifecycle, storage, repos) = make_use_case();
+            let mut repo = sample_repository();
+            repo.format = RepositoryFormat::Conda;
+            let repo_id = repo.id;
+            repos.insert(repo);
+            let conda_coords = |path: &str| ArtifactCoords {
+                path: path.into(),
+                format: RepositoryFormat::Conda,
+                ..sample_coords()
+            };
+
+            let alias_spelled_as_other = StubFormatHandler::new("future")
+                .with_alias_formats(vec![RepositoryFormat::Other("conda".into())])
+                .with_max_bytes(10 * 1024 * 1024);
+            let admitted = DirectIngestRequest {
+                coords: conda_coords("admitted/1.0.0/admitted-1.0.0.tar.gz"),
+                ..req(repo_id)
+            };
+            uc.ingest_direct(
+                admitted,
+                content_stream(b"admitted"),
+                &alias_spelled_as_other,
+            )
+            .await
+            .expect("the registry resolves this handler for a `conda` repository");
+
+            let key_in_a_deprecated_spelling =
+                StubFormatHandler::new("conda_native").with_max_bytes(10 * 1024 * 1024);
+            let refused = DirectIngestRequest {
+                coords: conda_coords("refused/1.0.0/refused-1.0.0.tar.gz"),
+                ..req(repo_id)
+            };
+            let err = uc
+                .ingest_direct(
+                    refused,
+                    content_stream(b"refused"),
+                    &key_in_a_deprecated_spelling,
+                )
+                .await
+                .expect_err("the registry resolves no `conda` repository to this handler");
+            assert!(
+                matches!(&err, AppError::Domain(DomainError::Validation(m))
+                    if m.contains("the conda_native handler does not serve")),
+                "{err:?}"
+            );
+
+            assert_eq!(
+                storage.put_call_count(),
+                1,
+                "only the admitted write stored bytes"
+            );
+            assert_eq!(lifecycle.committed_transitions().len(), 1);
+        });
+    }
+
     /// A repository declared with a format other than the route's cannot
     /// acquire a signature manifest either. `ingest_signature_manifest` is
-    /// the third artifact-creating entry point, and it must refuse
-    /// mismatched coords before the CAS put — otherwise a repository no
-    /// handler serves is inert on the upload and mount paths yet still
-    /// takes an artifact row through the one route branch that creates
-    /// signatures, and the refusal would leave the manifest bytes
+    /// the third `IngestUseCase` entry point that creates an artifact, and
+    /// it must refuse mismatched coords before the CAS put — otherwise a
+    /// repository no handler serves is inert on the upload and mount paths
+    /// yet still takes an artifact row through the one route branch that
+    /// creates signatures, and the refusal would leave the manifest bytes
     /// unreferenced in CAS.
     #[test]
     fn a_signature_manifest_cannot_enter_a_repository_of_another_format() {
@@ -11114,7 +11325,7 @@ mod tests {
         let mut first_req = recb_req(repo_id, hash.clone());
         first_req.coords = oci_coords();
         let first = uc
-            .register_existing_cas_blob(first_req, &test_handler())
+            .register_existing_cas_blob(first_req, &oci_test_handler())
             .await
             .expect("initial follower registration succeeds");
         assert!(
@@ -11134,7 +11345,7 @@ mod tests {
         repeat_req.coords = oci_coords();
         repeat_req.claimed_edges = vec![claimed_layer.clone()];
         let repeat = uc
-            .register_existing_cas_blob(repeat_req, &test_handler())
+            .register_existing_cas_blob(repeat_req, &oci_test_handler())
             .await
             .expect("repeat follower registration restores the missing claim");
 
@@ -11152,7 +11363,7 @@ mod tests {
         third_req.coords = oci_coords();
         third_req.claimed_edges = vec![claimed_layer];
         let third = uc
-            .register_existing_cas_blob(third_req, &test_handler())
+            .register_existing_cas_blob(third_req, &oci_test_handler())
             .await
             .expect("already-restored claim stays idempotent");
         assert_eq!(third.claimed_edges_written, 0);
@@ -11183,7 +11394,7 @@ mod tests {
             req.claimed_edges = claimed_edges;
             req
         };
-        uc.register_existing_cas_blob(request(Vec::new()), &test_handler())
+        uc.register_existing_cas_blob(request(Vec::new()), &oci_test_handler())
             .await
             .expect("initial registration succeeds");
         refs.fail_next_insert_for_kind(
@@ -11192,7 +11403,7 @@ mod tests {
         );
 
         let err = uc
-            .register_existing_cas_blob(request(vec![claim.clone()]), &test_handler())
+            .register_existing_cas_blob(request(vec![claim.clone()]), &oci_test_handler())
             .await
             .expect_err("a failed repair must fail the duplicate call");
         assert!(matches!(err, AppError::Domain(DomainError::Invariant(_))));
@@ -11206,7 +11417,7 @@ mod tests {
         assert_eq!(lifecycle.committed_transitions().len(), 1);
 
         let retry = uc
-            .register_existing_cas_blob(request(vec![claim]), &test_handler())
+            .register_existing_cas_blob(request(vec![claim]), &oci_test_handler())
             .await
             .expect("next repeat repairs the claim");
         assert_eq!(retry.claimed_edges_written, 1);
@@ -11772,7 +11983,7 @@ mod tests {
 
         let mut req = req_legacy(repo_id);
         req.coords.format = RepositoryFormat::Oci;
-        uc.register_by_hash(req, hash, None, &test_handler())
+        uc.register_by_hash(req, hash, None, &oci_test_handler())
             .await
             .expect("the repeat must succeed");
 
@@ -12469,6 +12680,71 @@ mod tests {
             "hort_ingest_duration_seconds",
             &[("format", "pypi")],
         );
+    }
+
+    /// Both of the format refusals on the mount path name the repository
+    /// they refused in `hort_ingest_total`: the repository was found, so the
+    /// refusal is a fact about it, not about an unknown one — the label
+    /// `ingest_direct` gives the same refusal
+    /// (`ingest_format_mismatch_rejects_before_storage_put`).
+    #[test]
+    fn register_by_hash_format_refusals_are_labelled_with_the_repository() {
+        let snap = capture_metrics(|| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (uc, _artifacts, _events, _lifecycle, storage, repos) = make_use_case();
+                let hash: ContentHash = EMPTY_HASH.parse().unwrap();
+                storage.insert_content(hash.clone(), Vec::new());
+
+                // Consistency: `pypi` coordinates for an `npm` repository.
+                let mut npm = sample_repository();
+                npm.format = RepositoryFormat::Npm;
+                npm.key = "npm-mount-target".into();
+                let npm_id = npm.id;
+                repos.insert(npm);
+                let err = uc
+                    .register_by_hash(req_legacy(npm_id), hash.clone(), None, &test_handler())
+                    .await
+                    .expect_err("coordinates that do not describe the repository");
+                assert!(err.to_string().contains("coords declare pypi"), "{err}");
+
+                // Admission: coordinates that describe a `bower` repository,
+                // through a handler that does not declare it.
+                let mut bower = sample_repository();
+                bower.format = RepositoryFormat::Bower;
+                bower.key = "bower-mount-target".into();
+                let bower_id = bower.id;
+                repos.insert(bower);
+                let mount = IngestRequest {
+                    coords: ArtifactCoords {
+                        format: RepositoryFormat::Bower,
+                        ..sample_coords()
+                    },
+                    ..req_legacy(bower_id)
+                };
+                let err = uc
+                    .register_by_hash(mount, hash, None, &StubFormatHandler::new("npm"))
+                    .await
+                    .expect_err("a repository the handler does not declare");
+                assert!(err.to_string().contains("handler does not serve"), "{err}");
+            });
+        });
+
+        let entries = snap.into_vec();
+        for (format, repository) in [
+            ("pypi", "npm-mount-target"),
+            ("bower", "bower-mount-target"),
+        ] {
+            assert_counter(
+                &entries,
+                "hort_ingest_total",
+                &[
+                    ("format", format),
+                    ("repository", repository),
+                    ("result", "validation_error"),
+                ],
+                1,
+            );
+        }
     }
 
     /// Pin that `register_by_hash` emits `metadata_too_large` on the
@@ -18062,7 +18338,11 @@ mod tests {
     /// policy that does not transit a gitops apply.
     #[test]
     fn cascade_seed_refused_for_a_format_with_no_version_discovery_group() {
-        let repo = repo_with_transitive_deps_trigger();
+        // An OCI repository carrying the trigger, so the repository and the
+        // handler it is written through are the same non-participating
+        // format: ingest admits only a repository the handler declares.
+        let mut repo = repo_with_transitive_deps_trigger();
+        repo.format = RepositoryFormat::Oci;
         let repo_id = repo.id;
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -18079,7 +18359,11 @@ mod tests {
                 "the premise: this stub stands for a non-participating format",
             );
 
-            uc.ingest_direct(req(repo_id), content_stream(b"x"), &handler)
+            let oci_req = DirectIngestRequest {
+                coords: oci_coords(),
+                ..req(repo_id)
+            };
+            uc.ingest_direct(oci_req, content_stream(b"x"), &handler)
                 .await
                 .expect("ingest");
 
@@ -18448,7 +18732,7 @@ mod tests {
             let hash: ContentHash = ZERO_HASH.parse().unwrap();
             storage.insert_content(hash.clone(), b"oci manifest bytes".to_vec());
 
-            uc.register_by_hash(oci_req_legacy(repo_id), hash, None, &test_handler())
+            uc.register_by_hash(oci_req_legacy(repo_id), hash, None, &oci_test_handler())
                 .await
                 .expect(
                     "non-seed OCI registration under Required must succeed (held, not rejected)",
@@ -19137,6 +19421,16 @@ mod tests {
         let mut repo = sample_repository();
         repo.format = RepositoryFormat::Oci;
         repo
+    }
+
+    /// The OCI counterpart of [`test_handler`]: `format_key = "oci"` to line
+    /// up with [`oci_repo`] and [`oci_coords`], no alias because the OCI
+    /// handler declares none, and the same permissive declared max. Ingest
+    /// admits a repository only when the handler it is handed declares the
+    /// repository's format, so an OCI fixture handed the `pypi` stub is
+    /// refused before it reaches what it means to test.
+    fn oci_test_handler() -> StubFormatHandler {
+        StubFormatHandler::new("oci").with_max_bytes(10 * 1024 * 1024)
     }
 
     fn oci_coords() -> ArtifactCoords {

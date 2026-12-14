@@ -1159,6 +1159,7 @@ mod tests {
     use hort_domain::types::checksum::{HashAlgorithm, UpstreamPublishedChecksum};
 
     use crate::use_cases::artifact_group_use_case::ArtifactGroupUseCase;
+    use crate::use_cases::test_support::shipped_aliases;
     use crate::use_cases::test_support::{
         sample_repository, DottedNumericOrdering, MockArtifactGroupLifecyclePort,
         MockArtifactGroupRepository, MockArtifactLifecycle, MockArtifactRepository,
@@ -1418,6 +1419,14 @@ mod tests {
         fn format_key(&self) -> &str {
             "npm"
         }
+        // What the shipped handler under this key declares: ingest admits a
+        // repository only when the handler it is handed declares its
+        // format, so a stub declaring less would refuse the alias writes
+        // production accepts, and one declaring more would admit writes
+        // production refuses.
+        fn alias_formats(&self) -> &[RepositoryFormat] {
+            shipped_aliases(self.format_key())
+        }
         fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
             unreachable!("not exercised by the dispatch test")
         }
@@ -1555,6 +1564,10 @@ mod tests {
     impl FormatHandler for PypiDispatchStub {
         fn format_key(&self) -> &str {
             "pypi"
+        }
+        // For the reason on `NpmDispatchStub::alias_formats`.
+        fn alias_formats(&self) -> &[RepositoryFormat] {
+            shipped_aliases(self.format_key())
         }
         fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
             unreachable!("not exercised by the dispatch test")
@@ -1733,6 +1746,10 @@ mod tests {
     impl FormatHandler for MavenDispatchStub {
         fn format_key(&self) -> &str {
             "maven"
+        }
+        // For the reason on `NpmDispatchStub::alias_formats`.
+        fn alias_formats(&self) -> &[RepositoryFormat] {
+            shipped_aliases(self.format_key())
         }
         fn parse_download_path(&self, _path: &str) -> DomainResult<ArtifactCoords> {
             unreachable!("not exercised by the dispatch test")
@@ -2706,10 +2723,12 @@ mod tests {
     // -- a repository declared with an alias -----------------------------
     //
     // The registry registers a protocol's handler under each alias it
-    // lists, mirrored here by registering the stub under the alias key.
-    // The leaf must fetch as the protocol fetches and ingest under the
-    // repository's own declared format: ingest refuses coords whose format
-    // is not the repository's, so `urls_succeeded` is what proves both.
+    // lists, mirrored here by registering the stub under the alias key; the
+    // stub lists the alias as the real handler does, because ingest admits
+    // only a repository whose format its handler declares. The leaf must
+    // fetch as the protocol fetches and ingest under the repository's own
+    // declared format: ingest refuses coords whose format is not the
+    // repository's, so `urls_succeeded` is what proves both.
 
     /// Run one leaf for a repository declared `format`, whose handler is
     /// registered under that format's key, after `seed` has populated the

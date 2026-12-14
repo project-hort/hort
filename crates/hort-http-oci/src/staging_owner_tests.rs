@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use hort_app::use_cases::staging_sweep::StagingSweepUseCase;
 use hort_app::use_cases::test_support::sample_repository;
-use hort_domain::entities::repository::RepositoryFormat;
+use hort_domain::entities::repository::{Repository, RepositoryFormat};
 use hort_domain::error::{DomainError, DomainResult};
 use hort_domain::events::ApiActor;
 use hort_domain::ports::ephemeral_store::EphemeralStore;
@@ -45,6 +45,7 @@ fn run<F: std::future::Future<Output = T>, T>(f: F) -> T {
 struct Harness {
     ctx: Arc<AppContext>,
     mocks: MockPorts,
+    repo: Repository,
     repo_id: Uuid,
     actor: ApiActor,
 }
@@ -57,10 +58,11 @@ impl Harness {
         repo.format = RepositoryFormat::Oci;
         repo.key = "myrepo".into();
         let repo_id = repo.id;
-        mocks.repositories.insert(repo);
+        mocks.repositories.insert(repo.clone());
         Self {
             ctx,
             mocks,
+            repo,
             repo_id,
             actor: ApiActor {
                 user_id: Uuid::new_v4(),
@@ -160,7 +162,7 @@ fn an_open_session_is_live_and_a_cancelled_or_finalized_one_is_ended() {
             sha256(b"b"),
             None,
             h.actor.clone(),
-            h.repo_id,
+            &h.repo,
             NAME,
             MAX_BYTES,
             MAX_AGE,
@@ -320,7 +322,7 @@ fn the_sweep_keeps_a_live_sessions_bytes_and_reclaims_an_ended_ones() {
             sha256(b"live"),
             None,
             h.actor.clone(),
-            h.repo_id,
+            &h.repo,
             NAME,
             MAX_BYTES,
             MAX_AGE,

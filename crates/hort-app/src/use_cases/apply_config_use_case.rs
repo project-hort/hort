@@ -593,15 +593,16 @@ pub struct ApplyConfigUseCase {
     /// claims and handler registry
     /// ([`ScanCoverage::join`](crate::scanning::ScanCoverage::join)).
     scan_coverage: Arc<crate::scanning::ScanCoverage>,
-    /// Row 19 — the formats some mounted inbound HTTP crate declares it
-    /// serves as a `type: virtual` repository, handed to the pre-write
+    /// Row 19 — the formats some mounted inbound HTTP crate serves as a
+    /// `type: virtual` repository, handed to the pre-write
     /// [`StaticConfigValidator`](crate::lint::StaticConfigValidator)
     /// unchanged. A **required** [`Self::new`] parameter for
     /// [`Self::version_discovery_capable_formats`]' reason: no default
     /// answers row 19 correctly, and a set a composition root could forget
     /// to supply would either refuse every virtual repository or accept
     /// `virtualMembers` nothing serves. The composition root passes the
-    /// union of the mounted serving crates' own declarations.
+    /// set it derives from the mounted serving crates' statements over the
+    /// handler registry.
     virtual_serve_capable_formats: Arc<HashSet<String>>,
     /// Row 20 — the format registry keys whose fetches read
     /// `proxy.indexUpstreamUrl`, handed to the pre-write
@@ -7859,8 +7860,8 @@ mod tests {
                     "must name both formats, got: {msg}"
                 );
                 assert!(
-                    msg.contains("no format-compatibility check is implemented"),
-                    "must say the control is missing, got: {msg}"
+                    msg.contains("only apply compares the two"),
+                    "must say apply is the only equality check, got: {msg}"
                 );
             }
             other => panic!("expected AppError::Domain(DomainError::Validation(_)), got {other:?}"),

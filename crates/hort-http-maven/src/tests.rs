@@ -39,7 +39,10 @@ fn handle() -> metrics_exporter_prometheus::PrometheusHandle {
 
 fn router(ctx: Arc<AppContext>) -> Router {
     Router::new()
-        .nest("/maven", maven_routes(&ctx.upstream_proxy))
+        .nest(
+            "/maven",
+            maven_routes(&ctx.upstream_proxy, &ctx.served_formats),
+        )
         .with_state(ctx)
 }
 
@@ -2451,9 +2454,19 @@ mod proxy_pull_through {
     use super::*;
 
     fn proxy_repo(mocks: &MockPorts, key: &str) -> Repository {
+        proxy_repo_with_format(mocks, key, RepositoryFormat::Maven)
+    }
+
+    /// A proxy repository declared under `format` — the Maven key itself or
+    /// one of the keys the Maven handler registers as an alias.
+    fn proxy_repo_with_format(
+        mocks: &MockPorts,
+        key: &str,
+        format: RepositoryFormat,
+    ) -> Repository {
         let mut repo = sample_repository();
         repo.key = key.to_string();
-        repo.format = RepositoryFormat::Maven;
+        repo.format = format;
         repo.repo_type = RepositoryType::Proxy;
         repo.upstream_url = Some("https://repo1.maven.org/maven2".into());
         mocks.repositories.insert(repo.clone());
@@ -2570,6 +2583,182 @@ mod proxy_pull_through {
         let (st, got) = get(&router, &format!("/maven/mvn-mirror/{REL}")).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(got, body, "pulled + verified bytes are served");
+    }
+
+    /// A pull-through into a `gradle` proxy — a key the Maven handler
+    /// registers as an alias — verifies, ingests and serves exactly as a
+    /// `maven` proxy does, and the row and its group are stored under the
+    /// proxy's own format. The download route's coordinates come from
+    /// `MavenFormatHandler::parse_download_path`, which names the Maven
+    /// protocol because a path names no repository; ingest refuses
+    /// coordinates whose format is not the target repository's, so passing
+    /// them on unchanged answered 500.
+    #[tokio::test]
+    async fn alias_proxy_cache_miss_pulls_through_under_the_repositorys_format() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let repo = proxy_repo_with_format(&mocks, "gradle-mirror", RepositoryFormat::Gradle);
+        seed_mapping(&mocks, repo.id);
+
+        let body = b"the actual jar body".to_vec();
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            &format!("{REL}.sha256"),
+            sha256_hex(&body).into_bytes(),
+        );
+        mocks.upstream_proxy.insert_artifact("", REL, body.clone());
+
+        let router = router(ctx);
+        let (st, got) = get(&router, &format!("/maven/gradle-mirror/{REL}")).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pull-through into a gradle proxy answered {st} {}",
+            String::from_utf8_lossy(&got)
+        );
+        assert_eq!(got, body, "pulled + verified bytes are served");
+
+        let stored = mocks.lifecycle.committed_transitions();
+        assert_eq!(stored.len(), 1, "exactly one artifact was committed");
+        let metadata = stored[0]
+            .2
+            .as_ref()
+            .expect("ingest commits the metadata row");
+        assert_eq!(metadata.format, RepositoryFormat::Gradle);
+        let group = mocks
+            .artifact_groups
+            .find_by_member(stored[0].0.id)
+            .await
+            .unwrap()
+            .expect("the pulled jar belongs to a group");
+        assert_eq!(
+            group.coords.format,
+            RepositoryFormat::Gradle,
+            "the jar's group is keyed under the proxy's format"
+        );
+    }
+
+    /// The same pull reached through a `gradle` virtual: the walk resolves
+    /// the `gradle` proxy member and pulls into it, so the row is stored
+    /// under the member's format.
+    #[tokio::test]
+    async fn alias_virtual_pulls_through_its_alias_proxy_member() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let member = proxy_repo_with_format(&mocks, "gradle-mirror", RepositoryFormat::Gradle);
+        seed_mapping(&mocks, member.id);
+        let mut virt = sample_repository();
+        virt.key = "gradle-virt".to_string();
+        virt.format = RepositoryFormat::Gradle;
+        virt.repo_type = RepositoryType::Virtual;
+        mocks.repositories.insert(virt.clone());
+        mocks.repositories.seed_virtual_member(virt.id, member.id);
+
+        let body = b"the actual jar body".to_vec();
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            &format!("{REL}.sha256"),
+            sha256_hex(&body).into_bytes(),
+        );
+        mocks.upstream_proxy.insert_artifact("", REL, body.clone());
+
+        let router = router(ctx);
+        let (st, got) = get(&router, &format!("/maven/gradle-virt/{REL}")).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pull-through via a gradle virtual answered {st} {}",
+            String::from_utf8_lossy(&got)
+        );
+        assert_eq!(got, body);
+
+        let stored = mocks.lifecycle.committed_transitions();
+        assert_eq!(stored.len(), 1, "exactly one artifact was committed");
+        assert_eq!(
+            stored[0].0.repository_id, member.id,
+            "pulled into the member"
+        );
+        let metadata = stored[0]
+            .2
+            .as_ref()
+            .expect("ingest commits the metadata row");
+        assert_eq!(metadata.format, RepositoryFormat::Gradle);
+    }
+
+    /// A virtual of every derived format reads from a hosted **and** a
+    /// pull-through proxy member of its own format, on both paths: the jar
+    /// download, and the A-level `maven-metadata.xml` the virtual
+    /// aggregates. The hosted member owns `foo` and the proxy serves `bar`,
+    /// so neither name is pinned away from the member that holds it. The
+    /// proxy pull lands in the member under the member's format.
+    #[tokio::test]
+    async fn every_derived_virtual_format_reads_hosted_and_proxy_members_on_both_paths() {
+        for format in &virtual_repo::derived_virtual_formats() {
+            let (ctx, mocks) = build_mock_ctx(handle());
+            let hosted = insert_repo(&mocks, "hosted", format.clone());
+            insert_file(
+                &mocks,
+                hosted.id,
+                "com.example:foo",
+                "1.0",
+                REL,
+                b"from-hosted",
+                QuarantineStatus::Released,
+            );
+            let proxy = proxy_repo_with_format(&mocks, "proxy", format.clone());
+            seed_mapping(&mocks, proxy.id);
+            let bar = "com/example/bar/2.0/bar-2.0.jar";
+            let body = b"BAR-FROM-UPSTREAM".to_vec();
+            mocks.upstream_proxy.insert_metadata(
+                "",
+                &format!("{bar}.sha256"),
+                sha256_hex(&body).into_bytes(),
+            );
+            mocks.upstream_proxy.insert_artifact("", bar, body.clone());
+            let mut virt = insert_virtual_over(&mocks, "virt", &[&hosted, &proxy]);
+            virt.format = format.clone();
+            mocks.repositories.insert(virt);
+            let router = router(ctx);
+
+            let (st, got) = get(&router, &format!("/maven/virt/{REL}")).await;
+            assert_eq!(st, StatusCode::OK, "{format}: hosted download");
+            assert_eq!(got, b"from-hosted", "{format}");
+
+            let (st, got) = get(&router, &format!("/maven/virt/{bar}")).await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "{format}: proxy download {}",
+                String::from_utf8_lossy(&got)
+            );
+            assert_eq!(got, body, "{format}: the upstream's bytes");
+            let stored = mocks.lifecycle.committed_transitions();
+            assert_eq!(stored.len(), 1, "{format}: one pulled row");
+            assert_eq!(
+                stored[0].0.repository_id, proxy.id,
+                "{format}: into the member"
+            );
+            let metadata = stored[0]
+                .2
+                .as_ref()
+                .expect("ingest commits the metadata row");
+            assert_eq!(
+                &metadata.format, format,
+                "{format}: under the member's format"
+            );
+
+            for (artifact, version, from) in [("foo", "1.0", "hosted"), ("bar", "2.0", "proxy")] {
+                let (st, xml) = get(
+                    &router,
+                    &format!("/maven/virt/com/example/{artifact}/maven-metadata.xml"),
+                )
+                .await;
+                let xml = String::from_utf8_lossy(&xml);
+                assert_eq!(st, StatusCode::OK, "{format}: {from} metadata {xml}");
+                assert!(
+                    xml.contains(&format!("<version>{version}</version>")),
+                    "{format}: the {from} member's {artifact} {version} is listed: {xml}"
+                );
+            }
+        }
     }
 
     /// Proxy cache miss with NO sidecar upstream → 502 (unproxiable, ADR 0006).
@@ -2754,6 +2943,82 @@ mod proxy_pull_through {
             body, b"SNAPSHOTBYTES",
             "the later member's bytes are served"
         );
+    }
+
+    /// A virtual whose non-proxy owner of `com.example:foo` declares a format
+    /// the Maven protocol does not speak, over a proxy member whose upstream
+    /// carries a new version of the same name and which already holds one
+    /// cached row of it. A member the protocol cannot read is not a member
+    /// that lacks the name: reading it as absent would hand the owner's name
+    /// to the proxy, which is the substitution the pinning rule closes. The
+    /// virtual refuses instead, before any member is read.
+    fn unserved_owner_fixture() -> (Arc<AppContext>, MockPorts) {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let owner = insert_repo(&mocks, "mvn-private", RepositoryFormat::Npm);
+        insert_file(
+            &mocks,
+            owner.id,
+            "com.example:foo",
+            "1.0",
+            REL,
+            b"legit",
+            QuarantineStatus::Released,
+        );
+        let proxy = proxy_repo(&mocks, "mvn-proxy");
+        seed_mapping(&mocks, proxy.id);
+        insert_file(
+            &mocks,
+            proxy.id,
+            "com.example:foo",
+            "8.8.8",
+            "com/example/foo/8.8.8/foo-8.8.8.jar",
+            b"CACHED-ATTACKER-PAYLOAD",
+            QuarantineStatus::Released,
+        );
+        let body = b"ATTACKER-PAYLOAD".to_vec();
+        let attacker = "com/example/foo/9.9.9/foo-9.9.9.jar";
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            &format!("{attacker}.sha256"),
+            sha256_hex(&body).into_bytes(),
+        );
+        mocks.upstream_proxy.insert_artifact("", attacker, body);
+        insert_virtual_over(&mocks, "mvn-virt", &[&owner, &proxy]);
+        (ctx, mocks)
+    }
+
+    /// The opaque server error, naming neither the member nor its format.
+    fn assert_refused(status: StatusCode, body: &[u8]) {
+        let body = String::from_utf8_lossy(body);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.contains("ATTACKER-PAYLOAD"), "{body}");
+        assert!(!body.contains("8.8.8") && !body.contains("9.9.9"), "{body}");
+        assert!(!body.contains("npm"), "the member's format leaks: {body}");
+        assert!(!body.contains("mvn-private"), "the member leaks: {body}");
+    }
+
+    #[tokio::test]
+    async fn virtual_download_an_unserved_owner_does_not_unpin_its_name() {
+        let (ctx, mocks) = unserved_owner_fixture();
+        let (st, body) = get(
+            &router(ctx),
+            "/maven/mvn-virt/com/example/foo/9.9.9/foo-9.9.9.jar",
+        )
+        .await;
+        assert_refused(st, &body);
+        assert_eq!(mocks.upstream_proxy.metadata_calls(), 0);
+        assert_eq!(mocks.upstream_proxy.artifact_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn virtual_metadata_an_unserved_owner_does_not_unpin_its_name() {
+        let (ctx, _mocks) = unserved_owner_fixture();
+        let (st, body) = get(
+            &router(ctx),
+            "/maven/mvn-virt/com/example/foo/maven-metadata.xml",
+        )
+        .await;
+        assert_refused(st, &body);
     }
 
     /// A HOSTED-repo cache miss stays 404 — it must NOT enter the Proxy
@@ -2990,18 +3255,50 @@ mod virtual_repo {
         );
     }
 
-    /// Every format this crate declares it serves virtually is served
-    /// through a virtual: the declaration is what gitops apply admits a
-    /// `type: virtual` repository against, so a format in it that the
-    /// crate did not serve would be accepted and answered 404. `gradle` is
-    /// the case no other test here reaches.
+    /// No member holds a build of the `-SNAPSHOT` version: the walk passes
+    /// every member and the virtual serves no build list rather than one
+    /// assembled from nothing.
     #[tokio::test]
-    async fn every_declared_virtual_format_is_served_through_a_virtual() {
-        assert_eq!(
-            VIRTUAL_SERVE_FORMATS,
-            [RepositoryFormat::Maven, RepositoryFormat::Gradle]
-        );
-        for format in VIRTUAL_SERVE_FORMATS {
+    async fn virtual_v_level_with_no_owning_member_serves_no_builds() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+        let a = insert_repo(&mocks, "mvn-a", RepositoryFormat::Maven);
+        let b = insert_repo(&mocks, "mvn-b", RepositoryFormat::Maven);
+        let _virt = insert_virtual_repo(&mocks, "mvn-virt", &[&a, &b]);
+        let router = router(ctx);
+
+        let (st, body) = get(
+            &router,
+            "/maven/mvn-virt/com/example/foo/1.0-SNAPSHOT/maven-metadata.xml",
+        )
+        .await;
+        let xml = String::from_utf8_lossy(&body);
+        assert!(!xml.contains("<snapshotVersion>"), "{st}: {xml}");
+        assert_eq!(st, StatusCode::NOT_FOUND, "{xml}");
+    }
+
+    /// The formats apply admits a Maven virtual for: every key the
+    /// compiled-in registry files under this protocol. Guarded against an
+    /// empty or protocol-only loop without restating which aliases the
+    /// handler declares — that is the handler's to say.
+    pub(super) fn derived_virtual_formats() -> Vec<RepositoryFormat> {
+        let formats =
+            hort_formats::test_support::compiled_in_formats_speaking(&UPSTREAM_PROXY_FORMAT);
+        assert!(formats.len() > 1, "no alias reaches the loop: {formats:?}");
+        assert!(formats.contains(&UPSTREAM_PROXY_FORMAT), "{formats:?}");
+        formats
+    }
+
+    /// Every format a `type: virtual` repository of this protocol may be
+    /// declared with is served through one. Apply admits a virtual for each
+    /// key the handler registry files under a protocol whose crate states
+    /// `SERVES_VIRTUAL`, so the loop runs over that derived set and not a
+    /// list of its own: an alias the handler gains becomes a case here, and
+    /// is either served or fails here. `gradle` is the case no other test
+    /// here reaches.
+    #[tokio::test]
+    async fn every_derived_virtual_format_is_served_through_a_virtual() {
+        const { assert!(<MavenProtocol as ServingProtocol>::SERVES_VIRTUAL) };
+        for format in &derived_virtual_formats() {
             let (ctx, mocks) = build_mock_ctx(handle());
             let member = insert_repo(&mocks, "member", format.clone());
             insert_file(
@@ -3134,5 +3431,25 @@ fn upstream_proxy_format_is_this_crates_served_format() {
 #[test]
 #[should_panic(expected = "read path for format maven built with no upstream proxy wired")]
 fn routes_refuse_to_mount_without_this_crates_upstream_proxy() {
-    let _ = maven_routes(&UpstreamProxyByFormat::new(std::iter::empty()));
+    let _ = maven_routes(
+        &UpstreamProxyByFormat::new(std::iter::empty()),
+        &ServedFormatsByProtocol::derive(&hort_formats::compiled_in_format_handlers()),
+    );
+}
+
+/// The route tree refuses to be built over a served-format map that has
+/// no set for maven, and says which protocol is missing: every
+/// repository its routes resolve is scoped by that set, so a mount
+/// without it fails at boot rather than on its first request.
+#[tokio::test]
+#[should_panic(expected = "routes for protocol maven built with no served-format set")]
+async fn routes_refuse_to_mount_without_this_crates_served_formats() {
+    let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .build_recorder()
+        .handle();
+    let (ctx, _mocks) = build_mock_ctx(handle);
+    let _ = maven_routes(
+        &ctx.upstream_proxy,
+        &ServedFormatsByProtocol::declared(std::iter::empty()),
+    );
 }

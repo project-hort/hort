@@ -441,8 +441,9 @@ fn validate_tree(
 /// and the row-7c scanner capability map are derived from the same
 /// compiled-in handler registry — and, for row 7c, the same compiled-in
 /// scanner claims — `gitops_boot.rs` uses, the row-19 virtual-serve
-/// set from the same serving crates' declarations, and the row-20 and
-/// row-21 field-effectivity sets from the same consumers' declarations
+/// set from the same serving crates' statements over the same registry,
+/// and the row-20 and row-21 field-effectivity sets from the same
+/// consumers' declarations
 /// expanded over the same registry (see `crate::format_capabilities`), so
 /// none of those rows can drift either.
 /// The grant-lint base is the secure `LintConfig::default()` (the offline
@@ -1164,7 +1165,7 @@ spec:
         assert!(
             report.errors[0]
                 .message
-                .contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
+                .contains("`cargo`, `gradle`, `maven`, `npm`, `pnpm`, `poetry`, `pypi`, `yarn`"),
             "{}",
             report.errors[0].message
         );

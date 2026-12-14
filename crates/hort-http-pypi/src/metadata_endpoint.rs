@@ -145,6 +145,7 @@ pub(crate) async fn serve_pep658_metadata(
     let repo = ctx
         .repository_access_use_case
         .resolve(
+            crate::served(&ctx),
             &repo_key,
             actor,
             hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -205,7 +206,7 @@ pub(crate) async fn serve_pep658_metadata(
     // The use case re-runs the visibility hop (defence in depth).
     let outcome = ctx
         .wheel_metadata_use_case
-        .serve(&repo_key, &artifact_path, actor)
+        .serve(crate::served(&ctx), &repo_key, &artifact_path, actor)
         .await
         .map_err(ApiError::from)?;
 
@@ -257,7 +258,7 @@ async fn serve_proxy_with_pull_fallback(
     // (1) Try the hosted-style serve first.
     let first_attempt = ctx
         .wheel_metadata_use_case
-        .serve(&repo_key, &artifact_path, actor)
+        .serve(crate::served(&ctx), &repo_key, &artifact_path, actor)
         .await;
 
     match first_attempt {
@@ -277,7 +278,7 @@ async fn serve_proxy_with_pull_fallback(
     // (2a) Disambiguate cache-miss vs legacy un-backfilled wheel.
     match ctx
         .artifact_use_case
-        .find_visible_by_path(&repo_key, &artifact_path, actor)
+        .find_visible_by_path(crate::served(&ctx), &repo_key, &artifact_path, actor)
         .await
     {
         Ok((_repo, _artifact)) => {
@@ -320,7 +321,7 @@ async fn serve_proxy_with_pull_fallback(
                     // ContentReference) is in CAS.
                     let outcome = ctx
                         .wheel_metadata_use_case
-                        .serve(&repo_key, &artifact_path, actor)
+                        .serve(crate::served(&ctx), &repo_key, &artifact_path, actor)
                         .await
                         .map_err(ApiError::from)?;
                     Ok(render_outcome(
@@ -388,6 +389,7 @@ async fn serve_virtual_pep658_metadata(
             let member = ctx
                 .repository_access_use_case
                 .resolve_by_id(
+                    crate::served(ctx),
                     artifact.repository_id,
                     actor,
                     hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -396,7 +398,7 @@ async fn serve_virtual_pep658_metadata(
                 .map_err(ApiError::from)?;
             let outcome = ctx
                 .wheel_metadata_use_case
-                .serve(&member.key, artifact_path, actor)
+                .serve(crate::served(ctx), &member.key, artifact_path, actor)
                 .await
                 .map_err(ApiError::from)?;
             Ok(render_outcome(

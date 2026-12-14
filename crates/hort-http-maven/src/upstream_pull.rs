@@ -281,8 +281,16 @@ pub(crate) async fn try_upstream_maven_pull(
     let content_type =
         crate::content_type_for(artifact_path.rsplit('/').next().unwrap_or(artifact_path));
     let follower_content_type = content_type.clone();
-    let follower_coords = coords.clone();
-    let blob_coords = coords.clone();
+    // `coords` come from `MavenFormatHandler::parse_download_path`, which
+    // stamps the Maven key because a path names no repository. Ingest
+    // requires the proxy's own format — `gradle` is served by this same
+    // path — so restamp from the resolved repository.
+    let ingest_coords = ArtifactCoords {
+        format: repo.format.clone(),
+        ..coords.clone()
+    };
+    let follower_coords = ingest_coords.clone();
+    let blob_coords = ingest_coords;
     let blob_upstream_checksum = upstream_checksum;
     let coalesce_blob_result = ctx
         .pull_dedup
@@ -1760,6 +1768,79 @@ mod tests {
         assert_eq!(artifact_b.name, "org.other:bar");
         assert_eq!(artifact_b.version.as_deref(), Some("2.0"));
         assert_eq!(artifact_b.sha256_checksum.as_ref(), shared_sha256);
+    }
+
+    /// A `gradle` proxy that coalesces behind a `maven` leader for the same
+    /// jar registers its own row under its own format. The follower leg is
+    /// handed its own copy of the restamped coordinates, not the leader's:
+    /// the leader's closure owns those, and `parse_download_path` stamps
+    /// `maven` on the originals because a path names no repository. A
+    /// follower submitting the originals is refused by ingest as
+    /// coordinates that do not describe the `gradle` repository.
+    ///
+    /// The follower's origin publishes the digest and no body, so the pull
+    /// can only succeed by coalescing onto the leader's bytes.
+    #[tokio::test]
+    async fn a_gradle_follower_behind_a_maven_leader_is_stored_under_gradle() {
+        let (ctx, mocks) = build_mock_ctx(handle());
+
+        let repo_a = proxy_maven_repo("maven-origin-a");
+        let mut repo_b = proxy_maven_repo("gradle-origin-b");
+        repo_b.format = RepositoryFormat::Gradle;
+        mocks.repositories.insert(repo_a.clone());
+        mocks.repositories.insert(repo_b.clone());
+        seed_mapping_at(&mocks, repo_a.id, "https://origin-a.example/maven2");
+        seed_mapping_at(&mocks, repo_b.id, "https://origin-b.example/maven2");
+
+        let path_a = ARTIFACT_PATH;
+        let path_b = "org/other/bar/2.0/bar-2.0.jar";
+        let body = b"the very same jar body, published to both origins".to_vec();
+        let shared_sha256 = sha256_hex(&body);
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            &format!("{path_a}.sha256"),
+            shared_sha256.clone().into_bytes(),
+        );
+        mocks
+            .upstream_proxy
+            .insert_artifact("", path_a, body.clone());
+        mocks.upstream_proxy.insert_metadata(
+            "",
+            &format!("{path_b}.sha256"),
+            shared_sha256.clone().into_bytes(),
+        );
+
+        try_upstream_maven_pull(&ctx, &repo_a, &coords_for(path_a), path_a)
+            .await
+            .expect("leader pull into the maven repository");
+        let follower = try_upstream_maven_pull(&ctx, &repo_b, &coords_for(path_b), path_b).await;
+
+        let stored: Vec<_> = mocks
+            .lifecycle
+            .committed_transitions()
+            .into_iter()
+            .map(|(artifact, _, metadata)| {
+                (
+                    artifact.repository_id == repo_b.id,
+                    metadata.map(|m| m.format),
+                )
+            })
+            .collect();
+        assert_eq!(
+            (
+                follower
+                    .map(|artifact| artifact.repository_id)
+                    .map_err(|e| format!("{e:?}")),
+                stored
+            ),
+            (
+                Ok(repo_b.id),
+                vec![
+                    (false, Some(RepositoryFormat::Maven)),
+                    (true, Some(RepositoryFormat::Gradle)),
+                ]
+            )
+        );
     }
 
     // ---- The key shapes the two paths produce ------------------------------

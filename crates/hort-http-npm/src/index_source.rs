@@ -168,7 +168,13 @@ impl IndexSource for HostedNpmSource {
         let handler = NpmFormatHandler;
         let (resolved_repo, artifact_list) = ctx
             .artifact_use_case
-            .list_by_raw_name_visible(&repo.key, &handler, package_name, caller)
+            .list_by_raw_name_visible(
+                crate::served(ctx),
+                &repo.key,
+                &handler,
+                package_name,
+                caller,
+            )
             .await?;
         // Defence-in-depth: the use case re-resolved the repo (its
         // visibility predicate is authoritative); the `repo` the
@@ -373,6 +379,7 @@ impl IndexSource for ProxyNpmSource {
         let _ = ctx
             .repository_access_use_case
             .resolve(
+                crate::served(ctx),
                 &repo.key,
                 caller,
                 hort_app::use_cases::repository_access::AccessLevel::Read,
@@ -637,7 +644,7 @@ impl IndexSource for VirtualNpmSource {
         let unverifiable_versions = Arc::new(AtomicUsize::new(0));
         let aggregated = ctx
             .virtual_resolution_use_case
-            .aggregate_virtual_index_tagged(repo, caller, |member| {
+            .aggregate_virtual_index_tagged(crate::served(ctx), repo, caller, |member| {
                 let unverifiable_versions = Arc::clone(&unverifiable_versions);
                 async move {
                     let output = select_source(&member)

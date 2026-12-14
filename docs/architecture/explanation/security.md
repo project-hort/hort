@@ -148,10 +148,13 @@ Handlers that forget the extractor are typed into harmless territory —
 no admin-typed operation accepts a bare `CallerPrincipal`.
 
 For read paths, the handler calls the use case directly:
-`ctx.repository_access_use_case.resolve(repo_key, actor,
+`ctx.repository_access_use_case.resolve(served, repo_key, actor,
 AccessLevel::Read)` for the bare repo lookup, or
 `ctx.artifact_use_case.find_visible_by_path(...)` for the combined
-repo-visibility + artifact-row hop. Both encapsulate the "exactly one
+repo-visibility + artifact-row hop. The leading `served` is the serving
+protocol's set of formats; a repository outside it answers as a missing
+key, before any authorization decision is taken, so a route never
+discloses that a key exists under another protocol. Both encapsulate the "exactly one
 fetch per request" property internally; the extractor was once
 the only mechanism, but is no longer the only path.
 

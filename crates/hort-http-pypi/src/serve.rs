@@ -116,7 +116,7 @@ pub(crate) async fn serve_simple_index_unified(
     // `NotFound { entity: "Repository" }` (ADR 0008).
     let repo: Repository = ctx
         .repository_access_use_case
-        .resolve(repo_key, caller, AccessLevel::Read)
+        .resolve(crate::served(ctx), repo_key, caller, AccessLevel::Read)
         .await
         .map_err(ApiError::from)?;
 

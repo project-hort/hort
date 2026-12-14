@@ -148,6 +148,111 @@ of letting one replace the other. The construction contract is pinned by
 `registry_tests::two_handlers_claiming_one_key_refuse_to_build` in
 `crates/hort-formats/src/lib.rs`.
 
+`registry_of` also refuses a **non-canonical declaration**: a `format_key()` or
+`alias_formats()` entry whose registry key does not parse back to the format it
+was derived from. `RepositoryFormat::Other("conda")` renders as `conda`, which
+parses as the named `Conda` — registered, that handler would serve every
+`conda` repository while every typed comparison against `Conda` said it does
+not. `conda_native` parses as `Conda`, which renders as `conda` — registered,
+it would be a key no repository's format can render to. Either is a defect in
+the handler, refused where it is composed.
+
+What the refusal secures is agreement with the **typed** consumers, not with
+the string lookup: a lookup by `repo.format.to_string()` and ingest's admission
+check are the same membership test over the same set of keys with or without
+it. The typed consumers are the capability sets a composition root derives by
+filtering the registry on `protocol_format`, and ingest's own coordinate
+comparison — each compares `RepositoryFormat` values rather than their
+renderings. The refusal is also what keeps every registered key reachable: a
+repository's format arrives through `FromStr`, so a key that is not the
+rendering of its own parse is one no repository can ever resolve.
+
+### Which repositories a protocol may write into
+
+A serving route stamps the **resolved repository's** `format` on the
+coordinates it submits to ingest, on publish and on pull-through — not its own
+protocol key. So an artifact in a `gradle` proxy is stored, grouped and
+measured as `gradle`, and the Maven handler that served the request is an
+implementation detail of it rather than the identity of the row. Every `format`
+metric label and every `artifact_metadata.format` on that path is the
+repository's declared format for the same reason.
+
+Two independent invariants hold at one site,
+`IngestUseCase::verify_repository_and_format`
+(`crates/hort-app/src/use_cases/ingest_use_case.rs`), which runs before
+`storage.put` so a refusal cannot leave a CAS orphan:
+
+- **Consistency** — the coordinates describe this repository
+  (`coords.format == repo.format`). A caller that stamps them from the resolved
+  repository satisfies it by construction; a caller that takes the format from
+  elsewhere is held to the repository by it. Seed import is that caller — it
+  takes the format from the operator's input and selects the handler by the
+  same value.
+- **Admission** — the handler the caller passed declares the repository's
+  format, as its own `format_key` or one of its `alias_formats`. A protocol
+  writes only into a repository its handler serves, which is what keeps a
+  repository whose format no handler declares — `bower`, `conda`, `generic`,
+  `docker` — from acquiring an artifact at all. The comparison is on the
+  rendered key, both halves, because that is the relation the registry is built
+  from: a repository resolves its handler by `repo.format.to_string()`, and a
+  typed containment test over the aliases is a different relation that can
+  disagree with it. What it proves is that *this* handler declares the format;
+  the use case is handed a handler, never the registry it came from.
+
+Consistency is checked first: coordinates that do not describe the repository
+are the caller's defect whichever handler was passed. The order is load-bearing
+for anything that reads the refusal — reverting a route's stamp to its protocol
+key moves the answer from the admission refusal to the consistency one, which
+is how a stamp is observed.
+
+Three `IngestUseCase` entry points create an artifact and all three run the
+check: `ingest_inner` (upload and the pull-through leader),
+`register_by_hash_inner` (the cross-repository mount and the pull-through
+follower) and the signature-manifest path. One further creator of an
+`artifacts` row runs no part of it —
+`ProvenanceOrchestration::commit_referrer_manifest` writes a referrer
+manifest's row against the lifecycle port — and needs none, because it writes
+only beside an artifact that already exists, into that artifact's repository. A
+creator that chooses its own repository has no such premise.
+
+### Which repositories a protocol answers for
+
+A protocol route addresses a repository by the key in its URL, and that key
+names a repository of whatever format it was declared with. So every
+resolution that hands a repository to a serving route carries
+`ServedFormats` — the formats that route's protocol speaks — and a repository
+outside it resolves exactly as a missing one does: same status, same headers,
+same body. A route never confirms that a key exists under another protocol,
+and never hands such a repository to its own handler.
+
+The set is **derived, never declared**: `registry_keys_speaking` over the same
+handler registry every lookup by a repository's format goes through, so a
+protocol serves its own key and each alias its handler lists, and adding an
+alias to a handler is the whole of making the protocol serve it.
+`ServedFormatsByProtocol` is built once at the composition root; each route
+tree asserts its own protocol's entry while it is built, so a protocol mounted
+without one fails at boot naming the protocol rather than on its first
+request.
+
+The same set governs three surfaces beyond the routes: the OCI catalog lists
+only OCI-served repositories, both OCI token-exchange grant paths mint scopes
+only for them, and a virtual repository's members are classified against the
+protocol serving the virtual.
+
+**A virtual member the protocol does not speak refuses the whole request**, as
+a configuration error, before any format's member closure runs — never as the
+`NotFound` a format crate reads as "this member does not have it". Reading it
+as absent would drop a non-proxy member out of the name-ownership question and
+let a lower-priority proxy serve a name it owns, which is
+[ADR 0031](../../adr/0031-virtual-repository-aggregation.md)'s substitution
+defence inverted. Apply refuses a member whose format differs from its
+virtual's, so this is a stored membership no apply writes.
+
+Whether a crate serves virtual repositories at all is the crate's own
+statement (`ServingProtocol::SERVES_VIRTUAL`), because the member walk runs in
+the inbound crate; **which** formats it serves them for is derived from the
+registry like everything else.
+
 ### Provenance capability at composition
 
 The provenance-capable format set is the intersection of compiled-in verifier
@@ -172,9 +277,18 @@ The read-side data path is structurally narrow
 
 - **Use cases on `AppContext` for data + authz + visibility.**
   - `ctx.repository_access_use_case` —
-    `resolve(repo_key, actor, AccessLevel::{Read, Write})`,
-    `resolve_by_id`, `list_visible`, `metric_label`. Anti-enumeration
-    on Read denial; `Forbidden` only when the actor has Read.
+    `resolve(served, repo_key, actor, AccessLevel::{Read, Write})`,
+    `resolve_granted_write`, `resolve_by_id`, `list_visible`,
+    `find_by_key_unchecked`, `find_repo_id_by_key_unchecked`, plus
+    `metric_label` and `repository_format`, which return no repository and
+    so carry no served set. Every resolution that hands back a
+    `Repository` takes the serving protocol's **served set as its first
+    argument**; omitting it is a compile error. Anti-enumeration on Read
+    denial; `Forbidden` only when the actor has Read. The `…_any_format`
+    siblings exist for callers that serve no protocol — the security
+    score, a manual rescan, the discovery listing — and a serving crate
+    naming one is a red test
+    (`crates/hort-app/tests/serving_resolution_is_scoped.rs`).
   - `ctx.artifact_use_case` — `find_visible_by_path`,
     `find_visible_by_id`, `find_in_repo_by_hash`, `download_range`,
     `list_by_raw_name_visible`, `list_distinct_names_visible`,

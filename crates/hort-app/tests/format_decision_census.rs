@@ -821,8 +821,8 @@ const INVENTORY: &[Decision] = &[
                 lit:{oci_index_child_ingest oci_source oci_upstream_name oci_upstream_url}
             OciIndexChildIngestParams: type
             blob_targets: const:{OCI_CONFIG_KIND OCI_LAYER_KIND}
-            child_blob_coords: OciArtifactRole::Blob RepositoryFormat::Oci
-            child_manifest_coords: fn OciArtifactRole::Manifest RepositoryFormat::Oci
+            child_blob_coords: OciArtifactRole::Blob
+            child_manifest_coords: fn OciArtifactRole::Manifest
             find_oci_artifact: fn
             manifest_accept: fn const:{DOCKER_MANIFEST_LIST_MEDIA_TYPE DOCKER_MANIFEST_V2_MEDIA_TYPE
                 OCI_IMAGE_INDEX_MEDIA_TYPE OCI_IMAGE_MANIFEST_MEDIA_TYPE}
@@ -837,7 +837,6 @@ const INVENTORY: &[Decision] = &[
             OciMembershipEdgeBackfillHandler::read_manifest_bytes: fn
             OciMembershipEdgeBackfillHandler::repair: call:extract_oci_manifest_blob_refs
                 ManifestBlobRole::{Config Layer} RepairOutcome::{Repaired SkippedTransient}
-                RepositoryFormat::Oci
             OciMembershipEdgeBackfillHandler::run: RepairOutcome::{Repaired SkippedStructural
                 SkippedTransient}
             OciMembershipEdgeBackfillHandler::write_skip_marker: RepairOutcome::{SkippedStructural
@@ -957,6 +956,40 @@ const INVENTORY: &[Decision] = &[
             LayerRole::permits_rootfs_materialisation: LayerRole::{ImageLayer NotAnImageLayer
                 Unknown}
             ScanUnit::subject_hash: ScanUnit::{Blob Image}
+        "#,
+    },
+    Decision {
+        id: "coordinate-stamp",
+        fact: "Which format a caller stamps on the coordinates it builds.",
+        owner: "The repository the coordinates belong to: its format is theirs.",
+        disposition: NotAGate(
+            "Re-derived: a stamp decides something only where ingest reads it, \
+                               and ingest refuses coordinates whose format is not the \
+                               repository's, so every caller that submits coordinates stamps the \
+                               resolved repository's format — a field read the scan cannot see, \
+                               because it spells no format. The OCI index-child builders \
+                               (`child_manifest_coords`, `child_blob_coords`) stamped the OCI \
+                               key here and left the census by taking the repository's format; \
+                               the two `submitted_under_the_repositorys_format` tests beside \
+                               them observe it through which of ingest's refusals fires. Seed \
+                               import is the one caller that stamps a format the repository did \
+                               not supply, on purpose: the operator's input declares it, the \
+                               handler is chosen from the same value, and ingest's consistency \
+                               check is what holds that declaration to the repository. The site \
+                               below never reaches ingest: it builds coordinates only to ask \
+                               the OCI handler for a manifest's blob references, which reads no \
+                               format off them, so its constant decides nothing. It is one of \
+                               two constant stamps of this family in `hort-app` production; \
+                               the other, `RepositoryFormat::Pypi` in \
+                               `WheelMetadataBackfillHandler::extract_and_persist`, is listed \
+                               under `sidecar-metadata` with the rest of that handler, and it \
+                               does not reach ingest either: its coordinates go only to the \
+                               PyPI handler's wheel-metadata extraction, which reads the \
+                               path's `.whl` suffix and no format.",
+        ),
+        sites: r#"
+        hort-app/src/task_handlers/oci_membership_edge_backfill.rs
+            OciMembershipEdgeBackfillHandler::repair: RepositoryFormat::Oci
         "#,
     },
     Decision {

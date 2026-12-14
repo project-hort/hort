@@ -38,7 +38,7 @@ use uuid::Uuid;
 use hort_app::error::AppError;
 use hort_app::use_cases::ingest_use_case::{IngestRequest, VerifiedIngestRequest};
 use hort_app::use_cases::repository_access::AccessLevel;
-use hort_domain::entities::repository::RepositoryFormat;
+use hort_domain::entities::repository::Repository;
 use hort_domain::error::DomainError;
 use hort_domain::events::ApiActor;
 use hort_domain::types::ContentHash;
@@ -48,7 +48,7 @@ use hort_http_core::authz::WriteRepoAccess;
 use hort_http_core::context::AppContext;
 use hort_http_core::limits::BoundedPath;
 
-use super::coords::oci_blob_coords;
+use super::coords::{oci_blob_coords, oci_blob_path};
 use super::digest::{parse_digest, DigestParse, UNSUPPORTED_DIGEST_ALGORITHM_MESSAGE};
 use super::error::OciError;
 use super::name::{split_oci_namespace, validate_oci_name};
@@ -102,7 +102,7 @@ pub fn router() -> Router<Arc<AppContext>> {
 /// delete); this standalone router carries only the upload surface, so
 /// the wildcard DELETE maps straight to the upload-cancel handler.
 async fn delete_upload_route(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     oci_cfg: Extension<OciHttpConfig>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
@@ -158,9 +158,13 @@ pub struct UploadQuery {
 /// `WriteRepoAccess` is placed first in the handler signature so it
 /// runs as a [`FromRequestParts`] extractor before the body stream is
 /// touched — it resolves the `:repo_key` path param, looks up the
-/// repository aggregate, runs the RBAC check (granting unconditionally
-/// under [`AuthContext::Disabled`]), and stashes the resolved
-/// `Arc<Repository>` in request extensions for downstream re-use.
+/// repository aggregate, answers a repository this protocol does not
+/// serve as a missing one, and runs the RBAC check (granting
+/// unconditionally under [`AuthContext::Disabled`]). The handler reads the
+/// repository off the extractor and nowhere else: the extractor's own
+/// cache in request extensions is private to it and re-checked against
+/// the extracting protocol on every extraction, so no raw repository is
+/// left there for a handler to pick up unchecked.
 /// On deny the extractor short-circuits with
 /// `403 {"error":"insufficient permissions"}`; on unknown repo it
 /// returns the extractor's generic `404 {"error":"repository not found"}`
@@ -170,7 +174,7 @@ pub struct UploadQuery {
 /// [`FromRequestParts`]: axum::extract::FromRequestParts
 /// [`AuthContext::Disabled`]: hort_http_core::context::AuthContext::Disabled
 pub(crate) async fn post_upload_dispatch(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     // `OciHttpConfig` arrives via `axum::Extension` populated by the
     // layer in [`super::oci_routes_with_config`]. The cross-mount and
@@ -214,7 +218,7 @@ pub(crate) async fn post_upload_dispatch(
                 ctx,
                 &repo_key,
                 &name,
-                repo_id,
+                &access.repository,
                 &mount,
                 &from,
                 actor,
@@ -229,7 +233,16 @@ pub(crate) async fn post_upload_dispatch(
         }
         .into_response(),
         (None, None, Some(digest)) => {
-            handle_monolithic(ctx, &repo_key, &name, repo_id, &digest, actor, request).await
+            handle_monolithic(
+                ctx,
+                &repo_key,
+                &name,
+                &access.repository,
+                &digest,
+                actor,
+                request,
+            )
+            .await
         }
         (None, None, None) => {
             handle_initiate(
@@ -273,7 +286,7 @@ async fn handle_cross_mount(
     ctx: Arc<AppContext>,
     repo_key: &str,
     name: &str,
-    target_repo_id: Uuid,
+    target_repo: &Repository,
     mount_digest: &str,
     from: &str,
     actor: ApiActor,
@@ -297,6 +310,7 @@ async fn handle_cross_mount(
         }
     };
 
+    let target_repo_id = target_repo.id;
     let initiate = || {
         handle_initiate(
             ctx.clone(),
@@ -313,11 +327,17 @@ async fn handle_cross_mount(
     };
 
     // Read-authz check on the source repo (ADR 0008). NotFound
-    // (missing OR invisible) collapses to "fall through to initiate".
-    // This must precede the narrower source-name lookup.
+    // (missing, invisible, or a repository the OCI routes do not serve)
+    // collapses to "fall through to initiate". This must precede the
+    // narrower source-name lookup.
     let src_repo = match ctx
         .repository_access_use_case
-        .resolve(src_repo_key, Some(principal), AccessLevel::Read)
+        .resolve(
+            crate::served(&ctx),
+            src_repo_key,
+            Some(principal),
+            AccessLevel::Read,
+        )
         .await
     {
         Ok(r) => r,
@@ -326,7 +346,7 @@ async fn handle_cross_mount(
                 from = %from,
                 target_repo_id = %target_repo_id,
                 actor = %principal.external_id,
-                "OCI cross-mount denied (source missing or invisible) — falling through to initiate per OCI spec"
+                "OCI cross-mount denied (source missing, invisible or not served) — falling through to initiate per OCI spec"
             );
             return initiate().await;
         }
@@ -359,7 +379,7 @@ async fn handle_cross_mount(
     // asked for directly
     // — while the anti-laundering refusal is re-evaluated against whatever
     // row registration actually uses.
-    let source_path = oci_blob_coords(src_name, &hash).path;
+    let source_path = oci_blob_path(src_name, &hash);
     let source = ctx
         .artifact_use_case
         .find_in_repo_by_path(src_repo.id, &source_path)
@@ -375,7 +395,7 @@ async fn handle_cross_mount(
 
     let req = IngestRequest {
         repository_id: target_repo_id,
-        coords: oci_blob_coords(name, &hash),
+        coords: oci_blob_coords(name, &hash, &target_repo.format),
         content_type: "application/octet-stream".into(),
         // OCI cross-repo blob mount is not a seed-import; the
         // anchor override field stays `None`.
@@ -428,7 +448,7 @@ async fn handle_monolithic(
     ctx: Arc<AppContext>,
     repo_key: &str,
     name: &str,
-    repo_id: Uuid,
+    repo: &Repository,
     digest_str: &str,
     actor: ApiActor,
     request: Request<Body>,
@@ -446,11 +466,8 @@ async fn handle_monolithic(
         }
     };
 
-    // OCI coords always use format = RepositoryFormat::Oci; we don't
-    // inherit from the repo aggregate because an OCI image can live in
-    // a generic-format repo during migration windows.
-    let mut coords = oci_blob_coords(name, &hash);
-    coords.format = RepositoryFormat::Oci;
+    // Ingest requires coordinates to carry the resolved repository's format.
+    let coords = oci_blob_coords(name, &hash, &repo.format);
 
     // Adapt axum's request body (a `Stream<Item = Result<Bytes, _>>`)
     // into an `AsyncRead`.  Mirrors the shape used by
@@ -464,7 +481,7 @@ async fn handle_monolithic(
     // OCI direct upload — digest comes from the request URL (ADR 0006).
     // ProtocolNative covers both pull-through and direct.
     let req = VerifiedIngestRequest::ProtocolNative {
-        repository_id: repo_id,
+        repository_id: repo.id,
         coords,
         content_type: "application/octet-stream".into(),
         actor,
@@ -607,7 +624,7 @@ pub(crate) fn parse_patch_tail(tail: &str) -> Option<PatchTail<'_>> {
 /// 202 + `Range` + `Location` + `Docker-Upload-UUID` triple on
 /// success per the OCI spec.
 pub(crate) async fn patch_upload_dispatch(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     Extension(oci_cfg): Extension<OciHttpConfig>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
@@ -858,7 +875,7 @@ pub struct PutQuery {
 /// 4. Call [`upload_session::finalize`] and map the result to the
 ///    201 + `Location` + `Docker-Content-Digest` response.
 pub(crate) async fn put_upload_dispatch(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     Extension(oci_cfg): Extension<OciHttpConfig>,
     BoundedPath((repo_key, tail)): BoundedPath<(String, String)>,
@@ -885,7 +902,6 @@ pub(crate) async fn put_upload_dispatch(
         return super::name_invalid_response(e);
     }
 
-    let repo_id = access.repository.id;
     let actor = ApiActor {
         user_id: access.principal.user_id,
     };
@@ -978,7 +994,7 @@ pub(crate) async fn put_upload_dispatch(
         hash.clone(),
         trailing_body,
         actor,
-        repo_id,
+        &access.repository,
         &name,
         max_bytes,
         oci_cfg.session_max_age(),
@@ -1063,7 +1079,7 @@ fn map_put_error(err: AppError, session_id: Uuid) -> Response {
 /// is `WriteRepoAccess`, extracted by the [`super::delete_dispatch`]
 /// method dispatcher before this handler runs.
 pub(crate) async fn delete_upload_dispatch(
-    access: WriteRepoAccess,
+    access: WriteRepoAccess<crate::OciProtocol>,
     State(ctx): State<Arc<AppContext>>,
     Extension(oci_cfg): Extension<OciHttpConfig>,
     repo_key: &str,
@@ -2194,6 +2210,74 @@ mod tests {
         );
     }
 
+    /// A mount from a repository of another protocol is answered as a mount
+    /// from a missing one: a fresh upload session, never the source's blob.
+    /// The source holds the blob under the name the mount names, so only
+    /// the protocol gate stands between the request and a `201` zero-copy
+    /// mount of another protocol's bytes.
+    #[test]
+    fn cross_mount_from_another_protocols_repository_falls_through_to_initiate() {
+        let content = b"another protocol's bytes".to_vec();
+        let hex = sha256_of(&content);
+        let ((status, location, puts, mounted), events) = crate::test_tracing::capture_tracing(
+            || {
+                run(async {
+                    let h = harness();
+                    let mut src = oci_repo("src-repo");
+                    src.format = RepositoryFormat::Npm;
+                    let src_id = src.id;
+                    h.repositories.insert(src);
+                    let target = oci_repo("target-repo");
+                    let target_id = target.id;
+                    h.repositories.insert(target);
+                    seed_blob(&h.artifacts, &h.storage, src_id, &hex, &content);
+
+                    let router = router().with_state(h.ctx.clone());
+                    let uri = format!(
+                "/v2/target-repo/library/nginx/blobs/uploads/?mount=sha256:{hex}&from=src-repo/nginx"
+            );
+                    let resp = router
+                        .oneshot(with_principal(
+                            HttpRequest::post(&uri).body(Body::empty()).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let location = resp
+                        .headers()
+                        .get(LOCATION)
+                        .map(|v| v.to_str().unwrap().to_string());
+                    let mounted = h
+                        .artifacts
+                        .find_by_repo_and_checksum(target_id, &hex.parse().unwrap())
+                        .await
+                        .unwrap();
+                    (status, location, h.storage.put_call_count(), mounted)
+                })
+            },
+        );
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let location = location.expect("initiate must emit Location");
+        assert!(
+            location.contains("/v2/target-repo/library/nginx/blobs/uploads/"),
+            "Location must point at a fresh upload session: {location}"
+        );
+        assert_eq!((puts, mounted), (0, None));
+        // The fall-through is the source lookup's miss, not a later
+        // refusal: the operator line names the source the caller asked for.
+        let fell_through = crate::test_tracing::events_at(
+            &events,
+            tracing::Level::DEBUG,
+            "hort_http_oci::uploads",
+        );
+        assert!(
+            fell_through.iter().any(
+                |e| e.fields.contains("not served") && e.fields.contains("from=src-repo/nginx")
+            ),
+            "{fell_through:?}"
+        );
+    }
+
     #[test]
     fn cross_mount_source_repo_missing_digest_falls_through() {
         let hex = sha256_of(b"some bytes");
@@ -2528,6 +2612,64 @@ mod tests {
                 .unwrap(),
             format!("sha256:{hex}")
         );
+    }
+
+    /// A monolithic upload into a repository whose format the OCI handler
+    /// does not declare commits nothing, and answers exactly as an upload
+    /// to a key naming nothing. The OCI protocol serves only `oci`, so the
+    /// write extractor resolves the `generic` repository as missing, before
+    /// the body is read and long before ingest's admission check could
+    /// refuse it.
+    #[test]
+    fn a_monolithic_upload_into_a_generic_repository_answers_as_a_missing_key() {
+        use hort_http_core::test_support::protocol_gate::sorted_headers;
+
+        let content = b"monolithic payload".to_vec();
+        let hex = sha256_of(&content);
+        let upload = |with_repo: bool| {
+            run(async {
+                let h = harness();
+                let mut repo = oci_repo("files");
+                repo.format = RepositoryFormat::Generic;
+                let repo_id = repo.id;
+                if with_repo {
+                    h.repositories.insert(repo);
+                }
+                let router = router().with_state(h.ctx);
+                let uri = format!("/v2/files/library/nginx/blobs/uploads/?digest=sha256:{hex}");
+                let resp = router
+                    .oneshot(with_principal(
+                        HttpRequest::post(&uri)
+                            .body(Body::from(content.clone()))
+                            .unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let headers = sorted_headers(resp.headers());
+                let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+                let row = h
+                    .artifacts
+                    .find_by_path(repo_id, &format!("blobs/library/nginx/sha256:{hex}"))
+                    .await
+                    .unwrap()
+                    .is_some();
+                (
+                    (status, headers, String::from_utf8_lossy(&body).into_owned()),
+                    row,
+                    h.storage.put_call_count(),
+                )
+            })
+        };
+        let (wrong, row, puts) = upload(true);
+        let (missing, ..) = upload(false);
+        assert_eq!(
+            wrong, missing,
+            "a `generic` repository answered differently from no repository"
+        );
+        assert_eq!(wrong.0, StatusCode::NOT_FOUND, "{wrong:?}");
+        assert!(!wrong.2.contains("generic"), "{wrong:?}");
+        assert_eq!((row, puts), (false, 0));
     }
 
     #[test]

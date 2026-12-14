@@ -56,6 +56,7 @@ use uuid::Uuid;
 use hort_domain::entities::caller::CallerPrincipal;
 use hort_domain::entities::repository::Repository;
 use hort_domain::ports::content_reference_index::{ContentReference, ContentReferenceIndex};
+use hort_domain::serving::ServedFormats;
 use hort_domain::types::ContentHash;
 
 use crate::error::AppResult;
@@ -85,17 +86,19 @@ impl ContentReferenceUseCase {
     }
 
     /// Read-side: list references targeting `target_hash` inside a
-    /// Read-visible repo.
+    /// Read-visible repo that a route serving `served` answers for.
     ///
     /// Replaces the OCI referrers handler's direct
     /// `content_references.find_by_target` call. The visibility check is
-    /// load-bearing — a private repo invisible to `actor` collapses to
-    /// `NotFound` indistinguishably from a missing repo. Returns the
+    /// load-bearing — a private repo invisible to `actor`, or a repo
+    /// outside `served`, collapses to `NotFound` indistinguishably from a
+    /// missing repo. Returns the
     /// resolved [`Repository`] alongside the rows so the handler does
     /// not pay a second `find_by_key` roundtrip for label rendering.
     #[tracing::instrument(skip(self))]
     pub async fn find_by_visible_target(
         &self,
+        served: &ServedFormats,
         repo_key: &str,
         target_hash: &ContentHash,
         kind_filter: Option<&str>,
@@ -103,7 +106,7 @@ impl ContentReferenceUseCase {
     ) -> AppResult<(Repository, Vec<ContentReference>)> {
         let repo = self
             .repository_access
-            .resolve(repo_key, actor, AccessLevel::Read)
+            .resolve(served, repo_key, actor, AccessLevel::Read)
             .await?;
         let rows = self
             .content_references
@@ -205,6 +208,13 @@ mod tests {
         sample_repository, MockContentReferenceIndex, MockRepositoryRepository,
     };
 
+    /// The served set admitting this module's `Generic` test repositories.
+    fn generic() -> ServedFormats {
+        crate::use_cases::test_support::serving(
+            hort_domain::entities::repository::RepositoryFormat::Generic,
+        )
+    }
+
     // -- helpers -----------------------------------------------------------
 
     fn private_repo(key: &str) -> Repository {
@@ -298,11 +308,23 @@ mod tests {
         let uc = build_uc(repos, index, enabled(RbacEvaluator::new(Vec::new())));
 
         let invisible = uc
-            .find_by_visible_target("vault", &target_hash(), Some("oci_subject"), None)
+            .find_by_visible_target(
+                &generic(),
+                "vault",
+                &target_hash(),
+                Some("oci_subject"),
+                None,
+            )
             .await
             .unwrap_err();
         let missing = uc
-            .find_by_visible_target("ghost", &target_hash(), Some("oci_subject"), None)
+            .find_by_visible_target(
+                &generic(),
+                "ghost",
+                &target_hash(),
+                Some("oci_subject"),
+                None,
+            )
             .await
             .unwrap_err();
 
@@ -352,12 +374,50 @@ mod tests {
             .unwrap();
 
         let (resolved, rows) = uc
-            .find_by_visible_target("public-pkg", &target_hash(), Some("oci_subject"), None)
+            .find_by_visible_target(
+                &generic(),
+                "public-pkg",
+                &target_hash(),
+                Some("oci_subject"),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(resolved.key, "public-pkg");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source_artifact_id, source);
+    }
+
+    /// A repository outside the served set answers as a missing one, under
+    /// an access model that admits every caller, and its rows are not read.
+    #[tokio::test]
+    async fn find_by_visible_target_unserved_repo_is_not_found() {
+        let repos = Arc::new(MockRepositoryRepository::new());
+        let index = Arc::new(MockContentReferenceIndex::new());
+        let repo = public_repo("public-pkg");
+        let repo_id = repo.id;
+        repos.insert(repo);
+        let uc = build_uc(repos, index.clone(), RbacAccess::Disabled);
+        index
+            .insert(sample_row(repo_id, Uuid::new_v4(), "oci_subject"))
+            .await
+            .unwrap();
+        let npm = crate::use_cases::test_support::serving(
+            hort_domain::entities::repository::RepositoryFormat::Npm,
+        );
+
+        let unserved = uc
+            .find_by_visible_target(&npm, "public-pkg", &target_hash(), None, None)
+            .await
+            .unwrap_err();
+        let absent = uc
+            .find_by_visible_target(&generic(), "missing-pkg", &target_hash(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unserved.to_string(),
+            absent.to_string().replace("missing-pkg", "public-pkg")
+        );
     }
 
     #[tokio::test]
@@ -381,7 +441,13 @@ mod tests {
 
         let reader = principal(&["reader"]);
         let (resolved, rows) = uc
-            .find_by_visible_target("vault", &target_hash(), Some("oci_subject"), Some(&reader))
+            .find_by_visible_target(
+                &generic(),
+                "vault",
+                &target_hash(),
+                Some("oci_subject"),
+                Some(&reader),
+            )
             .await
             .unwrap();
         assert_eq!(resolved.key, "vault");
@@ -402,7 +468,13 @@ mod tests {
             .unwrap();
 
         let (resolved, rows) = uc
-            .find_by_visible_target("vault", &target_hash(), Some("oci_subject"), None)
+            .find_by_visible_target(
+                &generic(),
+                "vault",
+                &target_hash(),
+                Some("oci_subject"),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(resolved.key, "vault");
@@ -429,7 +501,13 @@ mod tests {
 
         // With the OCI subject filter, only the matching row comes back.
         let (_repo, rows) = uc
-            .find_by_visible_target("public-pkg", &target_hash(), Some("oci_subject"), None)
+            .find_by_visible_target(
+                &generic(),
+                "public-pkg",
+                &target_hash(),
+                Some("oci_subject"),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 1, "kind filter must reach the port");
@@ -437,7 +515,7 @@ mod tests {
 
         // With no filter, both rows come back.
         let (_repo, rows_unfiltered) = uc
-            .find_by_visible_target("public-pkg", &target_hash(), None, None)
+            .find_by_visible_target(&generic(), "public-pkg", &target_hash(), None, None)
             .await
             .unwrap();
         assert_eq!(rows_unfiltered.len(), 2, "None filter passes everything");
@@ -510,7 +588,7 @@ mod tests {
         let uc = ContentReferenceUseCase::new(index, rac);
 
         let err = uc
-            .find_by_visible_target("public-pkg", &target_hash(), None, None)
+            .find_by_visible_target(&generic(), "public-pkg", &target_hash(), None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("db down"));

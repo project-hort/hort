@@ -126,10 +126,12 @@ use hort_domain::ports::upstream_index_cache_invalidator::UpstreamIndexCacheInva
 use hort_domain::ports::upstream_proxy::{UpstreamProxy, UpstreamProxyByFormat};
 use hort_domain::ports::upstream_resolver::UpstreamResolver;
 use hort_domain::ports::user_repository::UserRepository;
+use hort_domain::serving::{ServedFormats, ServedFormatsByProtocol};
 
 use crate::config::ConfigError;
 use hort_config::ExtraTrustAnchors;
 use hort_http_core::context::{AppContext, AppContextParts, AuthContext};
+use hort_http_core::serving::ServingProtocol;
 
 /// Composition output: the request-time [`AppContext`] plus auxiliary
 /// concrete handles `cli::serve` needs to wire background tasks.
@@ -2375,6 +2377,7 @@ fn build_oci_token_exchange_use_case(
     rbac_access: &RbacAccess,
     user_repo: Arc<dyn UserRepository>,
     repository_access_use_case: Arc<RepositoryAccessUseCase>,
+    oci_served: ServedFormats,
     public_base_url: Option<&url::Url>,
 ) -> DomainResult<
     Option<Arc<hort_app::use_cases::oci_token_exchange_use_case::OciTokenExchangeUseCase>>,
@@ -2397,6 +2400,7 @@ fn build_oci_token_exchange_use_case(
                     user_repo,
                     rbac_swap.clone(),
                     repository_access_use_case,
+                    oci_served,
                     sk.clone(),
                     cfg,
                 ),
@@ -3890,6 +3894,17 @@ pub async fn build_app_context(
     )
     .await;
 
+    // The repository formats each serving protocol answers for, derived
+    // from the handler registry every lookup by a repository's format goes
+    // through. One map, and for OCI one key, stated once: the token
+    // exchange below takes its set under `hort_http_oci::OciProtocol`'s
+    // format, which is the key every OCI route reads through
+    // `served_by::<OciProtocol>()`. What a token may name and what a route
+    // serves are therefore the same entry of the same map by construction,
+    // not because two copies of the key happen to agree.
+    let served_formats =
+        ServedFormatsByProtocol::derive(&hort_formats::compiled_in_format_handlers());
+
     // OCI Distribution-Spec `/v2/auth` token
     // exchange — see `build_oci_token_exchange_use_case`.
     let oci_token_exchange_use_case = build_oci_token_exchange_use_case(
@@ -3898,6 +3913,9 @@ pub async fn build_app_context(
         &rbac_access,
         user_repo.clone(),
         repository_access_use_case.clone(),
+        served_formats
+            .for_protocol(&<hort_http_oci::OciProtocol as ServingProtocol>::FORMAT)
+            .clone(),
         public_base_url.as_ref(),
     )?;
     let oci_public_base_url_str = public_base_url.as_ref().map(|u| u.as_str().to_string());
@@ -4215,6 +4233,7 @@ pub async fn build_app_context(
         repository_upstream_mappings,
         upstream_resolver,
         upstream_proxy,
+        served_formats,
         policy_projections,
         curation_rules,
         metrics_handle,

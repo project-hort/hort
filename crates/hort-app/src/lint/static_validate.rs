@@ -163,10 +163,12 @@ pub(crate) const RULE_EXCLUSION_SCOPE_NOT_IMPLEMENTED: &str = "exclusion_scope_n
 
 /// `rule` label value for
 /// `hort_apply_config_linter_total` emitted when a `virtualMembers`
-/// entry's format differs from its virtual repository's. Nothing
-/// compares the two — not apply, not serve-time member resolution — so
-/// the member is resolved for the virtual's format anyway and owns the
-/// names it holds there (ADR 0031 name-level pinning). The same
+/// entry's format differs from its virtual repository's. Only apply
+/// compares the two for equality — serve-time member resolution checks
+/// that the member's format belongs to the protocol serving the virtual,
+/// not that it is the virtual's — so a member of a sibling format is
+/// resolved for the virtual's format and owns the names it holds there
+/// (ADR 0031 name-level pinning). The same
 /// ADR 0015 block on the virtual-aggregation axis. One increment per
 /// offending (virtual, member) pair. Retired together with the rule —
 /// see
@@ -332,8 +334,9 @@ pub(crate) const RULE_OCI_REPOSITORY_REQUIRES_SCAN_BACKENDS: &str =
 ///
 /// **Not retired by a future implementation**, like
 /// [`RULE_PREFETCH_TRIGGER_REQUIRES_VERSION_DISCOVERY`]: the row's answer
-/// is the set the serving crates declare, so a crate that starts serving a
-/// format virtually lifts the rejection for that format with no edit to the
+/// is derived from each serving crate's statement and the handler
+/// registry, so a crate that starts serving virtuals, or a handler that
+/// gains an alias, lifts the rejection for those formats with no edit to the
 /// row. One increment per offending repository. Catalog entry update ships
 /// in the same change (`docs/metrics-catalog.md`).
 ///
@@ -467,8 +470,8 @@ pub enum LinterRule {
     /// after row 10, same reason.
     ExclusionScopeNotImplemented,
     /// Row 12 — a `virtualMembers` entry whose format differs from its
-    /// virtual repository's, with no format-compatibility check
-    /// anywhere. Reject + metric. Appended after row 11, same reason.
+    /// virtual repository's, which serve-time member resolution does not
+    /// compare for equality. Reject + metric. Appended after row 11, same reason.
     VirtualMemberFormatNotEnforced,
     /// Row 13 — a `ScanPolicy.maxArtifactAge` declaring a staleness cap
     /// the age evaluator never applies (it has no production caller).
@@ -531,7 +534,7 @@ pub enum LinterRule {
     OciRepositoryRequiresScanBackends,
     /// Row 19 — a `type: virtual` repository whose format is absent from
     /// [`StaticConfigValidator::virtual_serve_capable_formats`], the formats
-    /// some mounted inbound crate declares it serves virtually. Reject +
+    /// some mounted inbound crate serves virtually. Reject +
     /// metric. The set is a **required** [`StaticConfigValidator::new`]
     /// parameter, so the row always runs wherever the validator does.
     ///
@@ -800,20 +803,21 @@ pub struct StaticConfigValidator {
     /// passes the map joined from the build's compiled-in claims and
     /// handler registry.
     scan_coverage: Arc<ScanCoverage>,
-    /// Row 19 — the formats some mounted inbound HTTP crate declares it
-    /// serves as a `type: virtual` repository: the union of each serving
-    /// crate's own declaration, assembled by the composition root. A
-    /// virtual is served by the crate that serves its format, so the fact
-    /// is that crate's — not the format handler's, and not a list held
-    /// here.
+    /// Row 19 — the formats some mounted inbound HTTP crate serves as a
+    /// `type: virtual` repository, derived by the composition root: each
+    /// serving crate states whether its protocol serves virtuals, and the
+    /// handler registry expands each that does to every key it resolves,
+    /// aliases included. Whether is the crate's fact — member resolution
+    /// runs there — and which formats is the registry's; neither is a list
+    /// held here.
     ///
     /// A **required** [`Self::new`] parameter, for row 6b's reason: no
     /// default answers row 19 correctly. Empty would refuse every virtual
     /// repository, and a format list written out here would be a second
-    /// statement of what the serving crates declare — the statement that,
+    /// statement of what the serving routes resolve — the statement that,
     /// keyed by protocol name, refuses a `gradle` virtual the Maven crate
     /// serves. Production (`gitops_boot` / the offline `validate-config`
-    /// CLI) passes the union of the mounted crates' declarations.
+    /// CLI) passes the composition root's derived set.
     virtual_serve_capable_formats: Arc<HashSet<String>>,
     /// Row 20 — the format registry keys whose fetches read
     /// `proxy.indexUpstreamUrl`: every key whose handler speaks the
@@ -2018,38 +2022,40 @@ fn provenance_projection_for_lint(
     }
 }
 
-/// Test doubles for the validator's capability sets.
+/// Test doubles for the validator's capability sets: each the set the
+/// shipped build derives, as `use_cases::test_support` states it once for
+/// every `hort-app` test, so a row judges a test configuration as it judges
+/// a deployment's. `hort-app` cannot reach the handler registry or the
+/// serving crates (ADR 0008), so each is a statement rather than a
+/// derivation — held equal to the derivation by `hort-server`'s
+/// `tests/shipped_protocols_agree.rs`, which is what keeps one of these
+/// from judging with a larger set than production does and passing.
 #[cfg(test)]
 pub(crate) mod doubles {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    /// The formats a build mounting the cargo, Maven, npm and PyPI crates
-    /// serves virtually — the set `hort-server`'s composition derives from
-    /// those crates' declarations — so row 19 judges a test configuration as
-    /// it judges a deployment's.
+    use crate::use_cases::test_support::{
+        shipped_index_upstream_url_formats, shipped_upstream_name_prefix_formats,
+        shipped_virtual_serve_formats,
+    };
+
+    /// Row 19's input: the formats a `type: virtual` repository can be
+    /// served for.
     pub(crate) fn served_virtually() -> Arc<HashSet<String>> {
-        Arc::new(
-            ["cargo", "gradle", "maven", "npm", "pypi"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        )
+        Arc::new(shipped_virtual_serve_formats())
     }
 
-    /// The formats whose fetches read `proxy.indexUpstreamUrl` in the
-    /// shipped build — the set `hort-server`'s composition derives from the
-    /// cargo serving crate's declaration — so row 20 judges a test
-    /// configuration as it judges a deployment's.
+    /// Row 20's input: the formats whose fetches read
+    /// `proxy.indexUpstreamUrl`.
     pub(crate) fn index_upstream_url_readers() -> Arc<HashSet<String>> {
-        Arc::new(std::iter::once("cargo".to_string()).collect())
+        Arc::new(shipped_index_upstream_url_formats())
     }
 
-    /// The formats whose fetches carry `upstreamNamePrefix` in the shipped
-    /// build — the set derived from the proxy adapter's declaration — so
-    /// row 21 judges a test configuration as it judges a deployment's.
+    /// Row 21's input: the formats whose fetches carry
+    /// `upstreamNamePrefix`.
     pub(crate) fn name_prefix_carriers() -> Arc<HashSet<String>> {
-        Arc::new(std::iter::once("oci".to_string()).collect())
+        Arc::new(shipped_upstream_name_prefix_formats())
     }
 }
 
@@ -4235,15 +4241,17 @@ mod tests {
         assert_eq!(findings.len(), 1, "{:?}", report.errors);
         assert!(findings[0].contains("`all-oci`"), "{}", findings[0]);
         assert!(
-            findings[0].contains("`cargo`, `gradle`, `maven`, `npm`, `pypi`"),
+            findings[0]
+                .contains("`cargo`, `gradle`, `maven`, `npm`, `pnpm`, `poetry`, `pypi`, `yarn`"),
             "{}",
             findings[0]
         );
     }
 
-    /// A `gradle` virtual is served by the Maven crate, which declares the
-    /// name; a validator handed the protocol names alone refuses it. The
-    /// second half is what makes the first worth asserting.
+    /// A `gradle` virtual is served by the Maven crate, whose protocol the
+    /// registry files `gradle` under; a validator handed the protocol names
+    /// alone refuses it. The second half is what makes the first worth
+    /// asserting.
     #[test]
     fn row19_accepts_a_gradle_virtual_the_maven_crate_serves() {
         let desired = DesiredState {
