@@ -9,12 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `type: virtual` repository can now be declared `yarn`, `pnpm` or `poetry`,
+  over members of that same format; apply previously refused it (#469).
+
+### Fixed
+
+- Publishing to `poetry`, `yarn` and `pnpm` repositories, and pulling through
+  `gradle`, `poetry`, `yarn` and `pnpm` proxy repositories, now work (#469).
+
+## [0.20.0] - 2026-12-13
+
+### Added
+
 - `POST /api/v1/admin/tasks/policy-reevaluation` (`hort-cli admin task invoke
   policy-reevaluation`, params `{"policy_id": "<uuid>"}`) runs a scan policy's
   re-evaluation pass without changing the policy, recorded under the invoking
   operator; use it to recover a pass that never ran (#485).
-- A `type: virtual` repository can now be declared `yarn`, `pnpm` or `poetry`,
-  over members of that same format; apply previously refused it (#469).
 
 ### Changed
 
@@ -88,8 +98,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Publishing to `poetry`, `yarn` and `pnpm` repositories, and pulling through
-  `gradle`, `poetry`, `yarn` and `pnpm` proxy repositories, now work (#469).
 - Maven version sets that Maven itself orders in a cycle (`MNG-6568`) — a flat
   unknown qualifier such as `.BUILD-SNAPSHOT` beside a pre-release of the same
   base, as Spring names its artifacts — no longer fail their `maven-metadata.xml`
@@ -137,8 +145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cached upstream `404` now answers only the request that received it, so it no
   longer hides the same digest from another repository, path prefix or image (#469).
 - Pushing a cosign signature manifest to a repository whose declared format is
-  not `oci` now returns a validation error, as every other push already did;
-  declare the repository with the format whose protocol serves it (#472).
+  not `oci` is now refused; declare the repository with the format whose
+  protocol serves it (#472).
 - `staging-sweep` runs in whichever `hort-server` replica the invocation
   reaches, not on the worker — where, on Helm, it deleted nothing — and fails
   when it cannot see that replica's staging directory. Uploads staged before
@@ -154,9 +162,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- A repository key of another protocol's repository now gets the missing-key response on
-  every protocol route (OCI still challenges an anonymous caller), leaves the OCI catalog
-  and is minted no OCI token scope (#469).
 - A plaintext (`http://`) upstream request, on any hop, is refused unless its mapping carries
   `insecureUpstreamUrl: true`; an `http://` `indexUpstreamUrl` without it is rejected at apply (#501).
 - A Python sdist is now scanned for the dependencies it declares as well as its
@@ -171,9 +176,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every 15 minutes — each run deleted every staged upload and failed pushes in
   flight. `HORT_STAGING_MAX_AGE_SECS` below `HORT_OCI_SESSION_MAX_AGE_SECS`
   now refuses boot (#470).
-- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650, reachable
-  wherever hort parses JSON it did not author — upstream registry metadata and
-  client request bodies.
 - A policy re-evaluation can no longer release a rejected artifact whose
   observation window ends while the pass runs without its `provenanceMode:
   required` signature verified; its audit record now names the status reached (#487).
@@ -189,6 +191,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status contradicts its event history is refused instead, so its
   `policy-reevaluation` job fails naming it; the stranded-artifacts how-to says
   what to do about each shape (#491).
+
+## [0.19.1] - 2026-12-08
+
+### Security
+
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Both are
+  reachable wherever hort parses JSON it did not author — upstream registry
+  metadata and client request bodies — so operators on 0.19.0 should upgrade.
 
 ## [0.19.0] - 2026-12-04
 
